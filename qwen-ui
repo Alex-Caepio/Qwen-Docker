@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+cd "$(dirname "$SCRIPT_PATH")"
+
+IMAGE="qwen-caido:1"
+
+usage() {
+    cat <<'EOF'
+Использование: qwen-ui [флаги]
+
+Запускает локальный Web UI и супервизор контейнеров Qwen + Caido Docker.
+
+Флаги:
+  --caido               Включить MCP-сервер Caido и прокси браузера
+  --network             Включить сеть Docker bridge для контейнера Bash
+  --proxy               Направить трафик браузера через прокси Caido без MCP Caido
+  --login               Использовать постоянный профиль браузера (logged-in)
+  --no-bypass           Отключить Bypass Permissions (запрашивать подтверждение инструментов; по умолчанию включено)
+  --bypass-permissions  Явно включить Bypass Permissions (совместимость флагов; включено по умолчанию)
+  --security <auto|apparmor|unconfined|seccomp>
+                        Режим изоляции контейнера (по умолчанию auto; unconfined — browser-seccomp без sudo)
+  --provider <ollama|aimlapi|openai>
+                        Провайдер LLM (по умолчанию ollama или LLM_PROVIDER)
+  --model <id>          Модель LLM (по умолчанию зависит от провайдера)
+  --base-url <url>      Base URL OpenAI-compatible/Ollama API
+  --no-open             Не открывать браузер автоматически
+  --no-start            Запустить Web UI без автозапуска контейнеров сессии
+  --rebuild             Принудительно пересобрать образ qwen-caido:1
+  --no-build            Не пересобирать существующий образ (полезно после docker load)
+  --port <N>            Порт локального сервера (по умолчанию 8765 или свободный)
+  --install             Установить глобальную команду qwen-ui в ~/.local/bin/qwen-ui и выйти
+  -h, --help            Показать эту справку и выйти
+EOF
+}
+
+install_global() {
+    local bin_dir="${HOME}/.local/bin"
+    local target="${bin_dir}/qwen-ui"
+    mkdir -p "$bin_dir"
+    ln -sf "$SCRIPT_PATH" "$target"
+    echo "Установлена глобальная команда: $target -> $SCRIPT_PATH"
+    local resolved=""
+    if resolved="$(command -v qwen-ui 2>/dev/null)"; then
+        echo "Проверка PATH: qwen-ui -> $resolved"
+        if [[ "$resolved" != "$target" ]]; then
+            echo "Внимание: в PATH первым найден $resolved вместо $target" >&2
+        fi
+    else
+        echo "Примечание: команда 'qwen-ui' не найдена в PATH. Добавьте в профиль оболочки:"
+        echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+    fi
+}
+
+rebuild=0
+no_build=0
+args=("$@")
+i=0
+while [[ $i -lt $# ]]; do
+    arg="${args[$i]}"
+    case "$arg" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --install)
+            install_global
+            exit 0
+            ;;
+        --rebuild)
+            rebuild=1
+            ;;
+        --no-build)
+            no_build=1
+            ;;
+        --security|--provider|--model|--base-url)
+            if [[ $((i + 1)) -lt $# ]]; then
+                i=$((i + 1))
+            fi
+            ;;
+        --port)
+            i=$((i + 1))
+            if [[ $i -ge $# || -z "${args[$i]}" ]]; then
+                echo "Ошибка: флаг --port требует номер порта." >&2
+                exit 2
+            fi
+            ;;
+    esac
+    i=$((i + 1))
+done
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "Ошибка: команда 'docker' не найдена в PATH." >&2
+    echo "Установите Docker Engine и убедитесь, что он доступен текущему пользователю." >&2
+    exit 1
+fi
+
+if ! docker_err=$(docker info 2>&1 >/dev/null); then
+    echo "Ошибка: нет доступа к Docker daemon." >&2
+    echo "$docker_err" >&2
+    echo "Подсказка: убедитесь, что служба docker запущена (sudo systemctl start docker)," >&2
+    echo "и что ваш пользователь состоит в группе docker (sudo usermod -aG docker \"\$USER\" && newgrp docker)." >&2
+    exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "Ошибка: команда 'python3' не найдена в PATH." >&2
+    exit 1
+fi
+
+need_build=0
+build_reason=""
+
+if [[ $rebuild -eq 1 ]]; then
+    need_build=1
+    build_reason="передан флаг --rebuild"
+elif ! created_raw=$(docker image inspect -f '{{.Created}}' "$IMAGE" 2>/dev/null); then
+    need_build=1
+    build_reason="образ $IMAGE отсутствует"
+elif [[ $no_build -eq 0 ]]; then
+    img_ts=$(python3 -c '
+import datetime, sys
+s = sys.argv[1].strip()
+if s.endswith("Z"):
+    s = s[:-1] + "+00:00"
+if "." in s:
+    head, rest = s.split(".", 1)
+    tz_idx = max(rest.find("+"), rest.find("-"))
+    if tz_idx != -1:
+        frac, tz = rest[:tz_idx], rest[tz_idx:]
+    else:
+        frac, tz = rest, ""
+    s = f"{head}.{frac[:6]:0<6}{tz}"
+print(int(datetime.datetime.fromisoformat(s).timestamp()))
+' "$created_raw" 2>/dev/null || echo 0)
+
+    watch_files=(Dockerfile client.py shell.py start caido.patch package.json)
+    if [[ -f package-lock.json ]]; then
+        watch_files+=(package-lock.json)
+    fi
+
+    for f in "${watch_files[@]}"; do
+        if [[ -f "$f" ]]; then
+            file_ts=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+            if [[ "$file_ts" -gt "$img_ts" ]]; then
+                need_build=1
+                build_reason="файл $f новее образа $IMAGE"
+                break
+            fi
+        fi
+    done
+fi
+
+if [[ $need_build -eq 1 ]]; then
+    echo "Сборка образа $IMAGE ($build_reason)..."
+    docker build -t "$IMAGE" .
+fi
+
+info_pre=""
+warn_pre=""
+ansi_post=""
+if [[ -t 2 ]]; then
+    info_pre=$'\033[0;36m'
+    warn_pre=$'\033[1;33m'
+    ansi_post=$'\033[0m'
+fi
+
+if [[ -r /proc/sys/kernel/unprivileged_userns_clone ]] && [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)" == "0" ]]; then
+    printf '%s%s%s\n' \
+        "$warn_pre" "Внимание: в ядре отключены unprivileged user namespaces (kernel.unprivileged_userns_clone=0) — песочница Chromium не запустится." "$ansi_post" >&2
+elif [[ -f "$PWD/qwen-browser.apparmor" ]]; then
+    docker_sec_opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
+    aa_enabled=0
+    if [[ "$docker_sec_opts" == *"name=apparmor"* ]] || [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)" == "Y" ]]; then
+        aa_enabled=1
+    fi
+
+    if [[ $aa_enabled -eq 0 ]]; then
+        if [[ -f "$PWD/browser-seccomp.json" ]]; then
+            printf '%s%s%s\n' \
+                "$info_pre" "Инфо: AppArmor на хосте не активен — используется browser-seccomp." "$ansi_post" >&2
+        fi
+    else
+        aa_loaded=0
+        if [[ -r /sys/kernel/security/apparmor/profiles ]]; then
+            if grep -Eq '^[[:space:]]*qwen-browser([[:space:]]|$)' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+                aa_loaded=1
+            fi
+        elif docker run --rm --security-opt apparmor=qwen-browser --entrypoint true "$IMAGE" >/dev/null 2>&1; then
+            aa_loaded=1
+        fi
+
+        if [[ $aa_loaded -eq 0 ]]; then
+            restrict_userns=0
+            if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] && [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
+                restrict_userns=1
+            fi
+
+            if [[ $restrict_userns -eq 1 ]]; then
+                printf '%s%s%s\n' \
+                    "$warn_pre" "Внимание: ядро ограничивает userns через AppArmor (apparmor_restrict_unprivileged_userns=1) — для Chromium выполните:" "$ansi_post" \
+                    "$warn_pre" "  sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" "$ansi_post" >&2
+            elif [[ -f "$PWD/browser-seccomp.json" ]]; then
+                printf '%s%s%s\n' \
+                    "$info_pre" "Инфо: профиль AppArmor 'qwen-browser' не загружен — в режиме auto используется browser-seccomp (без sudo)." "$ansi_post" \
+                    "$info_pre" "Опционально для AppArmor: sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" "$ansi_post" >&2
+            else
+                printf '%s%s%s\n' \
+                    "$warn_pre" "Внимание: профиль AppArmor 'qwen-browser' не загружен в ядро — браузер Chromium может не запуститься." "$ansi_post" \
+                    "$warn_pre" "Выполните один раз на хосте: sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" "$ansi_post" >&2
+            fi
+        fi
+    fi
+fi
+
+exec python3 "$PWD/ui_server.py" "$@"

@@ -1,0 +1,26 @@
+diff --git a/internal/caido/client.go b/internal/caido/client.go
+index 7451a23..819ffcc 100644
+--- a/internal/caido/client.go
++++ b/internal/caido/client.go
+@@ -121,7 +121,7 @@ func (c *Client) ListRequests(ctx context.Context, opts ListRequestsOptions) (*L
+ 	}
+ 
+ 	if opts.Filter != "" {
+-		req.Var("filter", opts.Filter)
++		req.Var("filter", map[string]string{"code": opts.Filter})
+ 	}
+ 
+ 	var resp ListRequestsResult
+diff --git a/internal/caido/queries.go b/internal/caido/queries.go
+index b0d5312..6d82b31 100644
+--- a/internal/caido/queries.go
++++ b/internal/caido/queries.go
+@@ -3,7 +3,7 @@ package caido
+ const (
+ 	// RequestsQuery is the GraphQL query for listing requests
+ 	RequestsQuery = `
+-query Requests($first: Int, $after: String, $filter: HTTPQL) {
++query Requests($first: Int, $after: String, $filter: HTTPQLInput) {
+   requests(first: $first, after: $after, filter: $filter) {
+     edges {
+       cursor

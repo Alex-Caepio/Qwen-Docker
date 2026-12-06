@@ -1,0 +1,17 @@
+set -eu
+umask 077
+mkdir -p "$HOME" /tmp/snapshots
+if [[ ${1:-} == serve-shell ]]; then
+    exec socat UNIX-LISTEN:/ipc/mcp,mode=600 EXEC:"/venv/bin/python /app/shell.py"
+fi
+mkdir -p /state/profiles /state/auth
+rm -f /state/profiles/*/SingletonLock /state/profiles/*/SingletonSocket /state/profiles/*/SingletonCookie
+if [[ -f /ca.crt ]]; then
+    db="$HOME/.pki/nssdb"
+    mkdir -p "$db"
+    certutil -N --empty-password -d "sql:$db"
+    certutil -A -d "sql:$db" -n Caido -t 'C,,' -i /ca.crt
+    mkdir -p "$HOME/.local/share/pki"
+    ln -s "$db" "$HOME/.local/share/pki/nssdb"
+fi
+exec python client.py "$@"

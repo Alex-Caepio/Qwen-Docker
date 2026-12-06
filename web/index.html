@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Qwen + Caido — AppSec Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M16 4L6 8.5v7.2c0 6.4 4.3 11.9 10 13.3 5.7-1.4 10-6.9 10-13.3V8.5L16 4z' fill='none' stroke='%2322d3ee' stroke-width='2.2'/%3E%3Cpath d='M11.5 16.5l3 3 6-6.5' fill='none' stroke='%2310b981' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" id="sidebar-toggle-btn" class="icon-btn mobile-only" aria-label="Открыть панель управления" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+        <div class="brand">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <path d="M12 2.5L4 6v5.8c0 5.1 3.4 9.5 8 10.7 4.6-1.2 8-5.6 8-10.7V6l-8-3.5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+              <path d="M9 12.2l2.2 2.2 4.3-4.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="brand-text">
+            <span class="brand-title">Qwen + Caido</span>
+            <span class="brand-badge">Docker MCP</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="header-phase-pill" class="phase-pill" hidden aria-live="polite">
+          <span class="spinner-dot" aria-hidden="true"></span>
+          <span id="header-phase-label">Думает...</span>
+          <span id="header-phase-timer" class="mono timer-text">0:00</span>
+        </div>
+
+        <div id="session-status-pill" class="status-pill status-stopped" title="Состояние Docker-сессии">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="session-status-text">Остановлена</span>
+        </div>
+
+        <button type="button" id="sse-indicator" class="sse-pill sse-connecting" title="Установка SSE-соединения с сервером — нажмите для повторной попытки" aria-label="Статус подключения: Подключение...">
+          <span class="sse-dot" aria-hidden="true"></span>
+          <span class="sse-text">Подключение...</span>
+        </button>
+
+        <button type="button" id="open-logs-btn" class="btn btn-ghost btn-sm" title="Открыть журнал контейнеров и сборки">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9l3 3-3 3M13 15h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="btn-label-hide-xs">Логи</span>
+          <span id="logs-badge" class="count-badge" hidden>0</span>
+        </button>
+
+        <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Переключить тему" title="Переключить тему (Тёмная / Светлая)">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 14.5A8.5 8.5 0 019.5 3.8a8.5 8.5 0 1010.7 10.7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Workspace Grid -->
+    <div class="workspace-grid">
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+      <!-- Left Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Боковая панель управления">
+        <div class="sidebar-mobile-head mobile-only">
+          <span class="sidebar-mobile-title">Панель управления</span>
+          <button type="button" id="sidebar-close-btn" class="icon-btn" aria-label="Закрыть панель">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+
+        <div class="sidebar-scroll">
+          <!-- Health Section -->
+          <section class="panel" aria-labelledby="sec-health-title">
+            <div class="panel-head">
+              <h2 id="sec-health-title" class="panel-title">Состояние сервисов</h2>
+              <button type="button" id="refresh-health-btn" class="btn btn-ghost btn-xs" title="Обновить статус сервисов">
+                <svg class="refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 00-14.5-4.5M4 4v4h4M4 13a8 8 0 0014.5 4.5M20 20v-4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Обновить</span>
+              </button>
+            </div>
+
+            <div class="health-list">
+              <!-- Active LLM (Ollama / AI/ML API / OpenAI-compatible) -->
+              <article id="health-ollama" class="health-card" data-state="unknown">
+                <div class="health-top">
+                  <span class="health-name">
+                    <span class="dot" aria-hidden="true"></span>
+                    <span id="health-llm-title">Ollama</span>
+                  </span>
+                  <span id="health-ollama-badge" class="badge badge-neutral">Проверка...</span>
+                </div>
+                <div id="health-ollama-model" class="health-meta mono">—</div>
+                <div id="health-llm-pills" class="health-pills" hidden>
+                  <span id="health-llm-key" class="mini-pill">Ключ: не задан</span>
+                </div>
+                <div id="health-ollama-detail" class="health-detail">Ожидание данных</div>
+              </article>
+
+              <!-- Caido -->
+              <article id="health-caido" class="health-card" data-state="unknown">
+                <div class="health-top">
+                  <span class="health-name">
+                    <span class="dot" aria-hidden="true"></span>
+                    Caido
+                  </span>
+                  <span id="health-caido-badge" class="badge badge-neutral">Проверка...</span>
+                </div>
+                <div class="health-pills">
+                  <span id="health-caido-token" class="mini-pill">Токен: —</span>
+                  <span id="health-caido-cert" class="mini-pill">caido.crt: —</span>
+                </div>
+                <div id="health-caido-detail" class="health-detail">Ожидание данных</div>
+              </article>
+
+              <!-- Docker -->
+              <article id="health-docker" class="health-card" data-state="unknown">
+                <div class="health-top">
+                  <span class="health-name">
+                    <span class="dot" aria-hidden="true"></span>
+                    Docker-образ
+                  </span>
+                  <span id="health-docker-badge" class="badge badge-neutral">Проверка...</span>
+                </div>
+                <div class="health-pills">
+                  <span id="health-docker-image" class="mini-pill mono">qwen-caido:1</span>
+                  <span id="health-docker-apparmor" class="mini-pill">Изоляция: —</span>
+                </div>
+                <div id="health-docker-detail" class="health-detail">Ожидание данных</div>
+                <div class="health-actions">
+                  <button type="button" id="build-image-btn" class="btn btn-secondary btn-xs btn-full">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span id="build-image-btn-text">Собрать образ</span>
+                  </button>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- LLM Provider & Model Section -->
+          <section class="panel" aria-labelledby="sec-llm-title">
+            <div class="panel-head">
+              <h2 id="sec-llm-title" class="panel-title">Провайдер и модель (LLM)</h2>
+            </div>
+
+            <div class="flags-list">
+              <div class="flag-select-row">
+                <div class="flag-select-head">
+                  <label for="flag-provider" class="flag-label">Провайдер</label>
+                </div>
+                <select id="flag-provider" class="select-input">
+                  <option value="ollama">Локальная Ollama (127.0.0.1:11434)</option>
+                  <option value="aimlapi">AI/ML API (api.aimlapi.com/v1)</option>
+                  <option value="openai">OpenAI-compatible (свой URL)</option>
+                </select>
+              </div>
+
+              <div class="flag-select-row">
+                <div class="flag-select-head">
+                  <label for="flag-model" class="flag-label">Модель</label>
+                  <button type="button" id="refresh-models-btn" class="btn btn-ghost btn-xs" title="Загрузить список доступных моделей">
+                    <svg class="refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 00-14.5-4.5M4 4v4h4M4 13a8 8 0 0014.5 4.5M20 20v-4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span>Обновить список</span>
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  id="flag-model"
+                  class="text-input mono"
+                  list="llm-model-list"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"
+                />
+                <datalist id="llm-model-list"></datalist>
+                <span id="llm-model-hint" class="flag-desc">Оставьте пустым для модели по умолчанию</span>
+              </div>
+
+              <div id="llm-base-url-group" class="flag-select-row" hidden>
+                <div class="flag-select-head">
+                  <label for="flag-base-url" class="flag-label">Base URL</label>
+                  <span class="flag-desc">необязательно</span>
+                </div>
+                <input
+                  type="url"
+                  id="flag-base-url"
+                  class="text-input mono"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="https://api.aimlapi.com/v1"
+                />
+                <span class="flag-desc">Оставьте пустым для URL по умолчанию</span>
+              </div>
+
+              <div id="llm-key-section" class="llm-key-section" hidden>
+                <div class="flag-select-head">
+                  <label for="llm-api-key-input" class="flag-label">API-ключ</label>
+                  <span id="llm-key-status" class="badge badge-neutral">Ключ: не задан</span>
+                </div>
+                <div class="llm-key-controls">
+                  <input
+                    type="password"
+                    id="llm-api-key-input"
+                    class="text-input mono"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Введите API-ключ..."
+                  />
+                  <div class="llm-key-actions">
+                    <button type="button" id="llm-key-save-btn" class="btn btn-primary btn-xs">Применить</button>
+                    <button type="button" id="llm-key-clear-btn" class="btn btn-secondary btn-xs">Сбросить</button>
+                  </div>
+                </div>
+                <p class="llm-privacy-hint">
+                  Ключ хранится только в памяти сервера (не пишется на диск и в образ). В облачный API отправляются промпты, SCOPE.md и выводы инструментов.
+                </p>
+              </div>
+
+              <div id="llm-restart-hint" class="inline-alert inline-alert-amber" hidden>
+                <span>Перезапустите сессию, чтобы применить изменения LLM.</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Launch Flags Section -->
+          <section class="panel" aria-labelledby="sec-flags-title">
+            <div class="panel-head">
+              <h2 id="sec-flags-title" class="panel-title">Параметры запуска</h2>
+              <span id="flags-dirty-badge" class="badge badge-amber" title="Перезапустите сессию, чтобы применить" hidden>Перезапустите сессию</span>
+            </div>
+
+            <div class="flags-list">
+              <label class="flag-row" for="flag-caido">
+                <span class="flag-info">
+                  <span class="flag-label">Caido MCP <code class="inline-flag">--caido</code></span>
+                  <span class="flag-desc">Подключить инструменты анализа трафика Caido</span>
+                </span>
+                <input type="checkbox" id="flag-caido" class="switch" />
+              </label>
+              <div id="flag-caido-token-warn" class="inline-alert inline-alert-amber" hidden>
+                <span>Токен Caido отсутствует.</span>
+                <button type="button" id="inline-caido-login-btn" class="link-btn">Авторизоваться</button>
+              </div>
+
+              <label class="flag-row" for="flag-network">
+                <span class="flag-info">
+                  <span class="flag-label">
+                    Сеть Bash <code class="inline-flag">--network</code>
+                    <span id="flag-network-warning" class="badge badge-amber" hidden>Сеть открыта</span>
+                  </span>
+                  <span class="flag-desc">Bridge-сеть без фильтра доменов для команд Bash</span>
+                </span>
+                <input type="checkbox" id="flag-network" class="switch" />
+              </label>
+
+              <label class="flag-row" for="flag-proxy">
+                <span class="flag-info">
+                  <span class="flag-label">Прокси <code class="inline-flag">--proxy</code></span>
+                  <span class="flag-desc">Проксировать браузер Playwright через Caido</span>
+                </span>
+                <input type="checkbox" id="flag-proxy" class="switch" />
+              </label>
+
+              <label class="flag-row" for="flag-login">
+                <span class="flag-info">
+                  <span class="flag-label">Профиль <code class="inline-flag">--login</code></span>
+                  <span class="flag-desc">Постоянный профиль Chromium между запусками</span>
+                </span>
+                <input type="checkbox" id="flag-login" class="switch" />
+              </label>
+
+              <label class="flag-row" for="flag-bypass">
+                <span class="flag-info">
+                  <span class="flag-label">Bypass Permissions</span>
+                  <span class="flag-desc">Авто-подтверждение вызовов инструментов</span>
+                </span>
+                <input type="checkbox" id="flag-bypass" class="switch switch-amber" checked />
+              </label>
+              <div id="flag-bypass-warning" class="inline-alert inline-alert-amber">
+                <span>Режим Bypass активен: bash, Caido и Playwright запускаются автоматически без запроса [y/N]</span>
+              </div>
+
+              <div class="flag-select-row">
+                <div class="flag-select-head">
+                  <label for="flag-security" class="flag-label">Изоляция контейнера</label>
+                  <span id="security-effective-hint" class="flag-desc">auto</span>
+                </div>
+                <select id="flag-security" class="select-input">
+                  <option value="auto">auto — Автовыбор (AppArmor / browser-seccomp)</option>
+                  <option value="unconfined">unconfined — Без sudo (browser-seccomp + sandbox)</option>
+                  <option value="apparmor">apparmor — Профиль AppArmor qwen-browser</option>
+                  <option value="seccomp">seccomp — Строгий seccomp.json (без sandbox)</option>
+                </select>
+              </div>
+
+              <button type="button" id="open-caido-login-btn" class="btn btn-secondary btn-sm btn-full">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M11 12l9-9M17 6l2.5 2.5M14.5 8.5L17 11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Авторизация Caido</span>
+                <span id="caido-login-active-dot" class="pulse-mini" hidden></span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Session Controls & Context Budget -->
+          <section class="panel" aria-labelledby="sec-session-title">
+            <div class="panel-head">
+              <h2 id="sec-session-title" class="panel-title">Сессия и контекст</h2>
+            </div>
+
+            <div class="session-actions">
+              <button type="button" id="session-start-btn" class="btn btn-primary btn-sm">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
+                <span id="session-start-label">Запустить</span>
+              </button>
+              <button type="button" id="session-stop-btn" class="btn btn-danger-outline btn-sm" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/></svg>
+                <span>Остановить</span>
+              </button>
+              <button type="button" id="chat-new-btn" class="btn btn-secondary btn-sm btn-full" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+                <span>Новый чат (/new)</span>
+              </button>
+            </div>
+
+            <div id="session-last-error" class="inline-alert inline-alert-red" hidden></div>
+
+            <div class="budget-box">
+              <div class="budget-head">
+                <span class="budget-label">Бюджет контекста</span>
+                <span id="context-budget-pct" class="mono budget-pct">0%</span>
+              </div>
+              <div id="context-budget-bar" class="budget-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="context-budget-fill" class="budget-fill level-ok"></div>
+              </div>
+              <div id="context-budget-text" class="budget-meta mono">0 / 22 000 байт</div>
+            </div>
+          </section>
+
+          <!-- Active MCP Tools -->
+          <section class="panel" aria-labelledby="sec-tools-title">
+            <div class="panel-head">
+              <h2 id="sec-tools-title" class="panel-title">Инструменты MCP</h2>
+              <span id="tools-total-badge" class="count-badge">0</span>
+            </div>
+            <div id="mcp-tools-container" class="mcp-tools-groups">
+              <p class="muted-empty">Инструменты станут доступны после запуска сессии.</p>
+            </div>
+          </section>
+
+          <!-- SCOPE.md Preview -->
+          <section class="panel" aria-labelledby="sec-scope-title">
+            <div class="panel-head">
+              <h2 id="sec-scope-title" class="panel-title">SCOPE.md</h2>
+              <span id="scope-dirty-badge" class="badge badge-amber" hidden>Не применён</span>
+            </div>
+            <pre id="scope-preview" class="scope-preview mono">Загрузка...</pre>
+            <div class="scope-actions">
+              <button type="button" id="edit-scope-btn" class="btn btn-secondary btn-sm btn-full">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4L16.5 3.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Редактировать SCOPE.md</span>
+              </button>
+              <button type="button" id="scope-apply-new-btn" class="btn btn-amber btn-sm btn-full" hidden>
+                <span>Применить (/new)</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- Main Chat & Approval Workspace -->
+      <main class="main-pane">
+        <!-- Live Thinking / Tool Execution Banner -->
+        <div id="phase-banner" class="phase-banner" hidden aria-live="polite">
+          <div class="phase-banner-left">
+            <span class="spinner-ring" aria-hidden="true"></span>
+            <div class="phase-banner-copy">
+              <strong id="phase-banner-title">Думает...</strong>
+              <span id="phase-banner-sub" class="phase-banner-sub">Локальная модель Qwen обрабатывает запрос</span>
+            </div>
+          </div>
+          <span id="phase-banner-timer" class="mono phase-banner-timer">0:00</span>
+        </div>
+
+        <!-- AppArmor / Security Mode Notice Banner -->
+        <div id="apparmor-banner" class="apparmor-banner is-info" hidden role="status" aria-live="polite">
+          <div class="apparmor-banner-main">
+            <span class="apparmor-banner-icon" aria-hidden="true">
+              <svg id="apparmor-icon-info" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M12 10.5v6M12 7.5h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+              <svg id="apparmor-icon-warn" viewBox="0 0 24 24" hidden>
+                <path d="M12 3L2 20h20L12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                <path d="M12 9v5M12 17.2h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+            </span>
+            <div class="apparmor-banner-copy">
+              <strong id="apparmor-banner-title" class="apparmor-banner-title">Профиль AppArmor qwen-browser не загружен — используется режим без sudo (browser-seccomp). При желании усилить изоляцию:</strong>
+              <div id="apparmor-banner-cmd-row" class="apparmor-banner-cmd-row">
+                <code id="apparmor-cmd" class="mono apparmor-cmd">sudo apparmor_parser -r -W qwen-browser.apparmor</code>
+                <button type="button" id="copy-apparmor-cmd-btn" class="btn btn-secondary btn-xs">Копировать команду</button>
+              </div>
+            </div>
+          </div>
+          <div class="apparmor-banner-actions">
+            <button type="button" id="switch-unconfined-btn" class="btn btn-primary btn-xs" hidden>Выбрать unconfined</button>
+            <button type="button" id="recheck-apparmor-btn" class="btn btn-secondary btn-xs">Проверить снова</button>
+            <button type="button" id="dismiss-apparmor-btn" class="btn btn-ghost btn-xs apparmor-dismiss-btn" title="Скрыть уведомление" aria-label="Скрыть уведомление">×</button>
+          </div>
+        </div>
+
+        <!-- Scrollable Message Area -->
+        <div id="chat-scroll" class="chat-scroll">
+          <!-- Empty State -->
+          <section id="empty-state" class="empty-state">
+            <div class="empty-hero">
+              <div class="empty-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <path d="M12 2.5L4 6v5.8c0 5.1 3.4 9.5 8 10.7 4.6-1.2 8-5.6 8-10.7V6l-8-3.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+                  <path d="M9 12l2 2 4-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+              <h1>Рабочее пространство Qwen + Caido</h1>
+              <p>Автономный локальный AppSec-ассистент в изолированных Docker-контейнерах с обязательным ручным подтверждением каждого вызова инструментов.</p>
+            </div>
+
+            <div class="cap-grid">
+              <article class="cap-card">
+                <div class="cap-head">
+                  <span class="cat-badge cat-shell">Shell</span>
+                  <strong>Изолированный Bash</strong>
+                </div>
+                <p>Отдельный контейнер без доступа к сети по умолчанию: <code>nmap</code>, <code>ffuf</code>, <code>nuclei</code>, <code>sqlmap</code>, <code>httpx</code>, <code>curl</code>.</p>
+              </article>
+              <article class="cap-card">
+                <div class="cap-head">
+                  <span class="cat-badge cat-caido">Caido</span>
+                  <strong>HTTP-история и Replay</strong>
+                </div>
+                <p>Поиск запросов по HTTPQL, разбор сырых HTTP-пакетов и повторная отправка через MCP Caido.</p>
+              </article>
+              <article class="cap-card">
+                <div class="cap-head">
+                  <span class="cat-badge cat-playwright">Playwright</span>
+                  <strong>Браузер Chromium</strong>
+                </div>
+                <p>Навигация, снимки DOM, клики и JS-проверки под профилем browser-seccomp/AppArmor и прокси Caido.</p>
+              </article>
+            </div>
+
+            <div id="empty-quick-start" class="empty-cta-box">
+              <p id="empty-status-hint">Сессия остановлена. Проверьте параметры слева и запустите контейнерную среду.</p>
+              <div class="empty-cta-actions">
+                <button type="button" id="empty-start-btn" class="btn btn-primary">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
+                  <span>Запустить сессию</span>
+                </button>
+                <button type="button" id="empty-build-btn" class="btn btn-amber" hidden>
+                  <span>Собрать образ Docker</span>
+                </button>
+                <button type="button" id="empty-scope-btn" class="btn btn-secondary">
+                  <span>Открыть SCOPE.md</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="empty-prompts" class="prompt-suggestions" hidden>
+              <span class="suggestions-label">Примеры задач (вставить в поле ввода):</span>
+              <div class="suggestions-row">
+                <button type="button" class="chip-btn prompt-chip" data-prompt="Проверь доступные инструменты и текущие ограничения SCOPE.md.">Проверить SCOPE и инструменты</button>
+                <button type="button" class="chip-btn prompt-chip" data-prompt="Покажи последние 10 запросов в Caido и выдели интересные эндпоинты.">Обзор последних запросов Caido</button>
+                <button type="button" class="chip-btn prompt-chip" data-prompt="Выполни pwd и проверь содержимое рабочего каталога /data через bash.">Проверить каталог /data</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Message Stream -->
+          <div id="messages-list" class="messages-list" role="log" aria-live="polite"></div>
+        </div>
+
+        <!-- Prominent Tool Approval Card -->
+        <section id="approval-dock" class="approval-dock" hidden aria-label="Подтверждение запуска инструмента">
+          <div class="approval-card">
+            <div class="approval-header">
+              <div class="approval-title-group">
+                <span class="approval-pulse" aria-hidden="true"></span>
+                <span id="approval-category-badge" class="cat-badge cat-shell">Shell</span>
+                <code id="approval-tool-name" class="approval-tool-name mono">bash</code>
+                <span id="approval-network-warn" class="badge badge-amber" hidden>Сеть Bash активна</span>
+              </div>
+              <span class="approval-subtitle">Требуется разрешение</span>
+            </div>
+
+            <div id="approval-highlights" class="approval-highlights"></div>
+
+            <details id="approval-json-details" class="approval-json-details">
+              <summary>Все аргументы (JSON)</summary>
+              <pre id="approval-args-json" class="approval-args-pre mono"></pre>
+            </details>
+
+            <div class="approval-footer">
+              <div class="approval-shortcuts-hint">
+                Горячие клавиши: <kbd>Y</kbd> / <kbd>Enter</kbd> — разрешить, <kbd>N</kbd> / <kbd>Esc</kbd> — отклонить
+              </div>
+              <div class="approval-buttons">
+                <button type="button" id="approve-no-btn" class="btn btn-danger-outline">
+                  <span>Отклонить (N)</span>
+                </button>
+                <button type="button" id="approve-yes-btn" class="btn btn-approve">
+                  <span>Разрешить (Y)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Composer -->
+        <footer class="composer-bar">
+          <form id="composer-form" class="composer-form">
+            <textarea
+              id="composer-input"
+              class="composer-textarea"
+              rows="1"
+              placeholder="Введите задачу для Qwen... (Enter — отправить, Shift+Enter — новая строка, /new — новый чат)"
+              aria-label="Сообщение для Qwen"
+            ></textarea>
+            <div class="composer-actions">
+              <button
+                type="button"
+                id="composer-bypass-btn"
+                class="composer-bypass-btn is-active"
+                aria-pressed="true"
+                title="Bypass Permissions: ВКЛ — инструменты запускаются автоматически (нажмите, чтобы выключить)"
+                aria-label="Bypass: ВКЛ — выключить авто-подтверждение инструментов"
+              >
+                <span class="bypass-dot" aria-hidden="true"></span>
+                <span id="composer-bypass-text">Bypass: ВКЛ</span>
+              </button>
+              <button type="button" id="composer-new-btn" class="btn btn-ghost btn-sm" title="Очистить историю и перечитать SCOPE.md (/new)">/new</button>
+              <button type="submit" id="composer-send-btn" class="btn btn-primary btn-sm" disabled>
+                <span>Отправить</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            </div>
+          </form>
+          <div class="composer-hints">
+            <span><kbd>Enter</kbd> или <kbd>Ctrl+Enter</kbd> — отправить</span>
+            <span><kbd>Shift+Enter</kbd> — перенос строки</span>
+            <span><code>/new</code> — сброс контекста</span>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal: SCOPE.md Editor -->
+  <div id="scope-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="scope-modal-title">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="scope-modal-title">Редактор SCOPE.md</h3>
+          <p class="modal-subtitle">Системные границы разрешённых целей и ограничений для Qwen</p>
+        </div>
+        <button type="button" class="icon-btn modal-close-btn" data-close-modal="scope-modal" aria-label="Закрыть">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="template-bar">
+          <span class="template-label">Шаблоны:</span>
+          <button type="button" class="chip-btn scope-template-btn" data-template="local">Только локальный тест</button>
+          <button type="button" class="chip-btn scope-template-btn" data-template="web-audit">Авторизованный веб-аудит</button>
+          <button type="button" class="chip-btn scope-template-btn" data-template="caido-passive">Только анализ Caido</button>
+        </div>
+
+        <textarea id="scope-editor-textarea" class="scope-textarea mono" rows="12" spellcheck="false" aria-label="Содержимое SCOPE.md"></textarea>
+
+        <div class="scope-editor-meta">
+          <span id="scope-editor-stats" class="mono">0 байт • 0 строк</span>
+          <span class="scope-note">После сохранения используйте <code>/new</code> для применения в активном чате.</span>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="scope-modal">Отмена</button>
+        <button type="button" id="scope-save-btn" class="btn btn-primary">Сохранить SCOPE.md</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Caido Login -->
+  <div id="caido-login-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="caido-login-modal-title">
+    <div class="modal-dialog modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 id="caido-login-modal-title">Авторизация Caido MCP</h3>
+          <p class="modal-subtitle">Запуск <code>--caido-login</code> для сохранения токена в <code>qwen-state</code></p>
+        </div>
+        <button type="button" class="icon-btn modal-close-btn" data-close-modal="caido-login-modal" aria-label="Закрыть">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="caido-status-row">
+          <span id="caido-modal-token-badge" class="badge badge-neutral">Токен: —</span>
+          <span id="caido-modal-running-badge" class="badge badge-neutral">Процесс остановлен</span>
+        </div>
+
+        <div id="caido-auth-box" class="caido-auth-box" hidden>
+          <div class="caido-auth-field" id="caido-url-row" hidden>
+            <span class="field-label">Ссылка авторизации:</span>
+            <div class="field-value-row">
+              <a id="caido-auth-url" href="#" target="_blank" rel="noopener noreferrer" class="mono caido-link"></a>
+              <span id="caido-auth-url-text" class="mono caido-link-text" hidden></span>
+              <button type="button" id="caido-copy-url-btn" class="btn btn-ghost btn-xs">Копировать</button>
+            </div>
+          </div>
+          <div class="caido-auth-field" id="caido-code-row" hidden>
+            <span class="field-label">Код подтверждения:</span>
+            <div class="field-value-row">
+              <code id="caido-auth-code" class="mono caido-code-pill"></code>
+              <button type="button" id="caido-copy-code-btn" class="btn btn-ghost btn-xs">Копировать</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="caido-modal-actions">
+          <button type="button" id="caido-login-start-btn" class="btn btn-primary btn-sm">Начать авторизацию</button>
+          <button type="button" id="caido-login-stop-btn" class="btn btn-danger-outline btn-sm" hidden>Остановить</button>
+          <button type="button" id="caido-login-refresh-btn" class="btn btn-secondary btn-sm">Проверить статус</button>
+        </div>
+
+        <div class="modal-logs-wrap">
+          <div class="modal-logs-head">Журнал авторизации</div>
+          <div id="caido-login-logs" class="logs-stream mono"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="caido-login-modal">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drawer / Modal: Logs -->
+  <div id="logs-modal" class="modal-backdrop drawer-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="logs-modal-title">
+    <div class="drawer-panel">
+      <div class="modal-header">
+        <div>
+          <h3 id="logs-modal-title">Журнал событий и сборки</h3>
+          <p id="logs-build-status" class="modal-subtitle">Поток событий контейнеров, сборки Docker и сервера</p>
+        </div>
+        <button type="button" class="icon-btn modal-close-btn" data-close-modal="logs-modal" aria-label="Закрыть">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
+      <div class="logs-toolbar">
+        <div id="logs-filter-bar" class="logs-filters" role="tablist" aria-label="Фильтр источников логов"></div>
+        <div class="logs-toolbar-right">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="logs-autoscroll" checked />
+            <span>Автопрокрутка</span>
+          </label>
+          <button type="button" id="logs-copy-btn" class="btn btn-ghost btn-xs">Копировать</button>
+        </div>
+      </div>
+
+      <div id="logs-stream" class="logs-stream logs-stream-full mono"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container" aria-live="assertive"></div>
+</body>
+</html>

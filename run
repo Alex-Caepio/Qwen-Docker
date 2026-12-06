@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+cd "$(dirname "$SCRIPT_PATH")"
+
+image=qwen-caido:1
+net=none
+sec_mode="${QWEN_SECURITY:-auto}"
+extra=()
+for arg in "$@"; do
+    if [[ $arg == --network ]]; then net=bridge; fi
+done
+
+if [[ -d SCOPE.md ]]; then
+    echo "Ошибка: SCOPE.md является директорией, а не файлом. Удалите её и повторите запуск." >&2
+    exit 1
+fi
+if [[ ! -e SCOPE.md ]]; then
+    if [[ -f SCOPE.md.example ]]; then
+        cp SCOPE.md.example SCOPE.md
+    else
+        : > SCOPE.md
+    fi
+    chmod 0644 SCOPE.md
+elif [[ ! -r SCOPE.md ]] || [[ $(( 8#$(stat -c %a SCOPE.md 2>/dev/null || echo 644) & 8#004 )) -eq 0 ]]; then
+    chmod a+r SCOPE.md 2>/dev/null || true
+fi
+
+docker_sec_opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
+ro_opt=ro
+if [[ "$docker_sec_opts" == *"name=selinux"* ]] || [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null || echo 0)" == "1" ]]; then
+    ro_opt=ro,z
+fi
+
+aa_enabled=0
+if [[ "$docker_sec_opts" == *"name=apparmor"* ]] || [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)" == "Y" ]]; then
+    aa_enabled=1
+fi
+
+aa_loaded=0
+if [[ $aa_enabled -eq 1 ]]; then
+    if [[ -r /sys/kernel/security/apparmor/profiles ]]; then
+        if grep -Eq '^[[:space:]]*qwen-browser([[:space:]]|$)' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+            aa_loaded=1
+        fi
+    elif docker run --rm --security-opt apparmor=qwen-browser --entrypoint true "$image" >/dev/null 2>&1; then
+        aa_loaded=1
+    fi
+fi
+
+sec_opts=()
+case "$sec_mode" in
+    apparmor)
+        sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json" --security-opt apparmor=qwen-browser)
+        ;;
+    unconfined)
+        sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json")
+        if [[ $aa_enabled -eq 1 ]]; then
+            sec_opts+=(--security-opt apparmor=unconfined)
+        fi
+        ;;
+    seccomp)
+        sec_opts=(--security-opt "seccomp=$PWD/seccomp.json")
+        ;;
+    auto|*)
+        if [[ $aa_loaded -eq 1 ]] && [[ -f "$PWD/browser-seccomp.json" ]]; then
+            sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json" --security-opt apparmor=qwen-browser)
+        elif [[ -f "$PWD/browser-seccomp.json" ]]; then
+            sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json")
+            if [[ $aa_enabled -eq 1 ]]; then
+                sec_opts+=(--security-opt apparmor=unconfined)
+            fi
+        else
+            sec_opts=(--security-opt "seccomp=$PWD/seccomp.json")
+        fi
+        ;;
+esac
+
+if [[ -f caido.crt ]]; then extra+=(-v "$PWD/caido.crt:/ca.crt:$ro_opt"); fi
+if [[ -n ${QWEN_XAUTH:-} ]]; then
+    extra+=(-e DISPLAY -e XAUTHORITY=/xauth -v "$QWEN_XAUTH:/xauth:ro" -v /tmp/.X11-unix:/tmp/.X11-unix:ro)
+fi
+common=(--init --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --pids-limit 512)
+ipc=$(docker volume create)
+cid=""
+cleanup() {
+    if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null || true; fi
+    docker volume rm "$ipc" >/dev/null || true
+}
+trap cleanup EXIT
+cid=$(docker run -d "${common[@]}" --network "$net" -v "$ipc:/ipc" -v qwen-data:/data "$image" serve-shell)
+tty_flag=(-i)
+if [[ -t 0 && -t 1 ]]; then tty_flag=(-it); fi
+docker run --rm "${tty_flag[@]}" "${common[@]}" --network host --shm-size 1g "${sec_opts[@]}" \
+    -v "$ipc:/ipc:ro" -v qwen-state:/state -v "$PWD/SCOPE.md:/app/SCOPE.md:$ro_opt" \
+    -e OLLAMA_URL -e CAIDO_URL -e LLM_PROVIDER -e LLM_MODEL -e LLM_BASE_URL -e AIMLAPI_API_KEY -e OPENAI_API_KEY -e LLM_HISTORY_LIMIT "${extra[@]}" "$image" "$@"

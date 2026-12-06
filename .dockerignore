@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!client.py
+!shell.py
+!start
+!package.json
+!package-lock.json
+!caido.patch
