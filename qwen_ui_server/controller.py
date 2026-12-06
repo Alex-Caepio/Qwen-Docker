@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 
-from .assessment_runner import AssessmentInputError, run_assessment
+from .assessment_runner import AssessmentInputError, run_access_comparison, run_assessment
 from .constants import (
     BASE_DIR,
     DEFAULT_PORT,
@@ -388,7 +388,8 @@ class AppController:
             return 409, {"error": "Другая проверка уже выполняется."}
         try:
             try:
-                result = run_assessment(body, read_scope_safe(self.scope_path))
+                runner = run_access_comparison if body.get("mode") == "access" else run_assessment
+                result = runner(body, read_scope_safe(self.scope_path))
             except AssessmentInputError as exc:
                 return 400, {"error": str(exc)}
             return 200, result

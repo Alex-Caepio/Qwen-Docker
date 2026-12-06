@@ -4,6 +4,7 @@ import {
   run as runAssessmentChecks,
   utf8ByteLength,
 } from "./assessment_checks.js";
+import { toHtml, toSarif } from "./assessment_exports.js";
 
 function initAssessmentPage() {
   const STORAGE_KEY = "qwen-ui-assessment-v1";
@@ -44,6 +45,7 @@ function initAssessmentPage() {
     headers: "Заголовки защиты", cors: "CORS", reflection: "Отражение HTML",
     redirect: "Открытый редирект", sql_error: "Ошибка SQL",
     header_injection: "Инъекция заголовка", template: "Шаблонное выражение", trace: "TRACE",
+    access: "Сравнение доступа",
   };
   const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 
@@ -61,6 +63,9 @@ function initAssessmentPage() {
   let artifactRevision = 0;
   let reportRevision = 0;
   let hasUnexportedChanges = false;
+  let activeQueue = null;
+  let assessmentBusy = false;
+  let retestFindingId = "";
 
   const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
   const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -163,6 +168,10 @@ function initAssessmentPage() {
     el("active-parameter").value = "";
     el("active-authorization").value = "";
     el("active-cookie").value = "";
+    el("active-raw").value = "";
+    el("active-body").value = "";
+    el("access-url").value = el("active-url").value;
+    for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
     el("finding-form").reset();
     el("manual").open = false;
     el("active-results").replaceChildren();
@@ -181,9 +190,12 @@ function initAssessmentPage() {
     el("scope-note").textContent = asset?.scope || "";
     el("check-fields").disabled = !asset;
     el("active-fields").disabled = !asset;
+    el("access-fields").disabled = !asset;
     el("manual").hidden = !asset;
     el("import").disabled = !asset;
     el("export").disabled = !hasReportData();
+    el("export-sarif").disabled = !hasReportData();
+    el("export-html").disabled = !hasReportData();
     el("reset-draft").disabled = !hasReportData();
     el("format").textContent = CHECKS[kindSelect.value][1];
 
@@ -287,6 +299,27 @@ function initAssessmentPage() {
       render();
     });
 
+    if (finding.source === "active" && finding.rule !== "active.access-comparison") {
+      const scenario = {
+        "active.csp": "headers", "active.frame": "headers", "active.nosniff": "headers",
+        "active.cors": "cors", "active.reflection": "reflection", "active.redirect": "redirect",
+        "active.sql-error": "sql_error", "active.header-injection": "header_injection",
+        "active.template": "template", "active.trace": "trace",
+      }[finding.rule];
+      if (scenario) {
+        const retest = document.createElement("button");
+        retest.type = "button";
+        retest.className = "btn btn-secondary btn-xs";
+        retest.textContent = "Повторить на текущем URL";
+        retest.addEventListener("click", () => {
+          if (!el("active-url").value) return message("active", "Укажите URL для повторной проверки.", true);
+          for (const input of el("active-form").querySelectorAll('input[name="scenario"]')) input.checked = input.value === scenario;
+          retestFindingId = finding.id;
+          el("active-form").requestSubmit();
+        });
+        controls.append(retest);
+      }
+    }
     controls.append(label, deleteBtn);
     row.append(title, metadata, evidence, recommendation, controls);
     return row;
@@ -462,58 +495,194 @@ function initAssessmentPage() {
     el("active-authorization").value = "";
     el("active-cookie").value = "";
   });
+  el("active-method").addEventListener("change", () => {
+    const post = el("active-method").value.startsWith("POST:");
+    if (!post) el("active-body").value = "";
+    for (const input of el("active-form").querySelectorAll('input[name="scenario"]')) {
+      input.disabled = post && ["headers", "cors", "trace"].includes(input.value);
+      if (input.disabled) input.checked = false;
+    }
+  });
+  el("active-raw").addEventListener("change", () => {
+    const raw = el("active-raw").value;
+    if (!raw) return;
+    const method = /^POST /i.test(raw) ? "POST" : /^GET /i.test(raw) ? "GET" : "";
+    if (!method) return;
+    el("active-method").value = method === "GET" ? "GET:query" :
+      /^content-type:\s*application\/json\b/im.test(raw) ? "POST:json" : "POST:form";
+    el("active-method").dispatchEvent(new Event("change"));
+  });
+  async function sendAssessment(payload) {
+    const stateResponse = await fetch("/api/state", { credentials: "same-origin" });
+    if (!stateResponse.ok) throw new Error("Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска.");
+    const state = await stateResponse.json();
+    const response = await fetch("/api/assessment/run", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Qwen-CSRF": state.csrf_token },
+      body: JSON.stringify(payload),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `Ошибка HTTP ${response.status}`);
+    return result;
+  }
+
+  function recordActive(payload, result, targetAssetId, targetReport, retestId = "") {
+    if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) return;
+    const added = addFindings(result.findings, targetAssetId, "active");
+    const target = new URL(payload.url);
+    const names = payload.mode === "access" ? ["Сравнение доступа"] : payload.scenarios.map((item) => ACTIVE_SCENARIOS[item]);
+    const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
+      `; ${names.join(", ").slice(0, 100)}; запросов: ${result.requests}`;
+    report.checks.push({
+      assetId: targetAssetId, kind: "active", at: new Date().toISOString(),
+      count: result.findings.length, summary, outcomes: result.results,
+    });
+    if (retestId) {
+      const finding = report.findings.find((item) => item.id === retestId && item.assetId === targetAssetId);
+      if (finding && result.results.every((item) => item.status !== "error")) {
+        finding.status = result.findings.some((item) => item.rule === finding.rule) ? "reopened" : "verified";
+        finding.updatedAt = new Date().toISOString();
+      }
+    }
+    if (targetAssetId === assetId) {
+      const output = payload.mode === "access" ? el("access-results") : el("active-results");
+      output.replaceChildren(...result.results.map(({ scenario, status, detail }) => {
+        const row = document.createElement("li");
+        const statusText = { finding: "находка", clear: "без срабатываний", error: "ошибка" }[status] || status;
+        row.textContent = `${ACTIVE_SCENARIOS[scenario]}: ${statusText}. ${detail}`;
+        return row;
+      }));
+      message(payload.mode === "access" ? "access" : "active",
+        `Запросов: ${result.requests}. Срабатываний: ${result.findings.length}. Новых находок: ${added}.`);
+    }
+    save();
+    render();
+  }
+
+  function activePayload(url) {
+    const [request_method, parameter_location] = el("active-method").value.split(":");
+    return {
+      url, request_method, parameter_location, parameter: el("active-parameter").value.trim(),
+      body: el("active-body").value, raw_request: el("active-raw").value,
+      scenarios: [...el("active-form").querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value),
+      authorization: el("active-authorization").value, cookie: el("active-cookie").value,
+      delay_ms: Number(el("active-delay").value),
+    };
+  }
+
+  function clearActiveSecrets() {
+    el("active-authorization").value = "";
+    el("active-cookie").value = "";
+    el("active-raw").value = "";
+    el("active-body").value = "";
+  }
+
   el("active-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!assetId) return;
-    const form = event.currentTarget;
+    if (!assetId || assessmentBusy) return;
     const targetAssetId = assetId;
     const targetReport = report;
-    const url = el("active-url").value.trim();
-    const parameter = el("active-parameter").value.trim();
-    const authorization = el("active-authorization").value;
-    const cookie = el("active-cookie").value;
-    const scenarios = [...form.querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value);
-    if (!scenarios.length) return message("active", "Выберите хотя бы один сценарий.", true);
+    const payload = activePayload(el("active-url").value.trim());
+    const retestId = retestFindingId;
+    retestFindingId = "";
+    if (!payload.scenarios.length) return message("active", "Выберите хотя бы один сценарий.", true);
     if (report.checks.length >= MAX_CHECKS) return message("active", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
-    const button = form.querySelector('button[type="submit"]');
+    const button = event.currentTarget.querySelector('button[type="submit"]');
+    assessmentBusy = true;
     button.disabled = true;
     message("active", "Проверка выполняется…");
     try {
-      const stateResponse = await fetch("/api/state", { credentials: "same-origin" });
-      if (!stateResponse.ok) throw new Error("Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска.");
-      const state = await stateResponse.json();
-      const response = await fetch("/api/assessment/run", {
-        method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-Qwen-CSRF": state.csrf_token },
-        body: JSON.stringify({ url, parameter, scenarios, authorization, cookie }),
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || `Ошибка HTTP ${response.status}`);
-      if (targetReport !== report) return;
-      const added = addFindings(result.findings, targetAssetId, "active");
-      const target = new URL(url);
-      const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
-        `; ${scenarios.map((item) => ACTIVE_SCENARIOS[item]).join(", ").slice(0, 100)}; запросов: ${result.requests}`;
-      report.checks.push({
-        assetId: targetAssetId, kind: "active", at: new Date().toISOString(),
-        count: result.findings.length, summary, outcomes: result.results,
-      });
-      if (targetAssetId === assetId) {
-        el("active-results").replaceChildren(...result.results.map(({ scenario, status, detail }) => {
-          const row = document.createElement("li");
-          const statusText = { finding: "находка", clear: "без срабатываний", error: "ошибка" }[status] || status;
-          row.textContent = `${ACTIVE_SCENARIOS[scenario]}: ${statusText}. ${detail}`;
-          return row;
-        }));
-        message("active", `Запросов: ${result.requests}. Срабатываний: ${result.findings.length}. Новых находок: ${added}.`);
-      }
-      save();
-      render();
+      const result = await sendAssessment(payload);
+      recordActive(payload, result, targetAssetId, targetReport, retestId);
     } catch (error) {
       if (targetReport === report) message("active", error.message, true);
     } finally {
-      if (el("active-authorization").value === authorization) el("active-authorization").value = "";
-      if (el("active-cookie").value === cookie) el("active-cookie").value = "";
+      clearActiveSecrets();
+      assessmentBusy = false;
+      button.disabled = false;
+    }
+  });
+
+  el("active-start-queue").addEventListener("click", async () => {
+    if (!assetId || assessmentBusy) return;
+    const urls = el("active-queue").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (!urls.length || urls.length > 10 || new Set(urls).size !== urls.length) return message("active", "Укажите от 1 до 10 разных URL.", true);
+    if (el("active-raw").value) return message("active", "Скопированный запрос запускается отдельно для одного URL.", true);
+    if (report.checks.length + urls.length > MAX_CHECKS) return message("active", "Не хватит места в истории проверок.", true);
+    const payloads = urls.map(activePayload);
+    if (payloads.some((payload) => !payload.scenarios.length)) return message("active", "Выберите сценарии.", true);
+    const targetAssetId = assetId;
+    const targetReport = report;
+    activeQueue = { paused: false };
+    assessmentBusy = true;
+    const queue = activeQueue;
+    el("active-start-queue").disabled = true;
+    el("active-pause-queue").disabled = false;
+    let completed = 0;
+    try {
+      for (const payload of payloads) {
+        if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) {
+          throw new Error("Черновик или актив изменился во время серии.");
+        }
+        while (queue.paused) await new Promise((resolve) => setTimeout(resolve, 100));
+        if (completed) await new Promise((resolve) => setTimeout(resolve, payload.delay_ms));
+        while (queue.paused) await new Promise((resolve) => setTimeout(resolve, 100));
+        if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) {
+          throw new Error("Черновик или актив изменился во время серии.");
+        }
+        message("active", `Серия: ${completed + 1} из ${payloads.length}…`);
+        const result = await sendAssessment(payload);
+        recordActive(payload, result, targetAssetId, targetReport);
+        completed += 1;
+      }
+      message("active", `Серия завершена: ${completed} из ${payloads.length}.`);
+    } catch (error) {
+      message("active", `Серия остановлена после ${completed} проверок: ${error.message}`, true);
+    } finally {
+      activeQueue = null;
+      assessmentBusy = false;
+      clearActiveSecrets();
+      el("active-start-queue").disabled = false;
+      el("active-pause-queue").disabled = true;
+      el("active-resume-queue").disabled = true;
+    }
+  });
+  el("active-pause-queue").addEventListener("click", () => {
+    if (!activeQueue) return;
+    activeQueue.paused = true;
+    el("active-pause-queue").disabled = true;
+    el("active-resume-queue").disabled = false;
+    message("active", "Серия будет остановлена перед следующим URL.");
+  });
+  el("active-resume-queue").addEventListener("click", () => {
+    if (!activeQueue) return;
+    activeQueue.paused = false;
+    el("active-pause-queue").disabled = false;
+    el("active-resume-queue").disabled = true;
+  });
+
+  el("access-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!assetId || assessmentBusy || report.checks.length >= MAX_CHECKS) return;
+    const targetAssetId = assetId;
+    const targetReport = report;
+    const payload = {
+      mode: "access", url: el("access-url").value.trim(), delay_ms: Number(el("active-delay").value),
+      owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
+      other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
+    };
+    const button = event.currentTarget.querySelector('button[type="submit"]');
+    assessmentBusy = true;
+    button.disabled = true;
+    message("access", "Сравнение выполняется…");
+    try {
+      const result = await sendAssessment(payload);
+      recordActive(payload, result, targetAssetId, targetReport);
+    } catch (error) {
+      if (targetReport === report) message("access", error.message, true);
+    } finally {
+      for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
+      assessmentBusy = false;
       button.disabled = false;
     }
   });
@@ -622,16 +791,21 @@ function initAssessmentPage() {
     }
   });
 
-  el("export").addEventListener("click", () => {
-    const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+  function download(content, mime, extension) {
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `qwen-assessment-${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = `qwen-assessment-${new Date().toISOString().slice(0, 10)}.${extension}`;
     link.click();
-    hasUnexportedChanges = false;
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  el("export").addEventListener("click", () => {
+    download(JSON.stringify(report, null, 2), "application/json", "json");
+    hasUnexportedChanges = false;
   });
+  el("export-sarif").addEventListener("click", () => download(JSON.stringify(toSarif(report), null, 2), "application/sarif+json", "sarif"));
+  el("export-html").addEventListener("click", () => download(toHtml(report), "text/html", "html"));
 
   el("reset-draft").addEventListener("click", () => {
     if (!hasReportData()) return;

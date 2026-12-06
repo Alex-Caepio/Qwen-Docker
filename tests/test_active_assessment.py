@@ -15,7 +15,7 @@ import pytest
 
 from qwen_ui_server import AppController
 from qwen_ui_server import assessment_runner
-from qwen_ui_server.assessment_runner import AssessmentInputError, run_assessment
+from qwen_ui_server.assessment_runner import AssessmentInputError, run_access_comparison, run_assessment
 from qwen_ui_server.http_server import QwenUIHandler
 
 
@@ -258,3 +258,159 @@ def test_authenticated_route_uses_current_scope_and_rejects_missing_auth(tmp_pat
         assert len(fake_http) == 1
     finally:
         controller.shutdown()
+
+
+@pytest.mark.parametrize("location,body", [
+    ("json", '{"q":"original","safe":"unchanged"}'),
+    ("form", "q=original&safe=unchanged"),
+])
+def test_post_mutates_only_selected_field_and_keeps_credentials_out_of_report(monkeypatch, location, body):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            payload = request.data.decode()
+            value = json.loads(payload)["q"] if location == "json" else parse_qs(payload)["q"][0]
+            return FakeResponse(200, {"Content-Type": "text/html"}, f"<html>{value}</html>".encode())
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    result = run_assessment({
+        "url": "https://staging.example.org/search", "request_method": "POST",
+        "parameter_location": location, "body": body, "parameter": "q",
+        "scenarios": ["reflection"], "authorization": "Bearer hidden",
+    }, "## Разрешённые цели\n- https://staging.example.org/search\n")
+    assert result["requests"] == len(calls) == 2
+    assert all(call.get_method() == "POST" for call in calls)
+    assert all(call.headers["Authorization"] == "Bearer hidden" for call in calls)
+    assert all("unchanged" in call.data.decode() for call in calls)
+    assert {item["rule"] for item in result["findings"]} == {"active.reflection"}
+    assert "hidden" not in json.dumps(result)
+
+
+def test_caido_copy_replays_scoped_post_without_untrusted_headers(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            return FakeResponse(200, {"Content-Type": "text/html"}, request.data or b"")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    url = "https://staging.example.org/search"
+    raw = "POST /search HTTP/1.1\r\nHost: staging.example.org\r\nContent-Type: application/x-www-form-urlencoded\r\nAuthorization: Bearer copied\r\nX-CSRF-Token: csrf-secret\r\nX-Untrusted: no\r\n\r\nq=old&safe=yes"
+    result = run_assessment({"url": url, "raw_request": raw, "parameter": "q", "scenarios": ["reflection"]},
+                            f"## Разрешённые цели\n- {url}\n")
+    assert result["requests"] == 2
+    assert all(call.headers["Authorization"] == "Bearer copied" for call in calls)
+    assert all(call.headers["X-csrf-token"] == "csrf-secret" for call in calls)
+    assert all("X-untrusted" not in call.headers for call in calls)
+    assert all(b"safe=yes" in call.data for call in calls)
+    assert "copied" not in json.dumps(result)
+    assert "csrf-secret" not in json.dumps(result)
+
+
+def test_invalid_post_or_copied_host_fails_before_network(fake_http):
+    url = "https://staging.example.org/search"
+    scope = f"## Разрешённые цели\n- {url}\n"
+    cases = [
+        {"request_method": "POST", "parameter_location": "json", "body": "{}", "parameter": "q"},
+        {"request_method": "POST", "parameter_location": "form", "body": "other=1", "parameter": "q"},
+        {"raw_request": "GET /search HTTP/1.1\r\nHost: other.example\r\n\r\n", "parameter": "q"},
+        {"raw_request": "GET /other HTTP/1.1\r\nHost: staging.example.org\r\n\r\n", "parameter": "q"},
+    ]
+    for fields in cases:
+        with pytest.raises(AssessmentInputError):
+            run_assessment({"url": url, "scenarios": ["reflection"], **fields}, scope)
+    assert not fake_http
+
+
+def test_nested_json_field_is_the_only_mutated_value(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(json.loads(request.data))
+            return FakeResponse(200, {"Content-Type": "text/html"}, calls[-1]["filter"]["q"].encode())
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    run_assessment({"url": "https://staging.example.org/search", "request_method": "POST",
+                    "parameter_location": "json", "body": '{"filter":{"q":"old"},"safe":"yes"}',
+                    "parameter": "filter.q", "scenarios": ["reflection"]},
+                   "## Разрешённые цели\n- https://staging.example.org/search\n")
+    assert calls[0]["filter"]["q"] == "old"
+    assert calls[1]["filter"]["q"].startswith("<qwen-audit-")
+    assert calls[1]["safe"] == "yes"
+
+
+def test_access_comparison_uses_independent_credentials_and_no_secret_output(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            return FakeResponse(200, body=b"private object")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    url = "https://staging.example.org/objects/7"
+    result = run_access_comparison({
+        "url": url, "owner": {"authorization": "Bearer owner-secret"},
+        "other": {"authorization": "Bearer other-secret"},
+    }, "## Разрешённые цели\n- https://staging.example.org/objects\n")
+    assert result["requests"] == len(calls) == 2
+    assert calls[0].headers["Authorization"] != calls[1].headers["Authorization"]
+    assert result["findings"][0]["rule"] == "active.access-comparison"
+    assert "secret" not in json.dumps(result)
+    with pytest.raises(AssessmentInputError):
+        run_access_comparison({"url": url, "owner": {"cookie": "a=1"}, "other": {"cookie": "a=1"}},
+                              "## Разрешённые цели\n- https://staging.example.org/objects\n")
+    assert len(calls) == 2
+
+
+def test_access_comparison_does_not_flag_denied_second_account(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            return FakeResponse(200 if len(calls) == 1 else 403, body=b"private object" if len(calls) == 1 else b"denied")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    result = run_access_comparison({
+        "url": "https://staging.example.org/object/7",
+        "owner": {"cookie": "session=owner"}, "other": {"cookie": "session=other"},
+    }, "## Разрешённые цели\n- https://staging.example.org/object\n")
+    assert result["findings"] == []
+    assert [item["status"] for item in result["comparison"]] == [200, 403]
+
+
+def test_delay_applies_between_requests_and_is_bounded(fake_http, monkeypatch):
+    delays = []
+    monkeypatch.setattr(assessment_runner.time, "sleep", delays.append)
+    url = "https://staging.example.org/search?q=ok"
+    scope = "## Разрешённые цели\n- https://staging.example.org/search\n"
+    result = run_assessment({"url": url, "parameter": "q", "scenarios": ["reflection", "template"], "delay_ms": 300}, scope)
+    assert result["requests"] == 3
+    assert delays == [0.3, 0.3]
+    with pytest.raises(AssessmentInputError):
+        run_assessment({"url": url, "scenarios": ["headers"], "delay_ms": 2001}, scope)

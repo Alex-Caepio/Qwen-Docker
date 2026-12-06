@@ -139,6 +139,7 @@ SECURITY_HEADERS: dict[str, str] = {
 STATIC_ROUTES: dict[str, tuple[str, str]] = {
     "/assessment": ("assessment.html", "text/html; charset=utf-8"),
     "/assessment.js": ("assessment.js", "application/javascript; charset=utf-8"),
+    "/assessment_exports.js": ("assessment_exports.js", "application/javascript; charset=utf-8"),
     "/assessment_checks.js": ("assessment_checks.js", "application/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/web/styles.css": ("styles.css", "text/css; charset=utf-8"),

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import ipaddress
+import json
 import re
 import secrets
+import time
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -15,6 +18,7 @@ SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error", "header_i
 PARAMETER_SCENARIOS = {"reflection", "redirect", "sql_error", "header_injection", "template"}
 MAX_RESPONSE_BYTES = 128 * 1024
 MAX_URL_LENGTH = 2048
+MAX_REQUEST_BYTES = 16 * 1024
 
 
 class AssessmentInputError(ValueError):
@@ -135,6 +139,127 @@ def _mutate_query(url: str, parameter: str, value: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(pairs), ""))
 
 
+def _request_template(data: dict, parsed) -> tuple[str, str, str, str, str, str, dict]:
+    """Validate a copied request or a typed GET/POST request template."""
+    method = data.get("request_method", "GET")
+    location = data.get("parameter_location", "query")
+    body = data.get("body", "")
+    content_type = data.get("content_type", "")
+    authorization = data.get("authorization", "")
+    cookie = data.get("cookie", "")
+    replay_headers = {}
+    raw = data.get("raw_request", "")
+    if raw:
+        if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_REQUEST_BYTES or "\x00" in raw:
+            raise AssessmentInputError("Скопированный запрос должен быть текстом до 16 КиБ.")
+        head, separator, body = raw.replace("\r\n", "\n").partition("\n\n")
+        if not separator:
+            raise AssessmentInputError("В скопированном запросе нужна пустая строка перед телом.")
+        lines = head.split("\n")
+        first = re.fullmatch(r"(GET|POST) (\S+) HTTP/1\.[01]", lines[0])
+        if not first:
+            raise AssessmentInputError("Поддерживаются только GET и POST в формате HTTP/1.x.")
+        method, target = first.groups()
+        expected = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+        if target != expected:
+            raise AssessmentInputError("Путь и query скопированного запроса должны совпадать с URL цели.")
+        fields = {}
+        for line in lines[1:]:
+            header = re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(.*)", line)
+            if not header:
+                raise AssessmentInputError("Некорректный заголовок скопированного запроса.")
+            key, value = header.groups()
+            key = key.lower()
+            if key in fields or any(ord(char) < 32 for char in value):
+                raise AssessmentInputError("Повторяющийся или некорректный HTTP-заголовок.")
+            fields[key] = value
+        if fields.get("host", "").lower() != parsed.netloc.lower():
+            raise AssessmentInputError("Host скопированного запроса должен совпадать с URL цели.")
+        if "transfer-encoding" in fields:
+            raise AssessmentInputError("Transfer-Encoding не поддерживается.")
+        if "content-length" in fields:
+            try:
+                length = int(fields["content-length"])
+            except ValueError as exc:
+                raise AssessmentInputError("Некорректный Content-Length.") from exc
+            if length != len(body.encode("utf-8")):
+                raise AssessmentInputError("Content-Length не совпадает с телом запроса.")
+        content_type = fields.get("content-type", "")
+        authorization = fields.get("authorization", authorization)
+        cookie = fields.get("cookie", cookie)
+        for key in ("accept", "accept-language", "x-requested-with", "x-csrf-token"):
+            if key in fields:
+                replay_headers[key] = _private_header(fields[key], key)
+        location = "query" if method == "GET" else (
+            "json" if content_type.split(";")[0].strip().lower() == "application/json" else "form"
+        )
+    if method not in ("GET", "POST") or location not in ("query", "form", "json"):
+        raise AssessmentInputError("Поддерживаются GET/query и POST/form или POST/JSON.")
+    if method == "GET" and (location != "query" or body):
+        raise AssessmentInputError("GET не может содержать тело проверки.")
+    if method == "POST" and location == "query":
+        raise AssessmentInputError("Для POST выберите поле form или JSON.")
+    if not isinstance(body, str) or len(body.encode("utf-8")) > MAX_REQUEST_BYTES:
+        raise AssessmentInputError("Тело запроса должно быть текстом до 16 КиБ.")
+    if not isinstance(content_type, str):
+        raise AssessmentInputError("Некорректный Content-Type.")
+    if method == "POST":
+        expected_type = "application/json" if location == "json" else "application/x-www-form-urlencoded"
+        if content_type and content_type.split(";")[0].strip().lower() != expected_type:
+            raise AssessmentInputError("Content-Type не соответствует формату тела.")
+        content_type = expected_type
+        if location == "json":
+            try:
+                decoded = json.loads(body)
+            except ValueError as exc:
+                raise AssessmentInputError("Тело должно быть корректным JSON.") from exc
+            if not isinstance(decoded, dict):
+                raise AssessmentInputError("JSON должен быть объектом.")
+        else:
+            try:
+                parse_qsl(body, keep_blank_values=True, strict_parsing=True)
+            except ValueError as exc:
+                raise AssessmentInputError("Тело должно быть form-urlencoded.") from exc
+    authorization = _private_header(authorization, "Authorization")
+    cookie = _private_header(cookie, "Cookie")
+    if authorization or cookie or "x-csrf-token" in replay_headers:
+        try:
+            loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            loopback = parsed.hostname.lower() == "localhost"
+        if parsed.scheme != "https" and not loopback:
+            raise AssessmentInputError("Учётные данные можно отправлять только по HTTPS или на loopback-адрес.")
+    return method, location, body, content_type, authorization, cookie, replay_headers
+
+
+def _mutate_body(body: str, location: str, parameter: str, value: str, *, append=False) -> bytes:
+    if location == "json":
+        decoded = json.loads(body)
+        node = decoded
+        keys = parameter.split(".")
+        for key in keys[:-1]:
+            if not isinstance(node, dict) or key not in node:
+                raise AssessmentInputError("Путь к полю JSON не найден.")
+            node = node[key]
+        last = keys[-1]
+        if not isinstance(node, dict) or last not in node or not isinstance(node[last], str):
+            raise AssessmentInputError("Поле JSON должно существовать и содержать строку.")
+        node[last] = node[last] + value if append else value
+        return json.dumps(decoded, ensure_ascii=False, separators=(",", ":")).encode()
+    pairs = parse_qsl(body, keep_blank_values=True)
+    if not any(key == parameter for key, _ in pairs):
+        raise AssessmentInputError("Поле form должно существовать в теле запроса.")
+    return urlencode([(key, (old + value if append else value) if key == parameter else old)
+                      for key, old in pairs]).encode()
+
+
+def _delay(data: dict) -> int:
+    value = data.get("delay_ms", 0)
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 2000:
+        raise AssessmentInputError("Пауза между запросами должна быть от 0 до 2000 мс.")
+    return value
+
+
 def _fetch(
     client,
     url: str,
@@ -142,8 +267,9 @@ def _fetch(
     headers: dict | None = None,
     *,
     read_body: bool = True,
+    body: bytes | None = None,
 ):
-    request = Request(url, headers=headers or {}, method=method)
+    request = Request(url, data=body, headers=headers or {}, method=method)
     try:
         response = client.open(request, timeout=5.0)
     except HTTPError as exc:
@@ -201,17 +327,12 @@ def run_assessment(data: dict, scope_text: str) -> dict:
     ):
         raise AssessmentInputError("Для проверок параметра укажите имя длиной до 64 символов.")
 
-    authorization = _private_header(data.get("authorization", ""), "Authorization")
-    cookie = _private_header(data.get("cookie", ""), "Cookie")
-    if authorization or cookie:
-        try:
-            loopback = ipaddress.ip_address(parsed.hostname).is_loopback
-        except ValueError:
-            loopback = parsed.hostname.lower() == "localhost"
-        if parsed.scheme != "https" and not loopback:
-            raise AssessmentInputError(
-                "Учётные данные можно отправлять только по HTTPS или на loopback-адрес."
-            )
+    method, location, request_body_template, content_type, authorization, cookie, replay_headers = _request_template(data, parsed)
+    delay = _delay(data)
+    if method == "POST" and any(item in ("headers", "cors", "trace") for item in scenarios):
+        raise AssessmentInputError("Для POST доступны проверки параметров; заголовки, CORS и TRACE выполняются с GET.")
+    if method == "POST":
+        _mutate_body(request_body_template, location, parameter, "")
 
     results: list[dict] = []
     findings: list[dict] = []
@@ -219,16 +340,23 @@ def run_assessment(data: dict, scope_text: str) -> dict:
     probe_id = secrets.token_hex(8)
     path = parsed.path or "/"
     with _opener() as client:
-        def fetch(target, method="GET", headers=None, *, read_body=True):
+        def fetch(target, request_method=None, headers=None, *, read_body=True, body=None):
+            if requests > 1:
+                time.sleep(delay / 1000)
+            request_method = request_method or method
             request_headers = {}
-            if method not in ("OPTIONS", "TRACE"):
+            if request_method not in ("OPTIONS", "TRACE"):
+                request_headers.update(replay_headers)
                 if authorization:
                     request_headers["Authorization"] = authorization
                 if cookie:
                     request_headers["Cookie"] = cookie
             request_headers.update(headers or {})
+            if request_method == "POST":
+                request_headers["Content-Type"] = content_type
+                body = request_body_template.encode() if body is None else body
             return _fetch(
-                client, target, method, request_headers, read_body=read_body
+                client, target, request_method, request_headers, read_body=read_body, body=body
             )
 
         baseline = None
@@ -303,37 +431,43 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 elif scenario == "reflection":
                     marker = f"<qwen-audit-{probe_id}>"
                     requests += 1
-                    status, headers, body = fetch(_mutate_query(url, parameter, marker))
+                    target = _mutate_query(url, parameter, marker) if method == "GET" else url
+                    payload = _mutate_body(request_body_template, location, parameter, marker) if method == "POST" else None
+                    status, headers, response_body = fetch(target, body=payload)
                     baseline_body = baseline[2]
                     if (
                         status < 400
                         and "text/html" in headers.get("content-type", "").lower()
-                        and marker.encode() in body
+                        and marker.encode() in response_body
                         and marker.encode() not in baseline_body
                     ):
                         findings.append(_finding(
                             "active.reflection", "medium", "Параметр отражается в HTML без экранирования",
-                            f"GET {path}?{parameter}=<маркер>: HTTP {status}; HTML содержит неэкранированный пробный тег. Требуется ручная проверка контекста.",
+                            f"{method} {path} {location}:{parameter}=<маркер>: HTTP {status}; HTML содержит неэкранированный пробный тег. Требуется ручная проверка контекста.",
                             "Экранируйте данные в соответствии с HTML-контекстом и проверьте CSP.",
                         ))
                 elif scenario == "redirect":
                     destination = f"https://audit-{probe_id}.invalid/"
                     requests += 1
+                    target = _mutate_query(url, parameter, destination) if method == "GET" else url
+                    payload = _mutate_body(request_body_template, location, parameter, destination) if method == "POST" else None
                     status, headers, _ = fetch(
-                        _mutate_query(url, parameter, destination), read_body=False
+                        target, read_body=False, body=payload
                     )
                     if status in (301, 302, 303, 307, 308) and headers.get("location", "").startswith(destination):
                         findings.append(_finding(
                             "active.redirect", "medium", "Возможен открытый редирект",
-                            f"GET {path}?{parameter}=<пробный URL>: HTTP {status}; Location указывает на внешний пробный адрес. Переход не выполнялся.",
+                            f"{method} {path} {location}:{parameter}=<пробный URL>: HTTP {status}; Location указывает на внешний пробный адрес. Переход не выполнялся.",
                             "Проверяйте и ограничивайте допустимые адреса перенаправления.",
                         ))
                 elif scenario == "sql_error":
                     requests += 1
                     existing = dict(parse_qsl(parsed.query, keep_blank_values=True)).get(parameter, "")
-                    status, _, body = fetch(_mutate_query(url, parameter, existing + "'"))
+                    target = _mutate_query(url, parameter, existing + "'") if method == "GET" else url
+                    payload = _mutate_body(request_body_template, location, parameter, "'", append=True) if method == "POST" else None
+                    status, _, response_body = fetch(target, body=payload)
                     baseline_text = baseline[2].decode("utf-8", "replace")
-                    probe_text = body.decode("utf-8", "replace")
+                    probe_text = response_body.decode("utf-8", "replace")
                     errors = (
                         "sql syntax", "sqlite error", "sqlite3.operationalerror",
                         "psycopg2.errors", "postgresql error", "mysql syntax",
@@ -345,7 +479,7 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                     ):
                         findings.append(_finding(
                             "active.sql-error", "medium", "После кавычки раскрыта ошибка SQL",
-                            f"GET {path}?{parameter}=<значение+кавычка>: HTTP {status}; ответ содержит новую сигнатуру ошибки SQL. Требуется ручная проверка.",
+                            f"{method} {path} {location}:{parameter}=<значение+кавычка>: HTTP {status}; ответ содержит новую сигнатуру ошибки SQL. Требуется ручная проверка.",
                             "Используйте параметризованные запросы и не показывайте ошибки БД клиенту.",
                         ))
                 elif scenario == "header_injection":
@@ -353,13 +487,15 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                     header_name = f"X-Qwen-Audit-{probe_id}"
                     marker = f"audit-{probe_id}"
                     injected = f"probe\r\n{header_name}: {marker}"
+                    target = _mutate_query(url, parameter, injected) if method == "GET" else url
+                    payload = _mutate_body(request_body_template, location, parameter, injected) if method == "POST" else None
                     status, headers, _ = fetch(
-                        _mutate_query(url, parameter, injected), read_body=False
+                        target, read_body=False, body=payload
                     )
                     if headers.get(header_name.lower()) == marker:
                         findings.append(_finding(
                             "active.header-injection", "medium", "Параметр добавляет HTTP-заголовок ответа",
-                            f"GET {path}?{parameter}=<CRLF-маркер>: HTTP {status}; ответ содержит пробный заголовок {header_name}. Требуется ручная проверка.",
+                            f"{method} {path} {location}:{parameter}=<CRLF-маркер>: HTTP {status}; ответ содержит пробный заголовок {header_name}. Требуется ручная проверка.",
                             "Запретите CR/LF в значениях заголовков и проверьте кодирование данных перед записью в ответ.",
                         ))
                 elif scenario == "template":
@@ -367,17 +503,17 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                     marker = f"qwen-{probe_id}-"
                     probe = f"{marker}{{{{7*13}}}}-end"
                     expected = f"{marker}91-end".encode()
-                    status, headers, body = fetch(
-                        _mutate_query(url, parameter, probe)
-                    )
+                    target = _mutate_query(url, parameter, probe) if method == "GET" else url
+                    payload = _mutate_body(request_body_template, location, parameter, probe) if method == "POST" else None
+                    status, headers, response_body = fetch(target, body=payload)
                     if (
                         status < 400
-                        and expected in body
+                        and expected in response_body
                         and expected not in baseline[2]
                     ):
                         findings.append(_finding(
                             "active.template", "medium", "Возможно вычисление шаблона на сервере",
-                            f"GET {path}?{parameter}=<арифметический маркер>: HTTP {status}; ответ содержит результат 7×13 рядом с уникальным маркером. Требуется ручная проверка.",
+                            f"{method} {path} {location}:{parameter}=<арифметический маркер>: HTTP {status}; ответ содержит результат 7×13 рядом с уникальным маркером. Требуется ручная проверка.",
                             "Не передавайте пользовательский ввод в движок шаблонов как выражение.",
                         ))
                 elif scenario == "trace":
@@ -409,3 +545,54 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 )
                 results.append({"scenario": scenario, "status": "error", "detail": detail})
     return {"results": results, "findings": findings, "requests": requests}
+
+
+def run_access_comparison(data: dict, scope_text: str) -> dict:
+    """Compare a resource as its owner and an independent account."""
+    url = data.get("url")
+    parsed = _url(url)
+    if not _in_scope(parsed, scope_text):
+        raise AssessmentInputError("URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md.")
+    delay = _delay(data)
+    credentials = []
+    for label in ("owner", "other"):
+        account = data.get(label)
+        if not isinstance(account, dict):
+            raise AssessmentInputError("Укажите две учётные записи.")
+        _, _, _, _, authorization, cookie, _ = _request_template(account, parsed)
+        if not authorization and not cookie:
+            raise AssessmentInputError(f"Для {label} укажите Authorization или Cookie.")
+        credentials.append((authorization, cookie))
+    if credentials[0] == credentials[1]:
+        raise AssessmentInputError("Для сравнения нужны разные учётные данные.")
+    observations = []
+    with _opener() as client:
+        for index, (authorization, cookie) in enumerate(credentials):
+            if index and delay:
+                time.sleep(delay / 1000)
+            headers = {}
+            if authorization:
+                headers["Authorization"] = authorization
+            if cookie:
+                headers["Cookie"] = cookie
+            try:
+                status, _, body = _fetch(client, url, headers=headers)
+            except (OSError, ValueError) as exc:
+                raise AssessmentInputError(f"Ошибка запроса {index + 1}: {type(exc).__name__}.") from exc
+            observations.append({"status": status, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+    same = observations[0]["sha256"] == observations[1]["sha256"]
+    accessible = all(200 <= item["status"] < 300 for item in observations)
+    findings = []
+    if accessible and same and observations[0]["bytes"]:
+        findings.append(_finding(
+            "active.access-comparison", "medium", "Обе учётные записи получают одинаковый объект",
+            f"GET {parsed.path or '/'}: обе сессии получили HTTP 2xx и одинаковый SHA-256 тела. Проверьте, является ли объект приватным для владельца.",
+            "Проверьте авторизацию на уровне объекта и подтвердите доступ с независимых учётных записей.",
+        ))
+    return {
+        "results": [{"scenario": "access", "status": "finding" if findings else "clear",
+                     "detail": f"Владелец: HTTP {observations[0]['status']}, {observations[0]['bytes']} байт; "
+                               f"вторая запись: HTTP {observations[1]['status']}, {observations[1]['bytes']} байт; "
+                               f"SHA-256 {'совпали' if same else 'различаются'}"}],
+        "findings": findings, "requests": 2, "comparison": observations,
+    }
