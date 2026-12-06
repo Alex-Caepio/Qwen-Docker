@@ -72,7 +72,9 @@ def isolated_controller(tmp_path):
 def running_server(isolated_controller):
     """Start QwenUIHTTPServer on an ephemeral localhost port."""
     srv = create_http_server(isolated_controller, 0)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     try:
         yield srv, isolated_controller, f"http://127.0.0.1:{isolated_controller.port}"
@@ -243,7 +245,9 @@ class TestSsrfRedirectsAndValidation:
 
         srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         t.start()
         try:
             opener = build_safe_opener()
@@ -1077,7 +1081,7 @@ class TestStage1Hardening:
                 )
 
         monkeypatch.setattr(
-            "qwen_ui_server.llm_probe.build_safe_opener",
+            "qwen_ui_server.docker_probe.build_safe_opener",
             lambda *args: _BoomOpener(),
         )
         res = probe_caido(isolated_controller.caido_cert_path, {"ok": False})
@@ -1211,7 +1215,7 @@ class TestStage2SecurityHardening:
         )
         assert "qwen-state:/state" not in cmd_anon
         assert "qwen-profiles:/state/profiles" not in cmd_anon
-        assert "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m" in cmd_anon
+        assert "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m" in cmd_anon
 
         # login without caido -> tmpfs /state + qwen-profiles:/state/profiles
         cmd_login = build_client_container_cmd(
@@ -1227,7 +1231,7 @@ class TestStage2SecurityHardening:
             client_image=CLIENT_IMAGE_NAME,
         )
         assert "qwen-state:/state" not in cmd_login
-        assert "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m" in cmd_login
+        assert "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m" in cmd_login
         assert "qwen-profiles:/state/profiles" in cmd_login
 
         # caido enabled -> qwen-state:/state
@@ -2102,9 +2106,21 @@ class TestStage4DecompositionAndApiPolish:
         assert "--caido-login" in login_cmd
         assert "qwen-state:/state" in login_cmd
         assert f"{cert}:/ca.crt:ro,z" in login_cmd
-        assert login_cmd[login_cmd.index("--network") + 1] == "host"
+        assert login_cmd[login_cmd.index("--network") + 1] == "bridge"
+        assert "--add-host=host.docker.internal:host-gateway" in login_cmd
         assert login_cmd[login_cmd.index("--cap-drop") + 1] == "ALL"
         assert f"seccomp={tmp_path / 'seccomp.json'}" in login_cmd
+
+        login_cmd_host = build_caido_login_cmd(
+            base_dir=tmp_path,
+            caido_cert_path=cert,
+            name="cl-host",
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+            client_network="host",
+        )
+        assert login_cmd_host[login_cmd_host.index("--network") + 1] == "host"
+        assert "--add-host=host.docker.internal:host-gateway" not in login_cmd_host
 
     def test_styles_static_routing_and_traversal_rejection(
         self, running_server, tmp_path, monkeypatch
@@ -2354,4 +2370,1131 @@ class TestStage4DecompositionAndApiPolish:
         assert qwen_client_files.issubset(set(ui_server.WATCH_FILES))
         assert "requirements-shell.txt" in ui_server.WATCH_FILES
 
+
+class TestWave1P0BackendFixes:
+    """Regression tests for Wave 1 P0 network, build plan, probe, lifecycle, and RPC fixes."""
+
+    def test_client_network_default_bridge_opt_in_host_and_loopback_rewrite(
+        self, tmp_path, monkeypatch
+    ):
+        from qwen_ui_server.docker_ops import resolve_client_network, rewrite_loopback_url_for_bridge
+        from qwen_ui_server.cli import main as cli_main
+
+        monkeypatch.delenv("QWEN_CLIENT_NETWORK", raising=False)
+        monkeypatch.delenv("OLLAMA_URL", raising=False)
+        monkeypatch.delenv("CAIDO_URL", raising=False)
+        assert resolve_client_network() == "bridge"
+        assert rewrite_loopback_url_for_bridge("http://127.0.0.1:11434/v1") == (
+            "http://host.docker.internal:11434/v1",
+            True,
+        )
+        assert rewrite_loopback_url_for_bridge("https://api.openai.com/v1") == (
+            "https://api.openai.com/v1",
+            False,
+        )
+
+        cmd_bridge = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-br",
+            ipc_vol="v-br",
+            flags={
+                "provider": "openai",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "security": "seccomp",
+            },
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert cmd_bridge[cmd_bridge.index("--network") + 1] == "bridge"
+        assert "--add-host=host.docker.internal:host-gateway" in cmd_bridge
+        assert cmd_bridge[cmd_bridge.index("--base-url") + 1] == "http://host.docker.internal:8000/v1"
+
+        cmd_host_flag = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-host",
+            ipc_vol="v-host",
+            flags={
+                "provider": "openai",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "host_network": True,
+                "security": "seccomp",
+            },
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert cmd_host_flag[cmd_host_flag.index("--network") + 1] == "host"
+        assert "--add-host=host.docker.internal:host-gateway" not in cmd_host_flag
+        assert cmd_host_flag[cmd_host_flag.index("--base-url") + 1] == "http://127.0.0.1:8000/v1"
+
+        warnings: list[str] = []
+        env_bridge = build_child_env(
+            provider="ollama",
+            model="",
+            base_url="http://localhost:11434",
+            api_key_override=None,
+            warnings_out=warnings,
+        )
+        assert env_bridge["OLLAMA_URL"] == "http://host.docker.internal:11434"
+        assert env_bridge["CAIDO_URL"] == "http://host.docker.internal:8080"
+        assert env_bridge["LLM_BASE_URL"] == "http://host.docker.internal:11434"
+        assert "OLLAMA_URL" not in os.environ
+        assert warnings
+
+        env_host = build_child_env(
+            provider="ollama",
+            model="",
+            base_url="http://localhost:11434",
+            api_key_override=None,
+            client_network="host",
+        )
+        assert env_host["LLM_BASE_URL"] == "http://localhost:11434"
+
+        monkeypatch.setenv("QWEN_CLIENT_NETWORK", "invalid-net")
+        with pytest.raises(ValueError):
+            resolve_client_network()
+        assert cli_main(["--no-open", "--no-start"]) == 2
+
+    def test_build_plan_clean_host_targets_split_images_not_legacy_tag(self, monkeypatch):
+        from qwen_ui_server.runners import BuildRunner
+
+        monkeypatch.delenv("QWEN_IMAGE", raising=False)
+        monkeypatch.delenv("QWEN_SHELL_IMAGE", raising=False)
+        monkeypatch.delenv("QWEN_CLIENT_IMAGE", raising=False)
+        monkeypatch.setattr("qwen_ui_server.host_probe.docker_image_created", lambda _img: None)
+
+        assert BuildRunner.build_plan() == (
+            ("shell", SHELL_IMAGE_NAME),
+            ("client", CLIENT_IMAGE_NAME),
+        )
+        monkeypatch.setenv("QWEN_SHELL_IMAGE", "custom-shell:2")
+        monkeypatch.setenv("QWEN_CLIENT_IMAGE", "custom-client:2")
+        assert BuildRunner.build_plan() == (
+            ("shell", "custom-shell:2"),
+            ("client", "custom-client:2"),
+        )
+        monkeypatch.setenv("QWEN_IMAGE", "single-custom:9")
+        assert BuildRunner.build_plan() == ((None, "single-custom:9"),)
+
+    def test_check_caido_token_exists_distinguishes_absent_from_docker_errors(
+        self, isolated_controller, monkeypatch
+    ):
+        outcomes = iter(
+            [
+                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=0, stdout="", stderr="")),
+                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=1, stdout="", stderr="")),
+                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=125, stdout="", stderr="docker daemon error")),
+                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=1, stdout="", stderr="docker: error response from daemon")),
+            ]
+        )
+
+        def fake_run(cmd, **kw):
+            vol_res, test_res = next(outcomes) if cmd[:3] == ["docker", "volume", "inspect"] else (None, None)
+            if cmd[:3] == ["docker", "volume", "inspect"]:
+                fake_run._pending = test_res
+                return vol_res
+            return fake_run._pending
+
+        fake_run._pending = None
+        monkeypatch.setattr("qwen_ui_server.docker_probe.subprocess.run", fake_run)
+
+        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is True
+        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is False
+        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is None
+        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is None
+
+        # When token probe returns None, _cached_caido_token_exists must not cache False
+        monkeypatch.setattr(isolated_controller, "check_caido_token_exists", lambda _d: None)
+        assert isolated_controller._cached_caido_token_exists({"ok": True, "client_image": CLIENT_IMAGE_NAME}) is None
+        assert isolated_controller._caido_token_cache is None
+
+    def test_build_and_start_session_mutual_exclusion_and_abort_volume_cleanup(
+        self, isolated_controller, monkeypatch
+    ):
+        # 1. Start build while _lifecycle_lock is held -> 409
+        assert isolated_controller._lifecycle_lock.acquire(blocking=False)
+        try:
+            st_b, _ = isolated_controller.start_build()
+            assert st_b == 409
+        finally:
+            isolated_controller._lifecycle_lock.release()
+
+        # 2. If building flips True during stop_session teardown, start_session_with_status returns 409
+        def flip_building(*, reset_status=True):
+            with isolated_controller._lock:
+                isolated_controller._health["docker"]["building"] = True
+
+        monkeypatch.setattr(
+            isolated_controller, "_stop_session_under_lifecycle_lock", flip_building
+        )
+        st_s, msg_s = isolated_controller.start_session_with_status({})
+        assert st_s == 409 and msg_s and "сборк" in msg_s.lower()
+        with isolated_controller._lock:
+            isolated_controller._health["docker"]["building"] = False
+
+        # 3. Abort during shell container startup still cleans up ipc_vol
+        cleaned: list[tuple[object, object, object, object]] = []
+
+        def fake_cleanup(client_proc, client_name, shell_cid, ipc_vol, **_kw):
+            cleaned.append((client_proc, client_name, shell_cid, ipc_vol))
+
+        monkeypatch.setattr("qwen_ui_server.controller.cleanup_session_resources", fake_cleanup)
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_docker",
+            lambda: {
+                "ok": True,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+                "apparmor_loaded": False,
+                "apparmor_enabled": False,
+                "selinux": False,
+            },
+        )
+        monkeypatch.setattr("qwen_ui_server.controller.ensure_scope_file", lambda *_a, **_kw: False)
+
+        res = SessionResources(55)
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 55
+            isolated_controller._session["flags"]["provider"] = "ollama"
+
+        def fake_subproc_run(cmd, **_kw):
+            if cmd[:3] == ["docker", "volume", "create"]:
+                return types.SimpleNamespace(returncode=0, stdout="ipc-vol-abort-55\n", stderr="")
+            if cmd[:2] == ["docker", "run"]:
+                # Simulate stop_session popping res.ipc_volume while docker run -d is mid-flight
+                with res._lock:
+                    res.aborted = True
+                    res.ipc_volume = None
+                    res.shell_cid = None
+                return types.SimpleNamespace(returncode=0, stdout="shell-cid-55\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr("qwen_ui_server.controller.subprocess.run", fake_subproc_run)
+        isolated_controller._run_session_thread(55, res)
+        assert (None, None, "shell-cid-55", "ipc-vol-abort-55") in cleaned
+
+        # 4. cleanup_session_resources joins registered reader_threads before closing pipes
+        events: list[str] = []
+        gate = threading.Event()
+
+        class _Pipe:
+            closed = False
+
+            def close(self):
+                events.append("close")
+                self.closed = True
+
+        def reader():
+            gate.wait(timeout=1.0)
+            events.append("reader_done")
+
+        th = threading.Thread(target=reader, daemon=True)
+        th.start()
+        fake_proc = types.SimpleNamespace(
+            stdin=_Pipe(),
+            stdout=_Pipe(),
+            stderr=_Pipe(),
+            poll=lambda: 0,
+            wait=lambda timeout=None: 0,
+            terminate=lambda: None,
+            kill=lambda: None,
+        )
+        gate.set()
+        cleanup_session_resources(fake_proc, None, None, None, reader_threads=(th,))
+        assert "reader_done" in events
+        assert events.index("reader_done") < events.index("close")
+
+    def test_rpc_reducer_drops_late_assistant_deltas_after_cancel_or_finalize(
+        self, isolated_controller
+    ):
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+            isolated_controller._session["phase"] = "streaming"
+
+        isolated_controller._handle_rpc_event(1, {"event": "assistant_start", "id": "m1"})
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_delta", "id": "m1", "delta": "part1"}
+        )
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "assistant",
+                "id": "m1",
+                "content": "part1",
+                "tool_calls": [],
+                "finish_reason": "cancelled",
+            },
+        )
+        # Even before status=idle arrives, a late delta for finalized m1 must be ignored
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_delta", "id": "m1", "delta": "LATE1"}
+        )
+        isolated_controller._handle_rpc_event(1, {"event": "cancelled"})
+        isolated_controller._handle_rpc_event(1, {"event": "status", "state": "idle"})
+        # Late deltas after idle must not flip phase back to streaming or create ghost messages
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_delta", "id": "m1", "delta": "LATE2"}
+        )
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_delta", "id": "m-ghost", "delta": "GHOST"}
+        )
+
+        st = isolated_controller.get_state()
+        assert st["session"]["phase"] == "idle"
+        assert len(st["messages"]) == 1
+        assert st["messages"][0]["content"] == "part1"
+        assert st["messages"][0]["streaming"] is False
+
+
+class TestWave2Fixes:
+    def test_read_apparmor_profile_names_filters_complain(self, monkeypatch):
+        import shutil
+        import qwen_ui_server.host_probe as host_probe
+
+        orig_read_text = Path.read_text
+
+        def fake_read_text(path_obj, *args, **kwargs):
+            if str(path_obj) == "/sys/kernel/security/apparmor/profiles":
+                return (
+                    "qwen-caido (enforce)\n"
+                    "qwen-relaxed (complain)\n"
+                    "qwen-unconfined (unconfined)\n"
+                )
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fake_read_text)
+        assert host_probe.read_apparmor_profile_names() == {"qwen-caido"}
+
+        def fail_sysfs(path_obj, *args, **kwargs):
+            if str(path_obj) == "/sys/kernel/security/apparmor/profiles":
+                raise OSError("no sysfs")
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_sysfs)
+        monkeypatch.setattr(shutil, "which", lambda _name: "/usr/sbin/aa-status")
+        monkeypatch.setattr(os, "access", lambda *_a, **_kw: False)
+
+        # Fallback 1: aa-status --json
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **_kw: types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "profiles": {
+                            "p-enf": "enforce",
+                            "p-comp": "complain",
+                            "p-implicit": "",
+                        }
+                    }
+                ),
+                stderr="",
+            ),
+        )
+        assert host_probe.read_apparmor_profile_names() == {"p-enf", "p-implicit"}
+
+        # Fallback 2: aa-status text
+        def fake_text_run(cmd, **_kw):
+            if "--json" in cmd:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="err")
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "1 profiles are loaded.\n"
+                    "1 profiles are in enforce mode.\n"
+                    "   p-enf\n"
+                    "1 profiles are in complain mode.\n"
+                    "   p-comp\n"
+                ),
+                stderr="",
+            )
+
+        monkeypatch.setattr(subprocess, "run", fake_text_run)
+        assert host_probe.read_apparmor_profile_names() == {"p-enf"}
+
+    def test_validate_xauth_rejects_remote_display_and_warns_x11_hijack(
+        self, tmp_path, monkeypatch
+    ):
+        import qwen_ui_server.host_probe as host_probe
+
+        xauth = tmp_path / "xauth"
+        xauth.write_text("cookie", encoding="utf-8")
+        os.chmod(xauth, 0o600)
+        monkeypatch.setattr(host_probe, "is_container_readable", lambda *_a, **_kw: (True, False))
+
+        path, sock, warns = validate_xauth_env(
+            str(xauth), "remotehost:0", home_dir=str(tmp_path), x11_dir=tmp_path
+        )
+        assert path == str(xauth)
+        assert sock is None
+        assert any("локальным X11-дисплеем" in w for w in warns)
+        assert any("перехват ввода" in w for w in warns)
+
+    def test_is_container_readable_uid_gid_and_scope_preserves_0600_acl(
+        self, tmp_path, monkeypatch
+    ):
+        import qwen_ui_server.host_probe as host_probe
+
+        p = tmp_path / "f"
+        p.write_text("x", encoding="utf-8")
+
+        called_acl = False
+
+        def no_acl(*_a, **_kw):
+            nonlocal called_acl
+            called_acl = True
+            return False
+
+        monkeypatch.setattr(host_probe, "_acl_grants_uid_read", no_acl)
+        assert host_probe.is_container_readable(p, mode=0o600, st_uid=10001, st_gid=1000) == (
+            True,
+            False,
+        )
+        assert host_probe.is_container_readable(p, mode=0o040, st_uid=0, st_gid=10001) == (
+            True,
+            False,
+        )
+        assert not called_acl
+        assert host_probe.is_container_readable(p, mode=0o600, st_uid=1000, st_gid=1000) == (
+            False,
+            False,
+        )
+        assert called_acl
+
+        monkeypatch.setattr(host_probe, "_grant_uid_acl_read", lambda *_a, **_kw: True)
+        monkeypatch.setattr(host_probe, "_acl_grants_uid_read", lambda *_a, **_kw: True)
+        scope_file = tmp_path / "SCOPE.md"
+        assert host_probe.ensure_scope_file(scope_file) is True
+        assert (scope_file.stat().st_mode & 0o777) == 0o600
+
+        with pytest.raises(ValueError):
+            host_probe.write_scope_inplace(scope_file, "bad\x00content")
+        link_scope = tmp_path / "LINK_SCOPE.md"
+        link_scope.symlink_to(scope_file)
+        with pytest.raises(OSError):
+            host_probe.write_scope_inplace(link_scope, "ok")
+        with pytest.raises(OSError):
+            host_probe.ensure_scope_file(link_scope)
+
+    def test_docker_ops_wave2_hardening(self, tmp_path, monkeypatch, isolated_controller):
+        import qwen_ui_server.docker_ops as docker_ops
+
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "volume", "inspect"]:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        ok, err = docker_ops.ensure_profiles_volume(
+            CLIENT_IMAGE_NAME, volume_name="qwen-profiles-wave2"
+        )
+        assert ok and not err
+        chown_cmd = [c for c in calls if "chown" in c][0]
+        assert "--read-only" in chown_cmd
+        net_idx = chown_cmd.index("--network")
+        assert chown_cmd[net_idx + 1] == "none"
+
+        xauth = tmp_path / "xauth"
+        xauth.write_text("cookie", encoding="utf-8")
+        monkeypatch.setattr(
+            docker_ops,
+            "validate_xauth_env",
+            lambda *_a, **_kw: (str(xauth), "/tmp/.X11-unix/X0", []),
+        )
+        monkeypatch.setenv("QWEN_XAUTH", str(xauth))
+        monkeypatch.setenv("DISPLAY", ":0")
+        cmd = docker_ops.build_client_container_cmd(
+            base_dir=tmp_path,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "ca.crt",
+            client_name="c1",
+            ipc_vol="qwen-ipc-1",
+            flags={"network": False, "security": "docker"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=True,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert "/tmp/.X11-unix/X0:/tmp/.X11-unix/X0:ro" in cmd
+        assert "/tmp/.X11-unix/X0:/tmp/.X11-unix/X0:ro,z" not in cmd
+
+        # Session IPC volume creation uses randomized qwen-ipc- prefix
+        seen_vols = []
+        res = SessionResources(55)
+
+        def fake_session_run(cmd, **_kw):
+            if cmd[:3] == ["docker", "volume", "create"]:
+                seen_vols.append(cmd[3])
+                with res._lock:
+                    res.aborted = True
+                return types.SimpleNamespace(returncode=0, stdout=cmd[3], stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.ensure_scope_file", lambda *_a, **_kw: False
+        )
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_docker",
+            lambda: {
+                "ok": True,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+                "apparmor_loaded": False,
+                "apparmor_enabled": False,
+                "selinux": False,
+            },
+        )
+        monkeypatch.setattr(subprocess, "run", fake_session_run)
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 55
+        isolated_controller._run_session_thread(55, res)
+        assert len(seen_vols) == 1 and seen_vols[0].startswith("qwen-ipc-")
+
+    def test_docker_probe_recursive_qwen_client_watch_and_dedup(self, tmp_path, monkeypatch):
+        import qwen_ui_server.docker_probe as docker_probe
+
+        pkg = tmp_path / "qwen_client" / "nested"
+        pkg.mkdir(parents=True)
+        (pkg / "deep.py").write_text("x = 1\n", encoding="utf-8")
+        cache_dir = tmp_path / "qwen_client" / "__pycache__"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "deep.cpython-314.pyc").write_bytes(b"\x00")
+        (tmp_path / "qwen_client" / "ignore.pyo").write_bytes(b"\x00")
+
+        labels = {label for label, _ in docker_probe._iter_watch_paths(tmp_path)}
+        assert "qwen_client/nested/deep.py" in labels
+        assert not any("__pycache__" in lbl or lbl.endswith(".pyo") for lbl in labels)
+
+        cap_calls = {"caps": 0, "aa": 0, "resolve": 0}
+        monkeypatch.setattr(
+            docker_probe,
+            "detect_host_capabilities",
+            lambda *_a, **_kw: cap_calls.__setitem__("caps", cap_calls["caps"] + 1)
+            or {
+                "apparmor_enabled": True,
+                "apparmor_restrict_userns": False,
+                "unprivileged_userns_disabled": False,
+                "selinux_enforcing": False,
+                "rootless": False,
+            },
+        )
+        monkeypatch.setattr(
+            docker_probe,
+            "detect_apparmor_loaded",
+            lambda: cap_calls.__setitem__("aa", cap_calls["aa"] + 1) or False,
+        )
+        monkeypatch.setattr(
+            docker_probe,
+            "resolve_apparmor_status",
+            lambda *_a, **_kw: cap_calls.__setitem__("resolve", cap_calls["resolve"] + 1)
+            or (False, False),
+        )
+        monkeypatch.setattr(
+            docker_probe,
+            "docker_image_created",
+            lambda _img: "2026-01-01T00:00:00Z",
+        )
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_a, **_kw: types.SimpleNamespace(returncode=0, stdout="[]", stderr=""),
+        )
+        docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=None)
+        assert cap_calls == {"caps": 1, "aa": 0, "resolve": 1}
+
+        cap_calls.update({"caps": 0, "aa": 0, "resolve": 0})
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_a, **_kw: types.SimpleNamespace(returncode=1, stdout="", stderr="err"),
+        )
+        docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=None)
+        assert cap_calls == {"caps": 1, "aa": 1, "resolve": 0}
+
+    def test_sse_resync_atomic_drain_and_event_bus_shutdown_full_queue(
+        self, isolated_controller, running_server, monkeypatch
+    ):
+        bus = EventBus()
+        q = bus.register()
+        for idx in range(q.maxsize):
+            q.put_nowait(("log", str(idx)))
+        assert q.full()
+        bus.shutdown()
+        assert q.get_nowait() is None
+        assert q.empty()
+
+        sub_q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            sub_q.put_nowait(("log", '{"stale": true}'))
+            sub_q.put_nowait(None)
+            snap, saw_eof = isolated_controller.snapshot_and_drain(sub_q)
+            assert saw_eof is True
+            assert "state_seq" in snap
+            assert sub_q.empty()
+        finally:
+            isolated_controller.remove_subscriber(sub_q)
+
+        # HTTP /api/events handles resync -> atomic snapshot_and_drain -> EOF exit cleanly
+        _, ctrl, base = running_server
+        small_q: queue.Queue = queue.Queue(maxsize=4)
+        small_q.put_nowait(("resync", json.dumps({"state_seq": 99})))
+        small_q.put_nowait(("stale", "{}"))
+        small_q.put_nowait(None)
+        monkeypatch.setattr(
+            ctrl,
+            "subscribe_with_snapshot",
+            lambda **_kw: (small_q, ctrl.get_state()),
+        )
+        with httpx.Client(trust_env=False) as client:
+            with client.stream(
+                "GET",
+                f"{base}/api/events",
+                headers={"X-Qwen-Token": ctrl.token},
+                timeout=3.0,
+            ) as resp:
+                assert resp.status_code == 200
+                body = resp.read().decode("utf-8")
+        assert "event: snapshot" in body
+        assert "event: resync" in body
+        assert "event: state" in body
+        assert "event: stale" not in body
+
+    def test_scope_api_null_byte_400_and_set_scope_concurrency(
+        self, running_server, capsys
+    ):
+        _, ctrl, base = running_server
+        ctrl.set_scope("## Scope\n- https://a.example\n")
+        with httpx.Client(trust_env=False) as client:
+            r = client.post(
+                f"{base}/api/scope",
+                json={"content": "bad\x00byte"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r.status_code == 400
+            assert "нулев" in r.json()["error"].lower()
+        assert "ValueError" not in capsys.readouterr().err
+        assert "https://a.example" in ctrl.get_scope()["content"]
+
+        # Concurrent set_scope + get_scope preserves lock ordering without stale content
+        errors = []
+
+        def writer(idx: int):
+            try:
+                ctrl.set_scope(f"## Scope\n- https://target-{idx}.example\n")
+            except Exception as exc:  # pragma: no cover - defensive
+                errors.append(exc)
+
+        def reader():
+            try:
+                ctrl.get_scope()
+            except Exception as exc:  # pragma: no cover - defensive
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=writer if i % 2 == 0 else reader, args=((i,) if i % 2 == 0 else ()), daemon=True)
+            for i in range(10)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=3.0)
+        assert not errors
+        assert ctrl._scope["content"] == ctrl.scope_path.read_text(encoding="utf-8")
+
+    def test_rpc_reducer_wave2_handoff_cancel_and_error(
+        self, isolated_controller, monkeypatch
+    ):
+        # 1. _complete_ready_handoff fails session on set_bypass error
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "starting"
+            isolated_controller._session["flags"]["bypass_permissions"] = False
+        monkeypatch.setattr(
+            isolated_controller,
+            "_send_rpc_cmd",
+            lambda *_a, **_kw: (False, "bypass failed"),
+        )
+        isolated_controller._rpc_reducer._complete_ready_handoff(
+            1, {"bypass_permissions": False}, None, "ollama", None, True, False
+        )
+        st = isolated_controller.get_state()
+        assert st["session"]["status"] == "error"
+        assert st["session"]["last_error"] == "bypass failed"
+
+        # 2. _complete_ready_handoff exhausts loop after 16 diverging overrides -> status=error
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 2
+            isolated_controller._session["status"] = "starting"
+            isolated_controller._pending_bypass_override = None
+
+        def flip_override(cmd, **_kw):
+            with isolated_controller._lock:
+                isolated_controller._pending_bypass_override = not bool(cmd.get("enabled"))
+            return True, None
+
+        monkeypatch.setattr(isolated_controller, "_send_rpc_cmd", flip_override)
+        isolated_controller._rpc_reducer._complete_ready_handoff(
+            2, {"bypass_permissions": False}, None, "ollama", None, True, False
+        )
+        st2 = isolated_controller.get_state()
+        assert st2["session"]["status"] == "error"
+        assert "лимит синхронизации" in (st2["session"]["last_error"] or "").lower()
+
+        # 3. Pre-assistant_start cancelled pops dangling user message and emits state
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 3
+            isolated_controller._session["status"] = "running"
+            isolated_controller._session["phase"] = "idle"
+            isolated_controller._messages.clear()
+        monkeypatch.setattr(
+            isolated_controller, "_send_rpc_cmd", lambda *_a, **_kw: (True, None)
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            code, _ = isolated_controller.send_prompt("unstarted prompt")
+            assert code == 200
+            while not q.empty():
+                q.get_nowait()
+            isolated_controller._handle_rpc_event(
+                3, {"event": "cancelled", "before_turn": True}
+            )
+            ev_names = []
+            while not q.empty():
+                ev_names.append(q.get_nowait()[0])
+            assert "state" in ev_names
+            assert isolated_controller.get_state()["messages"] == []
+
+            # 4. _on_error without id while streaming emits "state" and finalizes streaming msg
+            isolated_controller._handle_rpc_event(3, {"event": "status", "state": "thinking"})
+            isolated_controller._handle_rpc_event(
+                3, {"event": "assistant_start", "id": "m-err"}
+            )
+            while not q.empty():
+                q.get_nowait()
+            isolated_controller._handle_rpc_event(
+                3, {"event": "error", "message": "boom without id"}
+            )
+            err_names = []
+            while not q.empty():
+                err_names.append(q.get_nowait()[0])
+            assert "state" in err_names
+            msgs = isolated_controller.get_state()["messages"]
+            assert msgs[0]["id"] == "m-err" and msgs[0]["streaming"] is False
+            assert msgs[1]["role"] == "error"
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_refresh_health_staged_key_ollama_and_parallel_token_probe(
+        self, isolated_controller, monkeypatch
+    ):
+        with isolated_controller._lock:
+            isolated_controller._session["flags"]["provider"] = "ollama"
+        st_k, _ = isolated_controller.set_api_key("sk-staged-wave2-9999")
+        assert st_k == 200
+
+        caido_started = threading.Event()
+        token_checked = threading.Event()
+        release_caido = threading.Event()
+
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_ollama",
+            lambda: {
+                "ok": True,
+                "url": "http://127.0.0.1:11434",
+                "model": "qwen3",
+                "model_installed": True,
+                "model_loaded": True,
+                "detail": "ok",
+            },
+        )
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_docker",
+            lambda: {
+                "ok": True,
+                "image": CLIENT_IMAGE_NAME,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+                "image_exists": True,
+                "image_stale": False,
+                "apparmor_loaded": False,
+                "apparmor_enabled": False,
+                "apparmor_restrict_userns": False,
+                "unprivileged_userns_disabled": False,
+                "selinux": False,
+                "rootless": False,
+                "building": False,
+                "detail": "ok",
+            },
+        )
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_llm",
+            lambda **_kw: {
+                "ok": True,
+                "provider": "ollama",
+                "url": "http://127.0.0.1:11434",
+                "model": "qwen3",
+                "api_key_set": False,
+                "key_source": "none",
+                "detail": "ok",
+            },
+        )
+
+        def blocking_caido_http(_cert):
+            caido_started.set()
+            assert release_caido.wait(timeout=2.0)
+            return {
+                "valid": True,
+                "reachable": True,
+                "reach_err": "",
+                "url": "http://127.0.0.1:8080",
+                "cert_exists": False,
+                "cert_warn": "",
+            }
+
+        def concurrent_token(_docker_info):
+            assert caido_started.wait(timeout=2.0)
+            token_checked.set()
+            release_caido.set()
+            return True
+
+        monkeypatch.setattr("qwen_ui_server.controller.probe_caido_http", blocking_caido_http)
+        monkeypatch.setattr(isolated_controller, "check_caido_token_exists", concurrent_token)
+
+        health = isolated_controller.refresh_health()
+        assert token_checked.is_set()
+        assert health["caido"]["token_exists"] is True
+        assert health["llm"]["api_key_set"] is True
+        assert health["llm"]["key_source"] == "session"
+
+    def test_http_get_json_closes_http_error_before_raising(self):
+        import urllib.error
+        import qwen_ui_server.llm_probe as llm_probe
+
+        closed = {"done": False}
+        err = urllib.error.HTTPError(
+            "http://127.0.0.1:11434/api/tags", 500, "err", None, io.BytesIO(b"fail")
+        )
+        orig_close = err.close
+
+        def tracked_close():
+            closed["done"] = True
+            orig_close()
+
+        err.close = tracked_close  # type: ignore[method-assign]
+
+        class FailOpener:
+            def open(self, _req, timeout=5.0):
+                raise err
+
+        with pytest.raises(urllib.error.HTTPError):
+            llm_probe.http_get_json(FailOpener(), "http://127.0.0.1:11434/api/tags")  # type: ignore[arg-type]
+        assert closed["done"] is True
+
+    def test_caido_login_runner_incremental_utf8_and_oauth_url(
+        self, isolated_controller, monkeypatch
+    ):
+        import qwen_ui_server.runners as runners
+
+        runner = isolated_controller._caido_login_runner
+        runner.parse_text("Caido UI listening on http://localhost:8080")
+        assert runner.state["url"] == "http://localhost:8080"
+        runner.parse_text("Visit https://auth.caido.io/oauth2/verify?user_code=ABCD-EFGH")
+        assert (
+            runner.state["url"]
+            == "https://auth.caido.io/oauth2/verify?user_code=ABCD-EFGH"
+        )
+        assert runner.state["code"] == "ABCD-EFGH"
+
+        payload = "Авторизация: Привет мир\n".encode("utf-8")
+        # Split right in the middle of a 2-byte Cyrillic UTF-8 character
+        split_at = payload.index("Привет".encode("utf-8")) + 1
+        chunks = iter([payload[:split_at], payload[split_at:], b""])
+
+        class FakeStdout:
+            closed = False
+
+            def read(self, _n):
+                return next(chunks, b"")
+
+            def close(self):
+                self.closed = True
+
+        fake_proc = types.SimpleNamespace(
+            stdout=FakeStdout(),
+            wait=lambda: 0,
+            poll=lambda: 0,
+            terminate=lambda: None,
+            kill=lambda: None,
+        )
+        monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: fake_proc)
+        monkeypatch.setattr(
+            runners, "resolve_runtime_images", lambda: (CLIENT_IMAGE_NAME, SHELL_IMAGE_NAME)
+        )
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_docker",
+            lambda: {"ok": True, "client_image": CLIENT_IMAGE_NAME},
+        )
+        with isolated_controller._lock:
+            runner._gen += 1
+            lgen = runner._gen
+            runner._state.update({"running": True, "url": None, "code": None})
+        runner.run(lgen, "qwen-caido-login-test")
+        logs = [e["text"] for e in isolated_controller.get_state()["logs"] if e["source"] == "caido-login"]
+        assert any("Авторизация: Привет мир" in line and "\ufffd" not in line for line in logs)
+
+
+class TestWave3Fixes:
+    def test_shared_http_client_and_qwen_common_dedup(self, isolated_controller):
+        import qwen_common
+        import qwen_ui_server.assessment_runner as assessment_runner
+        import qwen_ui_server.constants as constants
+        import qwen_ui_server.docker_probe as docker_probe
+        import qwen_ui_server.http_client as http_client
+        import qwen_ui_server.llm_probe as llm_probe
+        from qwen_ui_server.health_coordinator import HealthCoordinator
+        from qwen_ui_server.session_supervisor import SessionSupervisor
+
+        assert constants.is_loopback_host is qwen_common.is_loopback_host
+        assert http_client.should_send_api_key is qwen_common.should_send_api_key
+        assert llm_probe.build_safe_opener is http_client.build_safe_opener
+        assert docker_probe.build_safe_opener is http_client.build_safe_opener
+        assert assessment_runner._NoRedirect is http_client.NoRedirectHandler
+        assert isinstance(isolated_controller._health_coordinator, HealthCoordinator)
+        assert isinstance(isolated_controller._session_supervisor, SessionSupervisor)
+
+    def test_centralized_require_apparmor_and_ca_cert_mount(self, tmp_path, monkeypatch):
+        import qwen_ui_server.docker_ops as docker_ops
+
+        monkeypatch.setenv("QWEN_REQUIRE_APPARMOR", "YES")
+        assert docker_ops.env_require_apparmor() is True
+        ctrl = AppController(base_dir=tmp_path, token="tok-w3")
+        try:
+            assert ctrl.get_state()["session"]["flags"]["require_apparmor"] is True
+        finally:
+            ctrl.shutdown()
+
+        cert = tmp_path / "ca.crt"
+        cert.write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        monkeypatch.setattr(docker_ops, "check_caido_cert_readable", lambda _p: (True, ""))
+        cmd: list[str] = []
+        docker_ops.append_ca_cert_mount(cmd, cert, ro_opt="ro,z", log_source="session")
+        assert cmd == ["-v", f"{cert}:/ca.crt:ro,z"]
+
+        warns: list[tuple[str, str]] = []
+        monkeypatch.setattr(docker_ops, "check_caido_cert_readable", lambda _p: (False, ": unreadable"))
+        cmd2: list[str] = []
+        docker_ops.append_ca_cert_mount(
+            cmd2, cert, ro_opt="ro", log_source="caido-login", log_fn=lambda s, m: warns.append((s, m))
+        )
+        assert cmd2 == []
+        assert warns and warns[0][0] == "caido-login" and "unreadable" in warns[0][1]
+
+    def test_http_origin_netloc_userinfo_duplicates_and_sec_fetch_site(self, running_server):
+        _, ctrl, base = running_server
+        port = ctrl.port
+        with httpx.Client(trust_env=False) as client:
+            r_boot = client.get(f"{base}/?token={ctrl.token}")
+            assert r_boot.status_code == 200
+
+            # Mixed-case localhost Origin works cleanly
+            r_upper = client.post(
+                f"{base}/api/scope",
+                json={"content": "ok-upper"},
+                headers={
+                    "X-Qwen-CSRF": ctrl.csrf_token,
+                    "Origin": f"http://LOCALHOST:{port}",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+            assert r_upper.status_code == 200
+
+            # Userinfo in Origin rejected with 403
+            r_userinfo = client.post(
+                f"{base}/api/scope",
+                json={"content": "bad"},
+                headers={
+                    "X-Qwen-CSRF": ctrl.csrf_token,
+                    "Origin": f"http://evil@127.0.0.1:{port}",
+                },
+            )
+            assert r_userinfo.status_code == 403
+
+            # Cross-site Sec-Fetch-Site on cookie-authenticated POST rejected with 403
+            r_xsite = client.post(
+                f"{base}/api/scope",
+                json={"content": "bad"},
+                headers={
+                    "X-Qwen-CSRF": ctrl.csrf_token,
+                    "Origin": base,
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            assert r_xsite.status_code == 403
+
+        # Duplicate Origin / X-Qwen-Token / Sec-Fetch-Site headers via raw socket -> 403
+        for dup_hdr in (
+            f"Origin: {base}\r\nOrigin: {base}",
+            f"Referer: {base}/\r\nReferer: {base}/",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin",
+            f"X-Qwen-Token: {ctrl.token}\r\nX-Qwen-Token: {ctrl.token}",
+            f"X-Qwen-CSRF: {ctrl.csrf_token}\r\nX-Qwen-CSRF: {ctrl.csrf_token}",
+        ):
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+                sock.sendall(
+                    (
+                        f"POST /api/scope HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        f"X-Qwen-Token: {ctrl.token}\r\n"
+                        f"{dup_hdr}\r\n"
+                        f"Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    ).encode("ascii")
+                )
+                line = sock.recv(1024).decode("utf-8", errors="replace").splitlines()[0]
+            assert "403" in line
+
+        # Duplicate Sec-Fetch-Site on API GET -> 403
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.sendall(
+                (
+                    f"GET /api/state HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"X-Qwen-Token: {ctrl.token}\r\n"
+                    "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+            )
+            line = sock.recv(1024).decode("utf-8", errors="replace").splitlines()[0]
+        assert "403" in line
+
+    def test_http_timeout_408_head_models_405_and_sse_retry_id(
+        self, running_server, monkeypatch
+    ):
+        from email.message import Message
+        from qwen_ui_server.http_server import QwenUIHandler
+
+        srv, ctrl, base = running_server
+        # 1. _read_json_body TimeoutError -> 408
+        handler = object.__new__(QwenUIHandler)
+        handler.headers = Message()
+        handler.headers["Content-Length"] = "10"
+
+        class TimeoutRfile:
+            def read(self, _n):
+                raise TimeoutError("slowloris")
+
+        handler.rfile = TimeoutRfile()
+        obj, err, st = handler._read_json_body()
+        assert obj is None and st == 408 and err
+
+        # 2. HEAD /api/llm/models -> 405 without outbound probe
+        monkeypatch.setattr(
+            ctrl,
+            "fetch_llm_models",
+            lambda **_kw: (_ for _ in ()).throw(AssertionError("should not probe")),
+        )
+        with httpx.Client(trust_env=False) as client:
+            r_head = client.head(
+                f"{base}/api/llm/models", headers={"X-Qwen-Token": ctrl.token}
+            )
+            assert r_head.status_code == 405
+            assert r_head.content == b""
+
+            # 3. SSE emits retry: 2000 and id: frames, and 503 includes Retry-After
+            q_eof: queue.Queue = queue.Queue(maxsize=4)
+            q_eof.put_nowait(None)
+            orig_sub = ctrl.subscribe_with_snapshot
+            monkeypatch.setattr(
+                ctrl,
+                "subscribe_with_snapshot",
+                lambda **_kw: (q_eof, ctrl.get_state()),
+            )
+            r_sse = client.get(
+                f"{base}/api/events", headers={"X-Qwen-Token": ctrl.token}
+            )
+            assert r_sse.status_code == 200
+            assert "retry: 2000\n" in r_sse.text
+            assert "id: 1\nevent: snapshot\n" in r_sse.text
+
+            monkeypatch.setattr(ctrl, "subscribe_with_snapshot", orig_sub)
+            monkeypatch.setattr(srv, "max_sse_subscribers", 0)
+            r_503 = client.get(
+                f"{base}/api/events", headers={"X-Qwen-Token": ctrl.token}
+            )
+            assert r_503.status_code == 503
+            assert r_503.headers.get("Retry-After") == "5"
+
+    def test_cli_empty_base_url_and_default_port_bind_error(self, monkeypatch, capsys):
+        import qwen_ui_server.cli as cli
+        from qwen_ui_server.constants import DEFAULT_PORT
+
+        assert cli.main(["--base-url", "   "]) == 2
+        assert "Base URL" in capsys.readouterr().err
+
+        monkeypatch.setattr(
+            cli,
+            "create_http_server",
+            lambda _ctrl, _port: (_ for _ in ()).throw(OSError("in use")),
+        )
+        rc = cli.main([])
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert f"127.0.0.1:{DEFAULT_PORT}" in err
+        assert "None" not in err
+
+    def test_read_apparmor_profile_names_accepts_kill_mode(self, monkeypatch):
+        import shutil
+        import qwen_ui_server.host_probe as host_probe
+
+        orig_read_text = Path.read_text
+        monkeypatch.setattr(
+            Path,
+            "read_text",
+            lambda p, *a, **kw: (
+                "qwen-enf (enforce)\nqwen-kill (kill)\nqwen-comp (complain)\n"
+                if str(p) == "/sys/kernel/security/apparmor/profiles"
+                else orig_read_text(p, *a, **kw)
+            ),
+        )
+        assert host_probe.read_apparmor_profile_names() == {"qwen-enf", "qwen-kill"}
+
+        def fail_sysfs(p, *a, **kw):
+            if str(p) == "/sys/kernel/security/apparmor/profiles":
+                raise OSError("no sysfs")
+            return orig_read_text(p, *a, **kw)
+
+        monkeypatch.setattr(Path, "read_text", fail_sysfs)
+        monkeypatch.setattr(shutil, "which", lambda _n: "/usr/sbin/aa-status")
+        monkeypatch.setattr(os, "access", lambda *_a, **_kw: False)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **_kw: types.SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    json.dumps({"profiles": {"p-k": "kill", "p-c": "complain"}})
+                    if "--json" in cmd
+                    else "1 profiles are in kill mode.\n   p-k\n"
+                ),
+                stderr="",
+            ),
+        )
+        assert host_probe.read_apparmor_profile_names() == {"p-k"}
 

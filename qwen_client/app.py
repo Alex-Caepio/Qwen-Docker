@@ -13,14 +13,13 @@ import httpx
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from qwen_common import redact_secret, validate_base_url
 from qwen_client.config import (
     CAIDO_MCP_SERVER_PATH,
     MCP_STARTUP_TIMEOUT,
     RuntimeConfig,
     TOOL_CALL_TIMEOUT,
     _emit,
-    _resolve_bypass_state,
-    _resolve_llm_config,
     build_parser,
     default_auth_home,
     default_caido_url,
@@ -41,7 +40,6 @@ from qwen_client.assessment_tools import (
 )
 from qwen_client import providers as _providers
 from qwen_client.providers import (
-    _apost_chat,
     _post_chat,
     aclose_http_clients,
     close_http_clients,
@@ -52,7 +50,22 @@ from qwen_client.rpc import _run_cli, _run_rpc
 _INITIAL_CAIDO_URL = default_caido_url()
 _INITIAL_AUTH_HOME = default_auth_home()
 _SENSITIVE_LLM_ENV_VARS = ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY")
+_CAIDO_LOGIN_SAFE_ENV_KEYS = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "DISPLAY",
+    "XAUTHORITY",
+)
 _ORIG_POST_CHAT = _post_chat
+_ORIG_POST_CHAT_OLLAMA = _providers._post_chat_ollama
+_ORIG_POST_CHAT_OPENAI = _providers._post_chat_openai
 _ORIG_RUN_RPC = _run_rpc
 _ORIG_RUN_CLI = _run_cli
 _ORIG_STDIO_CLIENT = stdio_client
@@ -83,12 +96,49 @@ def _harden_process_secrets() -> None:
 _get_client_override = get_client_override
 
 
-def _resolve_runtime_caido_url() -> str:
-    return RuntimeConfig.resolve_caido_url(_INITIAL_CAIDO_URL)
+def _build_chat_kwargs(
+    fn,
+    *,
+    llm_cfg: dict,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+) -> tuple[bool, dict]:
+    """Return (signature_ok, supported_kwargs) for calling fn with optional keyword args."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False, {}
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict = {}
+    if "config" in params or has_varkw:
+        kwargs["config"] = llm_cfg
+    if cancel_event is not None and ("cancel_event" in params or has_varkw):
+        kwargs["cancel_event"] = cancel_event
+    if on_retry is not None and ("on_retry" in params or has_varkw):
+        kwargs["on_retry"] = on_retry
+    return True, kwargs
 
 
-def _resolve_runtime_auth_home() -> str:
-    return RuntimeConfig.resolve_auth_home(_INITIAL_AUTH_HOME)
+def _resolve_sync_chat_override():
+    client_fn = get_client_override("_post_chat", None, _ORIG_POST_CHAT)
+    if client_fn is not None:
+        return client_fn
+    if _providers._post_chat is not _ORIG_POST_CHAT:
+        return _providers._post_chat
+    return _post_chat
+
+
+def _has_provider_sync_override(provider: str) -> bool:
+    if provider == "ollama":
+        return (
+            get_client_override("_post_chat_ollama", None, _ORIG_POST_CHAT_OLLAMA) is not None
+            or _providers._post_chat_ollama is not _ORIG_POST_CHAT_OLLAMA
+        )
+    return (
+        get_client_override("_post_chat_openai", None, _ORIG_POST_CHAT_OPENAI) is not None
+        or _providers._post_chat_openai is not _ORIG_POST_CHAT_OPENAI
+    )
 
 
 def _invoke_post_chat(
@@ -100,20 +150,43 @@ def _invoke_post_chat(
     cancel_event: threading.Event | None = None,
     on_retry=None,
 ):
-    fn = get_client_override("_post_chat", _post_chat, _ORIG_POST_CHAT)
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
+    fn = _resolve_sync_chat_override()
+    if fn is _ORIG_POST_CHAT:
+        prov = str(llm_cfg.get("provider") or "ollama")
+        if prov == "ollama":
+            ov = get_client_override("_post_chat_ollama", None, _ORIG_POST_CHAT_OLLAMA)
+            if ov is not None:
+                return ov(
+                    h,
+                    tool_defs,
+                    on_delta=on_delta,
+                    model_name=llm_cfg.get("model"),
+                    base_url=llm_cfg.get("base_url"),
+                    num_ctx=llm_cfg.get("num_ctx"),
+                    num_predict=llm_cfg.get("num_predict"),
+                    cancel_event=cancel_event,
+                    on_retry=on_retry,
+                )
+        else:
+            ov = get_client_override("_post_chat_openai", None, _ORIG_POST_CHAT_OPENAI)
+            if ov is not None:
+                return ov(
+                    h,
+                    tool_defs,
+                    on_delta=on_delta,
+                    provider=prov,
+                    model_name=llm_cfg.get("model"),
+                    base_url=llm_cfg.get("base_url"),
+                    api_key=llm_cfg.get("api_key", ""),
+                    max_tokens=llm_cfg.get("max_tokens"),
+                    cancel_event=cancel_event,
+                    on_retry=on_retry,
+                )
+    sig_ok, kwargs = _build_chat_kwargs(
+        fn, llm_cfg=llm_cfg, cancel_event=cancel_event, on_retry=on_retry
+    )
+    if not sig_ok:
         return fn(h, tool_defs, on_delta=on_delta)
-    params = sig.parameters
-    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    kwargs = {}
-    if "config" in params or has_varkw:
-        kwargs["config"] = llm_cfg
-    if cancel_event is not None and ("cancel_event" in params or has_varkw):
-        kwargs["cancel_event"] = cancel_event
-    if on_retry is not None and ("on_retry" in params or has_varkw):
-        kwargs["on_retry"] = on_retry
     return fn(h, tool_defs, on_delta=on_delta, **kwargs)
 
 
@@ -126,13 +199,15 @@ async def _invoke_apost_chat(
     cancel_event: threading.Event | None = None,
     on_retry=None,
 ):
-    fn = get_client_override("_post_chat", _post_chat, _ORIG_POST_CHAT)
+    fn = _resolve_sync_chat_override()
+    prov = str(llm_cfg.get("provider") or "ollama")
     if (
         fn is _ORIG_POST_CHAT
+        and not _has_provider_sync_override(prov)
         and httpx.Client is _providers._ORIG_HTTPX_CLIENT
         and httpx.stream is _providers._ORIG_HTTPX_STREAM
     ):
-        return await _apost_chat(
+        return await _providers._apost_chat(
             h,
             tool_defs,
             on_delta=on_delta,
@@ -141,20 +216,12 @@ async def _invoke_apost_chat(
             on_retry=on_retry,
         )
     if inspect.iscoroutinefunction(fn):
-        try:
-            sig = inspect.signature(fn)
-            params = sig.parameters
-            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            kwargs = {}
-            if "config" in params or has_varkw:
-                kwargs["config"] = llm_cfg
-            if cancel_event is not None and ("cancel_event" in params or has_varkw):
-                kwargs["cancel_event"] = cancel_event
-            if on_retry is not None and ("on_retry" in params or has_varkw):
-                kwargs["on_retry"] = on_retry
-            return await fn(h, tool_defs, on_delta=on_delta, **kwargs)
-        except (TypeError, ValueError):
+        sig_ok, kwargs = _build_chat_kwargs(
+            fn, llm_cfg=llm_cfg, cancel_event=cancel_event, on_retry=on_retry
+        )
+        if not sig_ok:
             return await fn(h, tool_defs, on_delta=on_delta)
+        return await fn(h, tool_defs, on_delta=on_delta, **kwargs)
     res = await asyncio.to_thread(
         _invoke_post_chat,
         h,
@@ -171,15 +238,14 @@ async def _invoke_apost_chat(
 
 async def main(args=None) -> int:
     """Run MCP client in --check, --test, --rpc, or interactive CLI mode."""
-    cur = args
-    if cur is None:
-        cur = get_client_override("a", None)
-        if cur is None:
-            cur = build_parser().parse_args()
-
+    cur = RuntimeConfig.resolve_args(args)
     is_rpc = bool(getattr(cur, "rpc", False))
     try:
-        llm_cfg = _resolve_llm_config(cur)
+        runtime_cfg = RuntimeConfig.from_args(
+            cur,
+            initial_caido_url=_INITIAL_CAIDO_URL,
+            initial_auth_home=_INITIAL_AUTH_HOME,
+        )
     except ValueError as exc:
         if is_rpc:
             _emit({"event": "error", "message": str(exc)})
@@ -190,8 +256,9 @@ async def main(args=None) -> int:
     _harden_process_secrets()
     assessment_runtime = load_assessment_runtime()
 
-    caido_url = _resolve_runtime_caido_url()
-    auth_home = _resolve_runtime_auth_home()
+    llm_cfg = runtime_cfg.llm
+    caido_url = runtime_cfg.caido_url
+    auth_home = runtime_cfg.auth_home
 
     def display(x) -> None:
         if not is_rpc:
@@ -208,7 +275,15 @@ async def main(args=None) -> int:
         tool_to_label: dict[str, str] = {}
         reconnect_lock = asyncio.Lock()
 
+        def _invalidate_server_tools(label: str) -> None:
+            for tname, lbl in list(tool_to_label.items()):
+                if lbl == label and tname in registry:
+                    entry = registry[tname]
+                    if isinstance(entry, tuple) and len(entry) >= 2:
+                        registry[tname] = (None, entry[1])
+
         async def _stop_server_handle(label: str) -> None:
+            _invalidate_server_tools(label)
             handle = server_handles.get(label)
             if handle is None:
                 return
@@ -364,7 +439,10 @@ async def main(args=None) -> int:
                 "browser_navigate browser_snapshot browser_click browser_type browser_evaluate browser_tabs",
             )
         except Exception as exc:
-            err_msg = f"Ошибка запуска MCP: {exc or type(exc).__name__}"
+            err_msg = redact_secret(
+                f"Ошибка запуска MCP: {exc or type(exc).__name__}",
+                llm_cfg.get("api_key", ""),
+            )
             if is_rpc:
                 _emit({"event": "error", "message": err_msg})
                 return 1
@@ -471,7 +549,7 @@ async def main(args=None) -> int:
             display(follow.get("content") or "")
             return 0
 
-        bypass_state = _resolve_bypass_state(cur)
+        bypass_state = runtime_cfg.bypass_state
         run_rpc_fn = _get_client_override("_run_rpc", _run_rpc, _ORIG_RUN_RPC)
         run_cli_fn = _get_client_override("_run_cli", _run_cli, _ORIG_RUN_CLI)
         if is_rpc:
@@ -488,14 +566,19 @@ async def main(args=None) -> int:
             )
         else:
             cli_chat = achat if run_cli_fn is _ORIG_RUN_CLI else chat
+            cli_kwargs: dict = {
+                "bypass_state": bypass_state,
+                "history_limit": llm_cfg["history_limit"],
+                "max_steps": llm_cfg["max_steps"],
+            }
+            if run_cli_fn is _ORIG_RUN_CLI:
+                cli_kwargs["llm_config"] = llm_cfg
             await run_cli_fn(
                 cur,
                 registry,
                 cli_chat,
                 call_detailed,
-                bypass_state=bypass_state,
-                history_limit=llm_cfg["history_limit"],
-                max_steps=llm_cfg["max_steps"],
+                **cli_kwargs,
             )
         return 0
 
@@ -506,18 +589,47 @@ def cli_main(argv: list[str] | None = None) -> int:
     parsed = parser.parse_args(argv)
     set_client_parsed_args(parsed)
 
-    caido_url = _resolve_runtime_caido_url()
-    auth_home = _resolve_runtime_auth_home()
+    caido_url = RuntimeConfig.resolve_caido_url(_INITIAL_CAIDO_URL)
+    auth_home = RuntimeConfig.resolve_auth_home(_INITIAL_AUTH_HOME)
+    is_rpc = bool(getattr(parsed, "rpc", False))
 
     if getattr(parsed, "caido_login", False):
         from pathlib import Path
 
-        Path(auth_home).mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.environ["HOME"] = auth_home
-        caido_bin = str(CAIDO_MCP_SERVER_PATH.resolve())
-        os.execl(caido_bin, "caido-mcp-server", "login", "-u", caido_url)
+        if not validate_base_url(caido_url):
+            err_msg = "Некорректный CAIDO_URL (ожидается http:// или https:// без userinfo)."
+            if is_rpc:
+                _emit({"event": "error", "message": err_msg})
+                print(err_msg, file=sys.stderr)
+                return 2
+            parser.error(err_msg)
 
-    is_rpc = bool(getattr(parsed, "rpc", False))
+        caido_path = CAIDO_MCP_SERVER_PATH.resolve()
+        if not caido_path.is_file() or not os.access(caido_path, os.X_OK):
+            err_msg = f"Исполняемый файл caido-mcp-server не найден: {caido_path}"
+            if is_rpc:
+                _emit({"event": "error", "message": err_msg})
+                print(err_msg, file=sys.stderr)
+                return 2
+            parser.error(err_msg)
+
+        Path(auth_home).mkdir(mode=0o700, parents=True, exist_ok=True)
+        login_env = {
+            k: os.environ[k]
+            for k in _CAIDO_LOGIN_SAFE_ENV_KEYS
+            if k in os.environ
+        }
+        login_env["HOME"] = str(auth_home)
+        login_env["CAIDO_URL"] = caido_url
+        os.execle(
+            str(caido_path),
+            "caido-mcp-server",
+            "login",
+            "-u",
+            caido_url,
+            login_env,
+        )
+
     if getattr(parsed, "caido", False):
         ok, err_msg = validate_caido_token_file(auth_home)
         if not ok:

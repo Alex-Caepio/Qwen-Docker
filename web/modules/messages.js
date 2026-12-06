@@ -801,13 +801,15 @@ export function renderMessages() {
     }
     if (els.emptyPrompts) els.emptyPrompts.hidden = st !== "running";
     if (els.emptyStatusHint) {
+      const imageLabel = String(store.state.health.docker?.image || "").trim();
+      const imageSuffix = imageLabel ? ` ${imageLabel}` : "";
       els.emptyStatusHint.textContent =
         st === "running"
           ? "Сессия активна. Выберите готовый сценарий или введите запрос ниже."
           : st === "starting"
             ? "Идёт запуск Docker-контейнеров и инициализация MCP-серверов..."
             : imgMissing
-              ? "Docker-образ qwen-caido:1 ещё не собран. Соберите образ и запустите сессию."
+              ? `Docker-образ${imageSuffix} ещё не собран. Соберите образ и запустите сессию.`
               : "Сессия остановлена. Проверьте параметры слева и запустите контейнерную среду.";
     }
 

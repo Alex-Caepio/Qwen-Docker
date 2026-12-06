@@ -1,5 +1,6 @@
 # Development, testing, and static analysis dependencies
+# Runtime deps pinned via requirements-shell.txt; dev tools kept bounded for local/CI tooling.
 -r requirements-shell.txt
-pytest>=8.0
+pytest>=8.0,<10
 ruff>=0.6
 mypy>=1.10

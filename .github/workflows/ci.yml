@@ -6,11 +6,19 @@ on:
   pull_request:
     branches: ["**"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
+        # Keep official major tags when offline; pin to verified commit SHAs when updating.
         uses: actions/checkout@v4
 
       - name: Set up Python
@@ -32,19 +40,24 @@ jobs:
 
       - name: Compile-check all Python sources
         run: |
-          mapfile -t py_files < <(find . -maxdepth 3 -name '*.py' -not -path './.git/*' | sort)
+          mapfile -t py_files < <(find . -maxdepth 4 -name '*.py' -not -path './.git/*' -not -path './.venv/*' -not -path './venv/*' | sort)
           python3 -m py_compile "${py_files[@]}"
 
       - name: Lint Python with ruff and check types with mypy
         run: |
           ruff check .
-          mypy --follow-imports=silent qwen_common.py
+          mypy --follow-imports=silent qwen_common.py caido-check.py
+
+      - name: Validate seccomp JSON profiles
+        run: |
+          command -v jq >/dev/null 2>&1 || { echo "jq is required in CI" >&2; exit 1; }
+          jq empty seccomp.json browser-seccomp.json
 
       - name: Syntax-check and lint shell scripts
         run: |
-          bash -n qwen-ui run run-aa start
+          bash -n qwen-ui run run-aa start shell_helpers.sh
           command -v shellcheck >/dev/null 2>&1 || { echo "shellcheck is required in CI" >&2; exit 1; }
-          shellcheck -S warning qwen-ui run run-aa start
+          shellcheck -S warning qwen-ui run run-aa start shell_helpers.sh
 
       - name: Syntax-check and unit-test frontend JavaScript
         run: |
@@ -61,5 +74,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Smoke-build shell container stage
-        run: docker build --target shell -t qwen-caido-shell:ci .
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Smoke-build and verify shell container stage
+        run: |
+          docker build --target shell \
+            --load \
+            --cache-from type=gha,scope=shell \
+            --cache-to type=gha,mode=max,scope=shell \
+            -t qwen-caido-shell:ci .
+          docker run --rm --entrypoint /venv/bin/python qwen-caido-shell:ci -c "import shell, qwen_common, mcp, httpx"
+
+      - name: Smoke-build and verify client container stage
+        run: |
+          docker build --target client \
+            --load \
+            --cache-from type=gha,scope=client \
+            --cache-to type=gha,mode=max,scope=client \
+            -t qwen-caido-client:ci .
+          docker run --rm --entrypoint /venv/bin/python qwen-caido-client:ci -c "import client, qwen_common, qwen_client.app, mcp, httpx"
+          docker run --rm --entrypoint /bin/bash qwen-caido-client:ci -c "test -x /app/caido-mcp-server && chromium --version >/dev/null"

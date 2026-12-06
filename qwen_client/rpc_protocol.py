@@ -86,7 +86,16 @@ async def _read_rpc_command(reader):
 
 def _apply_set_bypass(msg: dict, bypass_state: dict | None) -> bool:
     """Apply set_bypass RPC message to mutable state and emit bypass_changed."""
-    enabled = bool(msg.get("enabled"))
+    raw_enabled = msg.get("enabled")
+    if not isinstance(raw_enabled, bool):
+        _rpc_emit(
+            {
+                "event": "error",
+                "message": "Invalid set_bypass 'enabled': expected boolean",
+            }
+        )
+        return bool(bypass_state.get("enabled")) if bypass_state is not None else False
+    enabled = raw_enabled
     if bypass_state is not None:
         bypass_state["enabled"] = enabled
     _rpc_emit({"event": "bypass_changed", "enabled": enabled})
@@ -115,6 +124,10 @@ class _AsyncStdinDispatcher:
         self._active_turn_task: asyncio.Task | None = None
         self._active_cancel_event: threading.Event | None = None
         self._task: asyncio.Task | None = None
+        self._cmd_seq: int = 0
+        self._last_cancel_seq: int = 0
+        self._latest_prompt_seq: int = 0
+        self._prompt_seqs: dict[int, int] = {}
 
     def start(self) -> None:
         if self._task is None:
@@ -127,6 +140,11 @@ class _AsyncStdinDispatcher:
     ) -> None:
         self._active_turn_task = turn_task
         self._active_cancel_event = cancel_event
+
+    def consume_prompt_cancelled(self, msg: dict) -> bool:
+        """Return True if a queued prompt was superseded by a subsequent cancel command."""
+        seq = self._prompt_seqs.pop(id(msg), None)
+        return seq is not None and seq <= self._last_cancel_seq
 
     async def _reader_loop(self) -> None:
         try:
@@ -161,6 +179,7 @@ class _AsyncStdinDispatcher:
                     continue
 
                 if cmd == "cancel":
+                    self._cmd_seq += 1
                     self.cancel_event.set()
                     if self._active_cancel_event is not None:
                         self._active_cancel_event.set()
@@ -168,9 +187,13 @@ class _AsyncStdinDispatcher:
                         self._active_turn_task is not None
                         and not self._active_turn_task.done()
                     ):
+                        self._last_cancel_seq = self._cmd_seq
                         self._active_turn_task.cancel()
                     else:
-                        await self.cmd_queue.put(msg)
+                        had_pending_prompt = self._latest_prompt_seq > self._last_cancel_seq
+                        self._last_cancel_seq = self._cmd_seq
+                        if not had_pending_prompt:
+                            await self.cmd_queue.put(msg)
                     continue
 
                 if cmd == "quit":
@@ -190,6 +213,10 @@ class _AsyncStdinDispatcher:
                     await self.approval_queue.put(msg)
                     continue
 
+                if cmd == "prompt":
+                    self._cmd_seq += 1
+                    self._latest_prompt_seq = self._cmd_seq
+                    self._prompt_seqs[id(msg)] = self._cmd_seq
                 await self.cmd_queue.put(msg)
         except asyncio.CancelledError:
             return
@@ -236,7 +263,16 @@ class _AsyncStdinDispatcher:
                 if msg is None:
                     return None
                 if msg.get("cmd") == "approval" and msg.get("id") == call_id:
-                    return bool(msg.get("allow"))
+                    allow = msg.get("allow")
+                    if not isinstance(allow, bool):
+                        _rpc_emit(
+                            {
+                                "event": "error",
+                                "message": "Invalid approval 'allow': expected boolean",
+                            }
+                        )
+                        continue
+                    return allow
 
     async def close(self) -> None:
         if self._task is not None and not self._task.done():
@@ -281,12 +317,25 @@ async def _wait_for_approval(
         cmd = msg.get("cmd")
         if cmd == "quit":
             return None
+        if cmd == "cancel":
+            raise asyncio.CancelledError()
         if cmd == "set_bypass":
             if _apply_set_bypass(msg, bypass_state):
                 return True
             continue
         if cmd == "approval" and msg.get("id") == call_id:
-            return bool(msg.get("allow"))
+            allow = msg.get("allow")
+            if not isinstance(allow, bool):
+                _rpc_emit(
+                    {
+                        "event": "error",
+                        "message": "Invalid approval 'allow': expected boolean",
+                        "history_bytes": history_bytes,
+                        "history_limit": history_limit,
+                    }
+                )
+                continue
+            return allow
 
 
 __all__ = [

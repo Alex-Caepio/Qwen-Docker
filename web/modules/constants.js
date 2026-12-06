@@ -138,7 +138,7 @@ export const DEFAULT_STATE = {
     },
     docker: {
       ok: false,
-      image: "qwen-caido:1",
+      image: "",
       image_exists: false,
       image_stale: false,
       apparmor_loaded: false,

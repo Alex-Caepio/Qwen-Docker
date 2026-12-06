@@ -425,3 +425,274 @@ def test_delay_applies_between_requests_and_is_bounded(fake_http, monkeypatch):
     assert delays == [0.3, 0.3]
     with pytest.raises(AssessmentInputError):
         run_assessment({"url": url, "scenarios": ["headers"], "delay_ms": 2001}, scope)
+
+
+def test_access_comparison_preserves_post_body_and_replay_headers(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            return FakeResponse(200, body=b'{"item":7}')
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    url = "https://staging.example.org/api/items"
+    raw_owner = (
+        "POST /api/items HTTP/1.1\r\n"
+        "Host: staging.example.org\r\n"
+        "Content-Type: application/json\r\n"
+        "Authorization: Bearer owner-secret\r\n"
+        "X-CSRF-Token: owner-csrf\r\n"
+        "X-Requested-With: XMLHttpRequest\r\n"
+        "\r\n"
+        '{"id":7}'
+    )
+    raw_other = (
+        "POST /api/items HTTP/1.1\r\n"
+        "Host: staging.example.org\r\n"
+        "Content-Type: application/json\r\n"
+        "Authorization: Bearer other-secret\r\n"
+        "X-CSRF-Token: other-csrf\r\n"
+        "\r\n"
+        '{"id":7}'
+    )
+    result = run_access_comparison(
+        {"url": url, "owner": {"raw_request": raw_owner}, "other": {"raw_request": raw_other}},
+        f"## Разрешённые цели\n- {url}\n",
+    )
+    assert result["requests"] == len(calls) == 2
+    assert all(call.get_method() == "POST" for call in calls)
+    assert all(call.data == b'{"id":7}' for call in calls)
+    assert calls[0].headers["X-csrf-token"] == "owner-csrf"
+    assert calls[0].headers["X-requested-with"] == "XMLHttpRequest"
+    assert calls[1].headers["X-csrf-token"] == "other-csrf"
+    assert result["findings"][0]["rule"] == "active.access-comparison"
+    assert "POST /api/items" in result["findings"][0]["evidence"]
+    assert "owner-csrf" not in json.dumps(result)
+
+
+def test_access_comparison_returns_structured_error_on_request2_failure(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            if len(calls) == 1:
+                return FakeResponse(200, body=b"ok")
+            raise OSError("connection refused")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    result = run_access_comparison(
+        {
+            "url": "https://staging.example.org/objects/7",
+            "owner": {"authorization": "Bearer owner-secret"},
+            "other": {"authorization": "Bearer other-secret"},
+        },
+        "## Разрешённые цели\n- https://staging.example.org/objects\n",
+    )
+    assert result["requests"] == 2
+    assert len(result["comparison"]) == 1
+    assert result["findings"] == []
+    assert result["results"][0]["scenario"] == "access"
+    assert result["results"][0]["status"] == "error"
+    assert len(result["results"][0]["detail"]) <= 240
+    assert "Ошибка запроса 2" in result["results"][0]["detail"]
+
+
+def test_assessment_deadlines_cancellation_and_mode_validation(tmp_path, monkeypatch):
+    import threading
+    import time as real_time
+
+    # 1. Slow trickling response hits monotonic per-request deadline
+    class TrickleResponse:
+        status = 200
+        headers = Message()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, _size):
+            real_time.sleep(0.03)
+            return b"a"
+
+        def getcode(self):
+            return 200
+
+    class SlowClient:
+        def open(self, request, timeout):
+            return TrickleResponse()
+
+    @contextmanager
+    def slow_opener():
+        yield SlowClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", slow_opener)
+    res_timeout = run_assessment(
+        {"url": "https://staging.example.org/slow", "parameter": "q", "scenarios": ["reflection", "trace"]},
+        "## Разрешённые цели\n- https://staging.example.org/slow\n",
+        request_deadline_seconds=0.05,
+        deadline_seconds=0.08,
+    )
+    assert all(item["status"] == "error" for item in res_timeout["results"])
+    assert all(len(item["detail"]) <= 240 for item in res_timeout["results"])
+
+    # 2. cancel_event stops run immediately and shutdown() triggers controller cancel event
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    res_cancel = run_assessment(
+        {"url": "https://staging.example.org/slow", "scenarios": ["cors", "trace"]},
+        "## Разрешённые цели\n- https://staging.example.org/slow\n",
+        cancel_event=cancel_ev,
+    )
+    assert res_cancel["requests"] == 0
+    assert [item["status"] for item in res_cancel["results"]] == ["error", "error"]
+
+    ctrl = AppController(base_dir=tmp_path, token="tok-cancel")
+    try:
+        st_bad, err_bad = ctrl.run_http_assessment({"mode": "invalid"})
+        assert st_bad == 400 and "режим" in err_bad["error"].lower()
+        ctrl.shutdown()
+        assert ctrl._assessment_cancel_event.is_set()
+        st_down, _ = ctrl.run_http_assessment({"url": "https://staging.example.org/slow", "scenarios": ["headers"]})
+        assert st_down == 503
+    finally:
+        ctrl.shutdown()
+
+
+def test_wave2_path_query_origin_raw_crlf_and_host_equivalence(monkeypatch):
+    # 1. Reject matrix `;` parameter traversal (plain & encoded)
+    assert assessment_runner._safe_path("/admin/..;v=1/users") is False
+    assert assessment_runner._safe_path("/admin/%2e%2e;x=1/users") is False
+    assert assessment_runner._safe_path("/./secret") is False
+    assert assessment_runner._safe_path("/v1;matrix=1/items") is True
+
+    # 2. Trailing dot hostname normalization in _origin & Host header equivalence on :443 / :80
+    scope = "## Разрешённые цели\n- https://staging.example.org/api/v1?tenant=acme\n"
+    captured = []
+
+    class RecordingClient:
+        def open(self, request, timeout):
+            captured.append((request.full_url, request.data, dict(request.header_items())))
+            return FakeResponse(200, {}, b"ok")
+
+    @contextmanager
+    def rec_opener():
+        yield RecordingClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", rec_opener)
+
+    # Mismatched scope query param rejected cleanly
+    with pytest.raises(AssessmentInputError):
+        run_assessment(
+            {"url": "https://staging.example.org/api/v1/users?tenant=other", "scenarios": ["headers"]},
+            scope,
+        )
+
+    # Trailing dot + matching query + raw_request preserving body \n without rewriting to \r\n + default :443 Host
+    res = run_assessment(
+        {
+            "url": "https://staging.example.org./api/v1/users?tenant=acme&id=1",
+            "parameter": "a",
+            "scenarios": ["sql_error"],
+            "raw_request": (
+                "POST /api/v1/users?tenant=acme&id=1 HTTP/1.1\n"
+                "Host: staging.example.org:443\n"
+                "Content-Type: application/x-www-form-urlencoded\n"
+                "\n"
+                "a=1\nb=2"
+            ),
+        },
+        scope,
+    )
+    assert res["requests"] >= 1
+    assert any(body == b"a=1\nb=2" for _, body, _ in captured)
+
+    # Mismatched Host header still rejected
+    with pytest.raises(AssessmentInputError):
+        run_assessment(
+            {
+                "url": "https://staging.example.org/api/v1/users?tenant=acme",
+                "scenarios": ["headers"],
+                "raw_request": "GET /api/v1/users?tenant=acme HTTP/1.1\r\nHost: evil.example.net\r\n\r\n",
+            },
+            scope,
+        )
+
+
+def test_wave2_multi_csp_redirect_host_prefix_and_200_sql_error(monkeypatch):
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n"
+    spoof_prefix_mode = {"enabled": False}
+
+    class ScenarioClient:
+        def open(self, request, timeout):
+            url = request.full_url
+            if "/multi-csp" in url:
+                resp = FakeResponse(200, {"X-Content-Type-Options": "nosniff"}, b"ok")
+                resp.headers["Content-Security-Policy"] = "default-src 'self'"
+                resp.headers["content-security-policy"] = "frame-ancestors 'self'"
+                return resp
+            if "/redir" in url:
+                next_val = parse_qs(urlsplit(url).query).get("next", [""])[0]
+                if next_val:
+                    loc = next_val.rstrip("/")
+                    if spoof_prefix_mode["enabled"]:
+                        loc = loc + ".evil.com/phish"
+                    return FakeResponse(302, {"Location": loc}, b"")
+                return FakeResponse(200, {}, b"ok")
+            if "/sqli" in url:
+                if "'" in parse_qs(urlsplit(url).query).get("q", [""])[0]:
+                    return FakeResponse(
+                        200,
+                        {},
+                        b"<div>You have an error in your SQL syntax; check the manual</div>",
+                    )
+                return FakeResponse(200, {}, b"<div>search ok</div>")
+            return FakeResponse(200, {}, b"ok")
+
+    @contextmanager
+    def scen_opener():
+        yield ScenarioClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", scen_opener)
+
+    res_csp = run_assessment(
+        {"url": "https://staging.example.org/multi-csp", "scenarios": ["headers"]},
+        scope,
+    )
+    assert res_csp["results"][0]["status"] == "clear"
+    assert res_csp["findings"] == []
+
+    # Exact external scheme+host without trailing '/' is flagged
+    res_redir = run_assessment(
+        {"url": "https://staging.example.org/redir", "parameter": "next", "scenarios": ["redirect"]},
+        scope,
+    )
+    assert res_redir["results"][0]["status"] == "finding"
+    assert res_redir["findings"]
+
+    # Subdomain/host-prefix extension must NOT false-positive
+    spoof_prefix_mode["enabled"] = True
+    res_redir_spoof = run_assessment(
+        {"url": "https://staging.example.org/redir", "parameter": "next", "scenarios": ["redirect"]},
+        scope,
+    )
+    assert res_redir_spoof["results"][0]["status"] == "clear"
+    assert res_redir_spoof["findings"] == []
+
+    res_sqli = run_assessment(
+        {"url": "https://staging.example.org/sqli?q=hi", "parameter": "q", "scenarios": ["sql_error"]},
+        scope,
+    )
+    assert res_sqli["results"][0]["status"] == "finding"
+    assert res_sqli["findings"]

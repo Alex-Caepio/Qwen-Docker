@@ -1,6 +1,6 @@
 # Qwen + Caido в Docker
 
-Основная платформа — Linux (`x86_64` / `arm64`) с Docker Engine, Bash, Python `3.10+` (в CI тестируется `3.12`) и включёнными непривилегированными user namespaces для песочницы Chromium. Скрипты переносимы между дистрибутивами Linux (Debian, Kali, Ubuntu, Fedora/RHEL/Arch и др.) и Docker Desktop (Linux containers + Bash + Host networking `4.34+`; разрешение путей работает и на macOS `< 12.3` без `readlink -f`): автоматически учитывают AppArmor (для профиля `qwen-browser.apparmor` требуется AppArmor `4.0+`), SELinux (`:ro,z`), права чтения `SCOPE.md` и `caido.crt` для UID `10001` и отсутствие дисплея на headless/SSH-серверах. Базовые образы в `Dockerfile`, зависимости Python (`requirements-shell.txt` для shell и `requirements.txt` для client) и Node (`package-lock.json`) зафиксированы по версиям/дайджестам; для переноса на другую машину без сети можно перенести готовые образы через `docker save`/`docker load`.
+Основная платформа — Linux (`x86_64` / `arm64`) с Docker Engine, Bash, Python `3.10+` (в CI тестируется `3.12`), Node.js `>=20` (для `npm run check`/`npm test` и `caido-mcp-server`) и включёнными непривилегированными user namespaces для песочницы Chromium. Скрипты переносимы между дистрибутивами Linux (Debian, Kali, Ubuntu, Fedora/RHEL/Arch и др.) и Docker Desktop (Linux containers + Bash + Host networking `4.34+`; разрешение путей работает и на macOS `< 12.3` без `readlink -f`): автоматически учитывают AppArmor (профиль `qwen-browser.apparmor` для AppArmor `4.0+` и резервный `qwen-browser-aa3.apparmor` для систем 3.x без `abi/4.0` при `apparmor_restrict_unprivileged_userns=0`), SELinux (`:ro,z`), права чтения `SCOPE.md` и `caido.crt` для UID `10001` и отсутствие дисплея на headless/SSH-серверах. Базовые образы в `Dockerfile`, зависимости Python (`requirements-shell.txt` для shell и `requirements.txt` для client) и Node (`package-lock.json`) зафиксированы по версиям/дайджестам; для переноса на другую машину без сети можно перенести готовые образы через `docker save`/`docker load`.
 
 ## Установка на новом компьютере Linux
 
@@ -26,6 +26,7 @@ qwen-ui --caido
 Основные флаги `qwen-ui`:
 - `--caido` — подключить MCP-сервер Caido и прокси браузера;
 - `--network` — включить сеть Docker `bridge` для контейнера Bash;
+- `--host-network` — запустить контейнер клиента в `--network host` (по умолчанию используется `bridge`; эквивалентно `QWEN_CLIENT_NETWORK=host` и нужно для доступа к loopback-целям/`Ollama`/`Caido` на `127.0.0.1`);
 - `--proxy` — проксировать браузер через Caido без MCP Caido;
 - `--login` — использовать постоянный профиль браузера (`logged-in`);
 - `--bypass-permissions` — включить `Bypass Permissions` (авто-подтверждение вызовов инструментов; последний переданный флаг побеждает `--no-bypass`, также можно включить в Web UI);
@@ -63,7 +64,7 @@ qwen-ui --caido
 
 Для IDOR/BOLA укажите точный URL объекта, принадлежащего первой учётной записи, и независимые Authorization/Cookie для владельца и второй записи. Для BFLA выберите «Доступ к функции» и укажите URL функции, разрешённой первой роли и закрытой для второй. Проверка делает два GET, сравнивает статусы и SHA-256 тел. Одинаковый ответ с HTTP 2xx создаёт находку для ручной проверки; общедоступный объект или функция сами по себе не являются уязвимостью. Учётные данные не сохраняются в отчёте.
 
-Серия принимает до десяти разных точных URL и запускает выбранные сценарии последовательно. Пауза срабатывает перед следующим URL, текущий запуск завершается. Интервал между запросами на сервере и между URL серии задаётся в миллисекундах (0–2000); сервер по-прежнему ограничивает каждый запуск восемью запросами и сверяет каждый URL с текущим `SCOPE.md`. Кнопка «Повторить на текущем URL» запускает сценарий находки с текущими полями формы и обновляет её статус по результату.
+Серия принимает до десяти разных точных URL и запускает выбранные сценарии последовательно. Кнопки **Пауза** / **Продолжить** приостанавливают серию перед следующим URL (завершая уже отправленный запрос), а **Остановить** (`AbortController`) отменяет текущую или поставленную на паузу серию и сразу разблокирует форму. Интервал между запросами на сервере и между URL серии задаётся в миллисекундах (0–2000; проверяется на форме перед запуском); сервер по-прежнему ограничивает каждый запуск восемью запросами и сверяет каждый URL с текущим `SCOPE.md`. Не-JSON HTTP-ошибки отображаются как понятные сообщения со статусом без сбоев парсера. Кнопка «Повторить на текущем URL» автоматически переключает `POST` на `GET` для GET-сценариев и обновляет статус находки по результату.
 
 Перед запуском добавьте точный HTTP(S) адрес или его базовый путь отдельным пунктом в разделе `## Разрешённые цели` файла `SCOPE.md` (например, `- http://127.0.0.1:3000`). Проверка ограничивается этим хостом, портом и путём. Выбранный актив в отчёте определяет, куда сохраняются находки. Проверка не переносит cookies или токены браузера. Для авторизованной страницы можно вручную ввести заголовки `Authorization` и `Cookie`: они действуют только на текущий запуск, не сохраняются в отчёте и отправляются по HTTPS (или на loopback). Для CORS и TRACE эти заголовки не отправляются. Системный HTTP-прокси не используется; сертификат HTTPS проверяется. Содержимое ответов не сохраняется в отчёте. История содержит URL без параметров запроса, сценарии, исход каждого сценария и число запросов.
 
@@ -137,27 +138,27 @@ bash run --caido
 
 ## Браузер и изоляция
 
-По умолчанию Chromium работает без окна в эфемерном `--isolated` профиле (без сохранения cookies/localStorage между запусками), а `/state` монтируется во временный `tmpfs`. При `--login` без `--caido` постоянный профиль (`/state/profiles/logged-in`) хранится в отдельном томе `qwen-profiles` (без доступа к токенам Caido в `qwen-state`) и защищён файловой блокировкой `flock` от одновременного запуска нескольких контейнеров; том `qwen-state:/state` подключается только при `--caido` или `--caido-login`. Для видимого окна на Linux с X11 задайте `DISPLAY` и `QWEN_XAUTH` с абсолютным путём к отдельному читаемому файлу авторизации X11 для UID 10001 (рекомендуется `chmod 600` + `setfacl -m u:10001:r`, а при `o+r` лаунчер выведет предупреждение); лаунчеры проверяют оба файла и монтируют только конкретный сокет `/tmp/.X11-unix/X<N>` с учётом SELinux (`:ro,z`). Доступ к X11 даёт доступ к рабочему столу — используйте изолированный тестовый дисплей. Без X11 можно работать в браузере Caido на хосте и смотреть историю через MCP, но его сессия не переносится в Playwright.
+По умолчанию Chromium работает без окна в эфемерном `--isolated` профиле (без сохранения cookies/localStorage между запусками), а `/state` монтируется во временный `tmpfs`. При `--login` без `--caido` постоянный профиль (`/state/profiles/logged-in`) хранится в отдельном томе `qwen-profiles` (без доступа к токенам Caido в `qwen-state`) и защищён файловой блокировкой `flock` от одновременного запуска нескольких контейнеров; том `qwen-state:/state` подключается только при `--caido` или `--caido-login`. Для видимого окна на Linux с X11 задайте `DISPLAY` и `QWEN_XAUTH` с абсолютным путём к отдельному читаемому файлу авторизации X11 для UID 10001 (рекомендуется `chmod 600` + `setfacl -m u:10001:r`, а при `o+r` лаунчер выведет предупреждение); лаунчеры проверяют оба файла и монтируют только конкретный сокет `/tmp/.X11-unix/X<N>` в режиме только для чтения (`:ro`, без переразметки SELinux). Доступ к X11 даёт доступ к рабочему столу — используйте изолированный тестовый дисплей. Без X11 можно работать в браузере Caido на хосте и смотреть историю через MCP, но его сессия не переносится в Playwright.
 
-Используются два раздельных образа и контейнера с ограничениями ресурсов (`--memory`, `--cpus`, ограниченный `tmpfs /tmp`, `--pids-limit 512`): клиент (`qwen-caido-client:1`, без pentest-сканеров) видит сеть хоста, включая локальные сервисы; Bash (`qwen-caido-shell:1`, без Chromium/Node/Caido-MCP) изолирован отдельным контейнером без сети (с тем же строгим `seccomp.json`) и без доступа к тому клиента. `--network` включает обычную сеть Docker `bridge` для Bash без фильтра доменов и без автоматического проксирования. Сырые сокеты недоступны. Лаунчер `run` пробрасывает настройки `OLLAMA_URL`, `CAIDO_URL`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `AIMLAPI_BASE_URL`, `OPENAI_BASE_URL`, `LLM_HISTORY_LIMIT`, `LLM_MAX_STEPS`, `LLM_MAX_TOKENS`, `LLM_NUM_CTX`, `LLM_NUM_PREDICT` и ключ только активного провайдера. Для работы задайте разрешённые цели и лимиты в `SCOPE.md` (это инструкция модели, не сетевой фильтр). По умолчанию в `client.py` и `qwen-ui` `Bypass Permissions` выключен (каждый вызов инструмента требует подтверждения перед нажатием `y`); при необходимости передайте `--bypass-permissions` (или включите переключатель в Web UI). `/new` сбрасывает контекст диалога, `/quit` завершает сеанс.
+Используются два раздельных образа и контейнера с ограничениями ресурсов (`--memory`, `--cpus`, ограниченный `tmpfs /tmp`, `--pids-limit 512`): клиент (`qwen-caido-client:1`, без pentest-сканеров) по умолчанию запускается в сети Docker `bridge` (`QWEN_CLIENT_NETWORK=bridge` с пробросом `host.docker.internal:host-gateway`, перенаправлением loopback-адресов `OLLAMA_URL`/`CAIDO_URL` на хост-шлюз и запретом отправки HTTP API-ключа на не-loopback `host.docker.internal` без HTTPS); для доступа к сервисам, слушающим только `127.0.0.1` (`Ollama`, `Caido`, локальные loopback-цели или `caido.crt` без SAN `host.docker.internal`), явно передайте `--host-network` (`QWEN_CLIENT_NETWORK=host`). Bash (`qwen-caido-shell:1`, без Chromium/Node/Caido-MCP) изолирован отдельным контейнером без сети (с тем же строгим `seccomp.json`) и без доступа к тому клиента; `--network` включает сеть Docker `bridge` только для Bash без фильтра доменов и без автоматического проксирования. Сырые сокеты недоступны. Лаунчер `run` пробрасывает настройки `OLLAMA_URL`, `CAIDO_URL`, `QWEN_CLIENT_NETWORK`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `AIMLAPI_BASE_URL`, `OPENAI_BASE_URL`, `LLM_HISTORY_LIMIT`, `LLM_MAX_STEPS`, `LLM_MAX_TOKENS`, `LLM_NUM_CTX`, `LLM_NUM_PREDICT` и ключ только активного провайдера. Для работы задайте разрешённые цели и лимиты в `SCOPE.md` (это инструкция модели, не сетевой фильтр). По умолчанию в `client.py` и `qwen-ui` `Bypass Permissions` выключен (каждый вызов инструмента требует подтверждения перед нажатием `y`); при необходимости передайте `--bypass-permissions` (или включите переключатель в Web UI). `/new` сбрасывает контекст диалога, `/quit` завершает сеанс.
 
 ### Режимы изоляции контейнера клиента (`--security`)
 
 - `auto` (по умолчанию) — если профиль AppArmor `qwen-browser` загружен в ядро, использует `apparmor` + `browser-seccomp.json`; иначе автоматически включает `browser-seccomp.json` с предупреждением (для запрета отката передайте `--require-apparmor` или `QWEN_REQUIRE_APPARMOR=1`).
-- `unconfined` — запускает контейнер с `browser-seccomp.json` (и `--security-opt apparmor=unconfined`, если AppArmor активен на хосте) **без `sudo`**. Сохраняются ограничения Docker (`--cap-drop ALL`, `--security-opt no-new-privileges`, `--read-only`, `--pids-limit 512`, `browser-seccomp.json` без `io_uring_*` и безусловного `ptrace`) и встроенный `--sandbox` Chromium.
-- `apparmor` — принудительно требует загруженный в ядро профиль `qwen-browser` (AppArmor 4.0+ с запретом `deny ptrace,`) + `browser-seccomp.json`.
-- `seccomp` — строгий профиль `seccomp.json` без разрешений user namespaces, `io_uring_*` и безусловного `ptrace` (блокирует песочницу Chromium; подходит для сценариев без браузера).
+- `unconfined` — запускает контейнер с `browser-seccomp.json` (и `--security-opt apparmor=unconfined`, если AppArmor активен на хосте) **без `sudo`**. Сохраняются ограничения Docker (`--cap-drop ALL`, `--security-opt no-new-privileges`, `--read-only`, `--pids-limit 512`, `browser-seccomp.json` без `io_uring_*`, `AF_PACKET`/`AF_ALG`/`AF_VSOCK` и безусловного `ptrace`) и встроенный `--sandbox` Chromium.
+- `apparmor` — принудительно требует загруженный в ядро профиль `qwen-browser` (`qwen-browser.apparmor` для AppArmor 4.0+ с запретом `deny ptrace,`, либо резервный `qwen-browser-aa3.apparmor` для AppArmor 3.x) + `browser-seccomp.json`.
+- `seccomp` — строгий профиль `seccomp.json` без разрешений user namespaces, `io_uring_*`, `AF_PACKET`/`AF_ALG`/`AF_VSOCK` и безусловного `ptrace` (блокирует песочницу Chromium; подходит для сценариев без браузера).
 
 ### Особенности разных дистрибутивов Linux
 
-- **Debian / Kali / Ubuntu ≤ 22.04**: режим `auto` (`browser-seccomp.json`) работает без `sudo` из коробки (в `qwen-ui` и `bash run --check`).
+- **Debian / Kali / Ubuntu ≤ 22.04**: режим `auto` (`browser-seccomp.json`) работает без `sudo` из коробки (в `qwen-ui` и `bash run --check`). Если на системе с AppArmor 3.x без `/etc/apparmor.d/abi/4.0` (и `apparmor_restrict_unprivileged_userns=0`) требуется режим `apparmor`, используйте резервный профиль `qwen-browser-aa3.apparmor`.
 - **Ubuntu 24.04+ / ядра с `kernel.apparmor_restrict_unprivileged_userns=1`**: ядро запрещает user namespaces для `unconfined`-процессов. `qwen-ui` определит это автоматически (при наличии `/etc/apparmor.d/abi/4.0`) — выполните один раз (или установите в `/etc/apparmor.d/` для автозагрузки после перезагрузки):
   ```bash
   sudo apparmor_parser -r -W qwen-browser.apparmor
   ```
-- **Fedora / RHEL / Rocky / Arch (без AppArmor / с SELinux)**: работает без `sudo`; для примонтированных `SCOPE.md`, `caido.crt`, `QWEN_XAUTH` и X11-сокета автоматически добавляется метка `,z` при активном SELinux.
-- **Rootless Docker**: при `--network host` адрес `127.0.0.1` внутри контейнера относится к rootless netns — при необходимости задайте `OLLAMA_URL` / `CAIDO_URL` явно.
-- **CLI-лаунчеры `run` и `run-aa`**: `bash run` поддерживает переменную окружения `QWEN_SECURITY=auto|apparmor|unconfined|seccomp` (по умолчанию `auto`), а `bash run-aa` принудительно запускает режим `apparmor` (требуется AppArmor 4.0+).
+- **Fedora / RHEL / Rocky / Arch (без AppArmor / с SELinux)**: работает без `sudo`; для примонтированных `SCOPE.md`, `caido.crt`, `QWEN_XAUTH` и X11-сокета автоматически добавляется метка `,z` при активном SELinux (за исключением X11-сокета `:ro`).
+- **Rootless Docker**: при `--host-network` (`--network host`) адрес `127.0.0.1` внутри контейнера относится к rootless netns — при необходимости задайте `OLLAMA_URL` / `CAIDO_URL` явно.
+- **CLI-лаунчеры `run` и `run-aa`**: `bash run` поддерживает переменную окружения `QWEN_SECURITY=auto|apparmor|unconfined|seccomp` (по умолчанию `auto`) и `QWEN_CLIENT_NETWORK=bridge|host` (`--host-network`), а `bash run-aa` принудительно включает `--require-apparmor` (профиль `qwen-browser.apparmor` для AppArmor 4.0+ либо подсказка по `qwen-browser-aa3.apparmor` для AppArmor 3.x).
 
 ## Перенос без пересборки
 
@@ -183,16 +184,21 @@ docker load -i /путь/к/qwen-caido.tar
 
 ## Разработка и тестирование
 
-Локальный набор инструментов разработки (`requirements-dev.txt`, `pyproject.toml`, `package.json`, `.github/workflows/ci.yml`):
+Локальный набор инструментов разработки описан в `requirements-dev.txt`, `pyproject.toml`, `package.json` (`Node.js >= 20`) и `.github/workflows/ci.yml`:
 
 ```bash
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-python3 -m py_compile *.py qwen_client/*.py qwen_ui_server/*.py
+python3 -m py_compile *.py qwen_client/*.py qwen_ui_server/*.py tests/*.py
 ruff check .
-bash -n qwen-ui run run-aa start && shellcheck -S warning qwen-ui run run-aa start
+mypy --follow-imports=silent qwen_common.py caido-check.py
+bash -n qwen-ui run run-aa start shell_helpers.sh && shellcheck -S warning qwen-ui run run-aa start shell_helpers.sh
+jq empty seccomp.json browser-seccomp.json
 npm run check && npm test
-pytest -W error::pytest.PytestUnhandledThreadExceptionWarning -v
+pytest -p no:cacheprovider -W error::pytest.PytestUnhandledThreadExceptionWarning -v
 ```
 
-Примечание: `requirements-shell.txt` содержит общие зафиксированные Python-зависимости (включая `mcp==1.30.0` и `httpx==0.29.0`), а `requirements.txt` расширяет его пакетами `nodejs-wheel` / `nodejs-wheel-binaries` для образа `client`.
+Примечания:
+- Набор тестов разделён по подсистемам в `tests/*.py` (`tests/test_core_agent.py`, `tests/test_shell.py`, `tests/test_qwen_common.py`, `tests/test_ui_server.py`, `tests/test_active_assessment.py`, `tests/test_assessment_preserved.py`, `tests/test_frontend_contract.py`, `tests/test_infra_security.py`, `tests/test_caido_check.py`) и `tests/test_web_unit.mjs`. При наличии `node >= 20` в `PATH` `tests/test_frontend_contract.py` автоматически выполняет `node --check` и `node --test tests/test_web_unit.mjs` (без `node` вне CI эти проверки пропускаются через `pytest.skip`).
+- `requirements-shell.txt` содержит общие зафиксированные Python-зависимости (включая `mcp==1.30.0` и `httpx==0.29.0`), а `requirements.txt` расширяет его пакетами `nodejs-wheel` / `nodejs-wheel-binaries` для образа `client`.
 

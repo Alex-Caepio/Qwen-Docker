@@ -7,19 +7,26 @@ import binascii
 import json
 import re
 import secrets
+import threading
 import time
 from urllib.parse import urlsplit
 
 from .assessment_runner import (
+    AssessmentCancelled,
     AssessmentInputError,
+    AssessmentTimedOut,
+    DEFAULT_ASSESSMENT_DEADLINE_SECONDS,
+    DEFAULT_REQUEST_DEADLINE_SECONDS,
     ResponseTooLarge,
     _delay,
     _fetch,
     _finding,
+    _format_fetch_error,
     _in_scope,
     _opener,
     _origin,
     _request_template,
+    _sleep_bounded,
     _url,
     MAX_REQUEST_BYTES,
 )
@@ -119,7 +126,14 @@ def _mutation_allowed(parsed, scope_text: str) -> bool:
     return False
 
 
-def run_api_assessment(data: dict, scope_text: str) -> dict:
+def run_api_assessment(
+    data: dict,
+    scope_text: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline_seconds: float = DEFAULT_ASSESSMENT_DEADLINE_SECONDS,
+    request_deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+) -> dict:
     """Run up to eight requests against explicit API endpoints."""
     url = data.get("url")
     parsed = _url(url)
@@ -160,6 +174,7 @@ def run_api_assessment(data: dict, scope_text: str) -> dict:
         if not _in_scope(readback, scope_text) or _origin(readback) != _origin(parsed):
             raise AssessmentInputError("URL чтения должен быть в scope и на том же origin.")
 
+    overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
     results = []
     findings = []
     count = 0
@@ -167,13 +182,30 @@ def run_api_assessment(data: dict, scope_text: str) -> dict:
     with _opener() as client:
         def fetch(target, method="GET", body=None, override_headers=None):
             nonlocal count
-            if count and delay:
-                time.sleep(delay / 1000)
+            if count:
+                _sleep_bounded(
+                    delay,
+                    cancel_event=cancel_event,
+                    overall_deadline=overall_deadline,
+                )
+            elif cancel_event is not None and cancel_event.is_set():
+                raise AssessmentCancelled("Проверка отменена")
+            elif time.monotonic() > overall_deadline:
+                raise AssessmentTimedOut("Превышен общий лимит времени проверки")
             count += 1
             request_headers = dict(headers) if override_headers is None else dict(override_headers)
             if body is not None:
                 request_headers["Content-Type"] = "application/json"
-            return _fetch(client, target, method, request_headers, body=body)
+            return _fetch(
+                client,
+                target,
+                method,
+                request_headers,
+                body=body,
+                request_deadline=request_deadline_seconds,
+                overall_deadline=overall_deadline,
+                cancel_event=cancel_event,
+            )
 
         for check in checks:
             before = len(findings)
@@ -258,7 +290,6 @@ def run_api_assessment(data: dict, scope_text: str) -> dict:
                             ))
                 results.append({"scenario": check, "status": "error" if http_error else "finding" if len(findings) > before else "clear",
                                 "detail": detail})
-            except (OSError, ValueError) as exc:
-                detail = str(exc) if isinstance(exc, ResponseTooLarge) else f"Ошибка запроса: {type(exc).__name__}"
-                results.append({"scenario": check, "status": "error", "detail": detail})
+            except (OSError, ValueError, AssessmentCancelled, AssessmentTimedOut) as exc:
+                results.append({"scenario": check, "status": "error", "detail": _format_fetch_error(exc)})
     return {"results": results, "findings": findings, "requests": count}

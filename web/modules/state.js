@@ -69,7 +69,7 @@ export const store = {
   },
 };
 
-const callbacks = {
+const DEFAULT_CALLBACKS = {
   onRenderAll: () => {},
   onRenderHeader: () => {},
   onRenderHealth: () => {},
@@ -95,11 +95,21 @@ const callbacks = {
   isCaidoLoginModalOpen: () => false,
 };
 
+const callbacks = { ...DEFAULT_CALLBACKS };
+
 export function registerStateCallbacks(nextCallbacks) {
   Object.assign(callbacks, nextCallbacks);
 }
 
+export function resetStateCallbacksForTest() {
+  Object.assign(callbacks, DEFAULT_CALLBACKS);
+}
+
 export function resetStateStoreForTest() {
+  if (store.timerIntervalId) {
+    clearInterval(store.timerIntervalId);
+    store.timerIntervalId = null;
+  }
   store.state = structuredClone(DEFAULT_STATE);
   store.draftFlags = structuredClone(DEFAULT_STATE.session.flags);
   store.providerDrafts = {
@@ -110,6 +120,12 @@ export function resetStateStoreForTest() {
   store.flagsInitialized = false;
   store.lastStateSeq = 0;
   store.lastDeltaSeq = 0;
+  store.phaseKey = "";
+  store.phaseStartedAt = Date.now();
+  store.currentApprovalId = null;
+  store.approvalAppearedAt = 0;
+  store.approvalSubmittingId = null;
+  store.lastPromptSentAt = 0;
   store.unreadLogsCount = 0;
   store.lastSeenLogSeq = 0;
   store.logEpoch = 0;
@@ -118,15 +134,23 @@ export function resetStateStoreForTest() {
   store.initialModelsLoaded = false;
   store.authFailed = false;
   store.mobileErrorDismissedKey = "";
+  store.activeLogFilter = "all";
+  store.apparmorBannerDismissed = false;
+  store.lastApparmorBannerKey = null;
   store.modelsCache.clear();
   store.confirmedBaseUrls.clear();
+  store.modelsFetchSeq = 0;
   store.toolOpenState.clear();
   store.renderedMessageCache.clear();
   store.pendingStreamMessageIds.clear();
+  store.streamRafId = null;
+  store.pendingStreamForceScroll = false;
   store.lastRenderedModelListKey = "";
   store.lastRenderedMcpToolsKey = "";
   store.lastRenderedApprovalKey = "";
-  store.inFlight.cancel = false;
+  for (const key of Object.keys(store.inFlight)) {
+    store.inFlight[key] = false;
+  }
 }
 
 export function normalizeHealth(rawHealth) {

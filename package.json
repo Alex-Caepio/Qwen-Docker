@@ -1,8 +1,12 @@
 {
   "name": "Qwen",
   "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "check": "find web -name '*.js' | sort | xargs -n1 node --check",
+    "check": "{ find web -name '*.js'; find tests -maxdepth 2 -name '*.mjs'; } | sort | xargs -n1 node --check",
     "test": "node --test tests/test_web_unit.mjs"
   },
   "dependencies": {

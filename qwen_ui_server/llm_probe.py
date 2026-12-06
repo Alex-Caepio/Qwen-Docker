@@ -13,7 +13,6 @@ from .constants import (
     DEFAULT_OPENAI_URL,
     MAX_HTTP_RESPONSE_BYTES,
     MODEL,
-    is_loopback_host,
     openai_models_url,
     redact_secret,
     redact_url_credentials,
@@ -21,66 +20,11 @@ from .constants import (
     resolve_model,
     validate_base_url,
 )
-
-
-class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Block all HTTP 30x redirects so Authorization headers never cross origins."""
-
-    def _block(self, req, fp, code, headers):
-        if fp is not None:
-            try:
-                fp.close()
-            except Exception:
-                pass
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"HTTP redirect ({code}) blocked",
-            headers,
-            None,
-        )
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self._block(req, fp, code, headers)
-
-    def http_error_301(self, req, fp, code, msg, headers):
-        self._block(req, fp, code, headers)
-
-    def http_error_302(self, req, fp, code, msg, headers):
-        self._block(req, fp, code, headers)
-
-    def http_error_303(self, req, fp, code, msg, headers):
-        self._block(req, fp, code, headers)
-
-    def http_error_307(self, req, fp, code, msg, headers):
-        self._block(req, fp, code, headers)
-
-    def http_error_308(self, req, fp, code, msg, headers):
-        self._block(req, fp, code, headers)
-
-
-def build_safe_opener(
-    *extra_handlers: urllib.request.BaseHandler,
-) -> urllib.request.OpenerDirector:
-    """Build a urllib opener with proxy disabled and HTTP redirects blocked."""
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        NoRedirectHandler(),
-        *extra_handlers,
-    )
-
-
-def should_send_api_key(url: str) -> bool:
-    """Allow sending stored API keys only over HTTPS or loopback HTTP."""
-    if not validate_base_url(url):
-        return False
-    parsed = urllib.parse.urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme == "https":
-        return True
-    if scheme == "http" and is_loopback_host(parsed.hostname):
-        return True
-    return False
+from .http_client import (  # noqa: F401
+    NoRedirectHandler,
+    build_safe_opener,
+    should_send_api_key,
+)
 
 
 def http_get_json(
@@ -95,8 +39,15 @@ def http_get_json(
     if not validate_base_url(url):
         raise ValueError("Некорректный HTTP/HTTPS URL")
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
-    with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read(max_bytes + 1)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        raise
     if len(raw) > max_bytes:
         raise ValueError(f"Ответ сервера превышает лимит {max_bytes} байт")
     return json.loads(raw.decode("utf-8", errors="replace"))

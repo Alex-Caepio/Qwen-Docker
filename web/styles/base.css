@@ -177,7 +177,7 @@ html[data-theme="light"] .icon-sun {
 
 .btn-approve {
   background: var(--ok);
-  color: #ffffff;
+  color: var(--ok-contrast);
 }
 .btn-approve:hover:not(:disabled) {
   filter: brightness(1.08);

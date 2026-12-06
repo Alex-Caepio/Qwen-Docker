@@ -1,43 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-resolve_realpath() {
-    local target="$1"
-    local resolved=""
-    if resolved="$(readlink -f "$target" 2>/dev/null)" && [[ -n "$resolved" ]]; then
-        printf '%s\n' "$resolved"
-        return 0
-    fi
-    local dir=""
-    local base=""
-    local hops=0
-    while [[ -L "$target" ]]; do
-        hops=$((hops + 1))
-        if [[ $hops -gt 40 ]]; then
-            return 1
-        fi
-        dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P)" || return 1
-        target="$(readlink "$target")" || return 1
-        [[ "$target" == /* ]] || target="$dir/$target"
+_qwen_bootstrap_dir() {
+    local src="$1" dir="" link="" hops=0
+    while [[ -L "$src" ]]; do
+        hops=$((hops + 1)); [[ $hops -le 40 ]] || return 1
+        dir="$(cd -P "$(dirname "$src")" 2>/dev/null && pwd -P)" || return 1
+        link="$(readlink "$src")" || return 1
+        [[ "$link" == /* ]] && src="$link" || src="$dir/$link"
     done
-    dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P)" || return 1
-    base="$(basename "$target")"
-    if [[ "$dir" == "/" ]]; then
-        printf '/%s\n' "$base"
-    else
-        printf '%s/%s\n' "$dir" "$base"
-    fi
+    cd -P "$(dirname "$src")" 2>/dev/null && pwd -P
 }
 
-resolve_script_dir() {
-    local src="${1:-${BASH_SOURCE[0]}}"
-    local resolved=""
-    resolved="$(resolve_realpath "$src")"
-    dirname "$resolved"
-}
-
+SCRIPT_DIR="$(_qwen_bootstrap_dir "${BASH_SOURCE[0]}")"
+if [[ ! -r "$SCRIPT_DIR/shell_helpers.sh" ]]; then
+    echo "Ошибка: отсутствует $SCRIPT_DIR/shell_helpers.sh" >&2
+    exit 1
+fi
+# shellcheck source=shell_helpers.sh
+source "$SCRIPT_DIR/shell_helpers.sh"
 SCRIPT_PATH="$(resolve_realpath "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(resolve_script_dir "$SCRIPT_PATH")"
 cd "$SCRIPT_DIR"
 
 SHELL_IMAGE="qwen-caido-shell:1"
@@ -53,6 +35,7 @@ usage() {
 Флаги:
   --caido               Включить MCP-сервер Caido и прокси браузера
   --network             Включить сеть Docker bridge для контейнера Bash
+  --host-network        Запустить контейнер client в --network host (без сетевой изоляции; по умолчанию bridge)
   --proxy               Направить трафик браузера через прокси Caido без MCP Caido
   --login               Использовать постоянный профиль браузера (logged-in)
   --no-bypass           Явно отключить Bypass Permissions (запрашивать подтверждение инструментов; по умолчанию выключено)
@@ -109,7 +92,12 @@ image_created_epoch() {
     if ! created_raw=$(docker image inspect -f '{{.Created}}' "$img" 2>/dev/null); then
         return 1
     fi
-    python3 -c '
+    if [[ -z "$created_raw" ]]; then
+        echo "Внимание: Docker вернул пустое время сборки для образа '$img'; будет выполнена пересборка." >&2
+        return 2
+    fi
+    local parsed=""
+    if ! parsed=$(python3 -c '
 import datetime, sys
 s = sys.argv[1].strip()
 if s.endswith("Z"):
@@ -123,7 +111,11 @@ if "." in s:
         frac, tz = rest, ""
     s = f"{head}.{frac[:6]:0<6}{tz}"
 print(int(datetime.datetime.fromisoformat(s).timestamp()))
-' "$created_raw" 2>/dev/null || echo 0
+' "$created_raw" 2>/dev/null) || [[ ! "$parsed" =~ ^[0-9]+$ ]]; then
+        echo "Внимание: не удалось разобрать время сборки образа '$img' ($created_raw); будет выполнена пересборка." >&2
+        return 2
+    fi
+    printf '%s\n' "$parsed"
 }
 
 validate_port() {
@@ -135,17 +127,21 @@ validate_port() {
 }
 
 rebuild=0
-case "$(printf '%s' "${QWEN_FORCE_REBUILD:-}" | tr '[:upper:]' '[:lower:]')" in
-    1|true|yes|on) rebuild=1 ;;
-esac
+if qwen_is_truthy "${QWEN_FORCE_REBUILD:-}"; then
+    rebuild=1
+fi
 no_build=0
-case "$(printf '%s' "${QWEN_NO_BUILD:-}" | tr '[:upper:]' '[:lower:]')" in
-    1|true|yes|on) no_build=1 ;;
-esac
+if qwen_is_truthy "${QWEN_NO_BUILD:-}"; then
+    no_build=1
+fi
 require_apparmor=0
-case "$(printf '%s' "${QWEN_REQUIRE_APPARMOR:-}" | tr '[:upper:]' '[:lower:]')" in
-    1|true|yes|on) require_apparmor=1 ;;
-esac
+if qwen_is_truthy "${QWEN_REQUIRE_APPARMOR:-}"; then
+    require_apparmor=1
+fi
+client_net="$(qwen_lowercase "${QWEN_CLIENT_NETWORK:-bridge}")"
+if [[ -z "$client_net" ]]; then
+    client_net="bridge"
+fi
 sec_mode="${QWEN_SECURITY:-auto}"
 args=("$@")
 forward_args=()
@@ -163,6 +159,9 @@ while [[ $i -lt $# ]]; do
             ;;
         --require-apparmor)
             require_apparmor=1
+            ;;
+        --host-network)
+            client_net="host"
             ;;
         --caido|--network|--proxy|--login|--no-bypass|--bypass-permissions|--no-open|--no-start)
             forward_args+=("$arg")
@@ -200,25 +199,12 @@ while [[ $i -lt $# ]]; do
                 echo "Ошибка: флаг --provider требует значение." >&2
                 exit 2
             fi
-            case "${args[$i]}" in
-                ollama|aimlapi|openai) ;;
-                *)
-                    echo "Ошибка: недопустимый провайдер '${args[$i]}' (допустимо: ollama, aimlapi, openai)." >&2
-                    exit 2
-                    ;;
-            esac
-            forward_args+=("${args[$i]}")
+            prov_val="$(qwen_validate_provider "${args[$i]}" "провайдер")"
+            forward_args+=("$prov_val")
             ;;
         --provider=*)
-            prov_val="${arg#--provider=}"
-            case "$prov_val" in
-                ollama|aimlapi|openai) ;;
-                *)
-                    echo "Ошибка: недопустимый провайдер '$prov_val' (допустимо: ollama, aimlapi, openai)." >&2
-                    exit 2
-                    ;;
-            esac
-            forward_args+=("$arg")
+            prov_val="$(qwen_validate_provider "${arg#--provider=}" "провайдер")"
+            forward_args+=("--provider=$prov_val")
             ;;
         --model|--base-url)
             forward_args+=("$arg")
@@ -258,13 +244,13 @@ while [[ $i -lt $# ]]; do
     i=$((i + 1))
 done
 
-case "$sec_mode" in
-    auto|apparmor|unconfined|seccomp) ;;
-    *)
-        echo "Ошибка: недопустимый режим --security '$sec_mode' (допустимо: auto, apparmor, unconfined, seccomp)." >&2
-        exit 2
-        ;;
-esac
+if [[ -n "${LLM_PROVIDER:-}" ]]; then
+    qwen_validate_provider "$LLM_PROVIDER" "провайдер LLM_PROVIDER" >/dev/null
+fi
+
+qwen_validate_sec_mode "$sec_mode" "режим --security"
+qwen_validate_client_net "$client_net"
+export QWEN_CLIENT_NETWORK="$client_net"
 
 if [[ $require_apparmor -eq 1 ]]; then
     if [[ "$sec_mode" == "unconfined" || "$sec_mode" == "seccomp" ]]; then
@@ -308,12 +294,54 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-need_build=0
-build_reason=""
+req_shell="${QWEN_SHELL_IMAGE:-$SHELL_IMAGE}"
+req_client="${QWEN_CLIENT_IMAGE:-$CLIENT_IMAGE}"
+build_single=0
+build_shell=0
+build_client=0
+single_reason=""
+shell_reason=""
+client_reason=""
+
+qwen_client_files=()
+if [[ -d qwen_client ]]; then
+    mapfile -t qwen_client_files < <(find qwen_client -type f ! -path '*/__pycache__/*' ! -name '*.py[cod]' 2>/dev/null | sort)
+fi
+shell_watch_files=(Dockerfile requirements-shell.txt qwen_common.py shell.py start)
+client_watch_files=(Dockerfile requirements-shell.txt requirements.txt qwen_common.py client.py start caido-check.py caido.patch package.json)
+if [[ -f package-lock.json ]]; then
+    client_watch_files+=(package-lock.json)
+fi
+client_watch_files+=(${qwen_client_files[@]+"${qwen_client_files[@]}"})
+all_watch_files=("${shell_watch_files[@]}" "${client_watch_files[@]}")
+
+find_newer_watch_file() {
+    local target_ts="$1"
+    shift
+    local f=""
+    local file_ts=0
+    for f in "$@"; do
+        if [[ -f "$f" ]]; then
+            file_ts=$(file_mtime_epoch "$f")
+            if [[ "$file_ts" -gt "$target_ts" ]]; then
+                printf '%s\n' "$f"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
 
 if [[ $rebuild -eq 1 ]]; then
-    need_build=1
-    build_reason="передан флаг --rebuild"
+    if [[ -n "${QWEN_IMAGE:-}" ]]; then
+        build_single=1
+        single_reason="передан флаг --rebuild"
+    else
+        build_shell=1
+        build_client=1
+        shell_reason="передан флаг --rebuild"
+        client_reason="передан флаг --rebuild"
+    fi
 elif [[ $no_build -eq 1 ]]; then
     if [[ -n "${QWEN_IMAGE:-}" ]]; then
         if ! docker image inspect "$QWEN_IMAGE" >/dev/null 2>&1; then
@@ -321,8 +349,6 @@ elif [[ $no_build -eq 1 ]]; then
             exit 1
         fi
     else
-        req_client="${QWEN_CLIENT_IMAGE:-$CLIENT_IMAGE}"
-        req_shell="${QWEN_SHELL_IMAGE:-$SHELL_IMAGE}"
         has_legacy=0
         if docker image inspect "$LEGACY_IMAGE" >/dev/null 2>&1; then
             has_legacy=1
@@ -337,62 +363,61 @@ elif [[ $no_build -eq 1 ]]; then
         fi
     fi
 elif [[ -n "${QWEN_IMAGE:-}" ]]; then
-    if ! img_ts=$(image_created_epoch "$QWEN_IMAGE"); then
-        need_build=1
-        build_reason="образ $QWEN_IMAGE отсутствует"
+    rc_img=0
+    img_ts=$(image_created_epoch "$QWEN_IMAGE") || rc_img=$?
+    if [[ $rc_img -eq 1 ]]; then
+        build_single=1
+        single_reason="образ $QWEN_IMAGE отсутствует"
+    elif [[ $rc_img -ne 0 ]]; then
+        build_single=1
+        single_reason="некорректное время сборки образа $QWEN_IMAGE"
+    elif newer_file=$(find_newer_watch_file "$img_ts" "${all_watch_files[@]}"); then
+        build_single=1
+        single_reason="файл $newer_file новее образа"
     fi
 else
-    shell_ts=""
-    client_ts=""
-    if ! shell_ts=$(image_created_epoch "$SHELL_IMAGE"); then
-        need_build=1
-        build_reason="образ $SHELL_IMAGE отсутствует"
-    elif ! client_ts=$(image_created_epoch "$CLIENT_IMAGE"); then
-        need_build=1
-        build_reason="образ $CLIENT_IMAGE отсутствует"
-    else
-        img_ts="$shell_ts"
-        if [[ "$client_ts" -lt "$img_ts" ]]; then
-            img_ts="$client_ts"
-        fi
+    rc_shell=0
+    shell_ts=$(image_created_epoch "$req_shell") || rc_shell=$?
+    if [[ $rc_shell -eq 1 ]]; then
+        build_shell=1
+        shell_reason="образ $req_shell отсутствует"
+    elif [[ $rc_shell -ne 0 ]]; then
+        build_shell=1
+        shell_reason="некорректное время сборки образа $req_shell"
+    elif newer_file=$(find_newer_watch_file "$shell_ts" "${shell_watch_files[@]}"); then
+        build_shell=1
+        shell_reason="файл $newer_file новее образа"
+    fi
+
+    rc_client=0
+    client_ts=$(image_created_epoch "$req_client") || rc_client=$?
+    if [[ $rc_client -eq 1 ]]; then
+        build_client=1
+        client_reason="образ $req_client отсутствует"
+    elif [[ $rc_client -ne 0 ]]; then
+        build_client=1
+        client_reason="некорректное время сборки образа $req_client"
+    elif newer_file=$(find_newer_watch_file "$client_ts" "${client_watch_files[@]}"); then
+        build_client=1
+        client_reason="файл $newer_file новее образа"
     fi
 fi
 
-if [[ $need_build -eq 0 && $no_build -eq 0 ]]; then
-    watch_files=(Dockerfile requirements-shell.txt requirements.txt qwen_common.py client.py shell.py start caido-check.py caido.patch package.json)
-    if [[ -f package-lock.json ]]; then
-        watch_files+=(package-lock.json)
-    fi
-    shopt -s nullglob
-    qwen_client_files=(qwen_client/*.py)
-    shopt -u nullglob
-    watch_files+=(${qwen_client_files[@]+"${qwen_client_files[@]}"})
-
-    for f in "${watch_files[@]}"; do
-        if [[ -f "$f" ]]; then
-            file_ts=$(file_mtime_epoch "$f")
-            if [[ "$file_ts" -gt "$img_ts" ]]; then
-                need_build=1
-                build_reason="файл $f новее образа"
-                break
-            fi
-        fi
-    done
+build_flags=()
+if [[ $rebuild -eq 1 ]]; then
+    build_flags+=(--no-cache)
 fi
-
-if [[ $need_build -eq 1 ]]; then
-    build_flags=()
-    if [[ $rebuild -eq 1 ]]; then
-        build_flags+=(--no-cache)
-    fi
-    if [[ -n "${QWEN_IMAGE:-}" ]]; then
-        echo "Сборка образа $QWEN_IMAGE ($build_reason)..."
-        docker build ${build_flags[@]+"${build_flags[@]}"} -t "$QWEN_IMAGE" .
-    else
-        echo "Сборка образов $SHELL_IMAGE и $CLIENT_IMAGE ($build_reason)..."
-        docker build ${build_flags[@]+"${build_flags[@]}"} --target shell -t "$SHELL_IMAGE" .
-        docker build ${build_flags[@]+"${build_flags[@]}"} --target client -t "$CLIENT_IMAGE" .
-    fi
+if [[ $build_single -eq 1 ]]; then
+    echo "Сборка образа $QWEN_IMAGE ($single_reason)..."
+    docker build ${build_flags[@]+"${build_flags[@]}"} -t "$QWEN_IMAGE" .
+fi
+if [[ $build_shell -eq 1 ]]; then
+    echo "Сборка образа $req_shell ($shell_reason)..."
+    docker build ${build_flags[@]+"${build_flags[@]}"} --target shell -t "$req_shell" .
+fi
+if [[ $build_client -eq 1 ]]; then
+    echo "Сборка образа $req_client ($client_reason)..."
+    docker build ${build_flags[@]+"${build_flags[@]}"} --target client -t "$req_client" .
 fi
 
 probe_image="$LEGACY_IMAGE"
@@ -400,8 +425,8 @@ if [[ -n "${QWEN_IMAGE:-}" ]]; then
     probe_image="$QWEN_IMAGE"
 elif [[ -n "${QWEN_CLIENT_IMAGE:-}" ]]; then
     probe_image="$QWEN_CLIENT_IMAGE"
-elif docker image inspect "$CLIENT_IMAGE" >/dev/null 2>&1; then
-    probe_image="$CLIENT_IMAGE"
+elif docker image inspect "$req_client" >/dev/null 2>&1; then
+    probe_image="$req_client"
 fi
 
 info_pre=""
@@ -413,113 +438,74 @@ if [[ -t 2 ]]; then
     ansi_post=$'\033[0m'
 fi
 
-if [[ "$probe_image" == "$LEGACY_IMAGE" ]] || ([[ -z "${QWEN_IMAGE:-}" && -z "${QWEN_SHELL_IMAGE:-}" ]] && ! docker image inspect "$SHELL_IMAGE" >/dev/null 2>&1); then
+if [[ "$probe_image" == "$LEGACY_IMAGE" ]] || ([[ -z "${QWEN_IMAGE:-}" && -z "${QWEN_SHELL_IMAGE:-}" ]] && ! docker image inspect "$req_shell" >/dev/null 2>&1); then
     printf '%s%s%s\n' \
-        "$warn_pre" "Внимание: используется единый fallback-образ '$LEGACY_IMAGE' (client и pentest-утилиты в одном контейнере) вместо раздельных $CLIENT_IMAGE / $SHELL_IMAGE." "$ansi_post" >&2
+        "$warn_pre" "Внимание: используется единый fallback-образ '$LEGACY_IMAGE' (client и pentest-утилиты в одном контейнере) вместо раздельных $req_client / $req_shell." "$ansi_post" >&2
 fi
 
 if [[ "$sec_mode" == "seccomp" ]]; then
     printf '%s%s%s\n' \
         "$info_pre" "Инфо: выбран режим --security seccomp (без user namespaces; песочница Chromium отключена)." "$ansi_post" >&2
 elif [[ -r /proc/sys/kernel/unprivileged_userns_clone ]] && [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)" == "0" ]]; then
-    if [[ $require_apparmor -eq 1 ]]; then
-        echo "Ошибка: включён --require-apparmor / QWEN_REQUIRE_APPARMOR=1, но kernel.unprivileged_userns_clone=0 блокирует песочницу Chromium." >&2
+    if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
+        echo "Ошибка: требуется AppArmor/userns для режима '$sec_mode', но kernel.unprivileged_userns_clone=0 блокирует песочницу Chromium." >&2
         exit 1
     fi
     printf '%s%s%s\n' \
         "$warn_pre" "Внимание: в ядре отключены unprivileged user namespaces (kernel.unprivileged_userns_clone=0) — песочница Chromium не запустится." "$ansi_post" >&2
-elif [[ -f "$PWD/qwen-browser.apparmor" || $require_apparmor -eq 1 ]]; then
+elif [[ -f "$SCRIPT_DIR/qwen-browser.apparmor" || -f "$SCRIPT_DIR/qwen-browser-aa3.apparmor" || $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
     docker_sec_opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
     aa_enabled=0
-    if [[ -n "$docker_sec_opts" ]]; then
-        if [[ "$docker_sec_opts" == *"name=apparmor"* ]]; then
-            aa_enabled=1
-        fi
-    elif [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)" == "Y" ]]; then
+    if qwen_detect_docker_aa_enabled "$docker_sec_opts"; then
         aa_enabled=1
     fi
 
+    restrict_userns=0
+    if qwen_apparmor_restricts_userns; then
+        restrict_userns=1
+    fi
+    has_abi4=0
+    if qwen_has_apparmor_abi4; then
+        has_abi4=1
+    fi
+
     if [[ $aa_enabled -eq 0 ]]; then
-        if [[ $require_apparmor -eq 1 ]]; then
-            echo "Ошибка: включён --require-apparmor / QWEN_REQUIRE_APPARMOR=1, но AppArmor в Docker не активен." >&2
+        if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
+            echo "Ошибка: требуется AppArmor для режима '$sec_mode', но AppArmor в Docker не активен." >&2
             exit 1
         fi
-        if [[ "$sec_mode" == "apparmor" ]]; then
-            printf '%s%s%s\n' \
-                "$warn_pre" "Внимание: выбран режим --security apparmor, но AppArmor в Docker не активен." "$ansi_post" >&2
-        elif [[ -f "$PWD/browser-seccomp.json" ]]; then
+        if [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
             printf '%s%s%s\n' \
                 "$warn_pre" "Внимание: AppArmor в Docker не активен — используется browser-seccomp без профиля qwen-browser." "$ansi_post" >&2
         fi
     else
         aa_loaded=0
-        if aa_profiles_out=$(cat /sys/kernel/security/apparmor/profiles 2>/dev/null); then
-            if grep -Eq '^[[:space:]]*qwen-browser([[:space:]]|$)' <<<"$aa_profiles_out"; then
-                aa_loaded=1
-            fi
-        else
-            aa_bin=""
-            if command -v aa-status >/dev/null 2>&1; then
-                aa_bin="aa-status"
-            elif [[ -x /usr/sbin/aa-status ]]; then
-                aa_bin="/usr/sbin/aa-status"
-            fi
-            if [[ -n "$aa_bin" ]] && aa_out=$("$aa_bin" 2>/dev/null); then
-                if grep -Eq '^[[:space:]]*qwen-browser([[:space:]]|$|\()' <<<"$aa_out"; then
-                    aa_loaded=1
-                fi
-            elif docker image inspect "$probe_image" >/dev/null 2>&1 && \
-                 docker run --rm --security-opt apparmor=qwen-browser --entrypoint true "$probe_image" >/dev/null 2>&1; then
-                aa_loaded=1
-            fi
+        if qwen_detect_apparmor_loaded "$probe_image"; then
+            aa_loaded=1
         fi
 
         if [[ $aa_loaded -eq 0 ]]; then
-            if [[ $require_apparmor -eq 1 ]]; then
-                echo "Ошибка: включён --require-apparmor / QWEN_REQUIRE_APPARMOR=1, но профиль AppArmor 'qwen-browser' не загружен." >&2
-                if [[ -f /etc/apparmor.d/abi/4.0 ]]; then
-                    echo "Выполните: sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" >&2
-                fi
+            if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
+                echo "Ошибка: требуется профиль AppArmor 'qwen-browser', но он не загружен (или находится только в complain-режиме)." >&2
+                qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
                 exit 1
             fi
         fi
 
         if [[ $aa_loaded -eq 0 && "$sec_mode" != "unconfined" ]]; then
-            restrict_userns=0
-            if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] && [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
-                restrict_userns=1
-            fi
-            has_abi4=0
-            if [[ -f /etc/apparmor.d/abi/4.0 ]]; then
-                has_abi4=1
-            fi
-
             if [[ $restrict_userns -eq 1 ]]; then
                 if [[ $has_abi4 -eq 1 ]]; then
                     printf '%s%s%s\n' \
                         "$warn_pre" "Внимание: ядро ограничивает userns через AppArmor (apparmor_restrict_unprivileged_userns=1) — для Chromium выполните:" "$ansi_post" \
-                        "$warn_pre" "  sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" "$ansi_post" >&2
+                        "$warn_pre" "  sudo apparmor_parser -r -W \"$SCRIPT_DIR/qwen-browser.apparmor\"" "$ansi_post" >&2
                 else
                     printf '%s%s%s\n' \
                         "$warn_pre" "Внимание: apparmor_restrict_unprivileged_userns=1, но ABI AppArmor 4.0 (/etc/apparmor.d/abi/4.0) не найден — профиль qwen-browser требует AppArmor 4.0+." "$ansi_post" >&2
                 fi
-            elif [[ "$sec_mode" == "apparmor" ]]; then
-                if [[ $has_abi4 -eq 1 ]]; then
-                    printf '%s%s%s\n' \
-                        "$warn_pre" "Внимание: выбран режим apparmor, но профиль 'qwen-browser' не загружен. Выполните: sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" "$ansi_post" >&2
-                else
-                    printf '%s%s%s\n' \
-                        "$warn_pre" "Внимание: выбран режим apparmor, но ABI AppArmor 4.0 (/etc/apparmor.d/abi/4.0) отсутствует на хосте." "$ansi_post" >&2
-                fi
-            elif [[ -f "$PWD/browser-seccomp.json" ]]; then
-                if [[ $has_abi4 -eq 1 ]]; then
-                    printf '%s%s%s\n' \
-                        "$warn_pre" "Внимание: профиль AppArmor 'qwen-browser' не загружен — режим auto использует browser-seccomp с apparmor=unconfined (ptrace не ограничен AppArmor)." "$ansi_post" \
-                        "$info_pre" "Опционально для AppArmor 4.0+: sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" "$ansi_post" >&2
-                else
-                    printf '%s%s%s\n' \
-                        "$warn_pre" "Внимание: профиль AppArmor 'qwen-browser' не загружен — режим auto использует browser-seccomp с apparmor=unconfined." "$ansi_post" >&2
-                fi
+            elif [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
+                printf '%s%s%s\n' \
+                    "$warn_pre" "Внимание: профиль AppArmor 'qwen-browser' не загружен — режим auto использует browser-seccomp с apparmor=unconfined (ptrace не ограничен AppArmor)." "$ansi_post" >&2
+                qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
             else
                 printf '%s%s%s\n' \
                     "$warn_pre" "Внимание: профиль AppArmor 'qwen-browser' не загружен в ядро — браузер Chromium может не запуститься." "$ansi_post" >&2
@@ -528,4 +514,4 @@ elif [[ -f "$PWD/qwen-browser.apparmor" || $require_apparmor -eq 1 ]]; then
     fi
 fi
 
-exec python3 "$PWD/ui_server.py" ${forward_args[@]+"${forward_args[@]}"}
+exec python3 "$SCRIPT_DIR/ui_server.py" ${forward_args[@]+"${forward_args[@]}"}

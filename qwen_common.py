@@ -71,20 +71,51 @@ _SENSITIVE_HEADER_NAMES = frozenset(
         "x-api-key",
         "api-key",
         "x-auth-token",
+        "x-api-token",
+        "x-access-token",
+        "x-secret-key",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "private-token",
+        "x-gitlab-token",
+        "x-github-token",
+        "x-caido-token",
+        "api-secret",
         "cookie",
         "set-cookie",
     }
 )
-_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
+_SENSITIVE_KEY_HEADER_PATTERN = (
+    "x-api-key|api-key|x-auth-token|x-api-token|x-access-token|"
+    "x-secret-key|x-csrf-token|x-xsrf-token|private-token|"
+    "x-gitlab-token|x-github-token|x-caido-token|api-secret"
+)
+_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;}\]]+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
     r"(?<![A-Za-z0-9_?&.=/-])"
-    r"((?:['\"]?(?:proxy-)?authorization['\"]?\s*[:=]\s*['\"]?\s*)(?:(?:Bearer|Basic|Token)\s+)?)"
+    r"((?:['\"]?(?:proxy-)?authorization['\"]?\s*[:=]\s*['\"]?\s*)(?:Bearer|Basic|Token)\s+)"
     r"([^\s\"',;}{\r\n]+)",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_QUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_?&.=/-])"
+    r"(['\"]?(?:proxy-)?authorization['\"]?\s*[:=]\s*(['\"]))"
+    r"(?!\s*(?:Bearer|Basic|Token)\s)"
+    r"((?:\\.|(?!\2)[^\r\n])+?)(?=\2)",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_UNQUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_?&.=/-])"
+    r"((?:proxy-)?authorization\s*[:=]\s*)"
+    r"(?!(?:Bearer|Basic|Token)\s)"
+    r"(?!['\"])"
+    r"(?:(?:Digest|AWS4-HMAC-SHA256|OAuth|HOBA|Mutual|SCRAM-[A-Z0-9-]+)\s+[^\r\n;}\]]+|"
+    r"(?:[A-Za-z0-9_.-]+\s+)?[^\s\"',;}{\r\n]+)",
     re.IGNORECASE,
 )
 _KEY_HEADER_RE = re.compile(
     r"(?<![A-Za-z0-9_?&.=/-])"
-    r"((?:['\"]?(?:x-api-key|api-key|x-auth-token)['\"]?\s*[:=]\s*['\"]?))"
+    rf"((?:['\"]?(?:{_SENSITIVE_KEY_HEADER_PATTERN})['\"]?\s*[:=]\s*['\"]?))"
     r"([^\s\"',;}{\r\n]+)",
     re.IGNORECASE,
 )
@@ -94,7 +125,15 @@ _COOKIE_HEADER_RE = re.compile(
     r"([^\"'\r\n}]+)",
     re.IGNORECASE,
 )
-_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"'\)\]]+")
+_JSON_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9_?&.=/-])"
+    r"(['\"]?(?:accessToken|refreshToken|access_token|refresh_token|id_token|"
+    r"client_secret|clientSecret|api_key|apiKey|apiSecret|secret_key|password)['\"]?"
+    r"\s*[:=]\s*(['\"]))"
+    r"((?:\\.|(?!\2)[^\r\n])+?)(?=\2)",
+    re.IGNORECASE,
+)
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"'\)\]}\`]+")
 
 
 def default_ollama_history_limit(
@@ -467,38 +506,72 @@ def openai_models_url(
     return _openai_endpoint_url(base_url, "/models", default_base=default_base)
 
 
+def _redact_kv_params(raw_params: str) -> str:
+    """Mask values of sensitive key=value parameters in a URL query or fragment."""
+    if not raw_params or "=" not in raw_params:
+        return raw_params
+    redacted_pairs = []
+    changed = False
+    for item in raw_params.split("&"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            k_dec = urllib.parse.unquote_plus(k).strip().lower()
+            if k_dec in _SENSITIVE_QUERY_KEYS and v:
+                redacted_pairs.append(f"{k}=***")
+                changed = True
+                continue
+        redacted_pairs.append(item)
+    return "&".join(redacted_pairs) if changed else raw_params
+
+
+def _redact_malformed_url(url: str) -> str:
+    """Best-effort redaction when urlsplit raises ValueError on a malformed URL."""
+    scrubbed = re.sub(
+        r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@#?]+@",
+        r"\1***@",
+        url,
+    )
+    if "#" in scrubbed:
+        before_frag, frag = scrubbed.split("#", 1)
+        frag = _redact_kv_params(frag)
+        scrubbed = f"{before_frag}#{frag}"
+    if "?" in scrubbed:
+        base_part, rest = scrubbed.split("?", 1)
+        if "#" in rest:
+            q_part, frag_part = rest.split("#", 1)
+            scrubbed = f"{base_part}?{_redact_kv_params(q_part)}#{frag_part}"
+        else:
+            scrubbed = f"{base_part}?{_redact_kv_params(rest)}"
+    return scrubbed
+
+
+def _redact_embedded_url(match: re.Match[str]) -> str:
+    """Redact an embedded URL while preserving trailing comma/semicolon delimiters."""
+    raw_url = match.group(0)
+    stripped = raw_url.rstrip(",;")
+    suffix = raw_url[len(stripped) :]
+    return redact_url_credentials(stripped) + suffix
+
+
 def redact_url_credentials(url: str) -> str:
-    """Scrub userinfo credentials and sensitive query parameters from a URL string."""
+    """Scrub userinfo credentials and sensitive query/fragment parameters from a URL string."""
     if not url or not isinstance(url, str):
         return "" if url is None else str(url)
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
-        return url
+        return _redact_malformed_url(url)
 
     netloc = parts.netloc
     if "@" in netloc and (parts.username is not None or parts.password is not None):
         _, hostpart = netloc.rsplit("@", 1)
         netloc = f"***@{hostpart}"
 
-    query = parts.query
-    if query:
-        redacted_pairs = []
-        changed = False
-        for item in query.split("&"):
-            if "=" in item:
-                k, v = item.split("=", 1)
-                k_dec = urllib.parse.unquote_plus(k).strip().lower()
-                if k_dec in _SENSITIVE_QUERY_KEYS and v:
-                    redacted_pairs.append(f"{k}=***")
-                    changed = True
-                    continue
-            redacted_pairs.append(item)
-        if changed:
-            query = "&".join(redacted_pairs)
+    query = _redact_kv_params(parts.query)
+    fragment = _redact_kv_params(parts.fragment)
 
     return urllib.parse.urlunsplit(
-        (parts.scheme, netloc, parts.path, query, parts.fragment)
+        (parts.scheme, netloc, parts.path, query, fragment)
     )
 
 
@@ -530,16 +603,19 @@ def redact_secret(
     extra_secrets: Iterable[str] = (),
     min_secret_len: int = 4,
 ) -> str:
-    """Redact auth tokens/headers, cookies, URL creds/query secrets, and explicit keys."""
+    """Redact auth tokens/headers, cookies, JSON secrets, URL creds, and explicit keys."""
     s = "" if text is None else str(text)
     if not s:
         return s
 
-    s = _EMBEDDED_URL_RE.sub(lambda m: redact_url_credentials(m.group(0)), s)
+    s = _EMBEDDED_URL_RE.sub(_redact_embedded_url, s)
     s = _BEARER_RE.sub(r"\1***", s)
     s = _AUTH_HEADER_RE.sub(r"\1***", s)
+    s = _AUTH_HEADER_QUOTED_RE.sub(r"\1***", s)
+    s = _AUTH_HEADER_UNQUOTED_RE.sub(r"\1***", s)
     s = _KEY_HEADER_RE.sub(r"\1***", s)
     s = _COOKIE_HEADER_RE.sub(r"\1***", s)
+    s = _JSON_SECRET_RE.sub(r"\1***", s)
 
     candidates: list[str] = []
     if secret:

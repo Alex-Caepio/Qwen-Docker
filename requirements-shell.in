@@ -1,0 +1,4 @@
+# Direct Python dependencies for the shell MCP server image.
+# Compile pinned lockfile with: pip-compile --output-file=requirements-shell.txt requirements-shell.in
+mcp==1.30.0
+httpx==0.29.0

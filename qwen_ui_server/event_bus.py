@@ -82,4 +82,12 @@ class EventBus:
             try:
                 q.put_nowait(None)
             except queue.Full:
-                pass
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass

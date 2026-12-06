@@ -282,13 +282,18 @@ class RpcEventReducer:
                     if not ok_byp:
                         err_msg = err_byp or "Ошибка синхронизации set_bypass при запуске"
                         ctrl._append_log_unlocked("error", err_msg)
+                        ctrl._session["status"] = "error"
                         ctrl._session["last_error"] = err_msg
                         if "bypass_permissions" in ev:
                             ctrl._session["flags"]["bypass_permissions"] = bool(
                                 ev["bypass_permissions"]
                             )
                         ctrl._pending_bypass_override = None
-                        pending_bypass = None
+                        ctrl._state_seq += 1
+                        if scope_changed:
+                            ctrl._emit_domain_unlocked("scope")
+                        ctrl._emit_domain_unlocked("session_status")
+                        return
                     else:
                         confirmed_byp = pending_bypass
                         pending_bypass = None
@@ -320,6 +325,18 @@ class RpcEventReducer:
                     ctrl._emit_domain_unlocked("session_status")
                     return
 
+        with ctrl._lock:
+            if gen != ctrl._session_gen:
+                return
+            err_msg = "Превышен лимит синхронизации параметров запуска сессии"
+            ctrl._append_log_unlocked("error", err_msg)
+            ctrl._session["status"] = "error"
+            ctrl._session["last_error"] = err_msg
+            ctrl._state_seq += 1
+            if scope_changed:
+                ctrl._emit_domain_unlocked("scope")
+            ctrl._emit_domain_unlocked("session_status")
+
     def _on_bypass_changed(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
         ctrl._session["flags"]["bypass_permissions"] = bool(ev.get("enabled"))
@@ -346,10 +363,14 @@ class RpcEventReducer:
 
     def _on_assistant_start(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
-        msg_id = str(ev.get("id") or uuid.uuid4())
+        msg_id = str(ev.get("id") or "")
         existing = ctrl._streaming_msg_by_id.get(msg_id)
         if existing is None:
-            existing = self.find_message_unlocked(msg_id)
+            existing = (
+                self.find_message_unlocked(msg_id)
+                if msg_id
+                else self.find_message_unlocked("", streaming_only_if_empty=True)
+            )
         trimmed = False
         if existing is None:
             msg = new_assistant_message(msg_id, streaming=True)
@@ -364,15 +385,30 @@ class RpcEventReducer:
 
     def _on_assistant_delta(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
+        if ctrl._session.get("status") != "running":
+            return
+        if ctrl._session.get("phase") not in ("thinking", "streaming"):
+            return
         msg_id = str(ev.get("id") or "")
         raw_delta = ev.get("delta")
         delta = "" if raw_delta is None else str(raw_delta)
         msg = ctrl._streaming_msg_by_id.get(msg_id)
         if msg is None:
-            msg = self.find_message_unlocked(msg_id, streaming_only_if_empty=True)
+            existing = (
+                self.find_message_unlocked(msg_id)
+                if msg_id
+                else self.find_message_unlocked("", streaming_only_if_empty=True)
+            )
+            if existing is not None:
+                if existing.get("streaming") is not True:
+                    return
+                msg = existing
+        created = False
+        trimmed = False
         if msg is None:
             msg = new_assistant_message(msg_id, streaming=True)
-            self.append_message_unlocked(msg)
+            trimmed = self.append_message_unlocked(msg)
+            created = True
         msg["content"] = (msg.get("content") or "") + delta
         msg["streaming"] = True
         ctrl._streaming_msg_by_id[msg_id] = msg
@@ -380,11 +416,16 @@ class RpcEventReducer:
         ctrl._state_seq += 1
         delta_seq = ctrl._state_seq
         if not ctrl._shutdown_event.is_set():
-            delta_payload = json.dumps(
-                {"id": msg_id, "delta": delta, "state_seq": delta_seq},
-                ensure_ascii=False,
-            )
-            ctrl._publish_unlocked("assistant_delta", delta_payload, state_seq=delta_seq)
+            if trimmed:
+                ctrl._emit_domain_unlocked("state")
+            elif created:
+                ctrl._emit_domain_unlocked("message", msg=msg)
+            else:
+                delta_payload = json.dumps(
+                    {"id": msg_id, "delta": delta, "state_seq": delta_seq},
+                    ensure_ascii=False,
+                )
+                ctrl._publish_unlocked("assistant_delta", delta_payload, state_seq=delta_seq)
 
     def _on_assistant(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
@@ -530,18 +571,28 @@ class RpcEventReducer:
         ctrl._append_log_unlocked("session", "История чата очищена (/new).")
         ctrl._emit_domain_unlocked("state")
 
-    def _on_cancelled(self, _gen: int, _ev: dict) -> None:
+    def _on_cancelled(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
         had_streaming = bool(ctrl._streaming_msg_by_id) or any(
             m.get("streaming") for m in ctrl._messages
         )
         self.finalize_streaming_messages_unlocked()
+        removed_dangling_user = False
+        if (
+            (ev.get("before_turn") is True or not had_streaming)
+            and ctrl._messages
+            and ctrl._messages[-1].get("role") == "user"
+        ):
+            ctrl._messages.pop()
+            removed_dangling_user = True
         ctrl._pending_approval = None
         ctrl._pending_args_by_id.clear()
         ctrl._session["phase"] = "idle"
         ctrl._state_seq += 1
         ctrl._append_log_unlocked("session", "Текущий шаг отменён.")
-        ctrl._emit_domain_unlocked("state" if had_streaming else "session_status")
+        ctrl._emit_domain_unlocked(
+            "state" if (had_streaming or removed_dangling_user) else "session_status"
+        )
 
     def _on_error(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
@@ -561,6 +612,9 @@ class RpcEventReducer:
                 if not (m.get("id") == err_id and m.get("streaming") is True)
             ]
             removed_partial = len(ctrl._messages) != prev_len
+        had_streaming = bool(ctrl._streaming_msg_by_id) or any(
+            m.get("streaming") for m in ctrl._messages
+        )
         if ctrl._session["phase"] in (
             "thinking",
             "streaming",
@@ -585,7 +639,7 @@ class RpcEventReducer:
         ctrl._state_seq += 1
         ctrl._append_log_unlocked("error", err_msg)
         ctrl._emit_domain_unlocked(
-            "state" if (removed_partial or trimmed) else "message",
+            "state" if (removed_partial or trimmed or had_streaming) else "message",
             msg=err_entry,
         )
 

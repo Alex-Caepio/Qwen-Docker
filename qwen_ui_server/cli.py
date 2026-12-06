@@ -15,12 +15,14 @@ import webbrowser
 
 from .constants import (
     BASE_DIR,
+    DEFAULT_PORT,
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
     validate_base_url,
     validate_model_name,
 )
 from .controller import AppController
+from .docker_ops import resolve_client_network
 from .host_probe import validate_xauth_env
 from .http_server import create_http_server
 
@@ -83,6 +85,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Требовать загруженный профиль AppArmor qwen-browser (fail-closed)",
     )
     parser.add_argument(
+        "--host-network",
+        action="store_true",
+        default=False,
+        help="Запускать клиентский контейнер с --network host вместо bridge",
+    )
+    parser.add_argument(
         "--provider",
         choices=VALID_PROVIDERS,
         default=None,
@@ -124,13 +132,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.model is not None and not validate_model_name(args.model):
         print("Ошибка: некорректное имя модели", file=sys.stderr)
         return 2
-    if args.base_url is not None and args.base_url.strip():
-        if not validate_base_url(args.base_url.strip()):
+    if args.base_url is not None:
+        cleaned_url = args.base_url.strip()
+        if not cleaned_url or not validate_base_url(cleaned_url):
             print(
                 "Ошибка: некорректный Base URL (ожидается http:// или https:// без учётных данных)",
                 file=sys.stderr,
             )
             return 2
+    try:
+        resolve_client_network("host" if args.host_network else None)
+    except ValueError as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 2
 
     if args.login:
         xauth_path, _, x11_warns = validate_xauth_env(
@@ -155,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.require_apparmor:
         initial_flags["require_apparmor"] = True
+    if args.host_network:
+        initial_flags["host_network"] = True
     if args.provider is not None:
         initial_flags["provider"] = args.provider
     if args.model is not None:
@@ -170,8 +186,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         httpd = create_http_server(controller, args.port)
     except OSError as exc:
+        bind_port = DEFAULT_PORT if args.port is None else args.port
         print(
-            f"Ошибка: не удалось запустить сервер на 127.0.0.1:{args.port}: {exc}",
+            f"Ошибка: не удалось запустить сервер на 127.0.0.1:{bind_port}: {exc}",
             file=sys.stderr,
         )
         return 1

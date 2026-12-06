@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import ipaddress
 from pathlib import Path
 import re
 
@@ -21,6 +20,7 @@ from qwen_common import (  # noqa: F401
     MODEL_NAME,
     VALID_PROVIDERS,
     history_limit_for_provider,
+    is_loopback_host,
     normalize_base_url,
     normalize_caido_url,
     normalize_provider,
@@ -115,6 +115,7 @@ LOGIN_RESOURCE_FLAGS = (
 )
 
 VALID_SECURITY_MODES = ("auto", "apparmor", "unconfined", "seccomp")
+VALID_CLIENT_NETWORKS = ("bridge", "host")
 
 CSP_POLICY = (
     "default-src 'self'; "
@@ -187,19 +188,6 @@ def parse_iso_ts(raw: str) -> int:
             frac, tz = rest, ""
         s = f"{head}.{frac[:6]:0<6}{tz}"
     return int(datetime.datetime.fromisoformat(s).timestamp())
-
-
-def is_loopback_host(hostname: str | None) -> bool:
-    """Return True if hostname is localhost or a loopback IP address."""
-    if not hostname:
-        return False
-    host = hostname.strip().lower().rstrip(".")
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def validate_model_name(model: str) -> bool:

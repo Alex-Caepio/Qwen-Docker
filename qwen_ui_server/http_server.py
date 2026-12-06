@@ -44,9 +44,17 @@ class QwenUIHandler(BaseHTTPRequestHandler):
     def controller(self) -> AppController:
         return self.server.controller
 
+    def _get_single_header(self, name: str) -> tuple[bool, str | None]:
+        vals = self.headers.get_all(name) or []
+        if len(vals) > 1:
+            return False, None
+        if not vals:
+            return True, None
+        return True, vals[0]
+
     def _get_cookie_token(self) -> str:
-        raw = self.headers.get("Cookie")
-        if not raw:
+        ok, raw = self._get_single_header("Cookie")
+        if not ok or not raw:
             return ""
         cookie = http.cookies.SimpleCookie()
         try:
@@ -57,17 +65,21 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         return morsel.value if morsel else ""
 
     def _get_header_token(self) -> str:
-        hdr = self.headers.get("X-Qwen-Token")
+        ok_tok, hdr = self._get_single_header("X-Qwen-Token")
+        if not ok_tok:
+            return ""
         if hdr:
             return hdr.strip()
-        auth = self.headers.get("Authorization") or ""
+        ok_auth, auth = self._get_single_header("Authorization")
+        if not ok_auth or not auth:
+            return ""
         if auth.lower().startswith("bearer "):
             return auth[7:].strip()
         return ""
 
     def _get_csrf_header(self) -> str:
-        hdr = self.headers.get("X-Qwen-CSRF")
-        return hdr.strip() if hdr else ""
+        ok, hdr = self._get_single_header("X-Qwen-CSRF")
+        return hdr.strip() if ok and hdr else ""
 
     def _token_ok(self, candidate: str) -> bool:
         if not candidate:
@@ -119,37 +131,52 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return False
         return val in self._allowed_host_netlocs()
 
+    @staticmethod
+    def _valid_same_origin_url(raw_val: str, allowed: set[str]) -> bool:
+        val = raw_val.strip()
+        if not val or val == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(val)
+        except ValueError:
+            return False
+        if (
+            parsed.scheme.lower() != "http"
+            or parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
+            return False
+        return parsed.netloc.lower() in allowed
+
     def _is_same_origin_post(self, *, require_origin: bool = False) -> bool:
         allowed = self._allowed_origin_netlocs()
-        origin = self.headers.get("Origin")
+        ok_org, origin = self._get_single_header("Origin")
+        if not ok_org:
+            return False
         if origin is None:
             if require_origin:
                 return False
-        else:
-            val = origin.strip()
-            if not val or val == "null":
-                return False
-            try:
-                parsed = urllib.parse.urlsplit(val)
-            except ValueError:
-                return False
-            if parsed.scheme != "http" or parsed.netloc not in allowed:
-                return False
+        elif not self._valid_same_origin_url(origin, allowed):
+            return False
 
-        referer = self.headers.get("Referer")
-        if referer is not None:
-            val = referer.strip()
-            if not val or val == "null":
-                return False
-            try:
-                parsed = urllib.parse.urlsplit(val)
-            except ValueError:
-                return False
-            if parsed.scheme != "http" or parsed.netloc not in allowed:
-                return False
+        ok_ref, referer = self._get_single_header("Referer")
+        if not ok_ref:
+            return False
+        if referer is not None and not self._valid_same_origin_url(referer, allowed):
+            return False
+
+        ok_sf, _ = self._get_single_header("Sec-Fetch-Site")
+        if not ok_sf:
+            return False
         return True
 
     def _authorize_post(self) -> tuple[bool, str]:
+        for hname in ("Origin", "Referer", "Sec-Fetch-Site", "X-Qwen-Token", "X-Qwen-CSRF"):
+            ok, _ = self._get_single_header(hname)
+            if not ok:
+                return False, f"Forbidden: duplicate {hname} header"
+
         header_tok = self._get_header_token()
         cookie_tok = self._get_cookie_token()
         csrf_tok = self._get_csrf_header()
@@ -164,6 +191,10 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 return False, "Forbidden: missing X-Qwen-Token or X-Qwen-CSRF"
             if not self._is_same_origin_post(require_origin=True):
                 return False, "Cross-origin POST rejected"
+            _, sf_raw = self._get_single_header("Sec-Fetch-Site")
+            sec_fetch = (sf_raw or "").strip().lower()
+            if sec_fetch and sec_fetch not in ("same-origin", "none"):
+                return False, "Cross-site cookie POST rejected"
             return True, ""
 
         return False, "Forbidden"
@@ -253,7 +284,10 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return None, "Размер тела запроса превышает лимит", 413
         if length == 0:
             return {}, None, 200
-        raw = self.rfile.read(length)
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            return None, "Превышен тайм-аут чтения тела запроса", 408
         if len(raw) != length:
             return None, "Тело запроса передано не полностью", 400
         try:
@@ -317,7 +351,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "Forbidden: invalid Host"})
                 return
             self._handle_get()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except Exception as exc:
             self._handle_unexpected_error("GET", exc)
@@ -327,15 +361,23 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if not self._is_valid_host():
                 self._send_json(403, {"error": "Forbidden: invalid Host"})
                 return
-            if urllib.parse.urlsplit(self.path).path == "/api/events":
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == "/api/events":
                 self._send_json(
                     405,
                     {"error": "Method not allowed"},
                     extra_headers={"Allow": "GET"},
                 )
                 return
+            if req_path == "/api/llm/models":
+                self._send_json(
+                    405,
+                    {"error": "Method not allowed"},
+                    extra_headers={"Allow": "GET, POST"},
+                )
+                return
             self._handle_get()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except Exception as exc:
             self._handle_unexpected_error("HEAD", exc)
@@ -351,7 +393,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 b"",
                 extra_headers={"Allow": "GET, HEAD, POST, OPTIONS"},
             )
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except Exception as exc:
             self._handle_unexpected_error("OPTIONS", exc)
@@ -441,7 +483,11 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if not self._is_api_get_authorized(query_token if allow_query_token else ""):
                 self._send_json(403, {"error": "Forbidden"})
                 return
-            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            ok_sf, raw_sf = self._get_single_header("Sec-Fetch-Site")
+            if not ok_sf:
+                self._send_json(403, {"error": "Forbidden: duplicate Sec-Fetch-Site"})
+                return
+            sec_fetch = (raw_sf or "").strip().lower()
             if (
                 sec_fetch
                 and not self._token_ok(self._get_header_token())
@@ -490,7 +536,11 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 max_subscribers=max_subs
             )
         except TooManySubscribersError as exc:
-            self._send_json(503, {"error": str(exc)})
+            self._send_json(
+                503,
+                {"error": str(exc)},
+                extra_headers={"Retry-After": "5"},
+            )
             return
         try:
             self.send_response(200)
@@ -502,13 +552,22 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
             self.end_headers()
 
-            self.wfile.write(b": connected\n\n")
+            self.wfile.write(b": connected\n\nretry: 2000\n\n")
             self.wfile.flush()
 
+            frame_id = 0
+
+            def _write_sse(ev_name: str, data_json: str) -> None:
+                nonlocal frame_id
+                frame_id += 1
+                self.wfile.write(
+                    f"id: {frame_id}\nevent: {ev_name}\ndata: {data_json}\n\n".encode(
+                        "utf-8"
+                    )
+                )
+
             snapshot_json = json.dumps(snap, ensure_ascii=False)
-            self.wfile.write(
-                f"event: snapshot\ndata: {snapshot_json}\n\n".encode("utf-8")
-            )
+            _write_sse("snapshot", snapshot_json)
             self.wfile.flush()
 
             while not self.controller._shutdown_event.is_set():
@@ -522,28 +581,26 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                         },
                         ensure_ascii=False,
                     )
-                    self.wfile.write(
-                        f"event: heartbeat\ndata: {hb}\n\n".encode("utf-8")
-                    )
+                    _write_sse("heartbeat", hb)
                     self.wfile.flush()
                     continue
                 if item is None:
                     break
                 ev_name, payload_json = item
                 if ev_name == "resync":
-                    self.wfile.write(
-                        f"event: resync\ndata: {payload_json}\n\n".encode("utf-8")
-                    )
-                    fresh = json.dumps(
-                        self.controller.get_state(), ensure_ascii=False
-                    )
-                    self.wfile.write(
-                        f"event: state\ndata: {fresh}\n\n".encode("utf-8")
-                    )
+                    _write_sse("resync", payload_json)
+                    snap_drain = getattr(self.controller, "snapshot_and_drain", None)
+                    if callable(snap_drain):
+                        fresh_state, saw_eof = snap_drain(q)
+                    else:
+                        fresh_state, saw_eof = self.controller.get_state(), False
+                    fresh = json.dumps(fresh_state, ensure_ascii=False)
+                    _write_sse("state", fresh)
                     self.wfile.flush()
+                    if saw_eof:
+                        break
                     continue
-                frame = f"event: {ev_name}\ndata: {payload_json}\n\n".encode("utf-8")
-                self.wfile.write(frame)
+                _write_sse(ev_name, payload_json)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
@@ -556,7 +613,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "Forbidden: invalid Host"})
                 return
             self._handle_post()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except Exception as exc:
             self._handle_unexpected_error("POST", exc)
@@ -568,9 +625,18 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/assessment/tool-run":
             # The client container gets a short-lived capability for this endpoint only.
-            token = (self.headers.get("X-Qwen-Assessment-Token") or "").strip()
-            if (self.headers.get("Origin") or self.headers.get("Referer")
-                    or not self.controller.authorize_assessment_tool(token)):
+            ok_tok, raw_tok = self._get_single_header("X-Qwen-Assessment-Token")
+            ok_org, origin = self._get_single_header("Origin")
+            ok_ref, referer = self._get_single_header("Referer")
+            token = (raw_tok or "").strip()
+            if (
+                not ok_tok
+                or not ok_org
+                or not ok_ref
+                or origin
+                or referer
+                or not self.controller.authorize_assessment_tool(token)
+            ):
                 self._send_json(403, {"error": "Forbidden"})
                 return
             body, err, body_status = self._read_json_body()
@@ -670,7 +736,11 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if not isinstance(content, str):
                 self._send_json(400, {"error": "Поле content должно быть строкой"})
                 return
-            scope = self.controller.set_scope(content)
+            try:
+                scope = self.controller.set_scope(content)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             self._send_json(200, scope)
             return
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import subprocess
 import threading
@@ -9,8 +10,21 @@ from typing import TYPE_CHECKING, Callable
 import urllib.parse
 import uuid
 
-from .constants import CODE_HYPHEN_RE, CODE_IS_RE, CODE_LABELED_RE, URL_RE, strip_ansi
-from .docker_ops import build_caido_login_cmd, docker_rm_force
+from .constants import (
+    CLIENT_IMAGE_NAME,
+    CODE_HYPHEN_RE,
+    CODE_IS_RE,
+    CODE_LABELED_RE,
+    SHELL_IMAGE_NAME,
+    URL_RE,
+    strip_ansi,
+)
+from .docker_ops import (
+    apply_bridge_network_urls,
+    build_caido_login_cmd,
+    docker_rm_force,
+    resolve_client_network,
+)
 from .host_probe import resolve_runtime_images
 
 if TYPE_CHECKING:
@@ -54,28 +68,34 @@ class BuildRunner:
         explicit_img = (os.getenv("QWEN_IMAGE") or "").strip()
         if explicit_img:
             return ((None, explicit_img),)
-        client_img, shell_img = resolve_runtime_images()
+        shell_img = (os.getenv("QWEN_SHELL_IMAGE") or "").strip() or SHELL_IMAGE_NAME
+        client_img = (os.getenv("QWEN_CLIENT_IMAGE") or "").strip() or CLIENT_IMAGE_NAME
         return (("shell", shell_img), ("client", client_img))
 
     def start(self, *, no_cache: bool = False) -> tuple[int, dict]:
         ctrl = self._ctrl
         builds = self.build_plan()
-        with ctrl._lock:
-            if ctrl._shutdown_event.is_set():
-                return 503, {"error": "Сервер завершает работу"}
-            if ctrl._session["status"] in ("starting", "running"):
-                return 409, {"error": "Остановите активную сессию перед сборкой образа"}
-            if ctrl._health["docker"].get("building"):
-                return 409, {"error": "Сборка образа уже выполняется"}
-            ctrl._health["docker"]["building"] = True
-            ctrl._state_seq += 1
-            suffix = " (--no-cache)" if no_cache else ""
-            if len(builds) == 1:
-                msg = f"Запуск сборки образа {builds[0][1]}{suffix}..."
-            else:
-                msg = f"Запуск сборки образов {builds[0][1]} и {builds[1][1]}{suffix}..."
-            ctrl._append_log_unlocked("build", msg)
-            ctrl._emit_domain_unlocked("health")
+        if not ctrl._lifecycle_lock.acquire(blocking=False):
+            return 409, {"error": "Выполняется запуск или остановка сессии"}
+        try:
+            with ctrl._lock:
+                if ctrl._shutdown_event.is_set():
+                    return 503, {"error": "Сервер завершает работу"}
+                if ctrl._session["status"] in ("starting", "running"):
+                    return 409, {"error": "Остановите активную сессию перед сборкой образа"}
+                if ctrl._health["docker"].get("building"):
+                    return 409, {"error": "Сборка образа уже выполняется"}
+                ctrl._health["docker"]["building"] = True
+                ctrl._state_seq += 1
+                suffix = " (--no-cache)" if no_cache else ""
+                if len(builds) == 1:
+                    msg = f"Запуск сборки образа {builds[0][1]}{suffix}..."
+                else:
+                    msg = f"Запуск сборки образов {builds[0][1]} и {builds[1][1]}{suffix}..."
+                ctrl._append_log_unlocked("build", msg)
+                ctrl._emit_domain_unlocked("health")
+        finally:
+            ctrl._lifecycle_lock.release()
 
         threading.Thread(
             target=ctrl._run_build_thread,
@@ -199,9 +219,17 @@ class CaidoLoginRunner:
             if url_match:
                 found_url = url_match.group(0).rstrip(".,;:")
                 cur_url = self._state["url"]
-                if not cur_url or (
-                    found_url.startswith(cur_url) and len(found_url) > len(cur_url)
-                ):
+                oauth_markers = ("oauth", "user_code", "code=", "caido.io")
+                found_is_oauth = any(m in found_url.lower() for m in oauth_markers)
+                cur_is_oauth = bool(cur_url) and any(
+                    m in cur_url.lower() for m in oauth_markers
+                )
+                should_replace = (
+                    not cur_url
+                    or (found_is_oauth and not cur_is_oauth)
+                    or (found_url.startswith(cur_url) and len(found_url) > len(cur_url))
+                )
+                if should_replace:
                     self._state["url"] = found_url
                     changed = True
                 if not self._state["code"]:
@@ -257,26 +285,39 @@ class CaidoLoginRunner:
     def run(self, lgen: int, name: str) -> None:
         ctrl = self._ctrl
         proc: subprocess.Popen | None = None
-        with ctrl._lock:
-            selinux = bool(ctrl._host_caps.get("selinux_enforcing"))
-            client_img = str(
-                ctrl._health.get("docker", {}).get("client_image") or ""
-            ) or resolve_runtime_images()[0]
-        cmd = build_caido_login_cmd(
-            base_dir=ctrl.base_dir,
-            caido_cert_path=ctrl.caido_cert_path,
-            name=name,
-            selinux_enforcing=selinux,
-            client_image=client_img,
-            log_fn=ctrl.append_log,
-        )
-
         try:
+            client_network = resolve_client_network()
+            with ctrl._lock:
+                selinux = bool(ctrl._host_caps.get("selinux_enforcing"))
+                client_img = str(
+                    ctrl._health.get("docker", {}).get("client_image") or ""
+                ) or resolve_runtime_images()[0]
+            cmd = build_caido_login_cmd(
+                base_dir=ctrl.base_dir,
+                caido_cert_path=ctrl.caido_cert_path,
+                name=name,
+                selinux_enforcing=selinux,
+                client_image=client_img,
+                client_network=client_network,
+                log_fn=ctrl.append_log,
+            )
+            login_env = os.environ.copy()
+            for w in apply_bridge_network_urls(
+                login_env,
+                client_network=client_network,
+                include_ollama=False,
+                include_caido=True,
+                include_llm_bases=False,
+                warn_caido=True,
+            ):
+                ctrl.append_log("caido-login", w)
+
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                env=login_env,
                 bufsize=0,
             )
             with ctrl._lock:
@@ -295,12 +336,14 @@ class CaidoLoginRunner:
                 return
 
             assert proc.stdout is not None
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             buf = ""
             while True:
                 chunk = proc.stdout.read(4096)
                 if not chunk:
+                    buf += decoder.decode(b"", final=True)
                     break
-                text = chunk.decode("utf-8", errors="replace")
+                text = decoder.decode(chunk, final=False)
                 buf += text
                 while "\n" in buf or "\r" in buf:
                     n_idx = buf.find("\n")

@@ -1,4 +1,5 @@
-# Pinned shared Python dependencies for shell and client Docker images
+# Pinned shared Python dependencies for shell and client Docker images (from requirements-shell.in)
+# Direct: mcp==1.30.0, httpx==0.29.0; remaining entries are pinned transitive dependencies.
 mcp==1.30.0
 httpx==0.29.0
 annotated-types==0.8.0

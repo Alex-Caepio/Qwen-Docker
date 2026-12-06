@@ -1085,6 +1085,7 @@
 
 .empty-error-mobile {
   display: none;
+  flex-shrink: 0;
 }
 
 .empty-error-text {
@@ -2206,10 +2207,14 @@ kbd {
   .empty-error-mobile:not([hidden]) {
     display: flex;
     align-items: flex-start;
+    margin: 10px 20px 0;
   }
 }
 
 @media (max-width: 640px) {
+  .empty-error-mobile:not([hidden]) {
+    margin: 10px 12px 0;
+  }
   .topbar {
     padding: 6px 10px;
   }

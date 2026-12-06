@@ -16,7 +16,7 @@ from .constants import (
     SHELL_IMAGE_NAME,
 )
 
-_DISPLAY_NUM_RE = re.compile(r"^[^:]*:(\d+)(?:\.\d+)?$")
+_DISPLAY_NUM_RE = re.compile(r"^(?::|unix/?:)(\d+)(?:\.\d+)?$")
 
 
 def read_sysctl_text(path: str) -> str:
@@ -28,12 +28,18 @@ def read_sysctl_text(path: str) -> str:
 
 
 def read_apparmor_profile_names() -> set[str] | None:
-    """Return loaded AppArmor profile names, or None if unavailable."""
+    """Return loaded enforcing/kill AppArmor profile names, or None if unavailable."""
     profiles_path = Path("/sys/kernel/security/apparmor/profiles")
     try:
         text = profiles_path.read_text(encoding="utf-8", errors="replace")
         names: set[str] = set()
         for line in text.splitlines():
+            mode_match = re.search(r"\(([^)]+)\)\s*$", line)
+            if mode_match and mode_match.group(1).strip().lower() not in (
+                "enforce",
+                "kill",
+            ):
+                continue
             name = line.split(" ", 1)[0].split("\t", 1)[0].strip()
             if name:
                 names.add(name)
@@ -61,9 +67,13 @@ def read_apparmor_profile_names() -> set[str] | None:
             )
             if res.returncode == 0:
                 data = json.loads(res.stdout or "{}")
-                profiles = data.get("profiles") or {}
+                profiles = data.get("profiles") if isinstance(data, dict) else None
                 if isinstance(profiles, dict):
-                    return {str(k) for k in profiles.keys()}
+                    return {
+                        str(k)
+                        for k, v in profiles.items()
+                        if str(v or "").strip().lower() in ("", "enforce", "kill")
+                    }
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         try:
@@ -76,8 +86,32 @@ def read_apparmor_profile_names() -> set[str] | None:
             )
             if res.returncode == 0:
                 names = set()
-                for m in re.finditer(r"(?m)^\s*([^\s(]+)", res.stdout or ""):
-                    names.add(m.group(1))
+                in_enforce = True
+                for raw_line in (res.stdout or "").splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    low = stripped.lower()
+                    if (
+                        "profiles are in enforce mode" in low
+                        or "profiles are in kill mode" in low
+                    ):
+                        in_enforce = True
+                        continue
+                    if "profiles are in" in low or "processes are" in low:
+                        in_enforce = False
+                        continue
+                    if not in_enforce:
+                        continue
+                    mode_match = re.search(r"\(([^)]+)\)\s*$", stripped)
+                    if mode_match and mode_match.group(1).strip().lower() not in (
+                        "enforce",
+                        "kill",
+                    ):
+                        continue
+                    m = re.match(r"^\s*([^\s(]+)", raw_line)
+                    if m and not m.group(1)[0].isdigit():
+                        names.add(m.group(1))
                 return names
         except (OSError, subprocess.SubprocessError):
             pass
@@ -193,13 +227,37 @@ def read_scope_safe(scope_path: Path) -> str:
         return ""
 
 
+def _grant_uid_acl_read(path: Path, uid: int = 10001) -> bool:
+    """Attempt to grant POSIX read ACL to container uid without making path world-readable."""
+    setfacl_bin = shutil.which("setfacl")
+    if not setfacl_bin:
+        return False
+    try:
+        res = subprocess.run(
+            [setfacl_bin, "-m", f"u:{uid}:r", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def write_scope_inplace(scope_path: Path, content: str) -> None:
     """Write SCOPE.md in-place so existing Docker file bind mounts see updates."""
-    if not scope_path.exists():
-        scope_path.touch(mode=0o644)
+    if "\x00" in content:
+        raise ValueError("SCOPE.md не должен содержать нулевые байты")
+    if scope_path.is_symlink():
+        raise OSError(f"{scope_path.name} является символьной ссылкой — удалите её и повторите запуск")
+    created = not scope_path.exists()
+    if created:
+        scope_path.touch(mode=0o600)
     with open(scope_path, "w", encoding="utf-8") as f:
         f.write(content)
-    os.chmod(scope_path, 0o644)
+    if created and not _grant_uid_acl_read(scope_path, uid=10001):
+        os.chmod(scope_path, 0o644)
 
 
 def _acl_grants_uid_read(path: Path, uid: int = 10001) -> bool:
@@ -254,17 +312,32 @@ def _acl_grants_uid_read(path: Path, uid: int = 10001) -> bool:
 
 
 def is_container_readable(
-    path: Path, *, mode: int | None = None, uid: int = 10001
+    path: Path,
+    *,
+    mode: int | None = None,
+    uid: int = 10001,
+    st_uid: int | None = None,
+    st_gid: int | None = None,
 ) -> tuple[bool, bool]:
-    """Check if path is readable by container UID via o+r or POSIX ACL.
+    """Check if path is readable by container UID via o+r, owner/group UID, or POSIX ACL.
 
     Returns (is_readable, is_world_readable).
     """
-    if mode is None:
-        mode = path.stat().st_mode
+    if mode is None or st_uid is None or st_gid is None:
+        st = path.stat()
+        if mode is None:
+            mode = st.st_mode
+        if st_uid is None:
+            st_uid = st.st_uid
+        if st_gid is None:
+            st_gid = st.st_gid
     world_read = (mode & 0o004) != 0
     if world_read:
         return True, True
+    if st_uid == uid and (mode & 0o400) != 0:
+        return True, False
+    if st_gid == uid and (mode & 0o040) != 0:
+        return True, False
     return _acl_grants_uid_read(path, uid=uid), False
 
 
@@ -273,6 +346,10 @@ def ensure_scope_file(scope_path: Path, example_path: Path | None = None) -> boo
 
     Returns True if SCOPE.md was newly created.
     """
+    if scope_path.is_symlink():
+        raise OSError(
+            f"{scope_path.name} является символьной ссылкой — удалите её и повторите запуск"
+        )
     if scope_path.is_dir():
         raise OSError(
             f"{scope_path.name} является директорией, а не файлом — удалите её и повторите запуск"
@@ -285,9 +362,12 @@ def ensure_scope_file(scope_path: Path, example_path: Path | None = None) -> boo
         write_scope_inplace(scope_path, seed)
         created = True
     try:
-        mode = scope_path.stat().st_mode & 0o777
-        readable, _ = is_container_readable(scope_path, mode=mode)
-        if not readable:
+        st = scope_path.stat()
+        mode = st.st_mode & 0o777
+        readable, _ = is_container_readable(
+            scope_path, mode=mode, st_uid=st.st_uid, st_gid=st.st_gid
+        )
+        if not readable and not _grant_uid_acl_read(scope_path, uid=10001):
             os.chmod(scope_path, mode | 0o644)
     except OSError:
         pass
@@ -346,12 +426,15 @@ def check_caido_cert_readable(cert_path: Path) -> tuple[bool, str]:
     if not cert_path.is_file():
         return False, " (caido.crt не является файлом)"
     try:
-        mode = cert_path.stat().st_mode
+        st = cert_path.stat()
+        mode = st.st_mode
     except OSError:
         return False, " (caido.crt недоступен для чтения)"
     if not os.access(cert_path, os.R_OK):
         return False, " (caido.crt недоступен для чтения)"
-    readable, _ = is_container_readable(cert_path, mode=mode)
+    readable, _ = is_container_readable(
+        cert_path, mode=mode, st_uid=st.st_uid, st_gid=st.st_gid
+    )
     if not readable:
         return (
             False,
@@ -410,7 +493,9 @@ def validate_xauth_env(
         )
         return None, None, warnings
 
-    readable, world_read = is_container_readable(xauth_path, mode=st.st_mode)
+    readable, world_read = is_container_readable(
+        xauth_path, mode=st.st_mode, st_uid=st.st_uid, st_gid=st.st_gid
+    )
     if not os.access(xauth_path, os.R_OK) or not readable:
         warnings.append(
             f"Файл QWEN_XAUTH ({raw_xauth}) недоступен для чтения UID 10001 — X11 mount пропущен."
@@ -441,5 +526,13 @@ def validate_xauth_env(
                 socket_path = str(candidate)
         except OSError:
             socket_path = None
+    else:
+        warnings.append(
+            f"DISPLAY ({raw_display}) не является локальным X11-дисплеем (:N или unix:N) — сокет X11 не будет проброшен."
+        )
+
+    warnings.append(
+        "Внимание: проброс хостового X11 (DISPLAY/xauth) позволяет перехват ввода и скриншоты окон хоста; для изоляции используйте Xephyr/Xvfb/Xwayland."
+    )
 
     return str(xauth_path), socket_path, warnings

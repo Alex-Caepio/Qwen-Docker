@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import ssl
 import subprocess
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,21 +27,9 @@ from .host_probe import (
     resolve_apparmor_status,
     resolve_runtime_images,
 )
+from .http_client import build_safe_opener
 
 _UNSET_TOKEN_STATE = object()
-# Optional monkeypatch override on docker_probe; defaults to llm_probe.build_safe_opener.
-build_safe_opener = None
-
-
-def _resolve_build_safe_opener():
-    if build_safe_opener is not None:
-        return build_safe_opener
-    mod = sys.modules.get("qwen_ui_server.llm_probe")
-    if mod is not None and hasattr(mod, "build_safe_opener"):
-        return mod.build_safe_opener
-    from .llm_probe import build_safe_opener as opener_fn
-
-    return opener_fn
 
 
 def check_caido_token_exists(
@@ -87,7 +74,14 @@ def check_caido_token_exists(
             timeout=6,
             check=False,
         )
-        return test_res.returncode == 0
+        if test_res.returncode == 0:
+            return True
+        if (
+            test_res.returncode == 1
+            and "docker:" not in (test_res.stderr or "").lower()
+        ):
+            return False
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -117,7 +111,7 @@ def probe_caido_http(caido_cert_path: Path) -> dict:
             else:
                 ssl_ctx = ssl.create_default_context()
             extra_handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
-        opener = _resolve_build_safe_opener()(*extra_handlers)
+        opener = build_safe_opener(*extra_handlers)
         req = urllib.request.Request(f"{caido_url}/", method="GET")
         with opener.open(req, timeout=2.0) as resp:
             _ = resp.read(256)
@@ -217,9 +211,11 @@ def _iter_watch_paths(base_dir: Path) -> list[tuple[str, Path]]:
             items.append((rel, p))
     qwen_client_dir = base_dir / "qwen_client"
     if qwen_client_dir.is_dir():
-        for p in sorted(qwen_client_dir.glob("*.py")):
-            rel = f"qwen_client/{p.name}"
-            if rel not in seen and p.is_file():
+        for p in sorted(qwen_client_dir.rglob("*")):
+            if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo") or not p.is_file():
+                continue
+            rel = p.relative_to(base_dir).as_posix()
+            if rel not in seen:
                 seen.add(rel)
                 items.append((rel, p))
     return items
@@ -232,9 +228,6 @@ def probe_docker(
     cached_apparmor_ok: bool,
 ) -> tuple[dict, dict[str, bool], bool]:
     """Probe Docker daemon, split/fallback images, staleness, and AppArmor status."""
-    host_caps = detect_host_capabilities()
-    apparmor_loaded = detect_apparmor_loaded() if host_caps["apparmor_enabled"] else False
-
     client_img, shell_img = resolve_runtime_images()
     display_image = (
         f"{client_img} + {shell_img}" if client_img != shell_img else client_img
@@ -249,6 +242,10 @@ def probe_docker(
             check=False,
         )
     except Exception as exc:
+        host_caps = detect_host_capabilities()
+        apparmor_loaded = (
+            detect_apparmor_loaded() if host_caps["apparmor_enabled"] else False
+        )
         return (
             {
                 "ok": False,
@@ -266,6 +263,10 @@ def probe_docker(
         )
 
     if info_res.returncode != 0:
+        host_caps = detect_host_capabilities()
+        apparmor_loaded = (
+            detect_apparmor_loaded() if host_caps["apparmor_enabled"] else False
+        )
         err = (info_res.stderr or info_res.stdout or "docker info error").strip().splitlines()
         return (
             {

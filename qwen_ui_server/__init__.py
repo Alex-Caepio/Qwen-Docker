@@ -49,8 +49,8 @@ from .host_probe import (
     resolve_runtime_images,
     validate_xauth_env,
 )
+from .http_client import NoRedirectHandler, build_safe_opener, should_send_api_key
 from .http_server import QwenUIHandler, QwenUIHTTPServer, create_http_server
-from .llm_probe import NoRedirectHandler, build_safe_opener, should_send_api_key
 
 __all__ = [
     "ALLOWED_STYLE_RE",
