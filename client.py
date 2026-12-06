@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -103,6 +104,20 @@ from qwen_client import (
     validate_caido_token_file,
 )
 
+def _harden_inherited_lock_fd(fd: int = 9) -> None:
+    """Prevent child MCP/browser processes from inheriting an outer lock FD (e.g. FD 9)."""
+    try:
+        os.fstat(fd)
+    except OSError:
+        return
+    try:
+        os.set_inheritable(fd, False)
+    except OSError:
+        pass
+
+
+_harden_inherited_lock_fd(9)
+
 p = build_parser()
 a = None
 url = default_caido_url()
@@ -111,4 +126,5 @@ model = MODEL
 
 
 if __name__ == "__main__":
+    _harden_inherited_lock_fd(9)
     sys.exit(cli_main())

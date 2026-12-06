@@ -21,6 +21,7 @@ from qwen_client.config import (
     _DEFAULT_SCOPE_READER,
     _emit,
     _read_scope,
+    _read_scope_with_status,
     _resolve_bypass_state,
     _resolve_llm_config,
     _write_stream_delta,
@@ -106,11 +107,13 @@ def _prepare_turn_scope(
 ) -> tuple[list, str]:
     """Load and bound SCOPE.md into system prompt, returning (updated_history, raw_scope)."""
     scope_fn = _get_read_scope_fn()
-    raw_scope = scope_fn()
-    scope_truncated_at_read = (
-        (scope_fn is _read_scope and _DEFAULT_SCOPE_READER.last_truncated)
-        or f"[SCOPE.md truncated to {SCOPE_MAX_BYTES} bytes]" in raw_scope
-    )
+    if scope_fn is _read_scope:
+        raw_scope, scope_truncated_at_read = _read_scope_with_status()
+    else:
+        raw_scope = scope_fn()
+        scope_truncated_at_read = (
+            f"[SCOPE.md truncated to {SCOPE_MAX_BYTES} bytes]" in raw_scope
+        )
     fitted_scope, scope_truncated_for_limit = cap_scope_for_history(
         raw_scope, history_limit, user_text=text
     )
@@ -148,6 +151,7 @@ async def _run_turn(
     bypass_state: dict | None = None,
     history_limit: int = HISTORY_LIMIT,
     max_steps: int | None = None,
+    max_tokens: int | None = None,
     cancel_event: threading.Event | None = None,
     redact_secrets=(),
     turn_state: dict | None = None,
@@ -161,6 +165,7 @@ async def _run_turn(
     h, raw_scope = _prepare_turn_scope(h, text, history_limit, is_rpc=is_rpc)
     if turn_state is not None:
         turn_state["history"] = h
+        turn_state["cancelled"] = False
 
     on_retry = (lambda info: _emit({"event": "retry", **info})) if is_rpc else None
     last_step_had_tools = False
@@ -168,9 +173,11 @@ async def _run_turn(
 
     for step in range(active_max_steps):
         last_step_had_tools = False
-        _compact_history_if_needed(h, history_limit, tools=registry)
+        _compact_history_if_needed(
+            h, history_limit, tools=registry, max_tokens=max_tokens
+        )
         effective_byte_limit, effective_token_limit = _effective_limits(
-            history_limit, tools=registry
+            history_limit, tools=registry, max_tokens=max_tokens
         )
         if _history_over_budget(h, effective_byte_limit, effective_token_limit):
             ensure_valid_history_tail(h, "Лимит истории. Начни заново через /new.")
@@ -200,16 +207,24 @@ async def _run_turn(
             _emit({"event": "assistant_start", "id": stream_id})
 
             def on_delta(delta, sid=stream_id):
-                if delta:
-                    if turn_state is not None:
-                        turn_state["partial_content"].append(delta)
-                    _emit({"event": "assistant_delta", "id": sid, "delta": delta})
+                if not delta:
+                    return
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                if turn_state is not None and turn_state.get("cancelled"):
+                    return
+                if turn_state is not None:
+                    turn_state["partial_content"].append(delta)
+                _emit({"event": "assistant_delta", "id": sid, "delta": delta})
         else:
 
             def on_delta(delta, state=streamed):
-                if delta:
-                    state[0] = True
-                    _write_stream_delta(delta)
+                if not delta:
+                    return
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                state[0] = True
+                _write_stream_delta(delta)
 
         try:
             if inspect.iscoroutinefunction(chat_fn):
@@ -234,8 +249,22 @@ async def _run_turn(
                 if inspect.isawaitable(m):
                     m = await m
         except asyncio.CancelledError:
+            if turn_state is not None:
+                turn_state["cancelled"] = True
+            if cancel_event is not None:
+                cancel_event.set()
             if step == 0:
-                del h[prev_len:]
+                if is_rpc and turn_state is not None and turn_state.get("stream_id"):
+                    partial = "".join(turn_state.get("partial_content") or [])
+                    h.append(
+                        {
+                            "role": "assistant",
+                            "content": partial or "[Запрос отменён пользователем]",
+                        }
+                    )
+                    turn_state["history"] = h
+                else:
+                    del h[prev_len:]
             else:
                 del h[step_base_len:]
                 ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
@@ -250,7 +279,7 @@ async def _run_turn(
                 extra_secrets=_build_redaction_secrets(redact_secrets),
             )
             if step == 0:
-                h = h[:prev_len]
+                del h[prev_len:]
             else:
                 ensure_valid_history_tail(
                     h, f"[Запрос прерван из-за ошибки: {err_msg}]"
@@ -340,12 +369,23 @@ async def _run_turn(
                     redact_secrets=redact_secrets,
                 )
                 if should_quit:
+                    del h[step_base_len:]
+                    ensure_valid_history_tail(h, "[Сессия завершена]")
                     return h, True
                 h.append(tool_msg)
         except asyncio.CancelledError:
+            if turn_state is not None:
+                turn_state["cancelled"] = True
+            if cancel_event is not None:
+                cancel_event.set()
             del h[step_base_len:]
             if step == 0:
-                del h[prev_len:]
+                if is_rpc:
+                    h.append({"role": "assistant", "content": "[Запрос отменён пользователем]"})
+                    if turn_state is not None:
+                        turn_state["history"] = h
+                else:
+                    del h[prev_len:]
             else:
                 ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
             raise
@@ -386,15 +426,25 @@ async def _run_cli(
     bypass_state: dict | None = None,
     history_limit: int = HISTORY_LIMIT,
     max_steps: int | None = None,
+    llm_config: dict | None = None,
 ) -> None:
     """Run the interactive CLI chat loop."""
     bypass_state = _resolve_bypass_state(cur, bypass_state)
     active_max_steps = max_steps
     if active_max_steps is None:
-        try:
-            active_max_steps = _resolve_llm_config(cur)["max_steps"]
-        except Exception:
-            active_max_steps = MAX_TOOL_STEPS
+        if llm_config and llm_config.get("max_steps") is not None:
+            active_max_steps = llm_config["max_steps"]
+        else:
+            try:
+                active_max_steps = _resolve_llm_config(cur)["max_steps"]
+            except Exception:
+                active_max_steps = MAX_TOOL_STEPS
+    active_secrets: tuple[str, ...] = ()
+    if isinstance(llm_config, dict):
+        cli_key = str(llm_config.get("api_key") or "").strip()
+        if cli_key:
+            active_secrets = (cli_key,)
+    cli_max_tokens = llm_config.get("max_tokens") if isinstance(llm_config, dict) else None
     show(
         "/new очищает историю, /bypass переключает авто-разрешение, "
         "/scope показывает SCOPE.md, /quit завершает чат. Сеть Bash "
@@ -439,6 +489,8 @@ async def _run_cli(
             bypass_state=bypass_state,
             history_limit=history_limit,
             max_steps=active_max_steps,
+            max_tokens=cli_max_tokens,
+            redact_secrets=active_secrets,
         )
 
 
@@ -456,6 +508,12 @@ def _apply_set_api_key(msg: dict, cfg: dict, active_secrets: set[str]) -> bool:
             active_secrets.add(new_key)
         cfg["api_key"] = new_key
         cfg["api_key_source"] = "rpc" if new_key else "none"
+    else:
+        warn_msg = (
+            f"set_api_key игнорирован: запрошен провайдер {req_prov or '?'!r}, "
+            f"активен {active_prov or '?'!r}."
+        )
+        _emit({"event": "warning", "message": warn_msg})
     api_key_set = bool(cfg.get("api_key"))
     _emit({"event": "api_key_status", "api_key_set": api_key_set})
     return api_key_set
@@ -553,6 +611,19 @@ async def _run_rpc(
                 )
                 continue
             if cmd == "prompt":
+                if dispatcher.consume_prompt_cancelled(msg):
+                    dispatcher.cancel_event.clear()
+                    _emit(
+                        {
+                            "event": "cancelled",
+                            "message": "Запрос отменён",
+                            "before_turn": True,
+                            "history_bytes": _history_bytes(h),
+                            "history_limit": active_history_limit,
+                        }
+                    )
+                    _emit({"event": "status", "state": "idle"})
+                    continue
                 dispatcher.cancel_event.clear()
                 text = msg.get("text")
                 text = (
@@ -560,8 +631,24 @@ async def _run_rpc(
                     if text is None
                     else (text if isinstance(text, str) else str(text))
                 )
+                if not text.strip():
+                    _emit(
+                        {
+                            "event": "error",
+                            "message": "Empty prompt",
+                            "history_bytes": _history_bytes(h),
+                            "history_limit": active_history_limit,
+                        }
+                    )
+                    _emit({"event": "status", "state": "idle"})
+                    continue
                 cancel_ev = threading.Event()
-                turn_state: dict = {"stream_id": None, "partial_content": [], "history": h}
+                turn_state: dict = {
+                    "stream_id": None,
+                    "partial_content": [],
+                    "history": h,
+                    "cancelled": False,
+                }
                 turn_task = asyncio.create_task(
                     _run_turn(
                         h,
@@ -574,6 +661,7 @@ async def _run_rpc(
                         bypass_state=bypass_state,
                         history_limit=active_history_limit,
                         max_steps=active_max_steps,
+                        max_tokens=cfg.get("max_tokens"),
                         cancel_event=cancel_ev,
                         redact_secrets=tuple(active_secrets),
                         turn_state=turn_state,
@@ -583,6 +671,8 @@ async def _run_rpc(
                 try:
                     h, should_quit = await turn_task
                 except asyncio.CancelledError:
+                    turn_state["cancelled"] = True
+                    cancel_ev.set()
                     if dispatcher.quit_event.is_set():
                         return
                     if dispatcher.cancel_event.is_set() or cancel_ev.is_set():

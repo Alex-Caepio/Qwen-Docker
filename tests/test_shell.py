@@ -156,3 +156,78 @@ class TestShellBashTool:
             assert (424242, signal.SIGKILL) in killed
         finally:
             shell._unregister_pgid(424242)
+
+    def test_head_and_tail_truncation_preserves_both_ends_and_utf8(self, tmp_path, monkeypatch):
+        """Large outputs preserve both head and tail without broken UTF-8 sequences."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
+        res = shell.bash(
+            "python3 -c 'print(\"HEAD_MARKER\"); print(\"Я\" * 3000); print(\"TAIL_MARKER\")'"
+        )
+        assert res.startswith("exit=0\n")
+        assert "HEAD_MARKER" in res
+        assert "TAIL_MARKER" in res
+        assert "[truncated:" in res
+        assert "\ufffd" not in res
+        assert len(res.encode("utf-8")) < shell.MAX_OUTPUT_BYTES + 200
+
+    def test_background_child_in_pgid_terminated_on_normal_exit(self, tmp_path, monkeypatch):
+        """Background cmd & in the same process group is terminated on exit instead of leaking."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
+        pid_file = tmp_path / "bg_exit.pid"
+        res = shell.bash(f"sleep 30 & echo $! > {pid_file}; echo done")
+        assert res == "exit=0\ndone\n"
+        bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(bg_pid, 0)
+        assert not shell._ACTIVE_PGIDS
+
+    def test_rlimits_enforced_and_hard_clamped(self, tmp_path, monkeypatch):
+        """Child bash inherits clamped hard rlimits (FSIZE, NOFILE, AS, NPROC)."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
+        monkeypatch.setenv("QWEN_SHELL_RLIMIT_FSIZE", "65536")
+        monkeypatch.setenv("QWEN_SHELL_RLIMIT_NOFILE", "256")
+        res = shell.bash("ulimit -Hn; python3 -c \"open('big.bin','wb').write(b'A'*200000)\"")
+        assert not res.startswith("exit=0\n")
+        assert "256" in res.splitlines()[1]
+        assert (tmp_path / "big.bin").stat().st_size <= 65536
+
+    def test_invalid_cwd_and_subsecond_timeout_label(self, tmp_path, monkeypatch):
+        """Non-existent QWEN_SHELL_CWD fails cleanly and sub-second timeouts format accurately."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path / "missing_dir"))
+        res_cwd = shell.bash("pwd")
+        assert res_cwd.startswith("exit=127\n")
+
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "0.2")
+        res_to = shell.bash("sleep 2")
+        assert res_to.startswith("exit=124\n")
+        assert "[timeout after 0.2s]" in res_to
+
+    def test_non_fileno_stream_uses_shared_bounded_pump(self, tmp_path, monkeypatch):
+        """Mocked non-fileno stdout streams share _pump_stream_to_buffer and preserve head+tail bounds."""
+        import io
+
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        payload = ("HEAD_FALLBACK\n" + ("A" * 5000) + "\nTAIL_FALLBACK").encode("utf-8")
+
+        class _MockProc:
+            pid = 888888
+            stdout = io.BytesIO(payload)
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        monkeypatch.setattr(shell.subprocess, "Popen", lambda *a, **kw: _MockProc())
+        monkeypatch.setattr(shell.os, "getpgid", lambda _pid: 888888)
+        monkeypatch.setattr(shell, "_pgid_alive", lambda _pgid: False)
+        res = shell.bash("echo mock")
+        assert res.startswith("exit=0\n")
+        assert "HEAD_FALLBACK" in res
+        assert "TAIL_FALLBACK" in res
+        assert "[truncated:" in res

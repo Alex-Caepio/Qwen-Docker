@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+from contextlib import contextmanager
 import inspect
-import json
 import os
+import socket
 import threading
 import time
+import weakref
 import httpx
 
 from qwen_client.config import RETRYABLE_HTTP_STATUSES
@@ -29,7 +31,15 @@ _ERROR_BODY_MAX_BYTES = 65536
 _CLIENT_LOCK = threading.Lock()
 _HTTP_CLIENTS: dict[tuple, httpx.Client] = {}
 _ASYNC_CLIENT_LOCK = threading.Lock()
-_ASYNC_HTTP_CLIENTS: dict[tuple, httpx.AsyncClient] = {}
+_ASYNC_HTTP_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple, httpx.AsyncClient]
+] = weakref.WeakKeyDictionary()
+
+
+def _pop_stale_cert_clients(pool: dict, key: tuple) -> list:
+    """Remove pooled clients whose SSL_CERT_FILE mtime has been superseded by key."""
+    stale_keys = [k for k in pool if k[:6] == key[:6] and k[6] != key[6]]
+    return [pool.pop(k) for k in stale_keys]
 
 
 def _resolve_ssl_verify_key() -> tuple[str, int]:
@@ -74,11 +84,18 @@ def _stream_request(
         return _OwnedClientStream(client, method, url, **kwargs)
 
     key = _timeout_key(label, timeout)
+    stale_clients: list[httpx.Client] = []
     with _CLIENT_LOCK:
+        stale_clients = _pop_stale_cert_clients(_HTTP_CLIENTS, key)
         client = _HTTP_CLIENTS.get(key)
         if client is None or client.is_closed:
             client = httpx.Client(trust_env=False, timeout=timeout)
             _HTTP_CLIENTS[key] = client
+    for old in stale_clients:
+        try:
+            old.close()
+        except Exception:
+            pass
     return client.stream(method, url, **kwargs)
 
 
@@ -113,13 +130,40 @@ def _astream_request(
         return _OwnedAsyncClientStream(client, method, url, **kwargs)
 
     loop = asyncio.get_running_loop()
-    key = (id(loop),) + _timeout_key(label, timeout)
+    key = _timeout_key(label, timeout)
     with _ASYNC_CLIENT_LOCK:
-        client = _ASYNC_HTTP_CLIENTS.get(key)
+        pool = _ASYNC_HTTP_CLIENTS.get(loop)
+        if pool is None:
+            pool = {}
+            _ASYNC_HTTP_CLIENTS[loop] = pool
+        stale_clients = _pop_stale_cert_clients(pool, key)
+        client = pool.get(key)
         if client is None or client.is_closed:
             client = httpx.AsyncClient(trust_env=False, timeout=timeout)
-            _ASYNC_HTTP_CLIENTS[key] = client
-    return client.stream(method, url, **kwargs)
+            pool[key] = client
+    stream_ctx = client.stream(method, url, **kwargs)
+    if stale_clients:
+        return _EvictingAsyncClientStream(stream_ctx, stale_clients)
+    return stream_ctx
+
+
+class _EvictingAsyncClientStream:
+    """Async context manager closing superseded cert-mtime clients before entering stream()."""
+
+    def __init__(self, ctx, stale_clients: list[httpx.AsyncClient]) -> None:
+        self._ctx = ctx
+        self._stale = stale_clients
+
+    async def __aenter__(self):
+        for old in self._stale:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
+        return await self._ctx.__aenter__()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._ctx.__aexit__(exc_type, exc, tb)
 
 
 class _OwnedAsyncClientStream:
@@ -166,14 +210,16 @@ async def aclose_http_clients(
     except RuntimeError:
         target_loop = None
 
+    clients: list[httpx.AsyncClient] = []
     with _ASYNC_CLIENT_LOCK:
         if target_loop is None:
-            clients = list(_ASYNC_HTTP_CLIENTS.values())
+            for pool in _ASYNC_HTTP_CLIENTS.values():
+                clients.extend(pool.values())
             _ASYNC_HTTP_CLIENTS.clear()
         else:
-            lid = id(target_loop)
-            keys = [k for k in _ASYNC_HTTP_CLIENTS if k[0] == lid]
-            clients = [_ASYNC_HTTP_CLIENTS.pop(k) for k in keys]
+            pool = _ASYNC_HTTP_CLIENTS.pop(target_loop, None)
+            if pool:
+                clients.extend(pool.values())
     for client in clients:
         try:
             await client.aclose()
@@ -213,43 +259,46 @@ async def _asleep_retry(
     return not cancel_event.is_set()
 
 
-def _error_detail_from_bytes(raw: bytes, r) -> str:
-    """Parse JSON error field or plain text detail from bounded error bytes."""
-    text = raw.decode("utf-8", errors="replace").strip()
-    if text:
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict) and data.get("error"):
-                err = data["error"]
-                return err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
-        except ValueError:
-            pass
-        return text[:2000]
-    return getattr(r, "reason_phrase", "") or "Unknown error"
+class _BoundedChunkCollector:
+    """Collect byte chunks up to max_bytes without buffering unbounded payloads."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max(0, int(max_bytes))
+        self._chunks: list[bytes] = []
+        self._total = 0
+
+    def add(self, chunk) -> bool:
+        """Append up to remaining budget; return True once max_bytes is reached."""
+        if not chunk:
+            return self._total >= self._max_bytes
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", errors="replace")
+        take = chunk[: max(0, self._max_bytes - self._total)]
+        if take:
+            self._chunks.append(take)
+            self._total += len(take)
+        return self._total >= self._max_bytes
+
+    def has_data(self) -> bool:
+        return bool(self._chunks)
+
+    def to_bytes(self) -> bytes:
+        return b"".join(self._chunks)
 
 
 def _read_bounded_error_detail(r, max_bytes: int = _ERROR_BODY_MAX_BYTES) -> str:
     """Read at most max_bytes of an HTTP error response body and extract error detail."""
     iter_bytes = getattr(r, "iter_bytes", None)
     if callable(iter_bytes):
-        chunks: list[bytes] = []
-        total = 0
+        collector = _BoundedChunkCollector(max_bytes)
         try:
             for chunk in iter_bytes():
-                if not chunk:
-                    continue
-                if isinstance(chunk, str):
-                    chunk = chunk.encode("utf-8", errors="replace")
-                take = chunk[: max(0, max_bytes - total)]
-                if take:
-                    chunks.append(take)
-                    total += len(take)
-                if total >= max_bytes:
+                if collector.add(chunk):
                     break
         except Exception:
             pass
-        if chunks:
-            return _error_detail_from_bytes(b"".join(chunks), r)
+        if collector.has_data():
+            return _extract_error_detail(r, raw_bytes=collector.to_bytes())
     try:
         r.read()
     except Exception:
@@ -263,30 +312,21 @@ async def _aread_bounded_error_detail(
     """Async bounded read of an HTTP error response body (up to max_bytes)."""
     aiter_bytes = getattr(r, "aiter_bytes", None)
     if callable(aiter_bytes):
-        chunks: list[bytes] = []
-        total = 0
+        collector = _BoundedChunkCollector(max_bytes)
         try:
             async for chunk in aiter_bytes():
-                if not chunk:
-                    continue
-                if isinstance(chunk, str):
-                    chunk = chunk.encode("utf-8", errors="replace")
-                take = chunk[: max(0, max_bytes - total)]
-                if take:
-                    chunks.append(take)
-                    total += len(take)
-                if total >= max_bytes:
+                if collector.add(chunk):
                     break
         except Exception:
             pass
-        if chunks:
-            return _error_detail_from_bytes(b"".join(chunks), r)
+        if collector.has_data():
+            return _extract_error_detail(r, raw_bytes=collector.to_bytes())
     aread = getattr(r, "aread", None)
     if callable(aread):
         try:
             raw = await aread()
             if isinstance(raw, (bytes, bytearray)):
-                return _error_detail_from_bytes(bytes(raw[:max_bytes]), r)
+                return _extract_error_detail(r, raw_bytes=bytes(raw[:max_bytes]))
         except Exception:
             pass
     return _extract_error_detail(r)
@@ -339,6 +379,96 @@ def _build_retry_info(
     }
 
 
+def _abort_sync_response_socket(resp) -> None:
+    """Best-effort shutdown of underlying network socket to unblock sync iter_lines()."""
+    ext = getattr(resp, "extensions", None)
+    ns = ext.get("network_stream") if isinstance(ext, dict) else None
+    sock = getattr(ns, "_sock", None) if ns is not None else None
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+            return
+        except OSError:
+            pass
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+@contextmanager
+def _sync_cancel_watcher(resp, cancel_event: threading.Event | None):
+    """Watch cancel_event during a sync stream and abort the underlying socket if triggered."""
+    if cancel_event is None:
+        yield
+        return
+    if cancel_event.is_set():
+        _abort_sync_response_socket(resp)
+        raise httpx.HTTPError("Запрос прерван")
+
+    done_ev = threading.Event()
+    aborted = {"done": False}
+
+    def _watch() -> None:
+        while not done_ev.is_set():
+            if cancel_event.wait(0.05):
+                if not done_ev.is_set() and not aborted["done"]:
+                    aborted["done"] = True
+                    _abort_sync_response_socket(resp)
+                return
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        done_ev.set()
+        watcher.join(timeout=0.5)
+
+
+async def _run_async_response_with_cancel(
+    coro, resp, cancel_event: threading.Event | None
+):
+    """Run async handle_response while honoring cancel_event even without task.cancel()."""
+    if cancel_event is None:
+        return await coro
+    if cancel_event.is_set():
+        coro.close()
+        raise httpx.HTTPError("Запрос прерван")
+
+    main_task = asyncio.ensure_future(coro)
+
+    async def _poll_cancel() -> None:
+        try:
+            while not main_task.done():
+                if cancel_event.is_set():
+                    aclose = getattr(resp, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
+                    main_task.cancel()
+                    return
+                await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            return
+
+    watch_task = asyncio.create_task(_poll_cancel())
+    try:
+        return await main_task
+    except asyncio.CancelledError:
+        if cancel_event.is_set() and not asyncio.current_task().cancelling():
+            raise httpx.HTTPError("Запрос прерван") from None
+        raise
+    finally:
+        if not watch_task.done():
+            watch_task.cancel()
+        await asyncio.gather(watch_task, return_exceptions=True)
+
+
 def run_sync_stream_with_retries(
     method: str,
     url: str,
@@ -361,6 +491,8 @@ def run_sync_stream_with_retries(
     final_state = init_state()
 
     for attempt in range(max_retries + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.HTTPError("Запрос прерван")
         state = init_state()
         try:
             with _stream_request(
@@ -370,9 +502,14 @@ def run_sync_stream_with_retries(
                 timeout=timeout,
                 **request_kwargs,
             ) as r:
-                handle_response(r, state)
+                with _sync_cancel_watcher(r, cancel_event):
+                    handle_response(r, state)
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван")
             return state
         except httpx.HTTPError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван") from None
             retry_delay, retry_reason = _classify_stream_error(
                 exc,
                 state,
@@ -418,6 +555,8 @@ async def run_async_stream_with_retries(
     final_state = init_state()
 
     for attempt in range(max_retries + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.HTTPError("Запрос прерван")
         state = init_state()
         try:
             async with _astream_request(
@@ -427,9 +566,15 @@ async def run_async_stream_with_retries(
                 timeout=timeout,
                 **request_kwargs,
             ) as r:
-                await handle_response(r, state)
+                await _run_async_response_with_cancel(
+                    handle_response(r, state), r, cancel_event
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван")
             return state
         except httpx.HTTPError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван") from None
             retry_delay, retry_reason = _classify_stream_error(
                 exc,
                 state,

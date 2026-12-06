@@ -271,3 +271,58 @@ class TestUrlAndRedaction:
             )
             == str(state_dir)
         )
+
+    def test_redaction_covers_non_bearer_auth_json_secrets_and_url_fragments(self):
+        """Redacts ApiKey/Digest/AWS4 auth headers, extended headers, JSON keys, URL fragments, and malformed URLs."""
+        headers = qwen_common.sanitize_headers(
+            {
+                "Authorization": "ApiKey my-custom-api-key",
+                "X-Api-Token": "tok-xapi",
+                "X-Access-Token": "tok-xacc",
+                "X-CSRF-Token": "tok-csrf",
+                "Private-Token": "tok-priv",
+                "X-Caido-Token": "tok-caido",
+            }
+        )
+        assert headers["Authorization"] == "***"
+        assert headers["X-Api-Token"] == "***"
+        assert headers["X-Access-Token"] == "***"
+        assert headers["X-CSRF-Token"] == "***"
+        assert headers["Private-Token"] == "***"
+        assert headers["X-Caido-Token"] == "***"
+
+        raw = (
+            "Authorization: ApiKey custom-secret-111\n"
+            'Authorization: Digest username="admin", realm="app", response="deadbeef999"\n'
+            '{"Authorization": "AWS4-HMAC-SHA256 Credential=AKIA123/s3, Signature=sig999"}\n'
+            '{"accessToken": "caido-acc-1", "refreshToken": "caido-ref-2", "client_secret": "cs-3"}\n'
+            "X-Api-Token: hdr-tok-4\n"
+            "https://app.example/cb#access_token=frag-jwt-5&state=ok\n"
+            "https://alice:pw777@[bad?api_key=q8#token=f9\n"
+            '{"url": "https://bob:pw888@host.test/p?token=q10"}\n'
+            "see https://host.test/x?key=q11, done"
+        )
+        redacted = qwen_common.redact_secret(raw)
+        for leaked in (
+            "custom-secret-111",
+            "deadbeef999",
+            "AKIA123",
+            "sig999",
+            "caido-acc-1",
+            "caido-ref-2",
+            "cs-3",
+            "hdr-tok-4",
+            "frag-jwt-5",
+            "alice",
+            "pw777",
+            "q8",
+            "f9",
+            "bob",
+            "pw888",
+            "q10",
+            "q11",
+        ):
+            assert leaked not in redacted
+        assert "state=ok" in redacted
+        assert ", done" in redacted
+        assert '"}' in redacted

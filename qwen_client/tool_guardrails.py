@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import sys
+import threading
 import urllib.parse
 
 from qwen_common import redact_secret
@@ -30,9 +32,69 @@ _BLOCKED_URL_SCHEMES = frozenset(
 )
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 _BLOCKED_METADATA_HOSTS = frozenset(
-    {"169.254.169.254", "169.254.170.2", "metadata.google.internal"}
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "169.254.169.253",
+        "169.254.169.123",
+        "169.254.169.250",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.com",
+    }
 )
 _URL_GUARDED_TOOLS = frozenset({"browser_navigate", "caido_send_request"})
+_CAIDO_TOKEN_MAX_BYTES = 65536
+_CAIDO_TOKEN_CACHE_LOCK = threading.Lock()
+_CAIDO_TOKEN_CACHE: dict[Path, tuple[int, int, tuple[str, ...]]] = {}
+
+_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
+_NEG_SECTION_RE = re.compile(
+    r"(?:"
+    r"\bout[\s_-]*of[\s_-]*scope\b"
+    r"|\bnot[\s_-]+in[\s_-]*scope\b"
+    r"|\bexclud(?:e|ed|ing|es)\b"
+    r"|\bforbid(?:den)?\b"
+    r"|\bdisallow(?:ed)?\b"
+    r"|\bprohibit(?:ed)?\b"
+    r"|\bden(?:y|ied)\b"
+    r"|\brestrict(?:ed|ions)?\b"
+    r"|\bblock(?:ed)?\b"
+    r"|\bdo\s+not\s+(?:test|access|touch|scan|hit)\b"
+    r"|вне\s+(?:скоупа|области)"
+    r"|исключ(?:ено|ить|ения)"
+    r"|запрещ(?:ено|ается)"
+    r"|не\s+(?:тестировать|обращаться)"
+    r")",
+    re.IGNORECASE,
+)
+_NEG_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\bout[\s_-]*of[\s_-]*scope\b"
+    r"|\bnot[\s_-]+in[\s_-]*scope\b"
+    r"|\bexclud(?:e|ed|ing)\b"
+    r"|\bforbid(?:den)?\b"
+    r"|\bdisallow(?:ed)?\b"
+    r"|\bprohibit(?:ed)?\b"
+    r"|\bdeny\b"
+    r"|\bdo\s+not\b"
+    r"|\bdon't\b"
+    r"|\bnever\s+(?:access|test|touch|scan|hit|request)\b"
+    r"|вне\s+(?:скоупа|области)"
+    r"|исключ(?:ено|ить|ения)"
+    r"|запрещ(?:ено|ается)"
+    r"|нельзя"
+    r"|не\s+(?:тестировать|обращаться)"
+    r")",
+    re.IGNORECASE,
+)
+_FORWARDED_HOST_RE = re.compile(
+    r'(?:^|[;,\s])host=(?:"([^"]+)"|([^;,\s]+))',
+    re.IGNORECASE,
+)
 
 
 def _show_output(text) -> None:
@@ -101,37 +163,156 @@ async def _invoke_call_fn(call_fn, name: str, args: dict) -> tuple[str, bool]:
     return str(res), False
 
 
-def _canonical_host_candidates(raw_host: str) -> set[str]:
-    """Return normalized hostname and canonical IPv4 forms (catching hex/dec/IPv4-mapped)."""
+def _parse_ip_candidates(raw_host: str) -> tuple[set[str], bool]:
+    """Return (canonical_candidates, is_ip_literal) stripping brackets and IPv6 zone IDs."""
     host = raw_host.strip().lower().rstrip(".")
     if not host:
-        return set()
+        return set(), False
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
+    if "%" in host:
+        host_no_zone = host.split("%", 1)[0]
+    else:
+        host_no_zone = host
     candidates = {host}
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        candidates.add(str(ip_obj))
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            candidates.add(str(ip_obj.ipv4_mapped))
-    except ValueError:
+    if host_no_zone:
+        candidates.add(host_no_zone)
+    for candidate in (host_no_zone, host):
+        if not candidate:
+            continue
         try:
-            packed = socket.inet_aton(host)
-            candidates.add(str(ipaddress.IPv4Address(packed)))
-        except OSError:
+            ip_obj = ipaddress.ip_address(candidate)
+            candidates.add(str(ip_obj))
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                candidates.add(str(ip_obj.ipv4_mapped))
+            return candidates, True
+        except ValueError:
             pass
+    try:
+        packed = socket.inet_aton(host)
+        candidates.add(str(ipaddress.IPv4Address(packed)))
+        return candidates, True
+    except OSError:
+        return candidates, False
+
+
+def _canonical_host_candidates(raw_host: str) -> set[str]:
+    """Return normalized hostname and canonical IPv4/IPv6 forms (catching hex/dec/IPv4-mapped)."""
+    candidates, _ = _parse_ip_candidates(raw_host)
     return candidates
 
 
-def _scope_allows_host(scope_text: str, host: str) -> bool:
+def _resolve_host_ips(host: str) -> set[str]:
+    """Best-effort DNS resolution for hostnames; returns canonical resolved IP strings."""
+    cleaned = host.strip().lower().rstrip(".")
+    if not cleaned:
+        return set()
+    try:
+        infos = socket.getaddrinfo(cleaned, None)
+    except (socket.gaierror, OSError, ValueError):
+        return set()
+    resolved: set[str] = set()
+    for info in infos:
+        sockaddr = info[4] if len(info) >= 5 else None
+        if isinstance(sockaddr, tuple) and sockaddr:
+            ip_raw = str(sockaddr[0])
+            cands, _ = _parse_ip_candidates(ip_raw)
+            resolved.update(cands)
+    return resolved
+
+
+def _is_blocked_metadata_candidate(candidate: str) -> bool:
+    """Return True if candidate is a blocked metadata host or link-local/metadata IP."""
+    if not candidate:
+        return False
+    if candidate in _BLOCKED_METADATA_HOSTS:
+        return True
+    if candidate.endswith(".metadata.google.internal") or candidate.endswith(".metadata.goog"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if ip_obj.is_link_local or str(ip_obj) in _BLOCKED_METADATA_HOSTS:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        mapped = ip_obj.ipv4_mapped
+        if mapped.is_link_local or str(mapped) in _BLOCKED_METADATA_HOSTS:
+            return True
+    return False
+
+
+def _extract_allowed_scope_text(scope_text: str) -> str:
+    """Extract only allowed/in-scope lines from SCOPE.md, dropping negative/excluded blocks."""
     if not scope_text:
+        return ""
+    kept: list[str] = []
+    excluded_heading_level: int | None = None
+    in_neg_list = False
+
+    for line in scope_text.splitlines():
+        heading_match = _HEADING_RE.match(line)
+        if heading_match:
+            lvl = len(heading_match.group(1))
+            title = heading_match.group(2)
+            in_neg_list = False
+            if _NEG_SECTION_RE.search(title):
+                if excluded_heading_level is None or lvl <= excluded_heading_level:
+                    excluded_heading_level = lvl
+                continue
+            if excluded_heading_level is not None and lvl <= excluded_heading_level:
+                excluded_heading_level = None
+            kept.append(line)
+            continue
+
+        if excluded_heading_level is not None:
+            continue
+
+        stripped = line.strip()
+        if not stripped:
+            in_neg_list = False
+            continue
+
+        if in_neg_list:
+            if stripped.startswith(("-", "*", "+")) or re.match(r"^\d+[.)]\s", stripped):
+                continue
+            in_neg_list = False
+
+        if stripped.endswith(":") and _NEG_SECTION_RE.search(stripped):
+            in_neg_list = True
+            continue
+
+        neg_match = _NEG_CLAUSE_RE.search(line)
+        if neg_match:
+            prefix = line[: neg_match.start()].strip()
+            if prefix:
+                kept.append(prefix)
+            continue
+
+        kept.append(line)
+
+    return "\n".join(kept)
+
+
+def _scope_allows_host(scope_text: str, host: str) -> bool:
+    allowed_text = _extract_allowed_scope_text(scope_text)
+    if not allowed_text or not host:
         return False
     pattern = rf"(?<![0-9a-zA-Z._-]){re.escape(host)}(?![0-9a-zA-Z._-])"
-    return re.search(pattern, scope_text, re.IGNORECASE) is not None
+    return re.search(pattern, allowed_text, re.IGNORECASE) is not None
 
 
 def _strip_host_port(raw_host: str) -> str:
-    host_only = raw_host.strip()
+    cleaned = raw_host.strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(f"//{cleaned}")
+        if parsed.hostname:
+            return parsed.hostname
+    except ValueError:
+        pass
+    host_only = cleaned.rsplit("@", 1)[-1].strip()
     if host_only.startswith("[") and "]" in host_only:
         return host_only[1 : host_only.index("]")]
     if host_only.count(":") == 1:
@@ -142,14 +323,25 @@ def _strip_host_port(raw_host: str) -> str:
 def _check_metadata_host(
     tool_name: str, raw_host: str, *, scope_text: str
 ) -> str | None:
-    for candidate in _canonical_host_candidates(raw_host):
-        if candidate in _BLOCKED_METADATA_HOSTS and not _scope_allows_host(
+    candidates, is_ip = _parse_ip_candidates(raw_host)
+    for candidate in candidates:
+        if _is_blocked_metadata_candidate(candidate) and not _scope_allows_host(
             scope_text, candidate
         ):
             return (
-                f"Ошибка безопасности: обращение к metadata-хосту {candidate} "
+                f"Ошибка безопасности: обращение к metadata/link-local хосту {candidate} "
                 f"заблокировано для {tool_name} (не указан в SCOPE.md)."
             )
+    if not is_ip and raw_host.strip():
+        host = raw_host.strip().lower().rstrip(".")
+        for resolved_ip in _resolve_host_ips(host):
+            if _is_blocked_metadata_candidate(resolved_ip) and not _scope_allows_host(
+                scope_text, resolved_ip
+            ):
+                return (
+                    f"Ошибка безопасности: хост {host} разрешается в заблокированный адрес "
+                    f"{resolved_ip} для {tool_name} (не указан в SCOPE.md)."
+                )
     return None
 
 
@@ -158,7 +350,7 @@ def _check_single_url_value(
 ) -> str | None:
     cleaned = raw_url.strip()
     if not cleaned:
-        return None
+        return f"Ошибка безопасности: пустой URL в {tool_name}."
     if allow_about_blank and cleaned.lower() == "about:blank":
         return None
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
@@ -173,9 +365,63 @@ def _check_single_url_value(
             f"Ошибка безопасности: запрещённая схема URL {scheme!r} для инструмента {tool_name} "
             "(разрешены только http:// и https://)."
         )
+    if not parsed.hostname:
+        return f"Ошибка безопасности: некорректный URL в {tool_name}."
     return _check_metadata_host(
-        tool_name, parsed.hostname or "", scope_text=scope_text
+        tool_name, parsed.hostname, scope_text=scope_text
     )
+
+
+def _validate_raw_http_request(
+    tool_name: str, raw_http: str, *, scope_text: str
+) -> str | None:
+    """Inspect HTTP request-line target and all headers up to the header/body boundary."""
+    lines = raw_http.lstrip("\r\n").splitlines()
+    if not lines:
+        return None
+
+    req_parts = lines[0].split()
+    if len(req_parts) >= 2:
+        method = req_parts[0].upper()
+        req_target = req_parts[1]
+        if method == "CONNECT":
+            err = _check_metadata_host(
+                tool_name, _strip_host_port(req_target), scope_text=scope_text
+            )
+            if err is not None:
+                return err
+        elif "://" in req_target or (
+            ":" in req_target and req_target.split(":", 1)[0].lower() in _BLOCKED_URL_SCHEMES
+        ):
+            err = _check_single_url_value(
+                tool_name, req_target, scope_text=scope_text, allow_about_blank=False
+            )
+            if err is not None:
+                return err
+
+    for line in lines[1:]:
+        if line == "":
+            break
+        if ":" not in line:
+            continue
+        hdr_name, hdr_val = line.split(":", 1)
+        hdr_lower = hdr_name.strip().lower()
+        if hdr_lower in ("host", "x-forwarded-host"):
+            err = _check_metadata_host(
+                tool_name, _strip_host_port(hdr_val), scope_text=scope_text
+            )
+            if err is not None:
+                return err
+        elif hdr_lower == "forwarded":
+            for match in _FORWARDED_HOST_RE.finditer(hdr_val):
+                fwd_host = match.group(1) or match.group(2) or ""
+                if fwd_host:
+                    err = _check_metadata_host(
+                        tool_name, _strip_host_port(fwd_host), scope_text=scope_text
+                    )
+                    if err is not None:
+                        return err
+    return None
 
 
 def _validate_tool_target_url(
@@ -187,18 +433,27 @@ def _validate_tool_target_url(
 
     allow_blank = tool_name == "browser_navigate"
     for key in ("url", "uri", "target", "endpoint"):
+        if key not in args:
+            continue
         val = args.get(key)
-        if isinstance(val, str):
+        if val is None or isinstance(val, str):
             err = _check_single_url_value(
-                tool_name, val, scope_text=scope_text, allow_about_blank=allow_blank
+                tool_name,
+                val or "",
+                scope_text=scope_text,
+                allow_about_blank=allow_blank,
             )
             if err is not None:
                 return err
 
     if tool_name == "caido_send_request":
-        for hkey in ("host", "hostname"):
+        for hkey in ("host", "hostname", "address"):
             hval = args.get(hkey)
-            if isinstance(hval, str) and hval.strip():
+            if isinstance(hval, str):
+                if not hval.strip():
+                    return f"Ошибка безопасности: пустой {hkey} в {tool_name}."
+                if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in hval.strip()):
+                    return f"Ошибка безопасности: недопустимый {hkey} в {tool_name}."
                 err = _check_metadata_host(
                     tool_name, _strip_host_port(hval), scope_text=scope_text
                 )
@@ -207,19 +462,16 @@ def _validate_tool_target_url(
         for rkey in ("raw", "raw_request", "rawRequest"):
             raw_http = args.get(rkey)
             if isinstance(raw_http, str) and raw_http:
-                for line in raw_http.splitlines()[:40]:
-                    if line.lower().startswith("host:"):
-                        hdr_host = _strip_host_port(line.split(":", 1)[1])
-                        err = _check_metadata_host(
-                            tool_name, hdr_host, scope_text=scope_text
-                        )
-                        if err is not None:
-                            return err
+                err = _validate_raw_http_request(
+                    tool_name, raw_http, scope_text=scope_text
+                )
+                if err is not None:
+                    return err
     return None
 
 
-def _read_caido_access_token() -> str:
-    """Best-effort read of Caido accessToken from known auth directories for redaction."""
+def _read_caido_tokens() -> tuple[str, ...]:
+    """Best-effort bounded, cached read of Caido accessToken and refreshToken for redaction."""
     candidates: list[Path] = []
     mod_home = get_client_override("home", None)
     if mod_home:
@@ -237,16 +489,49 @@ def _read_caido_access_token() -> str:
         seen.add(base)
         token_path = base / ".caido-mcp" / "token.json"
         try:
-            if not token_path.is_file():
-                continue
-            obj = json.loads(token_path.read_text(encoding="utf-8"))
-            if isinstance(obj, dict):
-                tok = obj.get("accessToken")
-                if isinstance(tok, str) and tok.strip():
-                    return tok.strip()
-        except (OSError, ValueError):
+            st = token_path.stat()
+        except OSError:
             continue
-    return ""
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _CAIDO_TOKEN_MAX_BYTES:
+            continue
+
+        with _CAIDO_TOKEN_CACHE_LOCK:
+            cached = _CAIDO_TOKEN_CACHE.get(token_path)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                if cached[2]:
+                    return cached[2]
+                continue
+
+        try:
+            with token_path.open("rb") as fh:
+                fst = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size > _CAIDO_TOKEN_MAX_BYTES:
+                    continue
+                raw_bytes = fh.read(_CAIDO_TOKEN_MAX_BYTES + 1)
+            if len(raw_bytes) > _CAIDO_TOKEN_MAX_BYTES:
+                continue
+            obj = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+
+        tokens: list[str] = []
+        if isinstance(obj, dict):
+            for field in ("accessToken", "refreshToken"):
+                tok = obj.get(field)
+                if isinstance(tok, str) and tok.strip():
+                    tokens.append(tok.strip())
+        tok_tuple = tuple(dict.fromkeys(tokens))
+        with _CAIDO_TOKEN_CACHE_LOCK:
+            _CAIDO_TOKEN_CACHE[token_path] = (fst.st_mtime_ns, fst.st_size, tok_tuple)
+        if tok_tuple:
+            return tok_tuple
+    return ()
+
+
+def _read_caido_access_token() -> str:
+    """Best-effort read of Caido accessToken from known auth directories for redaction."""
+    tokens = _read_caido_tokens()
+    return tokens[0] if tokens else ""
 
 
 def _build_redaction_secrets(extra_secrets=()) -> tuple[str, ...]:
@@ -254,24 +539,46 @@ def _build_redaction_secrets(extra_secrets=()) -> tuple[str, ...]:
     for item in extra_secrets or ():
         if isinstance(item, str) and item.strip():
             items.append(item.strip())
-    caido_tok = _read_caido_access_token()
-    if caido_tok:
-        items.append(caido_tok)
+    items.extend(_read_caido_tokens())
     return tuple(dict.fromkeys(items))
 
 
+def _redact_arg_value(val, secrets: tuple[str, ...]):
+    """Recursively redact secrets and URL credentials in tool argument payloads for logs/RPC."""
+    if isinstance(val, str):
+        return redact_secret(val, extra_secrets=secrets)
+    if isinstance(val, dict):
+        out: dict = {}
+        for k, v in val.items():
+            if k == "_raw":
+                raw_val = redact_secret(str(v or ""), extra_secrets=secrets)
+                out[k] = _sanitize_text(raw_val)[:200]
+            else:
+                out[k] = _redact_arg_value(v, secrets)
+        return out
+    if isinstance(val, list):
+        return [_redact_arg_value(item, secrets) for item in val]
+    if isinstance(val, tuple):
+        return [_redact_arg_value(item, secrets) for item in val]
+    return val
+
+
 def _sanitize_raw_dict(data: dict, secrets: tuple[str, ...]) -> dict:
-    if "_raw" not in data:
-        return data
-    sanitized = dict(data)
-    raw_val = redact_secret(str(data.get("_raw") or ""), extra_secrets=secrets)
-    sanitized["_raw"] = _sanitize_text(raw_val)[:200]
-    return sanitized
+    return _redact_arg_value(data, secrets)
 
 
-def _tool_start_args(raw_args, *, redact_secrets=()) -> dict:
-    """Return a JSON-safe dict representation of raw_args for tool_start events."""
-    secrets = _build_redaction_secrets(redact_secrets)
+def _tool_start_args(
+    raw_args,
+    *,
+    redact_secrets=(),
+    precomputed_secrets: tuple[str, ...] | None = None,
+) -> dict:
+    """Return a JSON-safe, secret-redacted dict representation of raw_args for tool_start events."""
+    secrets = (
+        precomputed_secrets
+        if precomputed_secrets is not None
+        else _build_redaction_secrets(redact_secrets)
+    )
     if isinstance(raw_args, dict):
         return _sanitize_raw_dict(raw_args, secrets)
     if raw_args is None:
@@ -333,20 +640,20 @@ async def _handle_tool_call(
     call_id = c.get("id") or f"call_{step}_{idx}"
     c["id"] = call_id
     c.setdefault("type", "function")
+    secrets = _build_redaction_secrets(redact_secrets)
     if not is_rpc:
-        _show_output(json.dumps(fn, ensure_ascii=False))
+        _show_output(json.dumps(_redact_arg_value(fn, secrets), ensure_ascii=False))
 
     approved = False
     auto_approved = False
     is_error = False
-    secrets = _build_redaction_secrets(redact_secrets)
 
     if n not in registry:
         if is_rpc:
             _emit_tool_start(
                 call_id,
                 n,
-                _tool_start_args(raw_args, redact_secrets=secrets),
+                _tool_start_args(raw_args, precomputed_secrets=secrets),
                 auto_approved=False,
             )
         out = redact_secret(
@@ -360,19 +667,20 @@ async def _handle_tool_call(
                 _emit_tool_start(
                     call_id,
                     n,
-                    _tool_start_args(raw_args, redact_secrets=secrets),
+                    _tool_start_args(raw_args, precomputed_secrets=secrets),
                     auto_approved=False,
                 )
             out = redact_secret(args_error, extra_secrets=secrets)
             is_error = True
         else:
+            safe_args = _redact_arg_value(args, secrets)
             active_scope = (
                 _get_read_scope_fn()() if scope_text is None else scope_text
             )
             url_error = _validate_tool_target_url(n, args, scope_text=active_scope)
             if url_error is not None:
                 if is_rpc:
-                    _emit_tool_start(call_id, n, args, auto_approved=False)
+                    _emit_tool_start(call_id, n, safe_args, auto_approved=False)
                 out = redact_secret(url_error, extra_secrets=secrets)
                 is_error = True
             else:
@@ -381,7 +689,7 @@ async def _handle_tool_call(
                     allow = True
                     auto_approved = True
                     if is_rpc:
-                        _emit_tool_start(call_id, n, args, auto_approved=True)
+                        _emit_tool_start(call_id, n, safe_args, auto_approved=True)
                     else:
                         _show_output("[Bypass] Авто-разрешение: " + n)
                 elif is_rpc:
@@ -391,12 +699,19 @@ async def _handle_tool_call(
                         history_bytes,
                         call_id,
                         n,
-                        args,
+                        safe_args,
                         bypass_state=bypass_state,
                         history_limit=history_limit,
                     )
                     if allow is None:
                         return None, True
+                    auto_approved = bool(bypass_state.get("enabled"))
+                    _emit_tool_start(
+                        call_id,
+                        n,
+                        safe_args,
+                        auto_approved=auto_approved,
+                    )
                 else:
                     try:
                         reply = await asyncio.to_thread(input, "Разрешить? [y/N] ")
@@ -439,10 +754,14 @@ async def _handle_tool_call(
 __all__ = [
     "_build_redaction_secrets",
     "_canonical_host_candidates",
+    "_extract_allowed_scope_text",
     "_get_read_scope_fn",
     "_handle_tool_call",
     "_invoke_call_fn",
     "_read_caido_access_token",
+    "_read_caido_tokens",
+    "_redact_arg_value",
+    "_resolve_host_ips",
     "_scope_allows_host",
     "_tool_start_args",
     "_validate_tool_args",

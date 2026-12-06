@@ -101,8 +101,27 @@ def _sanitize_response_request(resp, safe_req=None):
     return resp
 
 
-def _extract_error_detail(r) -> str:
-    """Extract JSON 'error' field or fall back to bounded response body text."""
+def _extract_error_detail_from_text(text: str, r=None) -> str:
+    """Extract JSON 'error' field from text or fall back to bounded text / reason_phrase."""
+    cleaned = text.strip()
+    if cleaned:
+        try:
+            data = json.loads(cleaned)
+            if isinstance(data, dict) and data.get("error"):
+                err = data["error"]
+                return err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
+        except ValueError:
+            pass
+        return cleaned[:2000]
+    return getattr(r, "reason_phrase", "") or "Unknown error"
+
+
+def _extract_error_detail(r, *, raw_bytes: bytes | None = None) -> str:
+    """Extract JSON 'error' field or fall back to bounded response body text safely."""
+    if raw_bytes is not None:
+        return _extract_error_detail_from_text(
+            raw_bytes.decode("utf-8", errors="replace"), r
+        )
     try:
         data = r.json()
         if isinstance(data, dict) and data.get("error"):
@@ -110,10 +129,11 @@ def _extract_error_detail(r) -> str:
             return err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
     except Exception:
         pass
-    text = (getattr(r, "text", "") or "").strip()
-    if text:
-        return text[:2000]
-    return getattr(r, "reason_phrase", "") or "Unknown error"
+    try:
+        text = str(getattr(r, "text", "") or "")
+    except Exception:
+        text = ""
+    return _extract_error_detail_from_text(text, r)
 
 
 def _raise_redacted_http_error(exc, api_key: str = ""):

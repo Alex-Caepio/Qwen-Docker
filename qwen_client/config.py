@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 import stat
 import sys
 import threading
@@ -32,6 +33,7 @@ from qwen_common import (
     normalize_caido_url,
     parse_positive_int_env,
     resolve_llm_config,
+    validate_base_url,
 )
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -41,28 +43,20 @@ CAIDO_MCP_SERVER_PATH = APP_DIR / "caido-mcp-server"
 PLAYWRIGHT_CLI_PATH = APP_DIR / "node_modules" / "@playwright" / "mcp" / "cli.js"
 PROFILES_DIR = APP_DIR / "profiles"
 
-FLAGS = [
+_FEATURE_FLAGS = [
     "network",
     "caido",
-    "caido-login",
     "proxy",
-    "check",
     "login",
-    "test",
-    "rpc",
-    "bypass-permissions",
-    "no-bypass",
 ]
-_STORE_TRUE_FLAGS = [
-    "network",
-    "caido",
+_MODE_FLAGS = [
     "caido-login",
-    "proxy",
     "check",
-    "login",
     "test",
     "rpc",
 ]
+_STORE_TRUE_FLAGS = _FEATURE_FLAGS + _MODE_FLAGS
+FLAGS = _STORE_TRUE_FLAGS + ["bypass-permissions", "no-bypass"]
 
 TOOL_CALL_TIMEOUT = 150.0
 MCP_STARTUP_TIMEOUT = 30.0
@@ -86,11 +80,28 @@ SCOPE_MAX_BYTES = 16384
 _STDOUT_LOCK = threading.Lock()
 
 
+def _non_empty_cli_arg(flag_name: str, *, require_base_url: bool = False):
+    def _parse(value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise argparse.ArgumentTypeError(f"{flag_name} must not be empty")
+        if require_base_url and not validate_base_url(cleaned):
+            raise argparse.ArgumentTypeError(
+                f"{flag_name} must be a valid http:// or https:// URL without userinfo"
+            )
+        return cleaned
+
+    return _parse
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Build CLI argument parser with last-flag-wins bypass flag semantics."""
+    """Build CLI argument parser with mutually exclusive mode flags and last-flag-wins bypass."""
     parser = argparse.ArgumentParser()
-    for flag in _STORE_TRUE_FLAGS:
+    for flag in _FEATURE_FLAGS:
         parser.add_argument("--" + flag, action="store_true")
+    mode_group = parser.add_mutually_exclusive_group()
+    for flag in _MODE_FLAGS:
+        mode_group.add_argument("--" + flag, action="store_true")
     parser.add_argument(
         "--bypass-permissions",
         dest="bypass_permissions",
@@ -103,8 +114,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
     )
     parser.add_argument("--provider", choices=list(VALID_PROVIDERS), default=None)
-    parser.add_argument("--model", default=None)
-    parser.add_argument("--base-url", default=None)
+    parser.add_argument(
+        "--model",
+        type=_non_empty_cli_arg("--model"),
+        default=None,
+    )
+    parser.add_argument(
+        "--base-url",
+        type=_non_empty_cli_arg("--base-url", require_base_url=True),
+        default=None,
+    )
     return parser
 
 
@@ -188,6 +207,16 @@ class RuntimeConfig:
             return val.strip()
         return MODEL
 
+    @staticmethod
+    def resolve_args(args=None):
+        """Resolve parsed CLI arguments from explicit args, client.a, or parser."""
+        if args is not None:
+            return args
+        cur = get_client_override("a", None)
+        if cur is not None:
+            return cur
+        return build_parser().parse_args()
+
     @classmethod
     def from_args(
         cls,
@@ -197,11 +226,7 @@ class RuntimeConfig:
         initial_auth_home: str | None = None,
     ) -> RuntimeConfig:
         """Build a resolved RuntimeConfig from CLI args or client.a."""
-        cur = args
-        if cur is None:
-            cur = get_client_override("a", None)
-            if cur is None:
-                cur = build_parser().parse_args()
+        cur = cls.resolve_args(args)
         return cls(
             args=cur,
             llm=_resolve_llm_config(cur),
@@ -290,33 +315,43 @@ class ScopeReader:
         self._cached_truncated: bool = False
         self.last_truncated: bool = False
 
-    def read(self, scope_path: str | Path | None = None) -> str:
-        """Read SCOPE.md safely, refreshing cache whenever mtime or size changes."""
+    def read_with_status(self, scope_path: str | Path | None = None) -> tuple[str, bool]:
+        """Read SCOPE.md safely via open+fstat, returning (text, truncated)."""
         target = Path(scope_path) if scope_path is not None else SCOPE_PATH
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         try:
-            st = target.stat()
+            fd = os.open(target, open_flags)
         except OSError:
             self._reset_cache()
-            return ""
-        if not stat.S_ISREG(st.st_mode):
-            self._reset_cache()
-            return ""
-
-        with self._lock:
-            if (
-                self._cached_path == target
-                and self._cached_mtime_ns == st.st_mtime_ns
-                and self._cached_size == st.st_size
-            ):
-                self.last_truncated = self._cached_truncated
-                return self._cached_text
+            return "", False
 
         try:
-            with target.open("rb") as fh:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                self._reset_cache()
+                return "", False
+
+            with self._lock:
+                if (
+                    self._cached_path == target
+                    and self._cached_mtime_ns == st.st_mtime_ns
+                    and self._cached_size == st.st_size
+                ):
+                    self.last_truncated = self._cached_truncated
+                    return self._cached_text, self._cached_truncated
+
+            with os.fdopen(fd, "rb", closefd=True) as fh:
+                fd = -1
                 raw = fh.read(self._max_bytes + 1)
         except OSError:
             self._reset_cache()
-            return ""
+            return "", False
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
         truncated = len(raw) > self._max_bytes
         if truncated:
@@ -334,6 +369,11 @@ class ScopeReader:
             self._cached_text = text
             self._cached_truncated = truncated
             self.last_truncated = truncated
+        return text, truncated
+
+    def read(self, scope_path: str | Path | None = None) -> str:
+        """Read SCOPE.md safely, refreshing cache whenever mtime or size changes."""
+        text, _truncated = self.read_with_status(scope_path)
         return text
 
     def _reset_cache(self) -> None:
@@ -353,6 +393,12 @@ def _read_scope(scope_path: str | Path | None = None) -> str:
     """Return guarded SCOPE.md text if present and regular file, else empty string."""
     target = RuntimeConfig.resolve_scope_path(scope_path)
     return _DEFAULT_SCOPE_READER.read(target)
+
+
+def _read_scope_with_status(scope_path: str | Path | None = None) -> tuple[str, bool]:
+    """Return (guarded SCOPE.md text, truncated) atomically from _DEFAULT_SCOPE_READER."""
+    target = RuntimeConfig.resolve_scope_path(scope_path)
+    return _DEFAULT_SCOPE_READER.read_with_status(target)
 
 
 def format_system_prompt(scope_text: str) -> str:
@@ -415,29 +461,52 @@ def cap_scope_for_history(
     return best, True
 
 
+_CAIDO_TOKEN_MAX_BYTES = 65536
+
+
 def validate_caido_token_file(auth_home: str | Path) -> tuple[bool, str]:
-    """Validate that .caido-mcp/token.json is readable JSON containing accessToken."""
+    """Validate that .caido-mcp/token.json is a bounded regular JSON file containing accessToken."""
     token_path = Path(auth_home) / ".caido-mcp" / "token.json"
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        st = token_path.stat()
+        fd = os.open(token_path, open_flags)
     except OSError:
         return (
             False,
             "Сначала выполните ./run --caido-login или используйте --proxy без MCP Caido.",
         )
-    if not stat.S_ISREG(st.st_mode):
-        return (
-            False,
-            "Файл .caido-mcp/token.json не является обычным файлом. Повторите --caido-login.",
-        )
     try:
-        raw = token_path.read_text(encoding="utf-8")
-        obj = json.loads(raw)
-    except (OSError, ValueError):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return (
+                False,
+                "Файл .caido-mcp/token.json не является обычным файлом. Повторите --caido-login.",
+            )
+        if st.st_size > _CAIDO_TOKEN_MAX_BYTES:
+            return (
+                False,
+                "Файл .caido-mcp/token.json превышает допустимый размер. Повторите --caido-login.",
+            )
+        with os.fdopen(fd, "rb", closefd=True) as fh:
+            fd = -1
+            raw_bytes = fh.read(_CAIDO_TOKEN_MAX_BYTES + 1)
+        if len(raw_bytes) > _CAIDO_TOKEN_MAX_BYTES:
+            return (
+                False,
+                "Файл .caido-mcp/token.json превышает допустимый размер. Повторите --caido-login.",
+            )
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
         return (
             False,
             "Файл .caido-mcp/token.json повреждён или нечитаем. Повторите --caido-login.",
         )
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if not isinstance(obj, dict) or not isinstance(obj.get("accessToken"), str) or not obj["accessToken"].strip():
         return (
             False,
@@ -486,6 +555,7 @@ __all__ = [
     "_emit",
     "_parse_positive_int_env",
     "_read_scope",
+    "_read_scope_with_status",
     "_resolve_bypass_state",
     "_resolve_llm_config",
     "_sanitize_text",

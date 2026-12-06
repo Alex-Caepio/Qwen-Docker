@@ -1758,3 +1758,998 @@ class TestMcpToolsAndAsyncRpc:
         assert hasattr(mcp.client.stdio, "stdio_client")
         assert hasattr(mcp.server.fastmcp, "FastMCP")
         assert hasattr(mcp.types, "TextContent")
+
+
+class TestWave1Hardening:
+    """Regression tests for Wave 1 SSRF, redaction, RPC cancel, and history compaction fixes."""
+
+    def test_ssrf_guardrails_extended_metadata_dns_negative_scope_and_raw_http(self, monkeypatch):
+        """Blocks IPv6/Alibaba/link-local metadata, DNS rebinding, negative scope mentions, and raw HTTP targets."""
+        from qwen_client import tool_guardrails as qtg
+        import socket as _socket
+
+        monkeypatch.setattr(qrpc, "_emit", lambda _p: None)
+        registry = {
+            "browser_navigate": (None, {"type": "function", "function": {"name": "browser_navigate"}}),
+            "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+        }
+        called = []
+
+        async def call_fn(name, args):
+            called.append((name, args))
+            return "ok", False
+
+        def fake_getaddrinfo(host, port, *a, **kw):
+            if host == "rebind.nip.io":
+                return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]
+            if host == "rebind6.example":
+                return [(_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 0, 0, 0))]
+            raise _socket.gaierror("offline")
+
+        monkeypatch.setattr(qtg.socket, "getaddrinfo", fake_getaddrinfo)
+
+        long_headers = "".join(f"X-Pad-{i}: val\r\n" for i in range(45))
+        blocked_cases = [
+            ("browser_navigate", {"url": "http://[fd00:ec2::254]/latest/meta-data/"}),
+            ("browser_navigate", {"url": "http://100.100.100.200/latest/meta-data/"}),
+            ("browser_navigate", {"url": "http://169.254.169.253/"}),
+            ("browser_navigate", {"url": "http://[fe80::1%25eth0]/"}),
+            ("browser_navigate", {"url": "http://metadata.goog/computeMetadata/v1/"}),
+            ("browser_navigate", {"url": "http://metadata.azure.com/"}),
+            ("browser_navigate", {"url": "http://rebind.nip.io/latest/"}),
+            ("browser_navigate", {"url": "http://rebind6.example/latest/"}),
+            ("browser_navigate", {"url": ""}),
+            ("browser_navigate", {"url": "   "}),
+            ("caido_send_request", {"url": ""}),
+            ("caido_send_request", {"host": "user:pass@169.254.169.254:80"}),
+            (
+                "caido_send_request",
+                {"raw": "GET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n"},
+            ),
+            (
+                "caido_send_request",
+                {"raw": "GET file:///etc/passwd HTTP/1.1\r\nHost: example.com\r\n\r\n"},
+            ),
+            (
+                "caido_send_request",
+                {"raw": f"GET / HTTP/1.1\r\n{long_headers}Host: metadata.google.internal\r\n\r\n"},
+            ),
+        ]
+
+        negative_scopes = [
+            "Allow: https://example.com\nOut of scope: 169.254.169.254\nDo not access metadata.google.internal",
+            "## In Scope\n- https://example.com\n\n## Out of Scope\n- 169.254.169.254\n- fd00:ec2::254\n- 100.100.100.200\n- metadata.goog\n- metadata.azure.com\n- 169.254.169.253\n- fe80::1\n",
+            "Only test https://example.com; exclude 169.254.169.254",
+        ]
+
+        async def _run():
+            for idx, (tool_name, args) in enumerate(blocked_cases):
+                scope_txt = negative_scopes[idx % len(negative_scopes)]
+                msg, q = await qrpc._handle_tool_call(
+                    {"id": f"b_{idx}", "function": {"name": tool_name, "arguments": args}},
+                    0,
+                    idx,
+                    registry,
+                    call_fn,
+                    is_rpc=True,
+                    reader=None,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text=scope_txt,
+                )
+                assert not q
+                assert "Ошибка безопасности" in msg["content"], (tool_name, args, msg)
+
+            # Offline gaierror fallback still allows normal target URLs
+            ok_msg, _ = await qrpc._handle_tool_call(
+                {"id": "ok_1", "function": {"name": "browser_navigate", "arguments": {"url": "https://example.com/app"}}},
+                1,
+                0,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": True},
+                scope_text=negative_scopes[0],
+            )
+            assert ok_msg["content"] == "ok"
+
+        asyncio.run(_run())
+        assert len(called) == 1
+
+    def test_dict_tool_start_and_approval_request_redact_secrets_without_mutating_exec_args(
+        self, tmp_path, monkeypatch
+    ):
+        """tool_start and approval_request redact API keys, Caido tokens, and URL creds while call_fn receives real args."""
+        from qwen_client import tool_guardrails as qtg
+
+        caido_acc = "caido-acc-secret-111"
+        caido_ref = "caido-ref-secret-222"
+        api_key = "sk-openai-secret-333"
+        tok_dir = tmp_path / ".caido-mcp"
+        tok_dir.mkdir(parents=True)
+        (tok_dir / "token.json").write_text(
+            json.dumps({"accessToken": caido_acc, "refreshToken": caido_ref}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(client, "home", str(tmp_path))
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+
+        emitted = []
+        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        executed = []
+
+        async def call_fn(name, args):
+            executed.append((name, dict(args)))
+            return f"ref={caido_ref}", False
+
+        registry = {"bash": (None, {"type": "function", "function": {"name": "bash"}})}
+
+        class _PipeReader:
+            def __init__(self):
+                self._lines = [json.dumps({"cmd": "approval", "id": "tc_man", "allow": True}) + "\n"]
+
+            async def readline(self):
+                return self._lines.pop(0) if self._lines else ""
+
+            def close(self):
+                pass
+
+        async def _scenario():
+            # 1) Bypass mode -> tool_start emitted with redacted dict args
+            await qrpc._handle_tool_call(
+                {
+                    "id": "tc_byp",
+                    "function": {
+                        "name": "bash",
+                        "arguments": {
+                            "command": f"curl -H 'Authorization: ApiKey {api_key}' https://bob:pw@ex.test?token={caido_acc}"
+                        },
+                    },
+                },
+                0,
+                0,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": True},
+                redact_secrets=(api_key,),
+            )
+
+            # 2) Manual approval -> approval_request receives redacted dict args
+            reader = qrpc._AsyncStdinDispatcher(_PipeReader(), {"enabled": False})
+            reader.start()
+            await qrpc._handle_tool_call(
+                {
+                    "id": "tc_man",
+                    "function": {
+                        "name": "bash",
+                        "arguments": {"command": f"echo {caido_ref} {api_key}"},
+                    },
+                },
+                0,
+                1,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=reader,
+                history_bytes=10,
+                bypass_state={"enabled": False},
+                redact_secrets=(api_key,),
+            )
+            await reader.close()
+
+        asyncio.run(_scenario())
+        serialized = json.dumps(emitted, ensure_ascii=False)
+        for secret in (api_key, caido_acc, caido_ref, "bob", "pw"):
+            assert secret not in serialized
+        # Actual execution received unmodified args
+        assert api_key in executed[0][1]["command"]
+        assert caido_ref in executed[1][1]["command"]
+        assert caido_ref in qtg._read_caido_tokens()
+
+    def test_caido_login_sanitizes_env_and_validates_url_and_binary(self, tmp_path, monkeypatch):
+        """--caido-login validates CAIDO_URL/binary and uses os.execle without leaking LLM API keys."""
+        from qwen_client import app as qapp
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-leak-login")
+        monkeypatch.setenv("AIMLAPI_API_KEY", "aiml-leak-login")
+        monkeypatch.setenv("LLM_API_KEY", "llm-leak-login")
+        monkeypatch.setattr(client, "home", str(tmp_path / "auth"))
+
+        # Invalid CAIDO_URL rejected
+        monkeypatch.setattr(client, "url", "https://user:pass@127.0.0.1:8080")
+        with pytest.raises(SystemExit):
+            qapp.cli_main(["--caido-login"])
+
+        # Valid URL + executable binary calls os.execle with scrubbed env
+        fake_bin = tmp_path / "caido-mcp-server"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        monkeypatch.setattr(qapp, "CAIDO_MCP_SERVER_PATH", fake_bin)
+        monkeypatch.setattr(client, "url", "http://127.0.0.1:8080/")
+
+        called = {}
+
+        def fake_execle(path, *args):
+            called["path"] = path
+            called["args"] = args[:-1]
+            called["env"] = args[-1]
+            raise RuntimeError("exec_stop")
+
+        monkeypatch.setattr(qapp.os, "execle", fake_execle)
+        with pytest.raises(RuntimeError, match="exec_stop"):
+            qapp.cli_main(["--caido-login"])
+
+        assert called["path"] == str(fake_bin.resolve())
+        assert called["args"] == ("caido-mcp-server", "login", "-u", "http://127.0.0.1:8080")
+        assert called["env"]["HOME"] == str(tmp_path / "auth")
+        assert called["env"]["CAIDO_URL"] == "http://127.0.0.1:8080"
+        assert "OPENAI_API_KEY" not in called["env"]
+        assert "AIMLAPI_API_KEY" not in called["env"]
+        assert "LLM_API_KEY" not in called["env"]
+
+    def test_rpc_cancel_prompt_queue_race_and_sync_socket_abort_and_history_sync(self, monkeypatch):
+        """Queued prompt followed immediately by cancel never starts; sync thread cancel stops deltas & syncs history."""
+        import socket as _socket
+
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+        emitted = []
+        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+
+        # 1) Queued prompt immediately followed by cancel before next_command runs
+        chat_calls = []
+
+        class _FastBufferedReader:
+            def __init__(self, objs: list[dict], done_ev: asyncio.Event):
+                self._lines = [json.dumps(o) + "\n" for o in objs]
+                self._done_ev = done_ev
+
+            async def readline(self) -> str:
+                if self._lines:
+                    return self._lines.pop(0)
+                await self._done_ev.wait()
+                return json.dumps({"cmd": "quit"}) + "\n"
+
+            def close(self):
+                pass
+
+        async def _run_part1():
+            done_ev = asyncio.Event()
+
+            def chat_part1(h, reg, on_delta=None):
+                chat_calls.append(h[-1]["content"])
+                done_ev.set()
+                return {"role": "assistant", "content": "second ok"}
+
+            monkeypatch.setattr(
+                qrpc,
+                "_AsyncLineReader",
+                lambda _s: _FastBufferedReader(
+                    [
+                        {"cmd": "prompt", "text": "first cancelled"},
+                        {"cmd": "cancel"},
+                        {"cmd": "prompt", "text": "second runs"},
+                    ],
+                    done_ev,
+                ),
+            )
+            await qrpc._run_rpc(
+                client.build_parser().parse_args(["--rpc"]),
+                {},
+                chat_part1,
+                lambda n, a: ("", False),
+                llm_config={
+                    "provider": "ollama",
+                    "model": "m",
+                    "base_url": "http://127.0.0.1:11434",
+                    "api_key": "",
+                    "history_limit": 14000,
+                    "max_steps": 4,
+                },
+            )
+
+        asyncio.run(_run_part1())
+        assert chat_calls == ["second runs"]
+        assert any(e.get("event") == "cancelled" for e in emitted)
+
+        # 2) Sync to_thread socket stream aborted quickly on cancel + no post-cancel deltas + step-0 h alignment
+        emitted.clear()
+        srv = _socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        server_conn_holder = []
+
+        def accept_and_stall():
+            conn, _ = srv.accept()
+            server_conn_holder.append(conn)
+            conn.recv(4096)
+            conn.sendall(
+                b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n'
+                b'data: {"choices":[{"delta":{"content":"Part1 "}}]}\n\n'
+            )
+
+        threading.Thread(target=accept_and_stall, daemon=True).start()
+
+        class _PipeReader:
+            def __init__(self):
+                self._lines = []
+
+            def push(self, obj: dict):
+                self._lines.append(json.dumps(obj) + "\n")
+
+            async def readline(self) -> str:
+                while not self._lines:
+                    await asyncio.sleep(0.01)
+                return self._lines.pop(0)
+
+            def close(self):
+                pass
+
+        seen_histories = []
+
+        def sync_chat(h, reg, on_delta=None, cancel_event=None):
+            seen_histories.append(list(h))
+            if len(seen_histories) == 1:
+                try:
+                    return qproviders._post_chat_openai_sync(
+                        h,
+                        [],
+                        on_delta=on_delta,
+                        provider="openai",
+                        base_url=f"http://127.0.0.1:{port}/v1",
+                        api_key="",
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    # Simulate late delta attempt after cancel
+                    if on_delta is not None:
+                        on_delta("LATE_SHOULD_BE_DROPPED")
+            return {"role": "assistant", "content": "follow up ok"}
+
+        async def _scenario_sync():
+            pipe = _PipeReader()
+            monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    client.build_parser().parse_args(["--rpc"]),
+                    {},
+                    sync_chat,
+                    lambda n, a: ("", False),
+                    llm_config={
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": f"http://127.0.0.1:{port}/v1",
+                        "api_key": "",
+                        "history_limit": 240000,
+                        "max_steps": 4,
+                    },
+                )
+            )
+            pipe.push({"cmd": "prompt", "text": "hello step0"})
+            for _ in range(100):
+                if any(e.get("event") == "assistant_delta" and e.get("delta") == "Part1 " for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(e.get("event") == "assistant_delta" and e.get("delta") == "Part1 " for e in emitted)
+
+            pipe.push({"cmd": "cancel"})
+            for _ in range(100):
+                if any(e.get("event") == "cancelled" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(e.get("event") == "cancelled" for e in emitted)
+            assert not any(
+                e.get("event") == "assistant_delta" and "LATE_SHOULD_BE_DROPPED" in e.get("delta", "")
+                for e in emitted
+            )
+
+            # Follow-up turn sees the cancelled user+assistant turn preserved in h
+            pipe.push({"cmd": "prompt", "text": "next turn"})
+            for _ in range(100):
+                if any(e.get("event") == "assistant" and e.get("content") == "follow up ok" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            assert len(seen_histories) == 2
+            roles_seen = [m["role"] for m in seen_histories[1]]
+            assert roles_seen == ["system", "user", "assistant", "user"]
+            assert seen_histories[1][1]["content"] == "hello step0"
+            assert seen_histories[1][2]["content"] == "Part1 "
+
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=1.0)
+
+        try:
+            asyncio.run(_scenario_sync())
+        finally:
+            for c in server_conn_holder:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            srv.close()
+
+    def test_history_compaction_protects_active_user_and_latest_tool_and_fixes_empty_tool_call_id(self):
+        """Compaction protects active user prompt & newest unseen tool result, matches incremental totals, and fills empty tool_call_id."""
+        active_prompt = "ACTIVE_USER_TASK " + ("U" * 700)
+        newest_tool = "NEWEST_TOOL_OUT " + ("N" * 500)
+        h = [
+            {"role": "system", "content": "SCOPE: ok"},
+            {"role": "user", "content": active_prompt},
+            {"role": "assistant", "content": "A1 " + ("X" * 700), "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "OLD_TOOL " + ("T" * 500)},
+            {"role": "assistant", "content": "A2 " + ("Y" * 700), "tool_calls": [{"id": "c2", "function": {"name": "bash", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": newest_tool},
+        ]
+        # Budget large enough to hold system + active_prompt + newest_tool once older messages shrink
+        qhistory._compact_history_if_needed(h, history_limit=2300)
+        assert any(m.get("role") == "user" and m.get("content") == active_prompt for m in h)
+        assert h[-1]["content"] == newest_tool
+        assert qhistory._history_bytes(h) <= 2300
+
+        # Incremental tracker matches _history_bytes and _estimate_tokens
+        tracker = qhistory._IncrementalHistoryBudget(h)
+        assert tracker.total_bytes == qhistory._history_bytes(h)
+        total_ascii = tracker.total_ascii_items + 2 + 2 * max(0, len(h) - 1)
+        assert (tracker.total_non_ascii + (total_ascii + 2) // 3) == qhistory._estimate_tokens(h)
+
+        # Cloud _effective_limits deducts max_tokens and tools overhead
+        big_tools = [{"type": "function", "function": {"name": f"t{i}", "description": "D" * 1000}} for i in range(10)]
+        b_def, t_def = qhistory._effective_limits(240000, tools=big_tools, max_tokens=32768)
+        assert b_def < 240000
+        assert t_def <= 120000 - 32768
+
+        # _format_openai_messages never emits empty tool_call_id
+        msgs = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash", "arguments": {"command": "id"}}}]},
+            {"role": "tool", "tool_call_id": "", "content": "uid=1000"},
+        ]
+        formatted = qhistory._format_openai_messages(msgs)
+        asst_tc_id = formatted[1]["tool_calls"][0]["id"]
+        assert asst_tc_id
+        assert formatted[2]["tool_call_id"] == asst_tc_id
+
+    def test_cli_mode_redacts_active_api_key_in_turn_errors(self, monkeypatch):
+        """_run_cli forwards llm_config api_key to _run_turn redact_secrets so CLI errors scrub the key."""
+        shown: list[str] = []
+        monkeypatch.setattr(qrpc, "show", shown.append)
+        monkeypatch.setattr(qconfig, "show", shown.append)
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+
+        secret = "sk-cli-secret-99999"
+        inputs = iter(["trigger error", "/quit"])
+        monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+
+        def failing_chat(_h, _reg, on_delta=None):
+            raise httpx.HTTPError(f"raw upstream error exposing {secret}")
+
+        asyncio.run(
+            qrpc._run_cli(
+                client.build_parser().parse_args([]),
+                {},
+                failing_chat,
+                lambda n, a: ("", False),
+                llm_config={"api_key": secret, "max_steps": 2, "max_tokens": 2048},
+            )
+        )
+        combined = "\n".join(str(x) for x in shown)
+        assert secret not in combined
+        assert "***" in combined
+
+
+class TestWave2Hardening:
+    """Regression tests for Wave 2 (P1) client FD, parser, provider, pool, MCP, and RPC hardening."""
+
+    def test_harden_inherited_lock_fd_clears_inheritable_and_ignores_ebadf(self):
+        """_harden_inherited_lock_fd marks an open FD non-inheritable and ignores unopened FDs."""
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_inheritable(r_fd, True)
+            assert os.get_inheritable(r_fd) is True
+            client._harden_inherited_lock_fd(r_fd)
+            assert os.get_inheritable(r_fd) is False
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+        # Closed/unopened FD must not raise
+        client._harden_inherited_lock_fd(999)
+
+    def test_build_parser_mutually_exclusive_modes_and_non_empty_flags_and_token_size_cap(self, tmp_path):
+        """build_parser enforces exclusive modes and non-empty --model/--base-url; validate_caido_token_file caps size."""
+        parser = qconfig.build_parser()
+        # Compatible feature + mode combination still allowed
+        parsed = parser.parse_args(["--rpc", "--login", "--caido", "--model", " gpt-4o ", "--base-url", "https://api.openai.com/v1"])
+        assert parsed.rpc is True and parsed.login is True and parsed.model == "gpt-4o"
+
+        for bad_argv in (
+            ["--check", "--rpc"],
+            ["--test", "--caido-login"],
+            ["--rpc", "--caido-login"],
+            ["--model", "   "],
+            ["--base-url", ""],
+            ["--base-url", "file:///etc/passwd"],
+            ["--base-url", "https://u:p@api.openai.com/v1"],
+        ):
+            with pytest.raises(SystemExit):
+                parser.parse_args(bad_argv)
+
+        # Oversized token.json rejected cleanly
+        tok_dir = tmp_path / ".caido-mcp"
+        tok_dir.mkdir()
+        (tok_dir / "token.json").write_text(
+            json.dumps({"accessToken": "A" * (qconfig._CAIDO_TOKEN_MAX_BYTES + 100)}),
+            encoding="utf-8",
+        )
+        ok, err_msg = qconfig.validate_caido_token_file(tmp_path)
+        assert ok is False and "размер" in err_msg
+
+        # ScopeReader.read_with_status returns atomic (text, truncated)
+        sf = tmp_path / "SCOPE.md"
+        sf.write_text("X" * 80, encoding="utf-8")
+        sr = qconfig.ScopeReader(max_bytes=32)
+        txt, trunc = sr.read_with_status(sf)
+        assert trunc is True and "[SCOPE.md truncated to 32 bytes]" in txt
+
+    def test_provider_split_name_fn_idx_partial_reuse_multiline_sse_bounded_body_and_reasoning_models(
+        self, monkeypatch
+    ):
+        """Providers handle split tool names, fn_idx partial reuse, multiline SSE, 4 MiB cap, env overrides, and reasoning models."""
+        # 1) _collect_tool_calls: split name + 2nd partial call sharing fn_idx=0
+        tool_calls = []
+        indexed = {}
+        qproviders._collect_tool_calls(
+            tool_calls,
+            indexed,
+            [{"function": {"index": 0, "name": "caido_", "arguments": '{"a": 1}'}}],
+        )
+        # Reusing fn_idx=0 for a second *partial* call must open a new slot and update indexed
+        qproviders._collect_tool_calls(
+            tool_calls,
+            indexed,
+            [{"function": {"index": 0, "name": "caido_", "arguments": '{"b":'}}],
+        )
+        qproviders._collect_tool_calls(
+            tool_calls,
+            indexed,
+            [{"function": {"index": 0, "name": "list_requests", "arguments": " 2}"}}],
+        )
+        assert len(tool_calls) == 2
+        qproviders._finalize_tool_calls(tool_calls)
+        assert tool_calls[0]["function"]["name"] == "caido_"
+        assert tool_calls[0]["function"]["arguments"] == {"a": 1}
+        assert tool_calls[1]["function"]["name"] == "caido_list_requests"
+        assert tool_calls[1]["function"]["arguments"] == {"b": 2}
+
+        # 2) Reasoning models omit temperature and use max_completion_tokens; env overrides work
+        monkeypatch.setenv("LLM_TIMEOUT", "45")
+        monkeypatch.setenv("LLM_READ_TIMEOUT", "90")
+        monkeypatch.setenv("LLM_TEMPERATURE", "0.2")
+        monkeypatch.setenv("LLM_THINK", "true")
+
+        _, _, _, r_payload, r_timeout = qproviders._prepare_openai_request(
+            [{"role": "user", "content": "hi"}],
+            [],
+            provider="openai",
+            model_name="o3-mini",
+            api_key="sk-test",
+            max_tokens=1500,
+        )
+        assert "temperature" not in r_payload
+        assert "max_tokens" not in r_payload
+        assert r_payload["max_completion_tokens"] == 1500
+        assert r_timeout.read == 90.0
+
+        _, _, _, std_payload, _ = qproviders._prepare_openai_request(
+            [{"role": "user", "content": "hi"}],
+            [],
+            provider="openai",
+            model_name="gpt-4o-mini",
+            api_key="sk-test",
+            max_tokens=1500,
+        )
+        assert std_payload["temperature"] == 0.2
+        assert std_payload["max_tokens"] == 1500
+
+        _, ol_payload, ol_timeout = qproviders._prepare_ollama_request(
+            [{"role": "user", "content": "hi"}],
+            [],
+        )
+        assert ol_payload["think"] is True
+        assert ol_payload["options"]["temperature"] == 0.2
+        assert ol_timeout.read == 90.0
+
+        # 3) Multi-line SSE data: event + bounded JSON body rejection
+        seen_mode = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_mode["n"] += 1
+            if seen_mode["n"] == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=(
+                        b'data: {"choices":[{"delta":\n'
+                        b'data: {"content":"MultiLineSSE"}}]}\n\n'
+                        b"data: [DONE]\n\n"
+                    ),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"x":"' + (b"Z" * (qproviders._MAX_RESPONSE_BYTES + 128)) + b'"}',
+            )
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+        monkeypatch.setattr(
+            httpx,
+            "Client",
+            lambda *a, **kw: orig_client(*a, transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
+        )
+
+        res = qproviders._post_chat_openai(
+            [{"role": "user", "content": "hi"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert res["content"] == "MultiLineSSE"
+
+        with pytest.raises(httpx.HTTPError, match="превышает лимит"):
+            qproviders._post_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                api_key="sk-test",
+            )
+
+    def test_http_transport_weakref_loop_pool_cert_eviction_and_running_loop_sync_call(
+        self, tmp_path, monkeypatch
+    ):
+        """AsyncClient pool uses WeakKeyDictionary, evicts stale cert_mtime clients, and _post_chat works inside a running loop."""
+        from qwen_client import http_transport as qht
+
+        cert = tmp_path / "ca.pem"
+        cert.write_text("v1", encoding="utf-8")
+        monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+
+        # Test sync cert_mtime eviction closes old client
+        closed_sync = []
+
+        from contextlib import nullcontext
+
+        class _FakeSyncClient:
+            def __init__(self, **_kw):
+                self.is_closed = False
+
+            def stream(self, *_a, **_kw):
+                return nullcontext(self)
+
+            def close(self):
+                self.is_closed = True
+                closed_sync.append(self)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(qht.httpx, "Client", _FakeSyncClient)
+            mp.setattr(qht, "_ORIG_HTTPX_CLIENT", _FakeSyncClient)
+            with qht._stream_request("GET", "https://example.com", label="t_evict", timeout=qproviders.OPENAI_TIMEOUT):
+                pass
+            st = cert.stat()
+            os.utime(cert, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+            with qht._stream_request("GET", "https://example.com", label="t_evict", timeout=qproviders.OPENAI_TIMEOUT):
+                pass
+            assert len(closed_sync) == 1
+            qht.close_http_clients()
+
+        # Verify WeakKeyDictionary releases closed loop automatically
+        import gc
+        import weakref
+
+        loop_holder = []
+
+        async def _check_pool():
+            loop = asyncio.get_running_loop()
+            loop_holder.append(weakref.ref(loop))
+            qht._ASYNC_HTTP_CLIENTS[loop] = {}
+
+        asyncio.run(_check_pool())
+        gc.collect()
+        assert loop_holder[0]() is None
+
+        # Verify _post_chat_openai works inside a running asyncio loop via _run_coro_sync
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "inside-loop"}}]},
+            )
+
+        transport = httpx.MockTransport(handler)
+        orig_async = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda *a, **kw: orig_async(*a, transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
+        )
+
+        async def _call_sync_inside_loop():
+            return qproviders._post_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                api_key="sk-test",
+            )
+
+        res = asyncio.run(_call_sync_inside_loop())
+        assert res["content"] == "inside-loop"
+
+    def test_mcp_failed_reconnect_invalidates_session_and_keeps_full_description(self, monkeypatch):
+        """Failed reconnect leaves session=None so next call immediately reconnects; >250 char descriptions are preserved."""
+        from qwen_client import app as qapp
+
+        long_desc = "D" * 400
+        shell_gen = {"n": 0}
+        call1_calls = []
+
+        class _FakeTransport:
+            def __init__(self, label: str, gen: int):
+                self.label = label
+                self.gen = gen
+
+            async def __aenter__(self):
+                return (f"{self.label}-{self.gen}", f"{self.label}-{self.gen}")
+
+            async def __aexit__(self, *a):
+                return False
+
+        class _FakeSession:
+            def __init__(self, r, _w):
+                self.label, gen_s = r.split("-")
+                self.gen = int(gen_s)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def initialize(self):
+                if self.label == "Shell" and self.gen == 2:
+                    raise RuntimeError("transient startup failure")
+
+            async def list_tools(self):
+                if self.label == "Shell":
+                    return types.SimpleNamespace(
+                        tools=[types.SimpleNamespace(name="bash", description=long_desc, inputSchema={})]
+                    )
+                return types.SimpleNamespace(
+                    tools=[types.SimpleNamespace(name="browser_navigate", description="nav", inputSchema={})]
+                )
+
+            async def call_tool(self, name, args):
+                call1_calls.append((self.gen, name))
+                if self.gen == 1:
+                    raise RuntimeError("broken pipe")
+                return types.SimpleNamespace(
+                    isError=False,
+                    content=[types.SimpleNamespace(text=f"recovered-gen-{self.gen}")],
+                )
+
+        def fake_stdio(params):
+            if params.command == "socat":
+                shell_gen["n"] += 1
+                return _FakeTransport("Shell", shell_gen["n"])
+            return _FakeTransport("Playwright", 1)
+
+        async def fake_run_cli(cur, registry, chat_fn, call_fn, **_kwargs):
+            assert registry["bash"][1]["function"]["description"] == long_desc
+            # Call 1 fails and triggers gen 2 reconnect (which fails) -> registry['bash'][0] must be None
+            out1, err1 = await call_fn("bash", {"command": "id"})
+            assert err1 is True and "переподключение не удалось" in out1
+            assert registry["bash"][0] is None
+            # Call 2 immediately reconnects to gen 3 and executes without touching dead gen 1
+            out2, err2 = await call_fn("bash", {"command": "id"})
+            assert err2 is False and out2 == "recovered-gen-3"
+            assert call1_calls == [(1, "bash"), (3, "bash")]
+
+        monkeypatch.setattr(client, "stdio_client", fake_stdio)
+        monkeypatch.setattr(client, "ClientSession", _FakeSession)
+        monkeypatch.setattr(client, "_run_cli", fake_run_cli)
+
+        rc = asyncio.run(qapp.main(client.build_parser().parse_args([])))
+        assert rc == 0
+
+    def test_rpc_strict_booleans_fallback_cancel_empty_prompt_and_manual_tool_start(self, monkeypatch):
+        """Strict bool checks reject 'false'/'0'; fallback cancel raises CancelledError; empty prompt errors; manual approval emits tool_start."""
+        from qwen_client import rpc_protocol as qrp
+
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+        emitted = []
+        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        monkeypatch.setattr(qrp, "_rpc_emit", emitted.append)
+
+        # 1) set_bypass rejects string "false" without enabling bypass
+        bypass_state = {"enabled": False}
+        assert qrp._apply_set_bypass({"cmd": "set_bypass", "enabled": "false"}, bypass_state) is False
+        assert bypass_state["enabled"] is False
+        assert emitted[-1]["event"] == "error"
+
+        # 2) _wait_for_approval fallback rejects non-bool allow and raises CancelledError on cancel
+        class _FallbackReader:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            async def readline(self):
+                return self._lines.pop(0) if self._lines else ""
+
+        emitted.clear()
+        r_bool = _FallbackReader(
+            [
+                json.dumps({"cmd": "approval", "id": "c1", "allow": "false"}) + "\n",
+                json.dumps({"cmd": "approval", "id": "c1", "allow": False}) + "\n",
+            ]
+        )
+        res_allow = asyncio.run(
+            qrp._wait_for_approval(r_bool, 10, "c1", "bash", {"command": "id"}, bypass_state={"enabled": False})
+        )
+        assert res_allow is False
+        assert any(e.get("event") == "error" for e in emitted)
+
+        r_cancel = _FallbackReader([json.dumps({"cmd": "cancel"}) + "\n"])
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                qrp._wait_for_approval(r_cancel, 10, "c2", "bash", {"command": "id"}, bypass_state={"enabled": False})
+            )
+
+        # 3) Empty prompt rejected, mismatched set_api_key emits warning, manual approval emits tool_start
+        emitted.clear()
+        chat_called = {"n": 0}
+
+        def chat_fn(h, reg, on_delta=None):
+            chat_called["n"] += 1
+            if not any(m.get("role") == "tool" for m in h):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "tc_m", "function": {"name": "bash", "arguments": {"command": "id"}}}],
+                }
+            return {"role": "assistant", "content": "done"}
+
+        class _PipeReader:
+            def __init__(self):
+                self._lines = [
+                    json.dumps({"cmd": "set_api_key", "provider": "aimlapi", "api_key": "k"}) + "\n",
+                    json.dumps({"cmd": "prompt", "text": "   "}) + "\n",
+                    json.dumps({"cmd": "prompt", "text": "run"}) + "\n",
+                ]
+
+            def push(self, obj: dict):
+                self._lines.append(json.dumps(obj) + "\n")
+
+            async def readline(self):
+                while not self._lines:
+                    await asyncio.sleep(0.01)
+                return self._lines.pop(0)
+
+            def close(self):
+                pass
+
+        async def _run_manual():
+            pipe = _PipeReader()
+            monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
+            cfg = {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-ok",
+                "history_limit": 240000,
+                "max_steps": 4,
+            }
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    client.build_parser().parse_args(["--rpc"]),
+                    {"bash": (None, {"type": "function", "function": {"name": "bash"}})},
+                    chat_fn,
+                    lambda n, a: ("uid=1000", False),
+                    llm_config=cfg,
+                )
+            )
+            for _ in range(100):
+                if any(e.get("event") == "approval_request" and e.get("id") == "tc_m" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            pipe.push({"cmd": "approval", "id": "tc_m", "allow": True})
+            for _ in range(100):
+                if any(e.get("event") == "assistant" and e.get("content") == "done" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=1.0)
+
+        asyncio.run(_run_manual())
+        assert any(e.get("event") == "warning" and "set_api_key" in e.get("message", "") for e in emitted)
+        assert any(e.get("event") == "error" and "Empty prompt" in e.get("message", "") for e in emitted)
+        events = [e.get("event") for e in emitted]
+        app_idx = events.index("approval_request")
+        ts_idx = events.index("tool_start")
+        tr_idx = events.index("tool_result")
+        assert app_idx < ts_idx < tr_idx
+        assert emitted[ts_idx]["auto_approved"] is False
+
+
+class TestWave3Cleanup:
+    """Regression tests for Wave 3 (P2) deduplication, RuntimeConfig consolidation, and override consistency."""
+
+    def test_extract_error_detail_handles_unread_stream_and_raw_bytes(self):
+        """_extract_error_detail avoids ResponseNotRead on unread httpx streams and parses raw_bytes."""
+        unread_resp = httpx.Response(
+            502,
+            request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+            stream=httpx.ByteStream(b'{"error":"gateway down"}'),
+        )
+        # Accessing unread_resp.text directly would raise httpx.ResponseNotRead
+        detail_unread = qredaction._extract_error_detail(unread_resp)
+        assert detail_unread == "Bad Gateway"
+
+        detail_bytes = qredaction._extract_error_detail(
+            unread_resp, raw_bytes=b'{"error":{"message":"overloaded"}}'
+        )
+        assert "overloaded" in detail_bytes
+
+    def test_invoke_apost_chat_honors_provider_and_client_overrides(self, monkeypatch):
+        """_invoke_apost_chat respects monkeypatches on client._post_chat_openai, client._post_chat_ollama, and providers._apost_chat."""
+        from qwen_client import app as qapp
+
+        seen = []
+
+        def fake_openai(h, tools, on_delta=None, **_kw):
+            seen.append("client_openai")
+            return {"role": "assistant", "content": "from-client-openai"}
+
+        def fake_ollama(h, tools, on_delta=None, **_kw):
+            seen.append("client_ollama")
+            return {"role": "assistant", "content": "from-client-ollama"}
+
+        async def fake_apost(h, tools, on_delta=None, **_kw):
+            seen.append("providers_apost")
+            return {"role": "assistant", "content": "from-providers-apost"}
+
+        async def _scenario():
+            with monkeypatch.context() as mp:
+                mp.setattr(client, "_post_chat_openai", fake_openai, raising=False)
+                res1 = await qapp._invoke_apost_chat(
+                    [], [], llm_cfg={"provider": "openai", "model": "gpt-4o-mini", "base_url": "https://api.openai.com/v1", "api_key": "k"}
+                )
+                assert res1["content"] == "from-client-openai"
+
+            with monkeypatch.context() as mp:
+                mp.setattr(client, "_post_chat_ollama", fake_ollama, raising=False)
+                res2 = await qapp._invoke_apost_chat(
+                    [], [], llm_cfg={"provider": "ollama", "model": "qwen", "base_url": "http://127.0.0.1:11434"}
+                )
+                assert res2["content"] == "from-client-ollama"
+
+            with monkeypatch.context() as mp:
+                mp.setattr(qproviders, "_apost_chat", fake_apost)
+                res3 = await qapp._invoke_apost_chat(
+                    [], [], llm_cfg={"provider": "ollama", "model": "qwen", "base_url": "http://127.0.0.1:11434"}
+                )
+                assert res3["content"] == "from-providers-apost"
+
+        asyncio.run(_scenario())
+        assert seen == ["client_openai", "client_ollama", "providers_apost"]
+
+    def test_runtime_config_and_flags_consistency(self):
+        """FLAGS matches parser options and RuntimeConfig.resolve_args respects client.a."""
+        parser = qconfig.build_parser()
+        option_names = {opt.lstrip("-") for action in parser._actions for opt in action.option_strings}
+        for flag in qconfig.FLAGS:
+            assert flag in option_names
+        assert set(qconfig._MODE_FLAGS) == {"caido-login", "check", "test", "rpc"}
+        assert "help" not in qconfig.FLAGS

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
+import math
 import os
+import re
 import threading
 import urllib.parse
 import httpx
@@ -55,6 +58,80 @@ from qwen_client.redaction import (
 _ORIG_RETRY_DELAY_SECONDS = _retry_delay_seconds
 _get_timeout = RuntimeConfig.resolve_timeout
 _get_default_ollama_model = RuntimeConfig.resolve_default_ollama_model
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_OPENAI_REASONING_MODEL_RE = re.compile(
+    r"^(?:[^/]+/)?(?:o1|o3|o4|gpt-5)(?:$|[.-])",
+    re.IGNORECASE,
+)
+
+
+def _run_coro_sync(coro_fn):
+    """Execute an async factory cleanly whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_fn())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(coro_fn())).result()
+
+
+def _parse_optional_positive_float_env(name: str) -> float | None:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return val
+
+
+def _resolve_provider_timeout(attr: str, default: httpx.Timeout) -> httpx.Timeout:
+    """Resolve provider timeout honoring client overrides, LLM_TIMEOUT, and LLM_READ_TIMEOUT."""
+    resolved = _get_timeout(attr, default)
+    if resolved is not default:
+        return resolved
+    total_to = _parse_optional_positive_float_env("LLM_TIMEOUT")
+    read_to = _parse_optional_positive_float_env("LLM_READ_TIMEOUT")
+    if total_to is None and read_to is None:
+        return resolved
+    connect = min(float(resolved.connect or 10.0), total_to) if total_to is not None else resolved.connect
+    write = total_to if total_to is not None else resolved.write
+    pool = min(float(resolved.pool or 10.0), total_to) if total_to is not None else resolved.pool
+    read = read_to if read_to is not None else total_to
+    return httpx.Timeout(connect=connect, read=read, write=write, pool=pool)
+
+
+def _resolve_temperature(default: float = 0.0) -> float:
+    raw = (os.getenv("LLM_TEMPERATURE") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError("LLM_TEMPERATURE must be a finite number between 0 and 2") from exc
+    if not math.isfinite(val) or val < 0.0 or val > 2.0:
+        raise ValueError("LLM_TEMPERATURE must be a finite number between 0 and 2")
+    return val
+
+
+def _resolve_think(default: bool = False) -> bool:
+    raw = (os.getenv("LLM_THINK") or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError("LLM_THINK must be a boolean (true/false/1/0)")
+
+
+def _is_openai_reasoning_model(model_name: str | None) -> bool:
+    if not isinstance(model_name, str) or not model_name.strip():
+        return False
+    return _OPENAI_REASONING_MODEL_RE.match(model_name.strip()) is not None
 
 
 def _sync_sleep_proxy(delay: float, cancel_event: threading.Event | None = None) -> bool:
@@ -102,8 +179,15 @@ def _merge_tool_call(target: dict, src: dict) -> None:
                     elif fval is not None and "arguments" not in fn:
                         fn["arguments"] = fval
                 elif fkey == "name":
-                    if isinstance(fval, str) and fval and not fn.get("name"):
-                        fn["name"] = fval
+                    if isinstance(fval, str) and fval:
+                        cur_name = fn.get("name")
+                        if not cur_name:
+                            fn["name"] = fval
+                        elif fval != cur_name:
+                            if len(fval) > len(cur_name) and fval.startswith(cur_name):
+                                fn["name"] = fval
+                            else:
+                                fn["name"] = cur_name + fval
                 elif fval is not None and (fkey not in fn or fn[fkey] is None):
                     fn[fkey] = fval
         elif isinstance(val, str):
@@ -166,15 +250,22 @@ def _collect_tool_calls(tool_calls: list, indexed: dict, incoming) -> None:
         elif fn_idx is not None:
             key = ("fn", fn_idx)
             slot = indexed.get(key)
+            has_new_call_fields = bool(
+                _is_complete_tool_call(tc)
+                or (isinstance(fn.get("name"), str) and fn.get("name"))
+                or (isinstance(fn.get("arguments"), str) and fn.get("arguments") != "")
+                or isinstance(fn.get("arguments"), dict)
+            )
             if slot is None:
                 slot = {}
                 indexed[key] = slot
                 tool_calls.append(slot)
                 _merge_tool_call(slot, tc)
-            elif not (_is_complete_tool_call(slot) and _is_complete_tool_call(tc)):
+            elif not (_is_complete_tool_call(slot) and has_new_call_fields):
                 _merge_tool_call(slot, tc)
             else:
                 new_slot: dict = {}
+                indexed[key] = new_slot
                 _merge_tool_call(new_slot, tc)
                 tool_calls.append(new_slot)
         else:
@@ -339,15 +430,15 @@ def _prepare_ollama_request(
         model=resolved_model,
         messages=_format_ollama_messages(messages),
         tools=tools,
-        think=False,
+        think=_resolve_think(False),
         stream=True,
         options=dict(
             num_ctx=resolved_num_ctx,
             num_predict=resolved_num_predict,
-            temperature=0,
+            temperature=_resolve_temperature(0.0),
         ),
     )
-    timeout = _get_timeout("OLLAMA_TIMEOUT", OLLAMA_TIMEOUT)
+    timeout = _resolve_provider_timeout("OLLAMA_TIMEOUT", OLLAMA_TIMEOUT)
     return chat_url, payload, timeout
 
 
@@ -467,6 +558,8 @@ def _post_chat_ollama_sync(
             if cancel_event is not None and cancel_event.is_set():
                 raise httpx.HTTPError("Запрос прерван")
             _consume_ollama_line(raw_line, r, state=state, on_delta=on_delta)
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.HTTPError("Запрос прерван")
 
     final_state = run_sync_stream_with_retries(
         "POST",
@@ -516,6 +609,8 @@ async def _apost_chat_ollama(
             if cancel_event is not None and cancel_event.is_set():
                 raise httpx.HTTPError("Запрос прерван")
             _consume_ollama_line(raw_line, r, state=state, on_delta=on_delta)
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.HTTPError("Запрос прерван")
 
     final_state = await run_async_stream_with_retries(
         "POST",
@@ -575,7 +670,7 @@ def _post_chat_ollama(
         finally:
             await aclose_http_clients()
 
-    return asyncio.run(_run())
+    return _run_coro_sync(_run)
 
 
 def _init_openai_state() -> dict:
@@ -705,14 +800,75 @@ def _prepare_openai_request(
         "model": resolved_model,
         "messages": _format_openai_messages(messages),
         "stream": True,
-        "temperature": 0,
-        "max_tokens": resolved_max_tokens,
     }
+    if _is_openai_reasoning_model(resolved_model):
+        payload["max_completion_tokens"] = resolved_max_tokens
+    else:
+        payload["temperature"] = _resolve_temperature(0.0)
+        payload["max_tokens"] = resolved_max_tokens
     if tools:
         payload["tools"] = tools
 
-    timeout = _get_timeout("OPENAI_TIMEOUT", OPENAI_TIMEOUT)
+    timeout = _resolve_provider_timeout("OPENAI_TIMEOUT", OPENAI_TIMEOUT)
     return provider_label, chat_url, headers, payload, timeout
+
+
+def _read_bounded_body(
+    r, *, provider_label: str, max_bytes: int = _MAX_RESPONSE_BYTES
+) -> bytes:
+    """Read response body synchronously up to max_bytes, preventing upstream OOM."""
+    iter_bytes = getattr(r, "iter_bytes", None)
+    if callable(iter_bytes):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in iter_bytes():
+            if not chunk:
+                continue
+            bchunk = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8", errors="replace")
+            total += len(bchunk)
+            if total > max_bytes:
+                raise httpx.HTTPError(
+                    f"{provider_label}: тело ответа превышает лимит {max_bytes} байт"
+                )
+            chunks.append(bchunk)
+        if chunks:
+            return b"".join(chunks)
+    raw = r.read()
+    braw = raw if isinstance(raw, (bytes, bytearray)) else str(raw or "").encode("utf-8", errors="replace")
+    if len(braw) > max_bytes:
+        raise httpx.HTTPError(
+            f"{provider_label}: тело ответа превышает лимит {max_bytes} байт"
+        )
+    return bytes(braw)
+
+
+async def _aread_bounded_body(
+    r, *, provider_label: str, max_bytes: int = _MAX_RESPONSE_BYTES
+) -> bytes:
+    """Read response body asynchronously up to max_bytes, preventing upstream OOM."""
+    aiter_bytes = getattr(r, "aiter_bytes", None)
+    if callable(aiter_bytes):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in aiter_bytes():
+            if not chunk:
+                continue
+            bchunk = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8", errors="replace")
+            total += len(bchunk)
+            if total > max_bytes:
+                raise httpx.HTTPError(
+                    f"{provider_label}: тело ответа превышает лимит {max_bytes} байт"
+                )
+            chunks.append(bchunk)
+        if chunks:
+            return b"".join(chunks)
+    raw = await r.aread()
+    braw = raw if isinstance(raw, (bytes, bytearray)) else str(raw or "").encode("utf-8", errors="replace")
+    if len(braw) > max_bytes:
+        raise httpx.HTTPError(
+            f"{provider_label}: тело ответа превышает лимит {max_bytes} байт"
+        )
+    return bytes(braw)
 
 
 def _process_openai_json_body(
@@ -743,6 +899,40 @@ def _process_openai_json_body(
         )
 
 
+def _flush_sse_data_buffer(
+    sse_data_buf: list[str],
+    r,
+    *,
+    provider_label: str,
+    api_key: str,
+    state: dict,
+    on_delta,
+) -> None:
+    """Parse buffered multi-line SSE data payload as JSON and consume it."""
+    if not sse_data_buf:
+        return
+    payload_str = "\n".join(sse_data_buf).strip()
+    sse_data_buf.clear()
+    if not payload_str:
+        return
+    try:
+        data = json.loads(payload_str)
+    except json.JSONDecodeError as exc:
+        detail = _redact_secret(exc.msg, api_key)
+        raise httpx.HTTPError(
+            f"{provider_label}: некорректный JSON в потоке ответа ({detail})"
+        ) from None
+    if isinstance(data, dict):
+        _consume_openai_chunk(
+            data,
+            r,
+            provider_label=provider_label,
+            api_key=api_key,
+            state=state,
+            on_delta=on_delta,
+        )
+
+
 def _process_openai_sse_line(
     raw_line,
     r,
@@ -753,18 +943,39 @@ def _process_openai_sse_line(
     on_delta,
     non_sse_lines: list[str],
     saw_sse_box: list[bool],
+    sse_data_buf: list[str] | None = None,
+    non_sse_bytes_box: list[int] | None = None,
 ) -> bool:
-    """Process one SSE line; returns True if [DONE] sentinel reached."""
+    """Process one SSE line (supporting multi-line data: events); returns True if [DONE]."""
     line = (
         raw_line.strip()
         if isinstance(raw_line, str)
         else raw_line.decode("utf-8", errors="replace").strip()
     )
-    if not line or line.startswith(":"):
+    if not line:
+        if sse_data_buf:
+            _flush_sse_data_buffer(
+                sse_data_buf,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
+        return False
+    if line.startswith(":"):
         return False
     if line.startswith(("event:", "id:", "retry:")):
         return False
     if not line.startswith("data:"):
+        cur_bytes = non_sse_bytes_box[0] if non_sse_bytes_box is not None else sum(len(x) for x in non_sse_lines)
+        new_bytes = cur_bytes + len(line.encode("utf-8", errors="replace")) + 1
+        if new_bytes > _MAX_RESPONSE_BYTES:
+            raise httpx.HTTPError(
+                f"{provider_label}: поток ответа превышает лимит {_MAX_RESPONSE_BYTES} байт"
+            )
+        if non_sse_bytes_box is not None:
+            non_sse_bytes_box[0] = new_bytes
         non_sse_lines.append(line)
         return False
     saw_sse_box[0] = True
@@ -772,14 +983,47 @@ def _process_openai_sse_line(
     if not payload_str:
         return False
     if payload_str == "[DONE]":
+        if sse_data_buf:
+            _flush_sse_data_buffer(
+                sse_data_buf,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
         return True
-    try:
-        data = json.loads(payload_str)
-    except json.JSONDecodeError as exc:
-        detail = _redact_secret(exc.msg, api_key)
+
+    if sse_data_buf is None:
+        try:
+            data = json.loads(payload_str)
+        except json.JSONDecodeError as exc:
+            detail = _redact_secret(exc.msg, api_key)
+            raise httpx.HTTPError(
+                f"{provider_label}: некорректный JSON в потоке ответа ({detail})"
+            ) from None
+        if isinstance(data, dict):
+            _consume_openai_chunk(
+                data,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
+        return False
+
+    sse_data_buf.append(payload_str)
+    if sum(len(part) for part in sse_data_buf) > _MAX_RESPONSE_BYTES:
         raise httpx.HTTPError(
-            f"{provider_label}: некорректный JSON в потоке ответа ({detail})"
-        ) from None
+            f"{provider_label}: SSE-событие превышает лимит {_MAX_RESPONSE_BYTES} байт"
+        )
+    joined = "\n".join(sse_data_buf)
+    try:
+        data = json.loads(joined)
+    except json.JSONDecodeError:
+        return False
+    sse_data_buf.clear()
     if isinstance(data, dict):
         _consume_openai_chunk(
             data,
@@ -870,8 +1114,9 @@ def _post_chat_openai_sync(
             ctype = str(resp_headers.get("content-type") or "").lower()
 
         if "application/json" in ctype and "text/event-stream" not in ctype:
+            raw_body = _read_bounded_body(r, provider_label=provider_label)
             _process_openai_json_body(
-                r.read(),
+                raw_body,
                 r,
                 provider_label=provider_label,
                 api_key=api_key,
@@ -882,6 +1127,8 @@ def _post_chat_openai_sync(
 
         saw_sse_box = [False]
         non_sse_lines: list[str] = []
+        non_sse_bytes_box = [0]
+        sse_data_buf: list[str] = []
         for raw_line in r.iter_lines():
             if cancel_event is not None and cancel_event.is_set():
                 raise httpx.HTTPError("Запрос прерван")
@@ -894,8 +1141,21 @@ def _post_chat_openai_sync(
                 on_delta=on_delta,
                 non_sse_lines=non_sse_lines,
                 saw_sse_box=saw_sse_box,
+                sse_data_buf=sse_data_buf,
+                non_sse_bytes_box=non_sse_bytes_box,
             ):
                 break
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.HTTPError("Запрос прерван")
+        if sse_data_buf:
+            _flush_sse_data_buffer(
+                sse_data_buf,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
         if not saw_sse_box[0] and non_sse_lines:
             _process_openai_json_body(
                 "\n".join(non_sse_lines),
@@ -960,7 +1220,7 @@ async def _apost_chat_openai(
             ctype = str(resp_headers.get("content-type") or "").lower()
 
         if "application/json" in ctype and "text/event-stream" not in ctype:
-            raw_body = await r.aread()
+            raw_body = await _aread_bounded_body(r, provider_label=provider_label)
             _process_openai_json_body(
                 raw_body,
                 r,
@@ -973,6 +1233,8 @@ async def _apost_chat_openai(
 
         saw_sse_box = [False]
         non_sse_lines: list[str] = []
+        non_sse_bytes_box = [0]
+        sse_data_buf: list[str] = []
         async for raw_line in r.aiter_lines():
             if cancel_event is not None and cancel_event.is_set():
                 raise httpx.HTTPError("Запрос прерван")
@@ -985,8 +1247,21 @@ async def _apost_chat_openai(
                 on_delta=on_delta,
                 non_sse_lines=non_sse_lines,
                 saw_sse_box=saw_sse_box,
+                sse_data_buf=sse_data_buf,
+                non_sse_bytes_box=non_sse_bytes_box,
             ):
                 break
+        if cancel_event is not None and cancel_event.is_set():
+            raise httpx.HTTPError("Запрос прерван")
+        if sse_data_buf:
+            _flush_sse_data_buffer(
+                sse_data_buf,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
         if not saw_sse_box[0] and non_sse_lines:
             _process_openai_json_body(
                 "\n".join(non_sse_lines),
@@ -1059,7 +1334,7 @@ def _post_chat_openai(
         finally:
             await aclose_http_clients()
 
-    return asyncio.run(_run())
+    return _run_coro_sync(_run)
 
 
 async def _apost_chat(

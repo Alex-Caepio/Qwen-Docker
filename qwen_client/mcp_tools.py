@@ -141,7 +141,7 @@ async def add_mcp_server(
                     type="function",
                     function=dict(
                         name=tool.name,
-                        description=(tool.description or "")[:250],
+                        description=tool.description or "",
                         parameters=normalize_schema(tool.inputSchema),
                     ),
                 ),
@@ -170,6 +170,22 @@ async def call_mcp_tool(
         return f"Ошибка: неизвестный инструмент {name!r}", True
 
     session = registry[name][0]
+    if session is None:
+        if check_or_test:
+            raise RuntimeError(f"Инструмент {name!r} отключён")
+        if reconnect_cb is None:
+            return f"Ошибка: инструмент {name!r} временно недоступен (сессия закрыта)", True
+        try:
+            await reconnect_cb(name)
+        except Exception as rec_exc:
+            return (
+                f"Ошибка: инструмент {name!r} недоступен (переподключение не удалось: {rec_exc})",
+                True,
+            )
+        session = registry[name][0]
+        if session is None:
+            return f"Ошибка: инструмент {name!r} недоступен после переподключения", True
+
     try:
         result = await asyncio.wait_for(session.call_tool(name, args), timeout=timeout)
     except asyncio.TimeoutError:
