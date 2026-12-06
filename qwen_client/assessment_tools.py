@@ -637,6 +637,79 @@ def _clip_str(val: object, max_len: int) -> str:
     return text[: max_len - 1] + "…"
 
 
+def _compact_diagnostics(
+    raw_diag: object,
+    *,
+    path_len: int,
+    key_limit: int,
+    key_str_len: int,
+    keep_content_type: bool,
+    keep_empty_lists: bool,
+) -> dict | None:
+    if not isinstance(raw_diag, dict):
+        return None
+    out: dict = {}
+    if isinstance(raw_diag.get("method"), str):
+        out["method"] = _clip_str(raw_diag["method"], 32)
+    if isinstance(raw_diag.get("path"), str):
+        out["path"] = _clip_str(raw_diag["path"], path_len)
+    if "status" in raw_diag:
+        st = raw_diag["status"]
+        if st is None or (isinstance(st, int) and not isinstance(st, bool)):
+            out["status"] = st
+    if (
+        keep_content_type
+        and isinstance(raw_diag.get("content_type"), str)
+        and raw_diag["content_type"]
+    ):
+        out["content_type"] = _clip_str(raw_diag["content_type"], 64)
+    for int_key in ("bytes", "duration_ms"):
+        val = raw_diag.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[int_key] = val
+    for tag_key in ("owasp_api", "cwe"):
+        val = raw_diag.get(tag_key)
+        if isinstance(val, str) and val.strip():
+            out[tag_key] = _clip_str(val.strip(), 32)
+    raw_bvp = raw_diag.get("baseline_vs_probe")
+    if isinstance(raw_bvp, dict):
+        bvp_out: dict = {}
+        for st_key in ("baseline_status", "probe_status"):
+            if st_key in raw_bvp:
+                val = raw_bvp[st_key]
+                if val is None or (isinstance(val, int) and not isinstance(val, bool)):
+                    bvp_out[st_key] = val
+        for b_key in ("baseline_bytes", "probe_bytes"):
+            val = raw_bvp.get(b_key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                bvp_out[b_key] = val
+        for list_key, count_key in (
+            ("added_keys", "added_count"),
+            ("removed_keys", "removed_count"),
+            ("changed_keys", "changed_count"),
+        ):
+            raw_list = raw_bvp.get(list_key)
+            if not isinstance(raw_list, list):
+                continue
+            clean_keys = [
+                _clip_str(k.strip(), key_str_len)
+                for k in raw_list
+                if isinstance(k, str) and k.strip()
+            ]
+            if key_limit > 0:
+                if clean_keys:
+                    bvp_out[list_key] = clean_keys[:key_limit]
+                    if len(clean_keys) > key_limit:
+                        bvp_out[count_key] = len(clean_keys)
+                elif keep_empty_lists:
+                    bvp_out[list_key] = []
+            elif clean_keys:
+                bvp_out[count_key] = len(clean_keys)
+        if bvp_out:
+            out["baseline_vs_probe"] = bvp_out
+    return out or None
+
+
 def _compact_assessment_items(
     payload: dict,
     *,
@@ -645,6 +718,11 @@ def _compact_assessment_items(
     rec_len: int,
     title_len: int,
     drop_extras: bool,
+    diag_path_len: int = 140,
+    diag_key_limit: int = 8,
+    diag_key_str_len: int = 40,
+    diag_keep_ct: bool = True,
+    diag_keep_empty_lists: bool = True,
 ) -> dict:
     out: dict = {}
     for key in ("requests", "method", "version", "status", "error", "truncated"):
@@ -674,6 +752,19 @@ def _compact_assessment_items(
             entry = dict(item)
             if "detail" in entry:
                 entry["detail"] = _clip_str(entry["detail"], detail_len)
+            if "diagnostics" in entry:
+                compact_diag = _compact_diagnostics(
+                    entry["diagnostics"],
+                    path_len=diag_path_len,
+                    key_limit=diag_key_limit,
+                    key_str_len=diag_key_str_len,
+                    keep_content_type=diag_keep_ct,
+                    keep_empty_lists=diag_keep_empty_lists,
+                )
+                if compact_diag is not None:
+                    entry["diagnostics"] = compact_diag
+                else:
+                    entry.pop("diagnostics", None)
             compact_results.append(entry)
         out["results"] = compact_results
     if isinstance(payload.get("findings"), list):
@@ -687,7 +778,17 @@ def _compact_assessment_items(
             if "evidence" in entry:
                 entry["evidence"] = _clip_str(entry["evidence"], evidence_len)
             if "recommendation" in entry:
-                entry["recommendation"] = _clip_str(entry["recommendation"], rec_len)
+                if rec_len <= 0:
+                    entry.pop("recommendation", None)
+                else:
+                    entry["recommendation"] = _clip_str(entry["recommendation"], rec_len)
+            for tag_key in ("owasp_api", "cwe"):
+                if tag_key in entry:
+                    tag_val = entry[tag_key]
+                    if isinstance(tag_val, str) and tag_val.strip():
+                        entry[tag_key] = _clip_str(tag_val.strip(), 32)
+                    else:
+                        entry.pop(tag_key, None)
             compact_findings.append(entry)
         out["findings"] = compact_findings
     for key, val in payload.items():
@@ -724,31 +825,65 @@ def _bounded_assessment_json(
         len(payload["findings"]) if isinstance(payload.get("findings"), list) else 0
     )
 
-    for params in (
-        dict(detail_len=180, evidence_len=280, rec_len=160, title_len=120, drop_extras=False),
-        dict(detail_len=100, evidence_len=140, rec_len=90, title_len=90, drop_extras=True),
-        dict(detail_len=60, evidence_len=80, rec_len=0, title_len=60, drop_extras=True),
-    ):
+    tiers = (
+        dict(
+            detail_len=180,
+            evidence_len=280,
+            rec_len=160,
+            title_len=120,
+            drop_extras=False,
+            diag_path_len=140,
+            diag_key_limit=8,
+            diag_key_str_len=40,
+            diag_keep_ct=True,
+            diag_keep_empty_lists=True,
+        ),
+        dict(
+            detail_len=100,
+            evidence_len=140,
+            rec_len=90,
+            title_len=90,
+            drop_extras=True,
+            diag_path_len=96,
+            diag_key_limit=4,
+            diag_key_str_len=32,
+            diag_keep_ct=False,
+            diag_keep_empty_lists=False,
+        ),
+        dict(
+            detail_len=60,
+            evidence_len=80,
+            rec_len=0,
+            title_len=60,
+            drop_extras=True,
+            diag_path_len=64,
+            diag_key_limit=2,
+            diag_key_str_len=24,
+            diag_keep_ct=False,
+            diag_keep_empty_lists=False,
+        ),
+        dict(
+            detail_len=40,
+            evidence_len=60,
+            rec_len=0,
+            title_len=50,
+            drop_extras=True,
+            diag_path_len=48,
+            diag_key_limit=0,
+            diag_key_str_len=20,
+            diag_keep_ct=False,
+            diag_keep_empty_lists=False,
+        ),
+    )
+
+    for params in tiers:
         cand = _compact_assessment_items(payload, **params)
-        if params["rec_len"] == 0 and isinstance(cand.get("findings"), list):
-            for f in cand["findings"]:
-                f.pop("recommendation", None)
         cand_str = _dump(cand)
         if len(cand_str) <= limit:
             return cand_str
 
     # Progressively shrink findings then results at JSON array boundaries.
-    cand = _compact_assessment_items(
-        payload,
-        detail_len=60,
-        evidence_len=80,
-        rec_len=0,
-        title_len=60,
-        drop_extras=True,
-    )
-    if isinstance(cand.get("findings"), list):
-        for f in cand["findings"]:
-            f.pop("recommendation", None)
+    cand = _compact_assessment_items(payload, **tiers[-1])
     cand["truncated"] = True
     if orig_findings_total:
         cand["findings_total"] = orig_findings_total

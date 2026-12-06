@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import time
@@ -12,6 +13,7 @@ from .assessment_runner import (
     AssessmentInputError,
     DEFAULT_REQUEST_DEADLINE_SECONDS,
     _fetch,
+    _format_fetch_error,
     _in_scope,
     _opener,
     _origin,
@@ -1140,8 +1142,10 @@ def fetch_and_parse_openapi_spec(
             )
         except SSRFBlockedError as exc:
             raise AssessmentInputError(str(exc)) from exc
-        except OSError as exc:
-            raise AssessmentInputError(f"Не удалось загрузить OpenAPI-спецификацию: {type(exc).__name__}") from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise AssessmentInputError(
+                f"Не удалось загрузить OpenAPI-спецификацию: {_format_fetch_error(exc)}"
+            ) from exc
     if status >= 400:
         raise AssessmentInputError(f"Сервер вернул HTTP {status} при загрузке OpenAPI-спецификации.")
     if len(body) > MAX_OPENAPI_BYTES:

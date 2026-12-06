@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import http.client
 import json
 import re
 import secrets
@@ -22,6 +23,7 @@ from .assessment_runner import (
     MUTATING_METHOD_SET,
     ResponseTooLarge,
     _apply_setup_vars,
+    _build_diagnostics,
     _delay,
     _execute_setup_request,
     _fetch,
@@ -87,6 +89,16 @@ API_CHECK_RULES = {
         "api.openapi-drift",
         "api.undocumented-fields",
     ),
+}
+API_CHECK_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "json_exposure": ("API3:2023", "CWE-200"),
+    "graphql_schema": ("API8:2023", "CWE-200"),
+    "jwt_none": ("API2:2023", "CWE-287"),
+    "nosql_operator": ("API8:2023", "CWE-943"),
+    "mass_assignment": ("API3:2023", "CWE-915"),
+    "rate_limit": ("API4:2023", "CWE-770"),
+    "ssrf_probe": ("API7:2023", "CWE-918"),
+    "openapi_inventory": ("API9:2023", "CWE-1059"),
 }
 DEFAULT_SENSITIVE_KEYS = (
     "password",
@@ -711,7 +723,7 @@ def run_api_assessment(
                     spec_summary = state["parsed_spec"]["spec_summary"]
             except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
                 aborted_detail = _format_fetch_error(exc)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, http.client.HTTPException) as exc:
                 aborted_detail = str(exc)[:240] if isinstance(exc, AssessmentInputError) else _format_fetch_error(exc)
 
         headers = dict(state["replay_headers"])
@@ -769,23 +781,93 @@ def run_api_assessment(
         content_type = state["content_type"]
         path = parsed.path or "/"
 
+        def _api_check_method(chk: str) -> str:
+            if chk == "graphql_schema":
+                return "GET" if state["graphql_is_get"] else "POST"
+            if chk in ("nosql_operator", "mass_assignment"):
+                return method if method in ("POST", "PUT", "PATCH") else "POST"
+            if chk == "rate_limit":
+                return "GET"
+            if chk == "ssrf_probe":
+                ssrf_t = state.get("ssrf_target")
+                if ssrf_t and ssrf_t[0] in ("json", "form"):
+                    return method if method in MUTATING_METHOD_SET else "POST"
+                return "GET"
+            return method
+
+        def _api_check_tags(chk: str, added_findings: list[dict]) -> tuple[str, str]:
+            if added_findings:
+                first_f = added_findings[0]
+                return first_f.get("owasp_api", ""), first_f.get("cwe", "")
+            return API_CHECK_CLASSIFICATION.get(chk, ("API8:2023", "CWE-200"))
+
+        def _make_api_diag(
+            chk: str,
+            *,
+            req_m: str,
+            resp=None,
+            duration_ms: int = 0,
+            added_findings: list[dict] | None = None,
+            bvp_b=None,
+            bvp_p=None,
+        ) -> dict:
+            owasp_api, cwe = _api_check_tags(chk, added_findings or [])
+            return _build_diagnostics(
+                method=req_m,
+                path=path,
+                status=resp[0] if resp else None,
+                headers=resp[1] if resp else None,
+                body=resp[2] if resp else None,
+                duration_ms=duration_ms,
+                owasp_api=owasp_api,
+                cwe=cwe,
+                baseline_resp=bvp_b,
+                probe_resp=bvp_p,
+            )
+
         for check in checks:
+            default_method = _api_check_method(check)
             if aborted_detail:
-                results.append({"scenario": check, "status": "error", "detail": aborted_detail})
+                results.append({
+                    "scenario": check,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _make_api_diag(check, req_m=default_method),
+                })
                 continue
             if budget_detail:
-                results.append({"scenario": check, "status": "inconclusive", "detail": budget_detail})
+                results.append({
+                    "scenario": check,
+                    "status": "inconclusive",
+                    "detail": budget_detail,
+                    "diagnostics": _make_api_diag(check, req_m=default_method),
+                })
                 continue
             if cancel_event is not None and cancel_event.is_set():
                 aborted_detail = "Проверка отменена"
-                results.append({"scenario": check, "status": "error", "detail": aborted_detail})
+                results.append({
+                    "scenario": check,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _make_api_diag(check, req_m=default_method),
+                })
                 continue
             if time.monotonic() > overall_deadline:
                 aborted_detail = "Превышен общий лимит времени проверки"
-                results.append({"scenario": check, "status": "error", "detail": aborted_detail})
+                results.append({
+                    "scenario": check,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _make_api_diag(check, req_m=default_method),
+                })
                 continue
 
             before = len(findings)
+            check_started = time.monotonic()
+            diag_method = default_method
+            last_resp = None
+            bvp_baseline = None
+            bvp_probe = None
             try:
                 detail = ""
                 http_error = False
@@ -793,15 +875,17 @@ def run_api_assessment(
 
                 if check == "json_exposure":
                     req_method = method
+                    diag_method = req_method
                     req_body = (
                         template_body.encode("utf-8")
                         if (req_method in MUTATING_METHOD_SET and location in ("json", "form"))
                         else None
                     )
                     req_ct = content_type if req_body is not None else None
-                    status, response_headers, response_body = fetch(
+                    last_resp = fetch(
                         url, req_method, req_body, req_content_type=req_ct
                     )
+                    status, response_headers, response_body = last_resp
                     decoded = _json_response(response_headers, response_body)
                     detail = f"{req_method} HTTP {status}; JSON: {'да' if decoded is not None else 'нет'}"
                     if status < 300 and decoded is not None:
@@ -841,7 +925,9 @@ def run_api_assessment(
                         )
 
                     req_method = "GET" if state["graphql_is_get"] else "POST"
-                    status, response_headers, response_body = _run_gql({"query": _GRAPHQL_INTROSPECTION_QUERY})
+                    diag_method = req_method
+                    last_resp = _run_gql({"query": _GRAPHQL_INTROSPECTION_QUERY})
+                    status, response_headers, response_body = last_resp
                     http_error = status >= 500
                     inconclusive = status in INCONCLUSIVE_STATUSES
                     decoded = _json_response(response_headers, response_body)
@@ -864,7 +950,9 @@ def run_api_assessment(
                     if not http_error and not inconclusive and is_gql_endpoint:
                         # Fallback __type(name: "Query") if __schema was blocked
                         if not schema_ok:
-                            st_t, rh_t, rb_t = _run_gql({"query": _GRAPHQL_TYPE_FALLBACK_QUERY})
+                            resp_t = _run_gql({"query": _GRAPHQL_TYPE_FALLBACK_QUERY})
+                            last_resp = resp_t
+                            st_t, rh_t, rb_t = resp_t
                             if st_t >= 500:
                                 http_error = True
                             else:
@@ -889,7 +977,9 @@ def run_api_assessment(
                         # Field suggestion leak ("Did you mean") probe
                         if not http_error:
                             suggest_query = f"query QwenAuditSuggest {{ qwenAuditInvalidField_{probe_id[:6]} }}"
-                            st_s, rh_s, rb_s = _run_gql({"query": suggest_query})
+                            resp_s = _run_gql({"query": suggest_query})
+                            last_resp = resp_s
+                            st_s, rh_s, rb_s = resp_s
                             if st_s >= 500:
                                 http_error = True
                             else:
@@ -911,7 +1001,9 @@ def run_api_assessment(
 
                         # Bounded alias / array batching probe
                         if not http_error:
-                            st_b, rh_b, rb_b = _run_gql({"query": _GRAPHQL_BATCH_ALIAS_QUERY})
+                            resp_b = _run_gql({"query": _GRAPHQL_BATCH_ALIAS_QUERY})
+                            last_resp = resp_b
+                            st_b, rh_b, rb_b = resp_b
                             if st_b >= 500:
                                 http_error = True
                             else:
@@ -935,12 +1027,14 @@ def run_api_assessment(
                                         {"query": "query QwenAuditArr1 { __typename }"},
                                         {"query": "query QwenAuditArr2 { __typename }"},
                                     ]
-                                    st_arr, rh_arr, rb_arr = fetch(
+                                    resp_arr = fetch(
                                         url,
                                         "POST",
                                         json.dumps(arr_payload).encode("utf-8"),
                                         req_content_type="application/json",
                                     )
+                                    last_resp = resp_arr
+                                    st_arr, rh_arr, rb_arr = resp_arr
                                     if st_arr >= 500:
                                         http_error = True
                                     else:
@@ -967,6 +1061,7 @@ def run_api_assessment(
 
                 elif check == "jwt_none":
                     req_method = method
+                    diag_method = req_method
                     req_body = (
                         template_body.encode("utf-8")
                         if (req_method in MUTATING_METHOD_SET and location in ("json", "form"))
@@ -975,12 +1070,18 @@ def run_api_assessment(
                     req_ct = content_type if req_body is not None else None
                     auth_headers = {**state["replay_headers"], "Authorization": state["authorization"]}
                     unauth_headers = dict(state["replay_headers"])
-                    baseline_status, baseline_headers, baseline_body = fetch(
+                    baseline_resp = fetch(
                         url, req_method, req_body, override_headers=auth_headers, req_content_type=req_ct
                     )
-                    unauth_status, unauth_headers_resp, unauth_body = fetch(
+                    baseline_status, baseline_headers, baseline_body = baseline_resp
+                    last_resp = baseline_resp
+                    unauth_resp = fetch(
                         url, req_method, req_body, override_headers=unauth_headers, req_content_type=req_ct
                     )
+                    unauth_status, unauth_headers_resp, unauth_body = unauth_resp
+                    last_resp = unauth_resp
+                    bvp_baseline = baseline_resp
+                    bvp_probe = unauth_resp
                     http_error = baseline_status >= 500 or unauth_status >= 500
                     inconclusive = baseline_status in INCONCLUSIVE_STATUSES or unauth_status in (404, 405, 429)
                     unauth_failed = unauth_status >= 400 or not _responses_equivalent(
@@ -1004,13 +1105,16 @@ def run_api_assessment(
                     ):
                         matched = False
                         matched_variant = ""
-                        probe_status, probe_headers, probe_body = fetch(
+                        probe_resp = fetch(
                             url,
                             req_method,
                             req_body,
                             override_headers={**state["replay_headers"], "Authorization": state["unsigned_jwt"]},
                             req_content_type=req_ct,
                         )
+                        probe_status, probe_headers, probe_body = probe_resp
+                        last_resp = probe_resp
+                        bvp_probe = probe_resp
                         http_error = http_error or probe_status >= 500
                         last_probe_status = probe_status
                         if 200 <= probe_status < 300 and _responses_equivalent(
@@ -1026,13 +1130,16 @@ def run_api_assessment(
                             matched = True
                             matched_variant = "none"
                         elif not http_error and probe_status not in (404, 405, 429):
-                            probe2_status, probe2_headers, probe2_body = fetch(
+                            probe2_resp = fetch(
                                 url,
                                 req_method,
                                 req_body,
                                 override_headers={**state["replay_headers"], "Authorization": state["unsigned_jwt_mixed"]},
                                 req_content_type=req_ct,
                             )
+                            probe2_status, probe2_headers, probe2_body = probe2_resp
+                            last_resp = probe2_resp
+                            bvp_probe = probe2_resp
                             http_error = http_error or probe2_status >= 500
                             last_probe_status = probe2_status
                             if 200 <= probe2_status < 300 and _responses_equivalent(
@@ -1066,12 +1173,15 @@ def run_api_assessment(
 
                 elif check == "nosql_operator":
                     nosql_method = method if method in ("POST", "PUT", "PATCH") else "POST"
+                    diag_method = nosql_method
                     j_body = state["json_body"]
                     field = state["field"]
                     baseline_payload = json.dumps(j_body, ensure_ascii=False).encode("utf-8")
-                    baseline_status, baseline_headers, baseline_body = fetch(
+                    baseline_resp = fetch(
                         url, nosql_method, baseline_payload, req_content_type="application/json"
                     )
+                    baseline_status, baseline_headers, baseline_body = baseline_resp
+                    last_resp = baseline_resp
                     http_error = baseline_status >= 500
                     inconclusive = baseline_status in INCONCLUSIVE_STATUSES
                     meaningful = (
@@ -1084,9 +1194,13 @@ def run_api_assessment(
                         changed_eq = json.loads(json.dumps(j_body))
                         node, key, original = _nested_string(changed_eq, field)
                         node[key] = {"$eq": original}
-                        probe_status, probe_headers, probe_body = fetch(
+                        probe_resp = fetch(
                             url, nosql_method, json.dumps(changed_eq, ensure_ascii=False).encode("utf-8"), req_content_type="application/json"
                         )
+                        probe_status, probe_headers, probe_body = probe_resp
+                        last_resp = probe_resp
+                        bvp_baseline = baseline_resp
+                        bvp_probe = probe_resp
                         http_error = http_error or probe_status >= 500
                         inconclusive = inconclusive or probe_status in INCONCLUSIVE_STATUSES
                         eq_matches_baseline = (
@@ -1106,9 +1220,12 @@ def run_api_assessment(
                             changed_ne = json.loads(json.dumps(j_body))
                             neg_node, neg_key, _ = _nested_string(changed_ne, field)
                             neg_node[neg_key] = {"$ne": original}
-                            neg_status, neg_headers, neg_body = fetch(
+                            neg_resp = fetch(
                                 url, nosql_method, json.dumps(changed_ne, ensure_ascii=False).encode("utf-8"), req_content_type="application/json"
                             )
+                            neg_status, neg_headers, neg_body = neg_resp
+                            last_resp = neg_resp
+                            bvp_probe = neg_resp
                             http_error = http_error or neg_status >= 500
                             inconclusive = inconclusive or neg_status in INCONCLUSIVE_STATUSES
                             eq_differs_from_neg = not _responses_equivalent(
@@ -1138,6 +1255,7 @@ def run_api_assessment(
 
                 elif check == "mass_assignment":
                     write_method = method if method in ("POST", "PUT", "PATCH") else "POST"
+                    diag_method = write_method
                     j_body = state["json_body"]
                     ma_target_path = state["ma_target_path"]
                     marker = f"audit-{secrets.token_hex(8)}"
@@ -1155,9 +1273,11 @@ def run_api_assessment(
                                 _nested_set(changed, ek, ev)
                                 extra_injected[ek] = ev
 
-                    write_status, write_headers, write_body = fetch(
+                    write_resp = fetch(
                         url, write_method, json.dumps(changed, ensure_ascii=False).encode("utf-8"), req_content_type="application/json"
                     )
+                    write_status, write_headers, write_body = write_resp
+                    last_resp = write_resp
                     http_error = write_status >= 500
                     inconclusive = write_status in INCONCLUSIVE_STATUSES
                     detail = f"{write_method} HTTP {write_status}; чтение не выполнено"
@@ -1183,7 +1303,9 @@ def run_api_assessment(
                         explicit_rb = state["readback_url"]
                         effective_rb = explicit_rb or resolved_loc or (url if (not persisted_fields and write_method in ("PUT", "PATCH")) else "")
                         if effective_rb:
-                            read_status, response_headers, response_body = fetch(effective_rb)
+                            read_resp = fetch(effective_rb)
+                            read_status, response_headers, response_body = read_resp
+                            last_resp = read_resp
                             http_error = read_status >= 500
                             inconclusive = read_status in INCONCLUSIVE_STATUSES
                             detail = f"{write_method} HTTP {write_status}; GET HTTP {read_status}"
@@ -1226,14 +1348,19 @@ def run_api_assessment(
                                     detail += "; cleanup пропущен (URL вне «Разрешённые изменения»)"
 
                 elif check == "rate_limit":
+                    diag_method = "GET"
                     statuses: list[int] = []
                     saw_rl_headers = False
                     saw_429 = False
+                    first_resp = None
                     first_body_decoded = None
                     for idx in range(4):
-                        st, rh, rb = fetch(url, "GET", no_delay=True)
+                        resp_rl = fetch(url, "GET", no_delay=True)
+                        last_resp = resp_rl
+                        st, rh, rb = resp_rl
                         statuses.append(st)
                         if idx == 0:
+                            first_resp = resp_rl
                             first_body_decoded = _json_response(rh, rb)
                             if st >= 500:
                                 http_error = True
@@ -1265,7 +1392,11 @@ def run_api_assessment(
                         and count < MAX_API_REQUESTS
                     ):
                         pag_url = _mutate_query_param(url, pag_param, "10000")
-                        p_st, p_rh, p_rb = fetch(pag_url, "GET", no_delay=True)
+                        resp_p = fetch(pag_url, "GET", no_delay=True)
+                        last_resp = resp_p
+                        bvp_baseline = first_resp
+                        bvp_probe = resp_p
+                        p_st, p_rh, p_rb = resp_p
                         if p_st >= 500:
                             http_error = True
                         elif 200 <= p_st < 300:
@@ -1315,12 +1446,18 @@ def run_api_assessment(
                             return fetch(url, ssrf_m, new_body, req_content_type="application/x-www-form-urlencoded")
                         return fetch(_mutate_query_param(url, s_param, val), "GET")
 
-                    st_a, rh_a, rb_a = _send_ssrf(canary_url)
+                    resp_a = _send_ssrf(canary_url)
+                    last_resp = resp_a
+                    st_a, rh_a, rb_a = resp_a
                     http_error = st_a >= 500
                     inconclusive = st_a in INCONCLUSIVE_STATUSES
                     detail = f"SSRF canary HTTP {st_a}"
                     if not http_error and not inconclusive:
-                        st_b, rh_b, rb_b = _send_ssrf(disallowed_url)
+                        resp_b = _send_ssrf(disallowed_url)
+                        last_resp = resp_b
+                        bvp_baseline = resp_a
+                        bvp_probe = resp_b
+                        st_b, rh_b, rb_b = resp_b
                         inconclusive = st_b in INCONCLUSIVE_STATUSES
                         text_a = rb_a.decode("utf-8", "replace").lower()
                         text_b = rb_b.decode("utf-8", "replace").lower()
@@ -1377,7 +1514,9 @@ def run_api_assessment(
                         else:
                             last_spec_status = 0
                             for cand_url in candidates[:3]:
-                                s_st, s_rh, s_rb = fetch(cand_url, "GET")
+                                resp_spec = fetch(cand_url, "GET")
+                                last_resp = resp_spec
+                                s_st, s_rh, s_rb = resp_spec
                                 last_spec_status = s_st
                                 if cand_url == url:
                                     fetched_url_directly = True
@@ -1408,6 +1547,7 @@ def run_api_assessment(
                     if parsed_spec is not None and not http_error and not inconclusive:
                         spec_summary = parsed_spec["spec_summary"]
                         req_method = method
+                        diag_method = req_method
                         if not fetched_url_directly:
                             req_body = (
                                 template_body.encode("utf-8")
@@ -1415,9 +1555,11 @@ def run_api_assessment(
                                 else None
                             )
                             req_ct = content_type if req_body is not None else None
-                            target_status, target_headers, target_body = fetch(
+                            resp_t = fetch(
                                 url, req_method, req_body, req_content_type=req_ct
                             )
+                            last_resp = resp_t
+                            target_status, target_headers, target_body = resp_t
                         http_error = target_status >= 500
 
                         if not http_error:
@@ -1465,16 +1607,62 @@ def run_api_assessment(
                     if inconclusive
                     else "clear"
                 )
-                results.append({"scenario": check, "status": status_label, "detail": detail})
+                results.append({
+                    "scenario": check,
+                    "status": status_label,
+                    "detail": detail,
+                    "diagnostics": _make_api_diag(
+                        check,
+                        req_m=diag_method,
+                        resp=last_resp,
+                        duration_ms=int(round((time.monotonic() - check_started) * 1000)),
+                        added_findings=findings[before:],
+                        bvp_b=bvp_baseline,
+                        bvp_p=bvp_probe,
+                    ),
+                })
             except _ApiBudgetExhausted as exc:
                 budget_detail = str(exc)
                 status_label = "finding" if len(findings) > before else "inconclusive"
-                results.append({"scenario": check, "status": status_label, "detail": budget_detail})
+                results.append({
+                    "scenario": check,
+                    "status": status_label,
+                    "detail": budget_detail,
+                    "diagnostics": _make_api_diag(
+                        check,
+                        req_m=diag_method,
+                        resp=last_resp,
+                        duration_ms=int(round((time.monotonic() - check_started) * 1000)),
+                        added_findings=findings[before:],
+                        bvp_b=bvp_baseline,
+                        bvp_p=bvp_probe,
+                    ),
+                })
             except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
                 aborted_detail = _format_fetch_error(exc)
-                results.append({"scenario": check, "status": "error", "detail": aborted_detail})
-            except (OSError, ValueError) as exc:
-                results.append({"scenario": check, "status": "error", "detail": _format_fetch_error(exc)})
+                results.append({
+                    "scenario": check,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _make_api_diag(
+                        check,
+                        req_m=diag_method,
+                        duration_ms=int(round((time.monotonic() - check_started) * 1000)),
+                        added_findings=findings[before:],
+                    ),
+                })
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                results.append({
+                    "scenario": check,
+                    "status": "error",
+                    "detail": _format_fetch_error(exc),
+                    "diagnostics": _make_api_diag(
+                        check,
+                        req_m=diag_method,
+                        duration_ms=int(round((time.monotonic() - check_started) * 1000)),
+                        added_findings=findings[before:],
+                    ),
+                })
 
     output = {
         "results": results,

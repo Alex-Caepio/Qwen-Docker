@@ -413,6 +413,19 @@ class TestEsModuleGraphAndJsContracts:
         ):
             assert f'"{dock_key}"' in views_js, f"Missing P1 Approval Dock key {dock_key!r} in views.js"
 
+        # 6. P2 Web UI contracts: diagnostics/baseline_vs_probe/OWASP/CWE preservation,
+        #    history detail for all statuses, findings filters, and enriched SARIF/HTML exports
+        assessment_exports_js = (WEB_DIR / "assessment_exports.js").read_text(encoding="utf-8")
+        for sym in ("sanitizeDiagnostics", "baseline_vs_probe", "owasp_api", "cwe"):
+            assert sym in assessment_helpers_js
+        assert "sanitizeDiagnostics" in assessment_js and "sanitizeDiagnostics" in messages_js
+        assert 'result.status === "error" || result.status === "inconclusive"' not in assessment_js
+        for filter_id in ("owasp-filter", "source-filter", "status-filter"):
+            assert filter_id in assessment_js
+        assert "shortDescription" in assessment_exports_js
+        assert "checkCount" in assessment_exports_js
+        assert "История проверок" in assessment_exports_js
+
     def test_assessment_catalog_frontend_parity(self):
         from qwen_ui_server import api_assessment, assessment_runner
 

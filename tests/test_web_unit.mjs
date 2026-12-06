@@ -1121,6 +1121,9 @@ function installAssessmentDom(env) {
     ["assessment-severity-bar", "div"],
     ["assessment-severity-summary", "div"],
     ["assessment-severity-filter", "select", { value: "all" }],
+    ["assessment-owasp-filter", "select", { value: "all" }],
+    ["assessment-source-filter", "select", { value: "all" }],
+    ["assessment-status-filter", "select", { value: "all" }],
     ["assessment-findings-empty", "p"],
     ["assessment-findings", "ol"],
     ["assessment-history-empty", "p"],
@@ -1215,6 +1218,154 @@ describe("assessment_exports.js", () => {
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
     assert.ok(!html.includes("<script>"));
+  });
+
+  it("enriches SARIF rule descriptors/check history and escapes all P2 HTML fields against XSS", () => {
+    const report = {
+      assets: [{ id: "a1", name: "https://api.example.org", scope: "scoped <b>api</b>" }],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "high",
+          status: "open",
+          title: "BOPLA <svg onload=alert(1)>",
+          evidence: "PATCH /api/users: role accepted",
+          recommendation: "Allowlist fields",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+          method: "PATCH",
+          target_url: "https://user:pass@api.example.org/api/users?token=secret123&page=1",
+        },
+        {
+          id: "f2",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "high",
+          status: "verified",
+          title: "BOPLA duplicate rule",
+          evidence: "PUT /api/profile",
+          recommendation: "Allowlist fields",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+          method: "PUT",
+          target_url: "https://api.example.org/api/profile",
+        },
+        {
+          id: "f3",
+          assetId: "a1",
+          source: "manual",
+          rule: "MANUAL",
+          severity: "low",
+          status: "open",
+          title: "Manual XSS tag check",
+          evidence: "Manual note",
+          recommendation: "Fix",
+          owasp_api: 'API8:2023<img src=x onerror="alert(2)">',
+          cwe: "CWE-79<script>bad()</script>",
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:30:00.000Z",
+          count: 1,
+          method: "PATCH",
+          summary: "https://api.example.org/api/users; <script>bad</script>",
+          spec_summary: {
+            title: "Shop <script>API</script>",
+            api_version: "1.0",
+            endpoint_count: 4,
+          },
+          comparison: [
+            {
+              role: "<owner>",
+              method: "GET",
+              url: "https://api.example.org/api/orders/1?api_key=leak",
+              status: 200,
+              bytes: 64,
+              sha256: "abcdef1234567890",
+            },
+          ],
+          outcomes: [
+            {
+              scenario: "mass_assignment",
+              status: "clear",
+              detail: "Поля отклонены <img src=x onerror=alert(3)>",
+              diagnostics: {
+                method: "PATCH",
+                path: "/api/users?<script>=1",
+                status: 400,
+                content_type: "application/json<script>",
+                bytes: 48,
+                duration_ms: 12,
+                owasp_api: "API3:2023",
+                cwe: "CWE-915",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 120,
+                  probe_status: 400,
+                  probe_bytes: 48,
+                  added_keys: ["<xss_key>"],
+                  removed_keys: ["old_key"],
+                  changed_keys: ["status"],
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const sarif = toSarif(report);
+    const rules = sarif.runs[0].tool.driver.rules;
+    assert.equal(rules.length, 2);
+    assert.equal(rules[0].id, "api.mass-assignment");
+    assert.equal(rules[0].shortDescription.text, "BOPLA <svg onload=alert(1)>");
+    assert.deepEqual(rules[0].properties.tags, ["API3:2023", "CWE-915"]);
+
+    const res0 = sarif.runs[0].results[0];
+    assert.equal(res0.properties.owasp_api, "API3:2023");
+    assert.equal(res0.properties.cwe, "CWE-915");
+    assert.equal(res0.properties.source, "active");
+    assert.equal(res0.properties.method, "PATCH");
+    assert.equal(res0.properties.status, "open");
+    assert.equal(res0.properties.target_url, "https://api.example.org/api/users?token=%5BREDACTED%5D&page=1");
+    assert.equal(JSON.stringify(sarif).includes("secret123"), false);
+    assert.equal(JSON.stringify(sarif).includes("user:pass"), false);
+
+    assert.equal(sarif.runs[0].properties.checkCount, 1);
+    assert.equal(sarif.runs[0].properties.findingCount, 3);
+    assert.equal(sarif.runs[0].properties.checks[0].method, "PATCH");
+    assert.equal(sarif.runs[0].properties.checks[0].outcomes[0].diagnostics.status, 400);
+    assert.equal(sarif.runs[0].properties.checks[0].comparison[0].url, "https://api.example.org/api/orders/1?api_key=%5BREDACTED%5D");
+
+    const html = toHtml(report);
+    assert.match(html, /default-src 'none'/);
+    assert.ok(html.includes("История проверок (1)"));
+    assert.ok(html.includes("API3:2023"));
+    assert.ok(html.includes("CWE-915"));
+    assert.ok(html.includes("Поля отклонены"));
+    assert.ok(html.includes("12 мс"));
+    assert.ok(html.includes("48 Б"));
+    assert.ok(html.includes("abcdef123456"));
+    // XSS payload must never appear unescaped in HTML output
+    assert.ok(!html.includes("<script>"));
+    assert.ok(!html.includes("<svg"));
+    assert.ok(!html.includes("<img"));
+    assert.ok(!html.includes("<owner>"));
+    assert.ok(!html.includes("<xss_key>"));
+    assert.ok(html.includes("&lt;svg onload=alert(1)&gt;"));
+    assert.ok(html.includes("&lt;img src=x onerror=&quot;alert(2)&quot;&gt;"));
+    assert.ok(html.includes("&lt;script&gt;bad()&lt;/script&gt;"));
+    assert.ok(html.includes("&lt;img src=x onerror=alert(3)&gt;"));
+    assert.ok(html.includes("&lt;xss_key&gt;"));
+    assert.ok(!html.includes("secret123"));
+    assert.ok(!html.includes("api_key=leak"));
   });
 });
 
@@ -1825,6 +1976,83 @@ describe("messages.js", () => {
     assert.match(card.textContent, /Без авторизации: да/);
     assert.match(card.textContent, /owner: HTTP 200 \(120 Б\)/);
     assert.match(card.textContent, /Shop API v2\.0 · endpoints: 6/);
+  });
+
+  it("renderMessages renders P2 diagnostics baseline_vs_probe details, comparison table, and OWASP/CWE badges", () => {
+    store.state.messages = [
+      {
+        id: "t-assess-p2",
+        role: "tool",
+        name: "assessment_run",
+        arguments: {
+          mode: "api",
+          request_method: "POST",
+          url: "https://staging.example.org/api/users",
+          checks: ["mass_assignment"],
+        },
+        content: JSON.stringify({
+          requests: 3,
+          method: "POST",
+          comparison: [
+            { role: "owner", method: "GET", url: "https://staging.example.org/api/orders/1", status: 200, bytes: 95, sha256: "deadbeef12345678" },
+            { role: "other", method: "GET", url: "https://staging.example.org/api/orders/1", status: 403, bytes: 24, sha256: "cafebabe87654321" },
+          ],
+          results: [
+            {
+              scenario: "mass_assignment",
+              status: "finding",
+              detail: "POST HTTP 200; приняты лишние поля",
+              diagnostics: {
+                method: "POST",
+                path: "/api/users",
+                status: 200,
+                content_type: "application/json",
+                bytes: 184,
+                duration_ms: 19,
+                owasp_api: "API3:2023",
+                cwe: "CWE-915",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 140,
+                  probe_status: 200,
+                  probe_bytes: 184,
+                  added_keys: ["role", "is_admin"],
+                  removed_keys: [],
+                  changed_keys: ["updated_at"],
+                  added_count: 3,
+                },
+              },
+            },
+          ],
+          findings: [
+            {
+              rule: "api.mass-assignment",
+              severity: "medium",
+              title: "Возможное массовое назначение (BOPLA)",
+              evidence: "POST /api/users: добавлено поле role",
+              recommendation: "Используйте явный allowlist полей.",
+              owasp_api: "API3:2023",
+              cwe: "CWE-915",
+            },
+          ],
+        }),
+        approved: true,
+        auto_approved: false,
+      },
+    ];
+    renderMessages();
+    const card = els.messagesList.children[0];
+    // Results table still has 1 row (diagnostics uses list, not nested tr)
+    const resultRows = card.querySelectorAll("tbody")[1].querySelectorAll("tr");
+    assert.equal(resultRows.length, 1);
+    assert.match(card.textContent, /API3:2023/);
+    assert.match(card.textContent, /CWE-915/);
+    assert.match(card.textContent, /POST \/api\/users/);
+    assert.match(card.textContent, /184 Б/);
+    assert.match(card.textContent, /19 мс/);
+    assert.match(card.textContent, /role, is_admin \(всего 3\)/);
+    assert.match(card.textContent, /deadbeef1234/);
+    assert.match(card.textContent, /owner: HTTP 200 \(95 Б\)/);
   });
 });
 
@@ -3818,5 +4046,578 @@ describe("assessment.js", () => {
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/live-sse\.example\.org\/api/);
     assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/live-sse\.example\.org\/api\/items/);
     assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
+  });
+
+  it("preserves and renders non-error detail, diagnostics, comparison, and OWASP/CWE across asset switches & checkedReport", async () => {
+    // 1. checkedReport preserves diagnostics (including status: null), comparison, spec_summary, method, owasp_api, cwe
+    // and strips unexpected keys / redacts query secrets in path
+    const reportObj = {
+      version: 1,
+      assets: [
+        { id: "a1", name: "https://staging.example.org", scope: "" },
+        { id: "a2", name: "https://other.example.org", scope: "" },
+      ],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "high",
+          title: "BOPLA",
+          evidence: "POST /api/users",
+          recommendation: "Allowlist",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+          method: "POST",
+          target_url: "https://staging.example.org/api/users",
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:00:00.000Z",
+          count: 1,
+          method: "POST",
+          summary: "https://staging.example.org/api/users; запросов: 2",
+          spec_summary: { title: "Users API", api_version: "1.2", endpoint_count: 5 },
+          comparison: [
+            { role: "owner", method: "GET", url: "https://staging.example.org/api/orders/1", status: 200, bytes: 80, sha256: "abc123def456" },
+          ],
+          outcomes: [
+            {
+              scenario: "headers",
+              status: "clear",
+              detail: "Все обязательные заголовки присутствуют",
+              diagnostics: {
+                method: "GET",
+                path: "/api/users?token=leak123",
+                status: 200,
+                content_type: "application/json",
+                bytes: 80,
+                duration_ms: 9,
+                owasp_api: "API8:2023",
+                cwe: "CWE-693",
+                secret_leak: "should-be-stripped",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 80,
+                  probe_status: 200,
+                  probe_bytes: 112,
+                  added_keys: ["role"],
+                  removed_keys: [],
+                  changed_keys: ["updated_at"],
+                },
+              },
+            },
+            {
+              scenario: "reflection",
+              status: "error",
+              detail: "Таймаут соединения",
+              diagnostics: {
+                method: "GET",
+                path: "/search",
+                status: null,
+                content_type: "",
+                bytes: 0,
+                duration_ms: 5000,
+                owasp_api: "API8:2023",
+                cwe: "CWE-79",
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const validated = checkedReport(reportObj);
+    assert.equal(validated.findings[0].owasp_api, "API3:2023");
+    assert.equal(validated.findings[0].cwe, "CWE-915");
+    assert.equal(validated.checks[0].method, "POST");
+    assert.equal(validated.checks[0].spec_summary.title, "Users API");
+    assert.equal(validated.checks[0].comparison[0].sha256, "abc123def456");
+    assert.equal(validated.checks[0].outcomes[0].diagnostics.path, "/api/users?token=%5BREDACTED%5D");
+    assert.equal(validated.checks[0].outcomes[0].diagnostics.secret_leak, undefined);
+    assert.deepEqual(validated.checks[0].outcomes[0].diagnostics.baseline_vs_probe.added_keys, ["role"]);
+    assert.equal(validated.checks[0].outcomes[1].diagnostics.status, null);
+
+    // 2. normalizeChatAssessmentEvent preserves diagnostics, comparison, spec_summary, method, owasp_api, cwe
+    const normChat = normalizeChatAssessmentEvent({
+      source: "chat",
+      mode: "api",
+      url: "https://staging.example.org/api/users",
+      method: "POST",
+      requests: 2,
+      results: [
+        {
+          scenario: "mass_assignment",
+          status: "finding",
+          detail: "Добавлено поле role",
+          diagnostics: {
+            method: "POST",
+            path: "/api/users",
+            status: 200,
+            content_type: "application/json",
+            bytes: 128,
+            duration_ms: 11,
+            owasp_api: "API3:2023",
+            cwe: "CWE-915",
+            baseline_vs_probe: {
+              baseline_status: 200,
+              baseline_bytes: 96,
+              probe_status: 200,
+              probe_bytes: 128,
+              added_keys: ["role"],
+              removed_keys: [],
+              changed_keys: [],
+            },
+          },
+        },
+      ],
+      findings: [
+        {
+          rule: "api.mass-assignment",
+          severity: "medium",
+          title: "BOPLA",
+          evidence: "role accepted",
+          recommendation: "Allowlist",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+        },
+      ],
+      comparison: reportObj.checks[0].comparison,
+      spec_summary: reportObj.checks[0].spec_summary,
+      timestamp: "2026-12-06T12:00:00.000Z",
+    });
+    assert.equal(normChat.method, "POST");
+    assert.equal(normChat.outcomes[0].diagnostics.owasp_api, "API3:2023");
+    assert.equal(normChat.findings[0].cwe, "CWE-915");
+    assert.equal(normChat.comparison.length, 1);
+    assert.equal(normChat.spec_summary.endpoint_count, 5);
+
+    // 3. UI renders clear/finding detail + diagnostics + comparison in active/history panels and preserves across asset switches
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-p2" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      return new Response(
+        JSON.stringify({
+          requests: 2,
+          method: "POST",
+          results: [
+            {
+              scenario: "headers",
+              status: "clear",
+              detail: "Заголовки в порядке (clear detail)",
+              diagnostics: {
+                method: "GET",
+                path: "/api/items",
+                status: 200,
+                content_type: "application/json",
+                bytes: 64,
+                duration_ms: 5,
+                owasp_api: "API8:2023",
+                cwe: "CWE-693",
+              },
+            },
+            {
+              scenario: "reflection",
+              status: "finding",
+              detail: "Маркер отражён (finding detail)",
+              diagnostics: {
+                method: "POST",
+                path: "/api/items",
+                status: 200,
+                content_type: "text/html",
+                bytes: 256,
+                duration_ms: 14,
+                owasp_api: "API8:2023",
+                cwe: "CWE-79",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 210,
+                  probe_status: 200,
+                  probe_bytes: 256,
+                  added_keys: ["debug_html"],
+                  removed_keys: [],
+                  changed_keys: [],
+                },
+              },
+            },
+          ],
+          findings: [
+            {
+              rule: "active.reflection",
+              severity: "medium",
+              title: "XSS reflection",
+              evidence: "POST /api/items",
+              recommendation: "Escape HTML",
+              owasp_api: "API8:2023",
+              cwe: "CWE-79",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+    domEnv.byId.get("assessment-asset-name").value = "https://other.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // Switch back to first asset and run active check
+    const assetSelect = domEnv.byId.get("assessment-asset");
+    const firstAssetId = assetSelect.children[0].value;
+    const secondAssetId = assetSelect.children[1].value;
+    assetSelect.value = firstAssetId;
+    assetSelect.dispatchEvent(new Event("change"));
+
+    domEnv.byId.get("assessment-active-url").value = "https://staging.example.org/api/items";
+    domEnv.byId.get("assessment-active-parameter").value = "q";
+    for (const cb of domEnv.byId.get("assessment-active-form").querySelectorAll('input[name="scenario"]')) {
+      cb.checked = cb.value === "headers" || cb.value === "reflection";
+    }
+    domEnv.byId.get("assessment-active-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const activeResultsText = domEnv.byId.get("assessment-active-results").textContent;
+    assert.match(activeResultsText, /Заголовки в порядке \(clear detail\)/);
+    assert.match(activeResultsText, /Маркер отражён \(finding detail\)/);
+    assert.match(activeResultsText, /debug_html/);
+    assert.match(activeResultsText, /API8:2023/);
+    assert.match(activeResultsText, /CWE-79/);
+
+    // History displays detail for ALL statuses (clear AND finding!)
+    const historyBeforeSwitch = domEnv.byId.get("assessment-history").textContent;
+    assert.match(historyBeforeSwitch, /без срабатываний · Заголовки в порядке \(clear detail\)/);
+    assert.match(historyBeforeSwitch, /находка · Маркер отражён \(finding detail\)/);
+    assert.match(historyBeforeSwitch, /debug_html/);
+
+    // Switch to asset 2 then back to asset 1 -> history details and diagnostics MUST survive!
+    assetSelect.value = secondAssetId;
+    assetSelect.dispatchEvent(new Event("change"));
+    assert.equal(domEnv.byId.get("assessment-history").children.length, 0);
+
+    assetSelect.value = firstAssetId;
+    assetSelect.dispatchEvent(new Event("change"));
+    const historyAfterSwitch = domEnv.byId.get("assessment-history").textContent;
+    assert.match(historyAfterSwitch, /Заголовки в порядке \(clear detail\)/);
+    assert.match(historyAfterSwitch, /Маркер отражён \(finding detail\)/);
+    assert.match(historyAfterSwitch, /debug_html/);
+    assert.match(domEnv.byId.get("assessment-findings").textContent, /API8:2023/);
+    assert.match(domEnv.byId.get("assessment-findings").textContent, /CWE-79/);
+  });
+
+  it("filters findings by OWASP API, source, status, and severity and resets filters on asset switch", async () => {
+    const seededReport = {
+      version: 1,
+      assets: [
+        { id: "a1", name: "https://api.example.org", scope: "" },
+        { id: "a2", name: "https://second.example.org", scope: "" },
+      ],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "active.access-comparison",
+          severity: "high",
+          title: "BOLA Finding",
+          evidence: "GET /orders/1",
+          recommendation: "Check authz",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+          owasp_api: "API1:2023",
+          cwe: "CWE-639",
+        },
+        {
+          id: "f2",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "medium",
+          title: "BOPLA Finding",
+          evidence: "PATCH /users",
+          recommendation: "Allowlist",
+          status: "verified",
+          updatedAt: "2026-12-06T12:01:00.000Z",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+        },
+        {
+          id: "f3",
+          assetId: "a1",
+          source: "manual",
+          rule: "MANUAL",
+          severity: "low",
+          title: "Manual Finding",
+          evidence: "Manual review",
+          recommendation: "Review",
+          status: "fixed",
+          updatedAt: "2026-12-06T12:02:00.000Z",
+        },
+      ],
+      checks: [],
+    };
+    domEnv.sessionStore.setItem("qwen-ui-assessment-v1", JSON.stringify({ report: seededReport, assetId: "a1" }));
+    initAssessmentPage({ initAuth: false });
+
+    const findingsList = domEnv.byId.get("assessment-findings");
+    const owaspEl = domEnv.byId.get("assessment-owasp-filter");
+    const sourceEl = domEnv.byId.get("assessment-source-filter");
+    const statusEl = domEnv.byId.get("assessment-status-filter");
+    const severityEl = domEnv.byId.get("assessment-severity-filter");
+
+    assert.equal(findingsList.children.length, 3);
+    const owaspOpts = owaspEl.children.map((o) => o.value);
+    assert.deepEqual(owaspOpts, ["all", "API1:2023", "API3:2023"]);
+
+    // Filter by OWASP API
+    owaspEl.value = "API1:2023";
+    owaspEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 1);
+    assert.match(findingsList.textContent, /BOLA Finding/);
+
+    // Reset OWASP, filter by source === 'manual'
+    owaspEl.value = "all";
+    owaspEl.dispatchEvent(new Event("change"));
+    sourceEl.value = "manual";
+    sourceEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 1);
+    assert.match(findingsList.textContent, /Manual Finding/);
+
+    // Reset source, filter by status === 'verified'
+    sourceEl.value = "all";
+    sourceEl.dispatchEvent(new Event("change"));
+    statusEl.value = "verified";
+    statusEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 1);
+    assert.match(findingsList.textContent, /BOPLA Finding/);
+
+    // Combine conflicting severity filter -> empty message
+    severityEl.value = "critical";
+    severityEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 0);
+    assert.equal(domEnv.byId.get("assessment-findings-empty").hidden, false);
+    assert.match(domEnv.byId.get("assessment-findings-empty").textContent, /По выбранным фильтрам находок нет/);
+
+    // Switch asset -> resets all filters back to "all"
+    const assetSelect = domEnv.byId.get("assessment-asset");
+    assetSelect.value = "a2";
+    assetSelect.dispatchEvent(new Event("change"));
+    assert.equal(severityEl.value, "all");
+    assert.equal(owaspEl.value, "all");
+    assert.equal(sourceEl.value, "all");
+    assert.equal(statusEl.value, "all");
+  });
+
+  it("renders diagnostics/comparison/spec_summary in access & api panels, preserves across JSON round-trip, and rejects malformed P2 metadata", async () => {
+    // Reject malformed P2 fields in checkedReport
+    const baseValid = {
+      version: 1,
+      assets: [{ id: "a1", name: "https://api.example.org", scope: "" }],
+      findings: [],
+      checks: [],
+    };
+    assert.throws(
+      () =>
+        checkedReport({
+          ...baseValid,
+          findings: [
+            {
+              id: "f1",
+              assetId: "a1",
+              source: "active",
+              rule: "api.jwt-none",
+              severity: "high",
+              title: "JWT",
+              evidence: "ev",
+              recommendation: "",
+              status: "open",
+              updatedAt: "2026-12-06T12:00:00.000Z",
+              owasp_api: { bad: true },
+            },
+          ],
+        }),
+      /версии 1/
+    );
+    assert.throws(
+      () =>
+        checkedReport({
+          ...baseValid,
+          checks: [
+            {
+              assetId: "a1",
+              kind: "active",
+              at: "2026-12-06T12:00:00.000Z",
+              count: 0,
+              summary: "ok",
+              outcomes: [{ scenario: "headers", status: "clear", detail: "ok", diagnostics: "bad" }],
+            },
+          ],
+        }),
+      /версии 1/
+    );
+    assert.throws(
+      () =>
+        checkedReport({
+          ...baseValid,
+          checks: [
+            {
+              assetId: "a1",
+              kind: "active",
+              at: "2026-12-06T12:00:00.000Z",
+              count: 0,
+              summary: "ok",
+              outcomes: [],
+              comparison: ["bad-entry"],
+            },
+          ],
+        }),
+      /версии 1/
+    );
+
+    let step = 0;
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-panels" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      step += 1;
+      if (step === 1) {
+        // Access comparison run
+        return new Response(
+          JSON.stringify({
+            requests: 2,
+            method: "GET",
+            comparison: [
+              { role: "owner", method: "GET", url: "https://api.example.org/orders/1", status: 200, bytes: 77, sha256: "1122334455667788" },
+              { role: "other", method: "GET", url: "https://api.example.org/orders/1", status: 403, bytes: 19, sha256: "8877665544332211" },
+            ],
+            results: [
+              {
+                scenario: "access",
+                status: "clear",
+                detail: "Доступ ограничен (403)",
+                diagnostics: {
+                  method: "GET",
+                  path: "/orders/1",
+                  status: 403,
+                  content_type: "application/json",
+                  bytes: 19,
+                  duration_ms: 8,
+                  owasp_api: "API1:2023",
+                  cwe: "CWE-639",
+                  baseline_vs_probe: {
+                    baseline_status: 200,
+                    baseline_bytes: 77,
+                    probe_status: 403,
+                    probe_bytes: 19,
+                    added_keys: [],
+                    removed_keys: ["total"],
+                    changed_keys: [],
+                  },
+                },
+              },
+            ],
+            findings: [],
+          }),
+          { status: 200 }
+        );
+      }
+      // API run
+      return new Response(
+        JSON.stringify({
+          requests: 2,
+          method: "GET",
+          spec_summary: { format: "openapi3", spec_version: "3.0.0", title: "Inventory API", api_version: "1.0", endpoint_count: 3 },
+          results: [
+            {
+              scenario: "openapi_inventory",
+              status: "finding",
+              detail: "Найдены недокументированные поля",
+              diagnostics: {
+                method: "GET",
+                path: "/openapi.json",
+                status: 200,
+                content_type: "application/json",
+                bytes: 512,
+                duration_ms: 15,
+                owasp_api: "API9:2023",
+                cwe: "CWE-1059",
+              },
+            },
+          ],
+          findings: [
+            {
+              rule: "api.openapi-drift",
+              severity: "low",
+              title: "OpenAPI drift",
+              evidence: "GET /openapi.json",
+              recommendation: "Update spec",
+              owasp_api: "API9:2023",
+              cwe: "CWE-1059",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+
+    domEnv.byId.get("assessment-asset-name").value = "https://api.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // Submit access comparison form
+    domEnv.byId.get("assessment-access-url").value = "https://api.example.org/orders/1";
+    domEnv.byId.get("assessment-access-owner-auth").value = "Bearer tok1";
+    domEnv.byId.get("assessment-access-other-auth").value = "Bearer tok2";
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const accessResultsText = domEnv.byId.get("assessment-access-results").textContent;
+    assert.match(accessResultsText, /Доступ ограничен \(403\)/);
+    assert.match(accessResultsText, /API1:2023/);
+    assert.match(accessResultsText, /CWE-639/);
+    assert.match(accessResultsText, /112233445566/);
+    assert.match(accessResultsText, /total/);
+
+    // Submit API form
+    domEnv.byId.get("assessment-api-url").value = "https://api.example.org/items";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "openapi_inventory";
+    }
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const apiResultsText = domEnv.byId.get("assessment-api-results").textContent;
+    assert.match(apiResultsText, /Найдены недокументированные поля/);
+    assert.match(apiResultsText, /Inventory API v1\.0 · endpoints: 3/);
+    assert.match(apiResultsText, /API9:2023/);
+    assert.match(apiResultsText, /CWE-1059/);
+
+    // JSON export/import round-trip preserves everything via checkedReport
+    const saved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    const reimported = checkedReport(JSON.parse(JSON.stringify(saved.report)));
+    assert.equal(reimported.checks.length, 2);
+    assert.equal(reimported.checks[0].comparison[0].sha256, "1122334455667788");
+    assert.deepEqual(reimported.checks[0].outcomes[0].diagnostics.baseline_vs_probe.removed_keys, ["total"]);
+    assert.equal(reimported.checks[1].spec_summary.title, "Inventory API");
+    assert.equal(reimported.findings[0].owasp_api, "API9:2023");
+    assert.equal(reimported.findings[0].cwe, "CWE-1059");
+
+    // SARIF round-trip preserves OWASP/CWE tags
+    const sarifRoundTrip = sarifFindings(toSarif(reimported));
+    assert.equal(sarifRoundTrip[0].owasp_api, "API9:2023");
+    assert.equal(sarifRoundTrip[0].cwe, "CWE-1059");
   });
 });

@@ -66,6 +66,9 @@ def test_assessment_html_csp_and_no_inline_handlers():
         "assessment-delete-asset",
         "assessment-severity-bar",
         "assessment-severity-filter",
+        "assessment-owasp-filter",
+        "assessment-source-filter",
+        "assessment-status-filter",
         "assessment-scope-viewer",
         "assessment-scope-refresh",
         "assessment-scope-targets",
@@ -128,6 +131,10 @@ def test_styles_css_preserves_assessment_styles():
         ".assessment-scope-columns",
         ".assessment-profile-grid",
         ".assessment-openapi-body",
+        ".assessment-filter-controls",
+        ".assessment-tag-strip",
+        ".assessment-diag-details",
+        ".assessment-cmp-table",
     ):
         assert cls in css, f"Missing assessment CSS rule for {cls}"
 

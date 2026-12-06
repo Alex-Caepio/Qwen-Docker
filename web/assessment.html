@@ -389,17 +389,48 @@
         </details>
         <div id="assessment-severity-bar" class="assessment-severity-bar" hidden>
           <div id="assessment-severity-summary" class="assessment-severity-summary" aria-label="Сводка по критичности"></div>
-          <label class="assessment-severity-filter">
-            <span>Критичность</span>
-            <select id="assessment-severity-filter" class="select-input">
-              <option value="all">Все</option>
-              <option value="critical">Критический</option>
-              <option value="high">Высокий</option>
-              <option value="medium">Средний</option>
-              <option value="low">Низкий</option>
-              <option value="info">Информация</option>
-            </select>
-          </label>
+          <div class="assessment-filter-controls">
+            <label class="assessment-severity-filter">
+              <span>Критичность</span>
+              <select id="assessment-severity-filter" class="select-input">
+                <option value="all">Все</option>
+                <option value="critical">Критический</option>
+                <option value="high">Высокий</option>
+                <option value="medium">Средний</option>
+                <option value="low">Низкий</option>
+                <option value="info">Информация</option>
+              </select>
+            </label>
+            <label class="assessment-severity-filter">
+              <span>OWASP API</span>
+              <select id="assessment-owasp-filter" class="select-input">
+                <option value="all">Все</option>
+              </select>
+            </label>
+            <label class="assessment-severity-filter">
+              <span>Источник</span>
+              <select id="assessment-source-filter" class="select-input">
+                <option value="all">Все</option>
+                <option value="active">Целевая HTTP-проверка</option>
+                <option value="http">Сохранённый HTTP-ответ</option>
+                <option value="docker">Конфигурация контейнера</option>
+                <option value="dependencies">Зависимости Node.js</option>
+                <option value="source">Исходный код Python</option>
+                <option value="sarif">SARIF</option>
+                <option value="manual">Ручная проверка</option>
+              </select>
+            </label>
+            <label class="assessment-severity-filter">
+              <span>Статус</span>
+              <select id="assessment-status-filter" class="select-input">
+                <option value="all">Все</option>
+                <option value="open">Открыта</option>
+                <option value="fixed">Исправлена, ждёт проверки</option>
+                <option value="verified">Исправление подтверждено</option>
+                <option value="reopened">Открыта повторно</option>
+              </select>
+            </label>
+          </div>
         </div>
         <p id="assessment-findings-empty">Сначала добавьте актив.</p>
         <ol id="assessment-findings" class="assessment-findings"></ol>

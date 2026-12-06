@@ -128,6 +128,7 @@ const DISALLOWED_CUSTOM_HEADERS = new Set([
 
 const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const validText = (value, limit, required = false) =>
   typeof value === "string" && value.length <= limit && (!required || Boolean(value.trim()));
 const validDate = (value) =>
@@ -135,6 +136,370 @@ const validDate = (value) =>
   value.length === 24 &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
   Number.isFinite(Date.parse(value));
+
+function cleanSingleLineText(value, limit) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(/[\r\n\t]+/g, " ").replace(/[\x00-\x1f\x7f]/g, "").trim();
+  return cleaned.slice(0, limit);
+}
+
+/**
+ * Sanitize a finding classification tag (e.g. OWASP API category or CWE ID).
+ * @param {unknown} value
+ * @param {number} [limit]
+ * @returns {string}
+ */
+export function sanitizeFindingTag(value, limit = 48) {
+  return cleanSingleLineText(value, limit);
+}
+
+/**
+ * Strip userinfo/fragments and mask sensitive query values in a URL path or HTTP(S) URL.
+ * @param {unknown} rawPath
+ * @param {number} [limit]
+ * @returns {string}
+ */
+export function sanitizeNonSecretPath(rawPath, limit = 256) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return "";
+  const trimmed = rawPath.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    const safe = sanitizeNonSecretUrl(trimmed);
+    if (!safe) return "";
+    try {
+      const u = new URL(safe);
+      return `${u.pathname}${u.search}`.slice(0, limit);
+    } catch {
+      return "";
+    }
+  }
+  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  try {
+    const parsed = new URL(normalized, "https://placeholder.invalid");
+    if (parsed.search) {
+      let hasSecret = false;
+      const nextParams = new URLSearchParams();
+      for (const [key, val] of parsed.searchParams.entries()) {
+        if (SECRET_QUERY_KEY_RE.test(key)) {
+          hasSecret = true;
+          nextParams.append(key, "[REDACTED]");
+        } else {
+          nextParams.append(key, val);
+        }
+      }
+      if (hasSecret) {
+        const serialized = nextParams.toString();
+        return `${parsed.pathname}${serialized ? `?${serialized}` : ""}`.slice(0, limit);
+      }
+    }
+    return `${parsed.pathname}${parsed.search}`.slice(0, limit);
+  } catch {
+    return cleanSingleLineText(trimmed.split("#", 1)[0], limit);
+  }
+}
+
+function sanitizeKeyList(rawList, maxItems = 32, maxLen = 64) {
+  if (!Array.isArray(rawList)) return undefined;
+  const out = [];
+  for (const entry of rawList.slice(0, maxItems)) {
+    const clean = cleanSingleLineText(entry, maxLen);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * Allowlist and sanitize non-secret per-check diagnostics (including baseline_vs_probe).
+ * @param {unknown} raw
+ * @returns {object|undefined}
+ */
+export function sanitizeDiagnostics(raw) {
+  if (!object(raw)) return undefined;
+  const out = {};
+
+  const method = cleanSingleLineText(raw.method, 32);
+  if (method) out.method = method;
+
+  const path = sanitizeNonSecretPath(raw.path, 256);
+  if (path) out.path = path;
+
+  if (raw.status === null) {
+    out.status = null;
+  } else if (Number.isInteger(raw.status) && raw.status >= 0 && raw.status <= 599) {
+    out.status = raw.status;
+  }
+
+  const contentType = cleanSingleLineText(raw.content_type, 128);
+  if (contentType) out.content_type = contentType;
+
+  if (Number.isInteger(raw.bytes) && raw.bytes >= 0) {
+    out.bytes = raw.bytes;
+  }
+
+  if (typeof raw.duration_ms === "number" && Number.isFinite(raw.duration_ms) && raw.duration_ms >= 0) {
+    out.duration_ms = Math.round(raw.duration_ms * 100) / 100;
+  }
+
+  const owaspApi = sanitizeFindingTag(raw.owasp_api, 48);
+  if (owaspApi) out.owasp_api = owaspApi;
+
+  const cwe = sanitizeFindingTag(raw.cwe, 48);
+  if (cwe) out.cwe = cwe;
+
+  if (object(raw.baseline_vs_probe)) {
+    const bvp = {};
+    const rawBvp = raw.baseline_vs_probe;
+    for (const intKey of ["baseline_status", "probe_status"]) {
+      if (Number.isInteger(rawBvp[intKey]) && rawBvp[intKey] >= 0 && rawBvp[intKey] <= 599) {
+        bvp[intKey] = rawBvp[intKey];
+      }
+    }
+    for (const bytesKey of ["baseline_bytes", "probe_bytes", "added_count", "removed_count", "changed_count"]) {
+      if (Number.isInteger(rawBvp[bytesKey]) && rawBvp[bytesKey] >= 0) {
+        bvp[bytesKey] = rawBvp[bytesKey];
+      }
+    }
+    for (const listKey of ["added_keys", "removed_keys", "changed_keys"]) {
+      const cleanedList = sanitizeKeyList(rawBvp[listKey]);
+      if (cleanedList !== undefined) bvp[listKey] = cleanedList;
+    }
+    if (Object.keys(bvp).length > 0) {
+      out.baseline_vs_probe = bvp;
+    }
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Allowlist and sanitize access-comparison response rows (no secrets/bodies).
+ * @param {unknown} raw
+ * @returns {Array|undefined}
+ */
+export function sanitizeComparison(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const out = [];
+  for (const item of raw.slice(0, 16)) {
+    if (!object(item)) continue;
+    const entry = {};
+    const role = cleanSingleLineText(item.role, 32);
+    if (role) entry.role = role;
+    const method = cleanSingleLineText(item.method, 64);
+    if (method) entry.method = method;
+    const url = sanitizeNonSecretUrl(item.url);
+    if (url) entry.url = url.slice(0, 512);
+    if (Number.isInteger(item.status) && item.status >= 0 && item.status <= 599) {
+      entry.status = item.status;
+    }
+    if (Number.isInteger(item.bytes) && item.bytes >= 0) {
+      entry.bytes = item.bytes;
+    }
+    const sha256 = cleanSingleLineText(item.sha256, 128);
+    if (sha256) entry.sha256 = sha256;
+    if (Object.keys(entry).length > 0) out.push(entry);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Allowlist and sanitize OpenAPI spec summary metadata.
+ * @param {unknown} raw
+ * @returns {object|undefined}
+ */
+export function sanitizeSpecSummary(raw) {
+  if (!object(raw)) return undefined;
+  const out = {};
+  for (const key of ["format", "spec_version", "title", "api_version"]) {
+    if (typeof raw[key] === "string") {
+      const trimmed = raw[key].trim();
+      const cleaned = trimmed.includes("://") ? sanitizeNonSecretUrl(trimmed) || cleanSingleLineText(trimmed, 160) : cleanSingleLineText(trimmed, 160);
+      if (cleaned) out[key] = cleaned.slice(0, 160);
+    }
+  }
+  for (const intKey of ["path_count", "endpoint_count"]) {
+    if (Number.isInteger(raw[intKey]) && raw[intKey] >= 0) {
+      out[intKey] = raw[intKey];
+    }
+  }
+  if (Array.isArray(raw.server_urls)) {
+    const servers = raw.server_urls
+      .slice(0, 16)
+      .map((s) => sanitizeNonSecretUrl(s).slice(0, 256))
+      .filter(Boolean);
+    if (servers.length > 0) out.server_urls = servers;
+  }
+  if (Array.isArray(raw.version_prefixes)) {
+    const prefixes = raw.version_prefixes
+      .slice(0, 16)
+      .map((p) => cleanSingleLineText(p, 64))
+      .filter(Boolean);
+    if (prefixes.length > 0) out.version_prefixes = prefixes;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Sanitize top-level HTTP method label for a check entry (e.g. "GET", "PUT", "GET/POST").
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function sanitizeCheckMethod(raw) {
+  if (typeof raw !== "string") return "";
+  return cleanSingleLineText(raw, 64).toUpperCase();
+}
+
+/**
+ * Sanitize an array of check scenario outcomes, preserving detail and diagnostics.
+ * @param {unknown} rawOutcomes
+ * @returns {Array}
+ */
+export function sanitizeCheckOutcomes(rawOutcomes) {
+  if (!Array.isArray(rawOutcomes)) return [];
+  const outcomeLimit = Math.max(MAX_OUTCOMES, Object.keys(ACTIVE_SCENARIOS).length);
+  const outcomes = [];
+  for (const item of rawOutcomes) {
+    if (!object(item)) continue;
+    const scenario = typeof item.scenario === "string" && has(ACTIVE_SCENARIOS, item.scenario)
+      ? item.scenario
+      : "";
+    if (!scenario) continue;
+    const status = ["finding", "clear", "inconclusive", "error"].includes(item.status)
+      ? item.status
+      : "error";
+    const detail = String(item.detail || "").slice(0, 240);
+    const diag = sanitizeDiagnostics(item.diagnostics);
+    outcomes.push({
+      scenario,
+      status,
+      detail,
+      ...(diag ? { diagnostics: diag } : {}),
+    });
+    if (outcomes.length >= outcomeLimit) break;
+  }
+  return outcomes;
+}
+
+/**
+ * Format a compact single-line summary for a check outcome's diagnostics object.
+ * @param {unknown} diag
+ * @returns {string}
+ */
+export function formatDiagnosticsSummary(diag) {
+  if (!object(diag)) return "";
+  const parts = [];
+  const reqTarget = [diag.method, diag.path].filter(Boolean).join(" ");
+  if (reqTarget) parts.push(reqTarget);
+  if (Number.isInteger(diag.status)) parts.push(`HTTP ${diag.status}`);
+  if (diag.content_type) parts.push(diag.content_type);
+  if (Number.isInteger(diag.bytes)) parts.push(`${diag.bytes} Б`);
+  if (typeof diag.duration_ms === "number") parts.push(`${diag.duration_ms} мс`);
+  const bvp = object(diag.baseline_vs_probe) ? diag.baseline_vs_probe : null;
+  if (bvp) {
+    const hasBase = Number.isInteger(bvp.baseline_status) || Number.isInteger(bvp.baseline_bytes);
+    const hasProbe = Number.isInteger(bvp.probe_status) || Number.isInteger(bvp.probe_bytes);
+    if (hasBase && hasProbe) {
+      parts.push(`база ${bvp.baseline_status ?? "—"}→проба ${bvp.probe_status ?? "—"}`);
+    }
+    for (const [prefix, listKey, countKey] of [
+      ["+keys", "added_keys", "added_count"],
+      ["-keys", "removed_keys", "removed_count"],
+      ["~keys", "changed_keys", "changed_count"],
+    ]) {
+      const list = Array.isArray(bvp[listKey]) ? bvp[listKey] : [];
+      const total = Number.isInteger(bvp[countKey]) ? bvp[countKey] : list.length;
+      if (list.length > 0) {
+        parts.push(`${prefix}(${total}): ${list.slice(0, 5).join(", ")}`);
+      } else if (total > 0) {
+        parts.push(`${prefix}: ${total}`);
+      }
+    }
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Build structured label/value rows for expandable diagnostics details UI and HTML exports.
+ * @param {unknown} diag
+ * @returns {Array<{label: string, value: string, mono?: boolean}>}
+ */
+export function buildDiagnosticsDetailItems(diag) {
+  if (!object(diag)) return [];
+  const rows = [];
+  const reqTarget = [diag.method, diag.path].filter(Boolean).join(" ");
+  if (reqTarget) rows.push({ label: "Запрос", value: reqTarget, mono: true });
+  if (Number.isInteger(diag.status)) rows.push({ label: "HTTP-статус", value: String(diag.status), mono: true });
+  else if (diag.status === null) rows.push({ label: "HTTP-статус", value: "нет ответа", mono: true });
+  if (diag.content_type) rows.push({ label: "Content-Type", value: diag.content_type, mono: true });
+  if (Number.isInteger(diag.bytes)) rows.push({ label: "Размер", value: `${diag.bytes} Б`, mono: true });
+  if (typeof diag.duration_ms === "number") rows.push({ label: "Время", value: `${diag.duration_ms} мс`, mono: true });
+  if (diag.owasp_api) rows.push({ label: "OWASP API", value: diag.owasp_api, mono: true });
+  if (diag.cwe) rows.push({ label: "CWE", value: diag.cwe, mono: true });
+
+  const bvp = object(diag.baseline_vs_probe) ? diag.baseline_vs_probe : null;
+  if (bvp) {
+    if (Number.isInteger(bvp.baseline_status) || Number.isInteger(bvp.baseline_bytes)) {
+      rows.push({
+        label: "Базовый ответ",
+        value: `HTTP ${bvp.baseline_status ?? "—"} (${Number.isInteger(bvp.baseline_bytes) ? `${bvp.baseline_bytes} Б` : "—"})`,
+        mono: true,
+      });
+    }
+    if (Number.isInteger(bvp.probe_status) || Number.isInteger(bvp.probe_bytes)) {
+      rows.push({
+        label: "Пробный ответ",
+        value: `HTTP ${bvp.probe_status ?? "—"} (${Number.isInteger(bvp.probe_bytes) ? `${bvp.probe_bytes} Б` : "—"})`,
+        mono: true,
+      });
+    }
+    for (const [label, listKey, countKey] of [
+      ["Добавленные ключи", "added_keys", "added_count"],
+      ["Удалённые ключи", "removed_keys", "removed_count"],
+      ["Изменённые ключи", "changed_keys", "changed_count"],
+    ]) {
+      const list = Array.isArray(bvp[listKey]) ? bvp[listKey] : [];
+      const total = Number.isInteger(bvp[countKey]) ? bvp[countKey] : list.length;
+      if (list.length > 0) {
+        const suffix = total > list.length ? ` (всего ${total})` : "";
+        rows.push({ label, value: `${list.join(", ")}${suffix}`, mono: true });
+      } else if (total > 0) {
+        rows.push({ label, value: `${total} (сокращено)`, mono: true });
+      }
+    }
+  }
+  return rows;
+}
+
+/**
+ * Format comparison observation summary string.
+ * @param {unknown} comparison
+ * @returns {string}
+ */
+export function formatComparisonSummary(comparison) {
+  if (!Array.isArray(comparison) || comparison.length === 0) return "";
+  return comparison
+    .map((item, idx) => {
+      if (!object(item)) return "";
+      const role = item.role || (idx === 0 ? "Владелец" : idx === 1 ? "Вторая запись" : "Без авторизации");
+      const method = item.method ? `${item.method} ` : "";
+      const statusText = item.status ?? "—";
+      const bytesText = Number.isInteger(item.bytes) ? ` (${item.bytes} Б)` : "";
+      return `${role}: ${method}HTTP ${statusText}${bytesText}`;
+    })
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/**
+ * Format OpenAPI spec summary string.
+ * @param {unknown} specSummary
+ * @returns {string}
+ */
+export function formatSpecSummaryText(specSummary) {
+  if (!object(specSummary)) return "";
+  const title = specSummary.title ? String(specSummary.title) : "OpenAPI";
+  const ver = specSummary.api_version ? ` v${specSummary.api_version}` : "";
+  const count = Number.isInteger(specSummary.endpoint_count) ? specSummary.endpoint_count : "—";
+  return `OpenAPI: ${title}${ver} · endpoints: ${count}`;
+}
 
 /**
  * Strip credentials/fragments and mask sensitive query values from an HTTP(S) URL.
@@ -352,6 +717,12 @@ export function buildFindingRetestMeta(item, payload = null) {
     .slice(0, MAX_OUTCOMES);
   if (cleanChecks.length > 0) meta.checks = cleanChecks;
 
+  const owaspApi = sanitizeFindingTag(item?.owasp_api, 48);
+  if (owaspApi) meta.owasp_api = owaspApi;
+
+  const cwe = sanitizeFindingTag(item?.cwe, 48);
+  if (cwe) meta.cwe = cwe;
+
   return meta;
 }
 
@@ -515,6 +886,8 @@ export function checkedReport(data) {
     if (item.parameter_location !== undefined && !validText(item.parameter_location, 16)) invalid();
     if (item.access_kind !== undefined && !validText(item.access_kind, 16)) invalid();
     if (item.include_unauth !== undefined && typeof item.include_unauth !== "boolean") invalid();
+    if (item.owasp_api !== undefined && item.owasp_api !== null && !validText(item.owasp_api, 48)) invalid();
+    if (item.cwe !== undefined && item.cwe !== null && !validText(item.cwe, 48)) invalid();
     if (
       item.checks !== undefined &&
       (!Array.isArray(item.checks) ||
@@ -557,6 +930,19 @@ export function checkedReport(data) {
     ) {
       invalid();
     }
+    if (item.method !== undefined && item.method !== null && !validText(item.method, 64)) invalid();
+    if (
+      item.comparison !== undefined &&
+      item.comparison !== null &&
+      (!Array.isArray(item.comparison) ||
+        item.comparison.length > 16 ||
+        item.comparison.some((entry) => !object(entry)))
+    ) {
+      invalid();
+    }
+    if (item.spec_summary !== undefined && item.spec_summary !== null && !object(item.spec_summary)) {
+      invalid();
+    }
     const safeOutcomes = outcomes.map((result) => {
       if (
         !object(result) ||
@@ -566,9 +952,38 @@ export function checkedReport(data) {
       ) {
         invalid();
       }
-      return { scenario: result.scenario, status: result.status, detail: result.detail };
+      if (result.diagnostics !== undefined && result.diagnostics !== null) {
+        if (!object(result.diagnostics)) invalid();
+        if (
+          result.diagnostics.baseline_vs_probe !== undefined &&
+          result.diagnostics.baseline_vs_probe !== null &&
+          !object(result.diagnostics.baseline_vs_probe)
+        ) {
+          invalid();
+        }
+      }
+      const diag = sanitizeDiagnostics(result.diagnostics);
+      return {
+        scenario: result.scenario,
+        status: result.status,
+        detail: result.detail,
+        ...(diag ? { diagnostics: diag } : {}),
+      };
     });
-    return { assetId, kind, at, count, summary, outcomes: safeOutcomes };
+    const method = sanitizeCheckMethod(item.method);
+    const comparison = sanitizeComparison(item.comparison);
+    const specSummary = sanitizeSpecSummary(item.spec_summary);
+    return {
+      assetId,
+      kind,
+      at,
+      count,
+      summary,
+      outcomes: safeOutcomes,
+      ...(method ? { method } : {}),
+      ...(comparison ? { comparison } : {}),
+      ...(specSummary ? { spec_summary: specSummary } : {}),
+    };
   });
   return { version: 1, assets, findings, checks };
 }
@@ -588,6 +1003,14 @@ export function sarifFindings(data) {
     if (!object(run) || (run.results !== undefined && !Array.isArray(run.results))) {
       throw new Error("Некорректный список результатов SARIF.");
     }
+    const ruleTags = new Map();
+    if (Array.isArray(run.tool?.driver?.rules)) {
+      for (const descriptor of run.tool.driver.rules) {
+        if (object(descriptor) && typeof descriptor.id === "string" && Array.isArray(descriptor.properties?.tags)) {
+          ruleTags.set(descriptor.id, descriptor.properties.tags);
+        }
+      }
+    }
     for (const result of run.results || []) {
       if (["pass", "notApplicable"].includes(result?.kind)) continue;
       const description = result?.message?.text || result?.message?.markdown;
@@ -597,12 +1020,25 @@ export function sarifFindings(data) {
       const rule = typeof result.ruleId === "string" ? result.ruleId.trim().slice(0, 160) || "SARIF" : "SARIF";
       const region = result.locations?.[0]?.physicalLocation?.region;
       const line = Number.isSafeInteger(region?.startLine) && region.startLine > 0 ? `Строка ${region.startLine}. ` : "";
+      const props = object(result.properties) ? result.properties : {};
+      const tags = [
+        ...(Array.isArray(props.tags) ? props.tags : []),
+        ...(ruleTags.get(rule) || []),
+      ].filter((t) => typeof t === "string");
+      const owaspApi =
+        sanitizeFindingTag(props.owasp_api, 48) ||
+        sanitizeFindingTag(tags.find((t) => /^API\d+:\d{4}$/i.test(t.trim())), 48);
+      const cwe =
+        sanitizeFindingTag(props.cwe, 48) ||
+        sanitizeFindingTag(tags.find((t) => /^CWE-\d+$/i.test(t.trim())), 48);
       findings.push({
         rule,
         title: description.trim().split(/\r?\n/, 1)[0].slice(0, 180),
         severity: has(levels, result.level) ? levels[result.level] : "medium",
         evidence: (line + description.trim()).slice(0, 1400),
         recommendation: "",
+        ...(owaspApi ? { owasp_api: owaspApi } : {}),
+        ...(cwe ? { cwe } : {}),
       });
       if (findings.length > MAX_FINDINGS) {
         throw new Error(`Импорт ограничен ${MAX_FINDINGS} находками.`);
@@ -1165,30 +1601,13 @@ export function normalizeChatAssessmentEvent(payload) {
     }
   }
 
-  const rawResults = Array.isArray(payload.results) ? payload.results : [];
-  const outcomes = [];
-  const outcomeLimit = Math.max(MAX_OUTCOMES, Object.keys(ACTIVE_SCENARIOS).length);
-  for (const item of rawResults) {
-    if (!object(item)) continue;
-    const scenario = typeof item.scenario === "string" && has(ACTIVE_SCENARIOS, item.scenario)
-      ? item.scenario
-      : "";
-    const status = ["finding", "clear", "inconclusive", "error"].includes(item.status)
-      ? item.status
-      : "error";
-    if (!scenario) continue;
-    outcomes.push({
-      scenario,
-      status,
-      detail: String(item.detail || "").slice(0, 240),
-    });
-    if (outcomes.length >= outcomeLimit) break;
-  }
+  const outcomes = sanitizeCheckOutcomes(payload.results);
 
   const rawFindings = Array.isArray(payload.findings) ? payload.findings : [];
+  const method = sanitizeCheckMethod(payload.method || payload.request_method);
   const basePayloadMeta = {
     url: parsedUrl ? parsedUrl.href : "",
-    request_method: typeof payload.method === "string" ? payload.method : payload.request_method,
+    request_method: method,
     access_kind: payload.access_kind,
     checks: payload.checks,
   };
@@ -1216,6 +1635,8 @@ export function normalizeChatAssessmentEvent(payload) {
   const targetLabel = parsedUrl ? `${parsedUrl.origin}${parsedUrl.pathname}` : "chat";
   const summary = `${`Чат · ${targetLabel}`.slice(0, 170)}; ${labelNames.join(", ").slice(0, 100)}; запросов: ${requests}`.slice(0, 300);
   const at = validDate(payload.timestamp) ? payload.timestamp : new Date().toISOString();
+  const comparison = sanitizeComparison(payload.comparison);
+  const specSummary = sanitizeSpecSummary(payload.spec_summary);
 
   return {
     origin: parsedUrl ? parsedUrl.origin : "",
@@ -1225,5 +1646,8 @@ export function normalizeChatAssessmentEvent(payload) {
     outcomes,
     findings,
     requests,
+    ...(method ? { method } : {}),
+    ...(comparison ? { comparison } : {}),
+    ...(specSummary ? { spec_summary: specSummary } : {}),
   };
 }

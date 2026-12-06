@@ -21,6 +21,7 @@ import {
   buildAccessPayload,
   buildActivePayload,
   buildApiPayload,
+  buildDiagnosticsDetailItems,
   buildFindingDedupKey,
   buildFindingRetestMeta,
   cancelAssessment,
@@ -29,6 +30,8 @@ import {
   fetchAssessmentCatalog,
   fetchScopeDocument,
   findMatchingAsset,
+  formatDiagnosticsSummary,
+  formatSpecSummaryText,
   getAssessmentResultStatusMeta,
   getRetestScenario,
   normalizeChatAssessmentEvent,
@@ -40,7 +43,13 @@ import {
   prepareRetestForm,
   readFileText,
   readJsonFile,
+  sanitizeCheckMethod,
+  sanitizeCheckOutcomes,
+  sanitizeComparison,
+  sanitizeDiagnostics,
+  sanitizeFindingTag,
   sanitizeNonSecretUrl,
+  sanitizeSpecSummary,
   sarifFindings,
   sendAssessment,
 } from "./modules/assessment_helpers.js";
@@ -89,6 +98,7 @@ export {
   buildAccessPayload,
   buildActivePayload,
   buildApiPayload,
+  buildDiagnosticsDetailItems,
   buildFindingDedupKey,
   buildFindingRetestMeta,
   cancelAssessment,
@@ -97,6 +107,8 @@ export {
   fetchAssessmentCatalog,
   fetchScopeDocument,
   findMatchingAsset,
+  formatDiagnosticsSummary,
+  formatSpecSummaryText,
   getAssessmentResultStatusMeta,
   getRetestScenario,
   normalizeChatAssessmentEvent,
@@ -106,6 +118,13 @@ export {
   parseQueueDelayMs,
   parseScopeSections,
   prepareRetestForm,
+  sanitizeCheckMethod,
+  sanitizeCheckOutcomes,
+  sanitizeComparison,
+  sanitizeDiagnostics,
+  sanitizeFindingTag,
+  sanitizeNonSecretUrl,
+  sanitizeSpecSummary,
   sarifFindings,
   sendAssessment,
 };
@@ -141,9 +160,15 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   const artifactFile = el("artifact-file");
   const openapiFile = el("openapi-file");
   const severityFilterEl = el("severity-filter");
+  const owaspFilterEl = el("owasp-filter");
+  const sourceFilterEl = el("source-filter");
+  const statusFilterEl = el("status-filter");
   let report = { version: 1, assets: [], findings: [], checks: [] };
   let assetId = "";
   let severityFilter = "all";
+  let owaspFilter = "all";
+  let sourceFilter = "all";
+  let statusFilter = "all";
   let artifactRevision = 0;
   let reportRevision = 0;
   let hasUnexportedChanges = false;
@@ -322,7 +347,13 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   function selectAsset(next, { resetInputs = true } = {}) {
     assetId = next;
     severityFilter = "all";
+    owaspFilter = "all";
+    sourceFilter = "all";
+    statusFilter = "all";
     if (severityFilterEl) severityFilterEl.value = "all";
+    if (owaspFilterEl) owaspFilterEl.value = "all";
+    if (sourceFilterEl) sourceFilterEl.value = "all";
+    if (statusFilterEl) statusFilterEl.value = "all";
     artifactRevision += 1;
     artifact.value = "";
     artifactFile.value = "";
@@ -357,6 +388,169 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     el("access-results").replaceChildren();
     el("api-results")?.replaceChildren();
     for (const target of ["check", "manual", "import", "active", "access", "api", "sync"]) message(target);
+  }
+
+  function buildDiagnosticsDetailsElement(diag) {
+    const items = buildDiagnosticsDetailItems(diag);
+    if (!items.length) return null;
+    const details = document.createElement("details");
+    details.className = "assessment-diag-details";
+    const summaryEl = document.createElement("summary");
+    const summaryText = formatDiagnosticsSummary(diag);
+    summaryEl.textContent = summaryText ? `Диагностика: ${summaryText}` : "Диагностика";
+    const grid = document.createElement("dl");
+    grid.className = "assessment-diag-grid";
+    for (const entry of items) {
+      const dt = document.createElement("dt");
+      dt.textContent = entry.label;
+      const dd = document.createElement("dd");
+      if (entry.mono) dd.className = "mono";
+      dd.textContent = entry.value;
+      grid.append(dt, dd);
+    }
+    details.append(summaryEl, grid);
+    return details;
+  }
+
+  function buildOutcomeRowElement(result) {
+    const item = document.createElement("li");
+    item.className = "assessment-outcome-item";
+    const head = document.createElement("div");
+    head.className = "assessment-outcome-head";
+
+    const scenarioSpan = document.createElement("span");
+    scenarioSpan.textContent = `${ACTIVE_SCENARIOS[result.scenario] || result.scenario}: `;
+    const statusMeta = getAssessmentResultStatusMeta(result.status);
+    const statusBadge = document.createElement("span");
+    statusBadge.className = `badge ${statusMeta.badgeCls}`;
+    statusBadge.textContent = statusMeta.label;
+    head.append(scenarioSpan, statusBadge);
+
+    if (result.detail) {
+      const detailSpan = document.createElement("span");
+      detailSpan.className = "assessment-outcome-detail";
+      detailSpan.textContent = ` · ${result.detail}`;
+      head.append(detailSpan);
+    }
+    if (result.diagnostics?.owasp_api) {
+      const owaspBadge = document.createElement("span");
+      owaspBadge.className = "badge badge-cyan mono";
+      owaspBadge.textContent = result.diagnostics.owasp_api;
+      head.append(" ", owaspBadge);
+    }
+    if (result.diagnostics?.cwe) {
+      const cweBadge = document.createElement("span");
+      cweBadge.className = "badge badge-neutral mono";
+      cweBadge.textContent = result.diagnostics.cwe;
+      head.append(" ", cweBadge);
+    }
+    item.append(head);
+
+    const diagEl = buildDiagnosticsDetailsElement(result.diagnostics);
+    if (diagEl) item.append(diagEl);
+    return item;
+  }
+
+  function buildComparisonRowElement(comparison) {
+    const cmpRow = document.createElement("li");
+    cmpRow.className = "assessment-outcome-item";
+    const summaryEl = document.createElement("div");
+    summaryEl.className = "assessment-outcome-detail";
+    summaryEl.textContent = `Сводка сравнения: ${comparison
+      .map((item, idx) => `${item.role || `Запись ${idx + 1}`} HTTP ${item.status ?? "—"} (${item.bytes ?? "—"} Б)`)
+      .join(" · ")}`;
+    cmpRow.append(summaryEl);
+
+    const details = document.createElement("details");
+    details.className = "assessment-diag-details";
+    const sumEl = document.createElement("summary");
+    sumEl.textContent = `Таблица сравнения ответов (${comparison.length})`;
+    const wrap = document.createElement("div");
+    wrap.className = "assessment-cmp-wrap";
+    const table = document.createElement("table");
+    table.className = "assessment-cmp-table";
+    const thead = document.createElement("thead");
+    const headTr = document.createElement("tr");
+    for (const label of ["Роль", "Метод", "URL", "HTTP", "Байт", "SHA-256"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headTr.append(th);
+    }
+    thead.append(headTr);
+    const tbody = document.createElement("tbody");
+    comparison.forEach((entry, idx) => {
+      const tr = document.createElement("tr");
+      const roleTd = document.createElement("td");
+      roleTd.textContent = entry.role || `Запись ${idx + 1}`;
+      const methodTd = document.createElement("td");
+      methodTd.className = "mono";
+      methodTd.textContent = entry.method || "—";
+      const urlTd = document.createElement("td");
+      urlTd.className = "mono";
+      urlTd.textContent = entry.url || "—";
+      const statusTd = document.createElement("td");
+      statusTd.className = "mono";
+      statusTd.textContent = Number.isInteger(entry.status) ? String(entry.status) : "—";
+      const bytesTd = document.createElement("td");
+      bytesTd.className = "mono";
+      bytesTd.textContent = Number.isInteger(entry.bytes) ? String(entry.bytes) : "—";
+      const shaTd = document.createElement("td");
+      shaTd.className = "mono";
+      if (entry.sha256) {
+        shaTd.textContent = entry.sha256.slice(0, 12);
+        shaTd.title = entry.sha256;
+      } else {
+        shaTd.textContent = "—";
+      }
+      tr.append(roleTd, methodTd, urlTd, statusTd, bytesTd, shaTd);
+      tbody.append(tr);
+    });
+    table.append(thead, tbody);
+    wrap.append(table);
+    details.append(sumEl, wrap);
+    cmpRow.append(details);
+    return cmpRow;
+  }
+
+  function buildSpecSummaryElement(specSummary) {
+    const specRow = document.createElement("li");
+    specRow.className = "assessment-outcome-item";
+    const summaryEl = document.createElement("div");
+    summaryEl.className = "assessment-outcome-detail";
+    summaryEl.textContent = formatSpecSummaryText(specSummary);
+    specRow.append(summaryEl);
+
+    const extraRows = [];
+    if (specSummary.format) extraRows.push({ label: "Формат", value: specSummary.format, mono: true });
+    if (specSummary.spec_version) extraRows.push({ label: "Версия схемы", value: specSummary.spec_version, mono: true });
+    if (Number.isInteger(specSummary.path_count)) {
+      extraRows.push({ label: "Путей", value: String(specSummary.path_count), mono: true });
+    }
+    if (Array.isArray(specSummary.version_prefixes) && specSummary.version_prefixes.length) {
+      extraRows.push({ label: "Префиксы версий", value: specSummary.version_prefixes.join(", "), mono: true });
+    }
+    if (Array.isArray(specSummary.server_urls) && specSummary.server_urls.length) {
+      extraRows.push({ label: "Серверы", value: specSummary.server_urls.join(", "), mono: true });
+    }
+    if (extraRows.length) {
+      const details = document.createElement("details");
+      details.className = "assessment-diag-details";
+      const sumEl = document.createElement("summary");
+      sumEl.textContent = "Детали OpenAPI";
+      const grid = document.createElement("dl");
+      grid.className = "assessment-diag-grid";
+      for (const entry of extraRows) {
+        const dt = document.createElement("dt");
+        dt.textContent = entry.label;
+        const dd = document.createElement("dd");
+        if (entry.mono) dd.className = "mono";
+        dd.textContent = entry.value;
+        grid.append(dt, dd);
+      }
+      details.append(sumEl, grid);
+      specRow.append(details);
+    }
+    return specRow;
   }
 
   function render() {
@@ -400,32 +594,71 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     el("severity-summary").replaceChildren(...summaryBadges);
     el("severity-bar").hidden = allFindings.length === 0;
     if (severityFilterEl) severityFilterEl.value = severityFilter;
+    if (owaspFilterEl) {
+      const owaspTags = [...new Set(allFindings.map((item) => item.owasp_api).filter(Boolean))].sort((a, b) => {
+        const na = Number((a.match(/^API(\d+)/i) || [])[1] || 999);
+        const nb = Number((b.match(/^API(\d+)/i) || [])[1] || 999);
+        return na !== nb ? na - nb : a.localeCompare(b);
+      });
+      if (owaspFilter !== "all" && !owaspTags.includes(owaspFilter)) {
+        owaspFilter = "all";
+      }
+      owaspFilterEl.replaceChildren(
+        new Option("Все", "all"),
+        ...owaspTags.map((tag) => new Option(tag, tag))
+      );
+      owaspFilterEl.value = owaspFilter;
+    }
+    if (sourceFilterEl) sourceFilterEl.value = sourceFilter;
+    if (statusFilterEl) statusFilterEl.value = statusFilter;
 
-    const visibleFindings =
-      severityFilter === "all"
-        ? allFindings
-        : allFindings.filter((item) => item.severity === severityFilter);
+    const visibleFindings = allFindings.filter((item) => {
+      if (severityFilter !== "all" && item.severity !== severityFilter) return false;
+      if (owaspFilter !== "all" && item.owasp_api !== owaspFilter) return false;
+      if (sourceFilter !== "all" && item.source !== sourceFilter) return false;
+      if (statusFilter !== "all" && item.status !== statusFilter) return false;
+      return true;
+    });
 
     el("findings").replaceChildren(...visibleFindings.map(findingRow));
     el("findings-empty").hidden = visibleFindings.length > 0;
+    const hasActiveFilters =
+      severityFilter !== "all" ||
+      owaspFilter !== "all" ||
+      sourceFilter !== "all" ||
+      statusFilter !== "all";
     el("findings-empty").textContent = !asset
       ? "Сначала добавьте актив."
       : allFindings.length === 0
         ? "Находок пока нет."
-        : "По выбранному уровню критичности находок нет.";
+        : hasActiveFilters
+          ? "По выбранным фильтрам находок нет."
+          : "Находок пока нет.";
 
     const checks = report.checks.filter((item) => item.assetId === assetId).reverse();
-    el("history").replaceChildren(...checks.map(({ kind, count, at, summary, outcomes = [] }) => {
+    el("history").replaceChildren(...checks.map(({ kind, count, at, summary, outcomes = [], method, comparison, spec_summary }) => {
       const row = document.createElement("li");
-      row.textContent = `${dateFormat.format(new Date(at))} · ${CHECKS[kind][0]} · Срабатываний: ${count}${summary ? ` · ${summary}` : ""}`;
-      if (outcomes.length) {
+      row.className = "assessment-outcome-item";
+      const head = document.createElement("div");
+      head.className = "assessment-history-head";
+      head.textContent = `${dateFormat.format(new Date(at))} · ${CHECKS[kind][0]}${method ? ` · ${method}` : ""} · Срабатываний: ${count}${summary ? ` · ${summary}` : ""}`;
+      row.append(head);
+
+      const hasSubRows =
+        outcomes.length > 0 ||
+        (Array.isArray(comparison) && comparison.length > 0) ||
+        Boolean(spec_summary);
+      if (hasSubRows) {
         const details = document.createElement("ul");
+        details.className = "assessment-outcome-list";
         for (const result of outcomes) {
-          const item = document.createElement("li");
-          const status = getAssessmentResultStatusMeta(result.status).label;
-          const showDetail = result.detail && (result.status === "error" || result.status === "inconclusive");
-          item.textContent = `${ACTIVE_SCENARIOS[result.scenario] || result.scenario}: ${status}${showDetail ? ` · ${result.detail}` : ""}`;
-          details.append(item);
+          details.append(buildOutcomeRowElement(result));
+        }
+        if (Array.isArray(comparison) && comparison.length) {
+          details.append(buildComparisonRowElement(comparison));
+        }
+        if (spec_summary && typeof spec_summary === "object") {
+          details.append(buildSpecSummaryElement(spec_summary));
         }
         row.append(details);
       }
@@ -438,6 +671,24 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const row = document.createElement("li");
     const title = document.createElement("h3");
     title.textContent = finding.title;
+    const tagStrip = document.createElement("div");
+    tagStrip.className = "assessment-tag-strip";
+    const sevBadge = document.createElement("span");
+    sevBadge.className = SEVERITY_BADGES[finding.severity] || "badge badge-neutral";
+    sevBadge.textContent = SEVERITIES[finding.severity] || finding.severity;
+    tagStrip.append(sevBadge);
+    if (finding.owasp_api) {
+      const owaspBadge = document.createElement("span");
+      owaspBadge.className = "badge badge-cyan mono";
+      owaspBadge.textContent = finding.owasp_api;
+      tagStrip.append(" ", owaspBadge);
+    }
+    if (finding.cwe) {
+      const cweBadge = document.createElement("span");
+      cweBadge.className = "badge badge-neutral mono";
+      cweBadge.textContent = finding.cwe;
+      tagStrip.append(" ", cweBadge);
+    }
     const metadata = document.createElement("p");
     const targetBits = [
       finding.method || "",
@@ -541,7 +792,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       controls.append(retest);
     }
     controls.append(label, deleteBtn);
-    row.append(title, metadata, evidence, recommendation, controls);
+    row.append(title, tagStrip, metadata, evidence, recommendation, controls);
     return row;
   }
 
@@ -552,7 +803,19 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const additions = [];
     for (const item of items) {
       const meta = source === "active" ? buildFindingRetestMeta(item, payload) : {};
-      const record = { ...item, ...meta, assetId: targetAssetId, source };
+      const owaspApi = sanitizeFindingTag(item?.owasp_api, 48);
+      const cwe = sanitizeFindingTag(item?.cwe, 48);
+      const cleanItem = { ...item };
+      delete cleanItem.owasp_api;
+      delete cleanItem.cwe;
+      const record = {
+        ...cleanItem,
+        ...meta,
+        ...(owaspApi ? { owasp_api: owaspApi } : {}),
+        ...(cwe ? { cwe } : {}),
+        assetId: targetAssetId,
+        source,
+      };
       const key = buildFindingDedupKey(record);
       if (known.has(key)) continue;
       known.add(key);
@@ -967,6 +1230,18 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     severityFilter = severityFilterEl.value || "all";
     render();
   });
+  owaspFilterEl?.addEventListener("change", () => {
+    owaspFilter = owaspFilterEl.value || "all";
+    render();
+  });
+  sourceFilterEl?.addEventListener("change", () => {
+    sourceFilter = sourceFilterEl.value || "all";
+    render();
+  });
+  statusFilterEl?.addEventListener("change", () => {
+    statusFilter = statusFilterEl.value || "all";
+    render();
+  });
   el("active-raw").addEventListener("change", () => {
     const raw = el("active-raw").value;
     if (!raw) return;
@@ -1011,9 +1286,20 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         : (payload.mode === "api" ? payload.checks : payload.scenarios).map((item) => ACTIVE_SCENARIOS[item] || item);
     const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
       `; ${names.join(", ").slice(0, 100)}; запросов: ${result.requests}`;
+    const outcomes = sanitizeCheckOutcomes(result.results);
+    const method = sanitizeCheckMethod(result.method || payload.request_method);
+    const comparison = sanitizeComparison(result.comparison);
+    const specSummary = sanitizeSpecSummary(result.spec_summary);
     report.checks.push({
-      assetId: targetAssetId, kind: "active", at: new Date().toISOString(),
-      count: result.findings.length, summary, outcomes: result.results,
+      assetId: targetAssetId,
+      kind: "active",
+      at: new Date().toISOString(),
+      count: result.findings.length,
+      summary,
+      outcomes,
+      ...(method ? { method } : {}),
+      ...(comparison ? { comparison } : {}),
+      ...(specSummary ? { spec_summary: specSummary } : {}),
     });
     if (retestId) {
       const finding = report.findings.find((item) => item.id === retestId && item.assetId === targetAssetId);
@@ -1030,24 +1316,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     if (targetAssetId === assetId) {
       const targetPanel = payload.mode === "access" ? "access" : payload.mode === "api" ? "api" : "active";
       const output = el(`${targetPanel}-results`);
-      const resultItems = result.results.map(({ scenario, status, detail }) => {
-        const row = document.createElement("li");
-        const statusText = getAssessmentResultStatusMeta(status).label;
-        row.textContent = `${ACTIVE_SCENARIOS[scenario] || scenario}: ${statusText}. ${detail}`;
-        return row;
-      });
-      if (payload.mode === "access" && Array.isArray(result.comparison) && result.comparison.length) {
-        const cmpRow = document.createElement("li");
-        cmpRow.textContent = `Сводка сравнения: ${result.comparison
-          .map((item, idx) => `${item.role || `Запись ${idx + 1}`} HTTP ${item.status} (${item.bytes} Б)`)
-          .join(" · ")}`;
-        resultItems.push(cmpRow);
+      const resultItems = outcomes.map(buildOutcomeRowElement);
+      if (payload.mode === "access" && comparison?.length) {
+        resultItems.push(buildComparisonRowElement(comparison));
       }
-      if (payload.mode === "api" && result.spec_summary && typeof result.spec_summary === "object") {
-        const specRow = document.createElement("li");
-        const s = result.spec_summary;
-        specRow.textContent = `OpenAPI: ${s.title || "spec"} ${s.api_version || ""} · endpoints: ${s.endpoint_count ?? "—"}`;
-        resultItems.push(specRow);
+      if (payload.mode === "api" && specSummary) {
+        resultItems.push(buildSpecSummaryElement(specSummary));
       }
       output.replaceChildren(...resultItems);
       message(targetPanel,
@@ -1606,6 +1880,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       count: normalized.findings.length,
       summary: normalized.summary,
       outcomes: normalized.outcomes,
+      ...(normalized.method ? { method: normalized.method } : {}),
+      ...(normalized.comparison ? { comparison: normalized.comparison } : {}),
+      ...(normalized.spec_summary ? { spec_summary: normalized.spec_summary } : {}),
     });
     if (!assetId || (createdAsset && !report.assets.some((item) => item.id === assetId))) {
       selectAsset(targetAsset.id);

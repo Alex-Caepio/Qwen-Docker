@@ -1313,3 +1313,455 @@ def test_canonical_assessment_catalog_consistency():
     assert tuple(cat_runner["api"]["mutating_checks"]) == api_assessment.API_MUTATING_CHECKS
     assert cat_runner["limits"]["max_api_requests"] == api_assessment.MAX_API_REQUESTS == 16
 
+
+def test_format_fetch_error_maps_tls_dns_timeout_and_hides_paths(monkeypatch):
+    import http.client
+    import socket
+    import ssl
+    from urllib.error import URLError
+
+    samples = [
+        (
+            ssl.SSLCertVerificationError(1, "verify failed at /etc/ssl/private/secret.pem"),
+            "TLS",
+            ("/etc/ssl", "secret.pem"),
+        ),
+        (
+            URLError(ssl.SSLError("handshake failed /home/admin/client.key")),
+            "TLS",
+            ("/home/admin", "client.key"),
+        ),
+        (
+            socket.gaierror(-2, "Name or service not known: db.internal.corp"),
+            "DNS",
+            ("db.internal.corp",),
+        ),
+        (
+            URLError(socket.gaierror(-3, "Temporary failure for secret-host.local")),
+            "DNS",
+            ("secret-host.local",),
+        ),
+        (TimeoutError("timed out on 10.0.0.9"), "таймаут", ("10.0.0.9",)),
+        (URLError(TimeoutError("connect timed out")), "таймаут", ()),
+        (ConnectionRefusedError("refused /var/run/sock"), "отклонила", ("/var/run/sock",)),
+        (ConnectionResetError("reset by peer"), "разорвала", ()),
+        (http.client.IncompleteRead(b"partial-secret"), "IncompleteRead", ("partial-secret",)),
+    ]
+    for exc, expected_token, forbidden in samples:
+        formatted = assessment_runner._format_fetch_error(exc)
+        assert expected_token.lower() in formatted.lower()
+        assert len(formatted) <= 240
+        for bad in forbidden:
+            assert bad not in formatted
+
+    class FailingClient:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def open(self, request, timeout):
+            raise self.exc
+
+    for net_exc, keyword in (
+        (URLError(ssl.SSLError("bad cert /etc/secret.pem")), "TLS"),
+        (URLError(socket.gaierror(-2, "internal.corp")), "DNS"),
+    ):
+        @contextmanager
+        def fail_opener(e=net_exc):
+            yield FailingClient(e)
+
+        monkeypatch.setattr(assessment_runner, "_opener", fail_opener)
+        res = run_assessment(
+            {"url": "https://staging.example.org/api/items", "scenarios": ["headers", "cors"]},
+            "## Разрешённые цели\n- https://staging.example.org/\n",
+        )
+        assert [r["status"] for r in res["results"]] == ["error", "error"]
+        assert keyword in res["results"][0]["detail"]
+        assert "/etc/secret.pem" not in res["results"][0]["detail"]
+        assert "internal.corp" not in res["results"][0]["detail"]
+        assert res["results"][0]["diagnostics"]["status"] is None
+        assert res["results"][0]["diagnostics"]["bytes"] == 0
+
+
+def test_dynamic_per_read_socket_timeout_and_live_trickle_server(monkeypatch):
+    import threading
+    import time as real_time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    # 1. Verify raw _sock.settimeout() is tightened dynamically before each read(8192) chunk
+    recorded_timeouts = []
+
+    class RecordingSock:
+        def settimeout(self, value):
+            recorded_timeouts.append(value)
+
+    class ChunkedRaw:
+        def __init__(self):
+            self._sock = RecordingSock()
+            self.reads = 0
+
+        def read(self, _size):
+            self.reads += 1
+            real_time.sleep(0.03)
+            if self.reads <= 3:
+                return b"chunk-"
+            return b""
+
+    class ChunkedResponse:
+        status = 200
+        headers = Message()
+
+        def __init__(self):
+            self.fp = SimpleNamespace(raw=ChunkedRaw())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, size):
+            return self.fp.raw.read(size)
+
+        def getcode(self):
+            return 200
+
+    class ChunkClient:
+        def open(self, request, timeout):
+            return ChunkedResponse()
+
+    @contextmanager
+    def chunk_opener():
+        yield ChunkClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", chunk_opener)
+    res_ok = run_assessment(
+        {"url": "https://staging.example.org/stream", "scenarios": ["trace"]},
+        "## Разрешённые цели\n- https://staging.example.org/stream\n",
+        request_deadline_seconds=0.8,
+        deadline_seconds=2.0,
+    )
+    assert res_ok["results"][0]["status"] == "clear"
+    assert len(recorded_timeouts) >= 3
+    assert all(0.05 <= t <= 5.0 for t in recorded_timeouts)
+    assert recorded_timeouts[1] < recorded_timeouts[0]
+    assert recorded_timeouts[2] < recorded_timeouts[1]
+
+    # 2. Live ThreadingHTTPServer trickle stall interrupted by dynamic per-read socket timeout via real _opener()
+    monkeypatch.undo()
+    release_stall = threading.Event()
+
+    class TrickleHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "4096")
+            self.end_headers()
+            self.wfile.write(b"<html>start")
+            self.wfile.flush()
+            release_stall.wait(timeout=1.5)
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TrickleHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        t0 = real_time.monotonic()
+        res_stall = run_assessment(
+            {"url": f"http://127.0.0.1:{port}/slow", "parameter": "q", "scenarios": ["reflection"]},
+            f"## Разрешённые цели\n- http://127.0.0.1:{port}/slow\n",
+            request_deadline_seconds=0.14,
+            deadline_seconds=0.35,
+        )
+        elapsed = real_time.monotonic() - t0
+        assert elapsed < 0.55
+        assert res_stall["results"][0]["status"] == "error"
+        assert "лимит" in res_stall["results"][0]["detail"].lower() or "таймаут" in res_stall["results"][0]["detail"].lower()
+        assert res_stall["results"][0]["diagnostics"]["status"] is None
+    finally:
+        release_stall.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_active_and_access_diagnostics_owasp_cwe_and_zero_secrets(monkeypatch):
+    mode = {"kind": "http_json"}
+
+    class Client:
+        def __init__(self):
+            self.seq = 0
+
+        def open(self, request, timeout):
+            self.seq += 1
+            parsed = urlsplit(request.full_url)
+            q_val = parse_qs(parsed.query, keep_blank_values=True).get("q", [""])[0]
+            if mode["kind"] == "http_json":
+                if request.get_method() == "OPTIONS":
+                    return FakeResponse(
+                        204,
+                        {
+                            "Access-Control-Allow-Origin": request.headers.get("Origin", ""),
+                            "Access-Control-Allow-Credentials": "true",
+                        },
+                    )
+                if request.get_method() == "TRACE":
+                    marker = request.headers.get("X-qwen-audit", "")
+                    return FakeResponse(200, {"Content-Type": "message/http"}, f"X-Qwen-Audit: {marker}".encode())
+                if q_val.startswith("https://audit-"):
+                    return FakeResponse(302, {"Location": q_val}, b"")
+                if "\r\nX-Qwen-Audit-" in q_val:
+                    m = re.search(r"\r\n(X-Qwen-Audit-[0-9a-f]+): (audit-[0-9a-f]+)", q_val)
+                    if m:
+                        return FakeResponse(200, {m.group(1): m.group(2)}, b"")
+                if q_val.endswith("'"):
+                    return FakeResponse(
+                        500,
+                        {"Content-Type": "application/json"},
+                        json.dumps({
+                            "error": "SQL syntax error near '",
+                            "debug_trace": "secret-val",
+                            "timestamp": f"ts-{self.seq}",
+                        }).encode(),
+                    )
+                return FakeResponse(
+                    200,
+                    {"Content-Type": "application/json; charset=utf-8"},
+                    json.dumps({
+                        "items": [1],
+                        "legacy_flag": True,
+                        "timestamp": f"ts-{self.seq}",
+                        "request_id": f"req-{self.seq}",
+                    }).encode(),
+                )
+            auth = request.headers.get("Authorization", "")
+            if not auth:
+                return FakeResponse(
+                    200,
+                    {"Content-Type": "application/json"},
+                    b'{"id":7,"role":"owner","secret_note":"owner-secret-val","owner_only":1}',
+                )
+            if auth == "Bearer owner-tok":
+                return FakeResponse(
+                    200,
+                    {"Content-Type": "application/json"},
+                    b'{"id":7,"role":"owner","secret_note":"owner-secret-val","owner_only":1}',
+                )
+            return FakeResponse(
+                403,
+                {"Content-Type": "application/json"},
+                b'{"id":7,"role":"guest","denied_reason":"forbidden","extra_err":true}',
+            )
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    res_http = run_assessment(
+        {
+            "url": "https://staging.example.org/search?q=ok&token=query-secret",
+            "parameter": "q",
+            "scenarios": ["headers", "cors", "redirect", "sql_error", "header_injection", "trace"],
+            "authorization": "Bearer super-secret-jwt",
+            "cookie": "sid=top-secret-cookie",
+            "custom_headers": {"X-API-Key": "custom-secret-key"},
+        },
+        "## Разрешённые цели\n- https://staging.example.org/search\n",
+    )
+    assert len(res_http["results"]) == 6
+    for item in res_http["results"]:
+        diag = item["diagnostics"]
+        assert set(diag.keys()) >= {"method", "path", "status", "content_type", "bytes", "duration_ms", "owasp_api", "cwe"}
+        assert diag["path"] == "/search"
+        assert "query-secret" not in json.dumps(diag)
+        assert isinstance(diag["duration_ms"], int) and diag["duration_ms"] >= 0
+    sql_res = next(r for r in res_http["results"] if r["scenario"] == "sql_error")
+    bvp = sql_res["diagnostics"]["baseline_vs_probe"]
+    assert bvp["baseline_status"] == 200
+    assert bvp["probe_status"] == 500
+    assert bvp["added_keys"] == ["debug_trace", "error"]
+    assert bvp["removed_keys"] == ["items", "legacy_flag"]
+    assert bvp["changed_keys"] == []
+    assert "timestamp" not in json.dumps(bvp)
+    assert "secret-val" not in json.dumps(bvp)
+    for sc in ("headers", "cors", "redirect", "header_injection", "trace"):
+        r = next(x for x in res_http["results"] if x["scenario"] == sc)
+        assert "baseline_vs_probe" not in r["diagnostics"]
+
+    findings_by_rule = {f["rule"]: f for f in res_http["findings"]}
+    assert findings_by_rule["active.sql-error"]["owasp_api"] == "API8:2023"
+    assert findings_by_rule["active.sql-error"]["cwe"] == "CWE-89"
+    assert findings_by_rule["active.cors"]["cwe"] == "CWE-942"
+    assert findings_by_rule["active.redirect"]["cwe"] == "CWE-601"
+    assert findings_by_rule["active.header-injection"]["cwe"] == "CWE-113"
+    assert findings_by_rule["active.trace"]["cwe"] == "CWE-693"
+    dumped = json.dumps(res_http)
+    for sec in ("super-secret-jwt", "top-secret-cookie", "custom-secret-key", "query-secret", "secret-val"):
+        assert sec not in dumped
+
+    mode["kind"] = "access"
+    res_acc = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/users/7?api_key=leak",
+            "include_unauth": True,
+            "owner": {"authorization": "Bearer owner-tok"},
+            "other": {"authorization": "Bearer other-tok"},
+        },
+        "## Разрешённые цели\n- https://staging.example.org/api/\n",
+    )
+    acc_diag = res_acc["results"][0]["diagnostics"]
+    assert acc_diag["path"] == "/api/users/7"
+    assert acc_diag["status"] == 403
+    assert acc_diag["baseline_vs_probe"]["baseline_status"] == 200
+    assert acc_diag["baseline_vs_probe"]["probe_status"] == 403
+    assert acc_diag["baseline_vs_probe"]["added_keys"] == ["denied_reason", "extra_err"]
+    assert acc_diag["baseline_vs_probe"]["removed_keys"] == ["owner_only", "secret_note"]
+    assert acc_diag["baseline_vs_probe"]["changed_keys"] == ["role"]
+    assert res_acc["findings"][0]["owasp_api"] == "API2:2023"
+    assert res_acc["findings"][0]["cwe"] == "CWE-287"
+    for sec in ("owner-tok", "other-tok", "owner-secret-val", "unauth-secret-val"):
+        assert sec not in json.dumps(res_acc)
+
+
+def test_live_threading_server_multi_csp_and_mutating_methods():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class LiveHandler(BaseHTTPRequestHandler):
+        def _send(self, status, content_type, body, extra_headers=None):
+            self.send_response(status)
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            for k, v in (extra_headers or []):
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _read_body(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            return self.rfile.read(length) if length > 0 else b""
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            if parsed.path == "/multi-csp":
+                self._send(
+                    200,
+                    "text/html",
+                    b"<html><body>secure</body></html>",
+                    [
+                        ("Content-Security-Policy", "default-src 'self'"),
+                        ("Content-Security-Policy", "frame-ancestors 'self'"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
+                )
+                return
+            if parsed.path == "/admin/op":
+                auth = self.headers.get("Authorization", "")
+                if auth == "Bearer other-secret":
+                    self._send(200, "application/json", b'{"action":"done"}')
+                    return
+                self._send(403, "application/json", b'{"error":"denied"}')
+                return
+            self._send(404, "application/json", b'{"error":"not found"}')
+
+        def _handle_mutation(self):
+            parsed = urlsplit(self.path)
+            raw = self._read_body()
+            if parsed.path == "/reflect":
+                if raw:
+                    val = json.loads(raw.decode("utf-8")).get("q", "")
+                else:
+                    val = parse_qs(parsed.query, keep_blank_values=True).get("q", [""])[0]
+                self._send(200, "text/html", f"<div>{val}</div>".encode("utf-8"))
+                return
+            if parsed.path == "/admin/op":
+                auth = self.headers.get("Authorization", "")
+                if auth == "Bearer owner-secret":
+                    self._send(200, "application/json", b'{"action":"done"}')
+                else:
+                    self._send(403, "application/json", b'{"error":"denied"}')
+                return
+            self._send(404, "application/json", b"{}")
+
+        def do_POST(self):
+            self._handle_mutation()
+
+        def do_PUT(self):
+            self._handle_mutation()
+
+        def do_PATCH(self):
+            self._handle_mutation()
+
+        def do_DELETE(self):
+            self._handle_mutation()
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LiveHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        scope = (
+            f"## Разрешённые цели\n- {base}/\n"
+            f"## Разрешённые изменения\n- {base}/reflect\n- {base}/admin/op\n"
+        )
+        res_csp = run_assessment({"url": f"{base}/multi-csp", "scenarios": ["headers"]}, scope)
+        assert res_csp["requests"] == 1
+        assert res_csp["results"][0]["status"] == "clear"
+        assert res_csp["findings"] == []
+        assert res_csp["results"][0]["diagnostics"]["content_type"] == "text/html"
+        assert res_csp["results"][0]["diagnostics"]["status"] == 200
+
+        for m in ("POST", "PUT", "PATCH", "DELETE"):
+            payload = (
+                {"url": f"{base}/reflect?q=base", "request_method": m, "parameter": "q", "scenarios": ["reflection"]}
+                if m == "DELETE"
+                else {
+                    "url": f"{base}/reflect",
+                    "request_method": m,
+                    "parameter_location": "json",
+                    "body": '{"q":"base","keep":1}',
+                    "parameter": "q",
+                    "scenarios": ["reflection"],
+                }
+            )
+            res_m = run_assessment(payload, scope)
+            assert res_m["method"] == m
+            assert res_m["requests"] == 2
+            assert res_m["findings"][0]["rule"] == "active.reflection"
+            assert res_m["findings"][0]["owasp_api"] == "API8:2023"
+            assert res_m["findings"][0]["cwe"] == "CWE-79"
+            assert res_m["results"][0]["diagnostics"]["method"] == m
+            assert res_m["results"][0]["diagnostics"]["baseline_vs_probe"]["probe_status"] == 200
+
+        res_bfla = run_access_comparison(
+            {
+                "url": f"{base}/admin/op",
+                "access_kind": "function",
+                "request_method": "PATCH",
+                "parameter_location": "json",
+                "body": '{"do":"run"}',
+                "owner": {"authorization": "Bearer owner-secret"},
+                "other": {"authorization": "Bearer other-secret"},
+            },
+            scope,
+        )
+        assert res_bfla["requests"] == 3
+        assert res_bfla["findings"][0]["rule"] == "active.function-access"
+        assert res_bfla["findings"][0]["owasp_api"] == "API5:2023"
+        assert res_bfla["findings"][0]["cwe"] == "CWE-285"
+        assert "owner-secret" not in json.dumps(res_bfla)
+        assert "other-secret" not in json.dumps(res_bfla)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+

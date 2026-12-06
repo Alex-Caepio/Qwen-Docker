@@ -1575,3 +1575,599 @@ def test_schema_sync_live_catalog_fallback_and_p1_guardrails(monkeypatch):
 
     asyncio.run(_test_guardrails())
 
+
+def test_bounded_assessment_json_preserves_owasp_cwe_and_compact_diagnostics(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
+
+    # 1) Large payload > 4000 chars preserves owasp_api/cwe and compact diagnostics + baseline_vs_probe
+    large_payload = {
+        "requests": 12,
+        "method": "PATCH",
+        "results": [
+            {
+                "scenario": f"check_{i}",
+                "status": "finding",
+                "detail": f"Check {i}: " + ("D" * 240),
+                "diagnostics": {
+                    "method": "PATCH",
+                    "path": f"/api/v2/orders/{i}/items",
+                    "status": 200,
+                    "content_type": "application/json",
+                    "bytes": 512 + i,
+                    "duration_ms": 14 + i,
+                    "owasp_api": "API3:2023",
+                    "cwe": "CWE-915",
+                    "baseline_vs_probe": {
+                        "baseline_status": 200,
+                        "baseline_bytes": 400,
+                        "probe_status": 200,
+                        "probe_bytes": 512 + i,
+                        "added_keys": [f"added_{i}_{k}" for k in range(16)],
+                        "removed_keys": [f"removed_{i}_{k}" for k in range(10)],
+                        "changed_keys": [f"changed_{i}_{k}" for k in range(10)],
+                    },
+                },
+            }
+            for i in range(6)
+        ],
+        "findings": [
+            {
+                "rule": "api.mass-assignment",
+                "severity": "low",
+                "title": f"Mass assignment {i} " + ("T" * 100),
+                "evidence": "E" * 600,
+                "recommendation": "R" * 300,
+                "owasp_api": "API3:2023",
+                "cwe": "CWE-915",
+            }
+            for i in range(6)
+        ],
+    }
+
+    bounded = assessment_tools._bounded_assessment_json(large_payload)
+    assert len(bounded) <= config.TOOL_OUTPUT_MAX_CHARS
+    parsed = json.loads(bounded)
+    assert parsed["requests"] == 12
+    assert len(parsed["results"]) == 6
+    assert len(parsed["findings"]) >= 1
+    for f in parsed["findings"]:
+        assert f["owasp_api"] == "API3:2023"
+        assert f["cwe"] == "CWE-915"
+    for r in parsed["results"]:
+        d = r["diagnostics"]
+        assert d["method"] == "PATCH"
+        assert d["path"].startswith("/api/v2/orders/")
+        assert d["status"] == 200
+        assert d["bytes"] >= 512
+        assert d["duration_ms"] >= 14
+        assert d["owasp_api"] == "API3:2023"
+        assert d["cwe"] == "CWE-915"
+        bvp = d["baseline_vs_probe"]
+        assert bvp["baseline_status"] == 200
+        assert bvp["baseline_bytes"] == 400
+        assert bvp["probe_status"] == 200
+        assert bvp["probe_bytes"] >= 512
+        assert bvp.get("added_count") == 16 or len(bvp.get("added_keys", [])) > 0
+
+    # 2) Extreme compaction collapses baseline_vs_probe key lists into *_count cleanly
+    extreme_payload = {
+        "requests": 16,
+        "results": [
+            {
+                "scenario": f"s_{i}",
+                "status": "finding",
+                "detail": "D" * 150,
+                "diagnostics": {
+                    "method": "POST",
+                    "path": f"/api/resource/{i}/very-long-segment-" + ("x" * 80),
+                    "status": 200,
+                    "content_type": "application/json",
+                    "bytes": 1000,
+                    "duration_ms": 25,
+                    "owasp_api": "API1:2023",
+                    "cwe": "CWE-639",
+                    "baseline_vs_probe": {
+                        "baseline_status": 200,
+                        "baseline_bytes": 900,
+                        "probe_status": 200,
+                        "probe_bytes": 1000,
+                        "added_keys": [f"extra_added_key_{i}_{k}" for k in range(20)],
+                        "removed_keys": [f"extra_removed_key_{i}_{k}" for k in range(20)],
+                        "changed_keys": [f"extra_changed_key_{i}_{k}" for k in range(20)],
+                    },
+                },
+            }
+            for i in range(12)
+        ],
+        "findings": [
+            {
+                "rule": "active.access-comparison",
+                "severity": "medium",
+                "title": f"BOLA {i}",
+                "evidence": "Ev" * 200,
+                "recommendation": "Rec" * 100,
+                "owasp_api": "API1:2023",
+                "cwe": "CWE-639",
+            }
+            for i in range(8)
+        ],
+    }
+    bounded_extreme = assessment_tools._bounded_assessment_json(extreme_payload)
+    assert len(bounded_extreme) <= config.TOOL_OUTPUT_MAX_CHARS
+    parsed_extreme = json.loads(bounded_extreme)
+    assert parsed_extreme["results"], parsed_extreme
+    d0 = parsed_extreme["results"][0]["diagnostics"]
+    assert d0["owasp_api"] == "API1:2023"
+    assert d0["cwe"] == "CWE-639"
+    assert d0["baseline_vs_probe"]["added_count"] == 20
+    assert d0["baseline_vs_probe"]["removed_count"] == 20
+    assert d0["baseline_vs_probe"]["changed_count"] == 20
+
+    # 3) End-to-end through call_assessment_tool (both HTTP and RPC pipe)
+    def fake_api_runner(body, scope_text, *, cancel_event=None):
+        return {
+            "results": [
+                {
+                    "scenario": "json_exposure",
+                    "status": "finding",
+                    "detail": "Найдено 1 чувствительное поле",
+                    "diagnostics": {
+                        "method": "GET",
+                        "path": "/api/profile",
+                        "status": 200,
+                        "content_type": "application/json",
+                        "bytes": 256,
+                        "duration_ms": 5,
+                        "owasp_api": "API3:2023",
+                        "cwe": "CWE-200",
+                    },
+                }
+            ],
+            "findings": [
+                {
+                    "rule": "api.sensitive-fields",
+                    "severity": "medium",
+                    "title": "Чувствительные поля",
+                    "evidence": "GET /api/profile: api_key",
+                    "recommendation": "Удалите лишние поля.",
+                    "owasp_api": "API3:2023",
+                    "cwe": "CWE-200",
+                }
+            ],
+            "requests": 1,
+            "method": "GET",
+        }
+
+    monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", fake_api_runner)
+
+    async def _roundtrip():
+        http_out, http_err = await assessment_tools.call_assessment_tool(
+            "assessment_run",
+            {"mode": "api", "url": f"{base}/api/profile", "checks": ["json_exposure"]},
+            (ctrl._assessment_tool_token, ctrl.port),
+        )
+        assert not http_err
+        http_data = json.loads(http_out)
+        assert http_data["results"][0]["diagnostics"]["owasp_api"] == "API3:2023"
+        assert http_data["results"][0]["diagnostics"]["cwe"] == "CWE-200"
+        assert http_data["findings"][0]["owasp_api"] == "API3:2023"
+        assert http_data["findings"][0]["cwe"] == "CWE-200"
+
+        pipe = _TestPipeReader()
+
+        class _ControllerStdin:
+            closed = False
+
+            def __init__(self):
+                self._buf = ""
+
+            def write(self, data: str) -> int:
+                self._buf += data
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    if line.strip():
+                        pipe.push(json.loads(line))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+        old_emit = assessment_tools._rpc_emit
+        assessment_tools._rpc_emit = lambda ev: ctrl._handle_rpc_event(1, ev)
+        try:
+            rpc_out, rpc_err = await assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "api", "url": f"{base}/api/profile", "checks": ["json_exposure"]},
+                ("rpc", 0),
+                dispatcher=disp,
+            )
+            assert not rpc_err
+            rpc_data = json.loads(rpc_out)
+            assert rpc_data["results"][0]["diagnostics"]["cwe"] == "CWE-200"
+            assert rpc_data["findings"][0]["owasp_api"] == "API3:2023"
+        finally:
+            assessment_tools._rpc_emit = old_emit
+            await disp.close()
+
+    asyncio.run(_roundtrip())
+
+
+def test_lock_contention_409_and_token_rotation_through_call_assessment_tool(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_runner(body, scope_text, *, cancel_event=None):
+        started.set()
+        if not release.wait(timeout=3.0):
+            raise RuntimeError("timed out waiting for release")
+        return {
+            "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+            "findings": [],
+            "requests": 1,
+        }
+
+    monkeypatch.setattr("qwen_ui_server.controller.run_assessment", slow_runner)
+    payload = {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]}
+
+    ui_results: list[tuple[int, dict]] = []
+
+    def _run_ui():
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            r = client.post(
+                f"{base}/api/assessment/run",
+                json=payload,
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            ui_results.append((r.status_code, r.json()))
+
+    ui_thread = threading.Thread(target=_run_ui, daemon=True)
+    ui_thread.start()
+    try:
+        assert started.wait(timeout=2.0)
+
+        async def _contend():
+            # HTTP chat bridge gets 409 error
+            out_http, err_http = await assessment_tools.call_assessment_tool(
+                "assessment_run",
+                payload,
+                (ctrl._assessment_tool_token, ctrl.port),
+            )
+            assert err_http is True
+            assert "Другая проверка" in json.loads(out_http)["error"]
+
+            # Pipe RPC bridge also gets 409 error from AppController
+            pipe = _TestPipeReader()
+
+            class _ControllerStdin:
+                closed = False
+
+                def __init__(self):
+                    self._buf = ""
+
+                def write(self, data: str) -> int:
+                    self._buf += data
+                    while "\n" in self._buf:
+                        line, self._buf = self._buf.split("\n", 1)
+                        if line.strip():
+                            pipe.push(json.loads(line))
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+            with ctrl._lock:
+                ctrl._session_gen = 1
+                ctrl._session["status"] = "running"
+                ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+
+            disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+            disp.start()
+            old_emit = assessment_tools._rpc_emit
+            assessment_tools._rpc_emit = lambda ev: ctrl._handle_rpc_event(1, ev)
+            try:
+                out_rpc, err_rpc = await assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    payload,
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+                assert err_rpc is True
+                assert "Другая проверка" in json.loads(out_rpc)["error"]
+            finally:
+                assessment_tools._rpc_emit = old_emit
+                await disp.close()
+
+        asyncio.run(_contend())
+    finally:
+        release.set()
+        ui_thread.join(timeout=2.0)
+
+    assert ui_results and ui_results[0][0] == 200
+    assert not ctrl._assessment_lock.locked()
+
+    # Once UI finishes, chat assessment succeeds; after crash rotation, old token is rejected with HTTP 403
+    async def _after_release_and_rotation():
+        ok_out, ok_err = await assessment_tools.call_assessment_tool(
+            "assessment_run",
+            payload,
+            (ctrl._assessment_tool_token, ctrl.port),
+        )
+        assert not ok_err and json.loads(ok_out)["requests"] == 1
+
+        old_tok = ctrl._assessment_tool_token
+        ctrl._fail_session(ctrl._session_gen, "container crashed")
+        rot_out, rot_err = await assessment_tools.call_assessment_tool(
+            "assessment_run",
+            payload,
+            (old_tok, ctrl.port),
+        )
+        assert rot_err is True and json.loads(rot_out)["error"] == "Forbidden"
+
+    asyncio.run(_after_release_and_rotation())
+
+
+def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_end_to_end(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
+
+    events: list[dict] = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(config, "SCOPE_PATH", ctrl.scope_path)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: ctrl.scope_path.read_text(encoding="utf-8"))
+    monkeypatch.setattr(
+        rpc,
+        "_read_scope_with_status",
+        lambda: (ctrl.scope_path.read_text(encoding="utf-8"), False),
+    )
+
+    started = threading.Event()
+    host_cancelled = threading.Event()
+
+    def slow_runner(body, scope_text, *, cancel_event=None):
+        started.set()
+        assert cancel_event is not None
+        if cancel_event.wait(timeout=3.0):
+            host_cancelled.set()
+        return {
+            "results": [{"scenario": "headers", "status": "error", "detail": "cancelled"}],
+            "findings": [],
+            "requests": 0,
+        }
+
+    monkeypatch.setattr("qwen_ui_server.controller.run_assessment", slow_runner)
+    req_payload = {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]}
+
+    async def call_fn(name, arguments):
+        return await assessment_tools.call_assessment_tool(name, arguments, ("rpc", 0))
+
+    async def _scenario():
+        pipe = _TestPipeReader()
+        monkeypatch.setattr(rpc, "_AsyncLineReader", lambda _s: pipe)
+
+        class _ControllerStdin:
+            closed = False
+
+            def __init__(self):
+                self._buf = ""
+
+            def write(self, data: str) -> int:
+                self._buf += data
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    if line.strip():
+                        pipe.push(json.loads(line))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+            ctrl._session["phase"] = "running_tool"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+
+        orig_emit = rpc_protocol._rpc_emit
+
+        def bridge_emit(ev: dict) -> None:
+            if ev.get("event") in ("assessment_request", "assessment_catalog_request"):
+                ctrl._handle_rpc_event(1, ev)
+            else:
+                orig_emit(ev)
+
+        old_assess_emit = assessment_tools._rpc_emit
+        assessment_tools._rpc_emit = bridge_emit
+
+        def chat_fn(h, registry, on_delta=None):
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c_inflight", "function": {"name": "assessment_run", "arguments": req_payload}}
+                ],
+            }
+
+        rpc_task = asyncio.create_task(
+            rpc._run_rpc(
+                config.build_parser().parse_args(["--rpc", "--bypass-permissions"]),
+                assessment_tools.TOOL_DEFINITIONS,
+                chat_fn,
+                call_fn,
+                bypass_state={"enabled": True},
+                llm_config={
+                    "provider": "ollama",
+                    "model": "m",
+                    "base_url": "http://127.0.0.1:11434",
+                    "api_key": "",
+                    "history_limit": 240000,
+                    "max_steps": 4,
+                },
+            )
+        )
+        try:
+            pipe.push({"cmd": "prompt", "text": "run slow check"})
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+            assert ctrl._assessment_lock.locked()
+
+            st_cancel, _ = ctrl.cancel_turn()
+            assert st_cancel == 200
+
+            for _ in range(200):
+                if any(e.get("event") == "cancelled" for e in events) and host_cancelled.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert any(e.get("event") == "cancelled" for e in events)
+            assert host_cancelled.is_set()
+
+            for _ in range(100):
+                if not ctrl._assessment_lock.locked():
+                    break
+                await asyncio.sleep(0.01)
+            assert not ctrl._assessment_lock.locked()
+        finally:
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=2.0)
+            assessment_tools._rpc_emit = old_assess_emit
+
+    asyncio.run(_scenario())
+
+    # After cancel_turn() releases _assessment_lock, subsequent assessment runs cleanly
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.run_assessment",
+        lambda body, scope_text, *, cancel_event=None: {
+            "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+            "findings": [],
+            "requests": 1,
+        },
+    )
+    st_after, out_after = ctrl.run_http_assessment(req_payload)
+    assert st_after == 200
+    assert out_after["requests"] == 1
+
+
+def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    req_payload = {"mode": "http", "url": "https://example.org", "scenarios": ["headers"]}
+
+    # 1) Live server rejects malformed JSON body with HTTP 400 JSON error
+    with httpx.Client(trust_env=False, timeout=2.0) as client:
+        r_bad = client.post(
+            f"{base}/api/assessment/tool-run",
+            content=b"{malformed",
+            headers={
+                "X-Qwen-Assessment-Token": ctrl._assessment_tool_token,
+                "Content-Type": "application/json",
+            },
+        )
+        assert r_bad.status_code == 400
+        assert "JSON" in r_bad.json()["error"]
+
+    # 2) call_assessment_tool HTTP error handling for malformed JSON / non-dict JSON / non-JSON error status
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str, json_val=None, json_exc: Exception | None = None):
+            self.status_code = status_code
+            self.text = text
+            self._json_val = json_val
+            self._json_exc = json_exc
+
+        def json(self):
+            if self._json_exc is not None:
+                raise self._json_exc
+            return self._json_val
+
+    cases = [
+        (200, "{not json", None, ValueError("bad json"), "не JSON"),
+        (200, "[]", [], None, "некорректный ответ"),
+        (502, "[]", [], None, "HTTP 502"),
+        (400, "Bad Request text", None, ValueError("no json"), "HTTP 400"),
+        (503, "Service Unavailable", None, ValueError("no json"), "HTTP 503"),
+    ]
+    for status_code, body_text, json_val, json_exc, expected_sub in cases:
+        class _FakeClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, *a, **kw):
+                return _FakeResp(status_code, body_text, json_val=json_val, json_exc=json_exc)
+
+        monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeClient)
+        out, err = asyncio.run(
+            assessment_tools.call_assessment_tool(
+                "assessment_run",
+                req_payload,
+                ("tok", 9999),
+            )
+        )
+        assert err is True
+        assert expected_sub in out
+
+    # 3) RPC malformed JSON line on pipe emits error without crashing and non-dict payload returns error
+    events: list[dict] = []
+    monkeypatch.setattr(rpc_protocol, "_rpc_emit", events.append)
+    monkeypatch.setattr(assessment_tools, "_rpc_emit", events.append)
+
+    async def _rpc_malformed():
+        pipe = _TestPipeReader()
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+        try:
+            # Push raw malformed JSON line directly into _lines
+            pipe._lines.append("{not-valid-json\n")
+            for _ in range(50):
+                if any(e.get("event") == "error" for e in events):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(e.get("event") == "error" for e in events)
+
+            task = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    req_payload,
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+            )
+            for _ in range(50):
+                if any(e.get("event") == "assessment_request" for e in events):
+                    break
+                await asyncio.sleep(0.01)
+            req_id = next(e["request_id"] for e in events if e.get("event") == "assessment_request")
+            pipe.push({"cmd": "assessment_result", "request_id": req_id, "status": 200, "payload": ["not-a-dict"]})
+            out, is_err = await asyncio.wait_for(task, timeout=1.0)
+            assert is_err is True
+            assert "некорректный ответ" in json.loads(out)["error"]
+        finally:
+            await disp.close()
+
+    asyncio.run(_rpc_malformed())
+
+

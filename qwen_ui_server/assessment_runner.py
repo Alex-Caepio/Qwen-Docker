@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import contextvars
 import hashlib
+import http.client
 import ipaddress
 import json
 import re
@@ -12,7 +13,7 @@ import secrets
 import threading
 import time
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from qwen_common import is_loopback_host, redact_url_credentials
@@ -24,6 +25,7 @@ from .http_client import (
     SSRFBlockedError,
     build_safe_opener,
     classify_ip_address,
+    format_network_error,
     parse_ip_literal,
     unwrap_ip_address,
     validate_custom_headers,
@@ -103,6 +105,43 @@ _VOLATILE_JSON_KEYS = frozenset(
         "elapsed_ms",
     }
 )
+RULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "active.csp": ("API8:2023", "CWE-693"),
+    "active.frame": ("API8:2023", "CWE-1021"),
+    "active.nosniff": ("API8:2023", "CWE-693"),
+    "active.cors": ("API8:2023", "CWE-942"),
+    "active.reflection": ("API8:2023", "CWE-79"),
+    "active.redirect": ("API8:2023", "CWE-601"),
+    "active.sql-error": ("API8:2023", "CWE-89"),
+    "active.header-injection": ("API8:2023", "CWE-113"),
+    "active.template": ("API8:2023", "CWE-1336"),
+    "active.trace": ("API8:2023", "CWE-693"),
+    "active.access-comparison": ("API1:2023", "CWE-639"),
+    "active.function-access": ("API5:2023", "CWE-285"),
+    "api.sensitive-fields": ("API3:2023", "CWE-200"),
+    "api.debug-error": ("API8:2023", "CWE-209"),
+    "api.graphql-introspection": ("API8:2023", "CWE-200"),
+    "api.graphql-suggestions": ("API8:2023", "CWE-209"),
+    "api.graphql-batching": ("API4:2023", "CWE-770"),
+    "api.jwt-none": ("API2:2023", "CWE-287"),
+    "api.nosql-operator": ("API8:2023", "CWE-943"),
+    "api.mass-assignment": ("API3:2023", "CWE-915"),
+    "api.rate-limit-missing": ("API4:2023", "CWE-770"),
+    "api.ssrf-surface": ("API7:2023", "CWE-918"),
+    "api.openapi-exposed": ("API9:2023", "CWE-200"),
+    "api.openapi-drift": ("API9:2023", "CWE-1059"),
+    "api.undocumented-fields": ("API3:2023", "CWE-200"),
+}
+SCENARIO_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "headers": ("API8:2023", "CWE-693"),
+    "cors": ("API8:2023", "CWE-942"),
+    "reflection": ("API8:2023", "CWE-79"),
+    "redirect": ("API8:2023", "CWE-601"),
+    "sql_error": ("API8:2023", "CWE-89"),
+    "header_injection": ("API8:2023", "CWE-113"),
+    "template": ("API8:2023", "CWE-1336"),
+    "trace": ("API8:2023", "CWE-693"),
+}
 
 
 @contextmanager
@@ -618,6 +657,9 @@ def _format_fetch_error(exc: Exception) -> str:
         exc, (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError)
     ):
         return str(exc)[:_MAX_DETAIL_CHARS]
+    mapped = format_network_error(exc)
+    if mapped:
+        return mapped[:_MAX_DETAIL_CHARS]
     return f"Ошибка запроса: {type(exc).__name__}"[:_MAX_DETAIL_CHARS]
 
 
@@ -706,6 +748,31 @@ def _responses_equivalent(
     return False
 
 
+def _response_socket(response):
+    """Return the underlying socket with settimeout() from response wrappers, or None."""
+    seen: set[int] = set()
+    cur = response
+    for _ in range(5):
+        if cur is None or id(cur) in seen:
+            return None
+        seen.add(id(cur))
+        sock = getattr(cur, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            return sock
+        raw = getattr(cur, "raw", None)
+        if raw is not None:
+            raw_sock = getattr(raw, "_sock", None)
+            if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                return raw_sock
+            if hasattr(raw, "settimeout"):
+                return raw
+        nxt = getattr(cur, "fp", None)
+        if nxt is None:
+            break
+        cur = nxt
+    return None
+
+
 def _fetch(
     client,
     url: str,
@@ -736,15 +803,36 @@ def _fetch(
     except HTTPError as exc:
         # A redirect or 4xx/5xx response is still evidence for a scenario.
         response = exc
+    except (TimeoutError, URLError) as exc:
+        if (
+            isinstance(exc, TimeoutError)
+            or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError))
+        ) and time.monotonic() >= effective_deadline:
+            raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
+        raise
     with response:
         chunks = bytearray()
         if read_body:
+            raw_sock = _response_socket(response)
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise AssessmentCancelled("Проверка отменена")
-                if time.monotonic() > effective_deadline:
+                now = time.monotonic()
+                remaining_read = effective_deadline - now
+                if remaining_read <= 0:
                     raise AssessmentTimedOut("Превышен лимит времени ответа цели")
-                chunk = response.read(8192)
+                if raw_sock is not None:
+                    chunk_timeout = min(5.0, max(0.05, remaining_read))
+                    try:
+                        raw_sock.settimeout(chunk_timeout)
+                    except OSError:
+                        pass
+                try:
+                    chunk = response.read(8192)
+                except TimeoutError as exc:
+                    if time.monotonic() >= effective_deadline:
+                        raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
+                    raise
                 if not chunk:
                     break
                 chunks.extend(chunk)
@@ -755,15 +843,149 @@ def _fetch(
 
 
 def _finding(
-    rule: str, severity: str, title: str, evidence: str, recommendation: str
+    rule: str,
+    severity: str,
+    title: str,
+    evidence: str,
+    recommendation: str,
+    *,
+    owasp_api: str | None = None,
+    cwe: str | None = None,
 ) -> dict:
-    return {
+    default_owasp, default_cwe = RULE_CLASSIFICATION.get(rule, ("", ""))
+    eff_owasp = (owasp_api if owasp_api is not None else default_owasp) or ""
+    eff_cwe = (cwe if cwe is not None else default_cwe) or ""
+    finding = {
         "rule": rule,
         "severity": severity,
         "title": title,
         "evidence": evidence[:1400],
         "recommendation": recommendation,
     }
+    if eff_owasp:
+        finding["owasp_api"] = eff_owasp
+    if eff_cwe:
+        finding["cwe"] = eff_cwe
+    return finding
+
+
+def _clean_content_type(headers) -> str:
+    raw = (headers.get("content-type", "") if headers else "") or ""
+    media = str(raw).split(";", 1)[0].strip().lower()
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", media)[:128]
+
+
+def _safe_diag_path(raw_path: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", str(raw_path or "/"))
+    return (cleaned or "/")[:256]
+
+
+def _sanitize_key_name(key: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(key)).strip()[:64]
+
+
+def _diff_json_nodes(
+    a,
+    b,
+    *,
+    prefix: str = "",
+    depth: int = 0,
+    added: set[str],
+    removed: set[str],
+    changed: set[str],
+) -> None:
+    if depth > 4:
+        if a != b and prefix:
+            changed.add(_sanitize_key_name(prefix))
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in b:
+            if not isinstance(k, str):
+                continue
+            path = f"{prefix}.{k}" if prefix else k
+            if k not in a:
+                added.add(_sanitize_key_name(path))
+        for k in a:
+            if not isinstance(k, str):
+                continue
+            path = f"{prefix}.{k}" if prefix else k
+            if k not in b:
+                removed.add(_sanitize_key_name(path))
+            else:
+                _diff_json_nodes(
+                    a[k],
+                    b[k],
+                    prefix=path,
+                    depth=depth + 1,
+                    added=added,
+                    removed=removed,
+                    changed=changed,
+                )
+        return
+    if a != b:
+        changed.add(_sanitize_key_name(prefix or "$root"))
+
+
+def _json_key_diff(
+    headers_a, body_a: bytes, headers_b, body_b: bytes
+) -> tuple[list[str], list[str], list[str]]:
+    is_json_a, json_a = _decode_json_body(headers_a, body_a, allow_sniff=True)
+    is_json_b, json_b = _decode_json_body(headers_b, body_b, allow_sniff=True)
+    if not (is_json_a and is_json_b):
+        return [], [], []
+    clean_a = _strip_volatile_json(json_a)
+    clean_b = _strip_volatile_json(json_b)
+    added: set[str] = set()
+    removed: set[str] = set()
+    changed: set[str] = set()
+    _diff_json_nodes(clean_a, clean_b, added=added, removed=removed, changed=changed)
+    return (
+        sorted(k for k in added if k)[:20],
+        sorted(k for k in removed if k)[:20],
+        sorted(k for k in changed if k)[:20],
+    )
+
+
+def _build_diagnostics(
+    *,
+    method: str,
+    path: str,
+    status: int | None,
+    headers,
+    body: bytes | None,
+    duration_ms: int,
+    owasp_api: str,
+    cwe: str,
+    baseline_resp: tuple[int, object, bytes] | None = None,
+    probe_resp: tuple[int, object, bytes] | None = None,
+) -> dict:
+    """Build sanitized, credential-free per-result diagnostics and optional baseline-vs-probe diff."""
+    diag: dict = {
+        "method": re.sub(r"[\x00-\x1f\x7f]+", "", str(method or "")).strip().upper()[:32],
+        "path": _safe_diag_path(path),
+        "status": int(status) if isinstance(status, int) and not isinstance(status, bool) else None,
+        "content_type": _clean_content_type(headers),
+        "bytes": max(0, len(body)) if body is not None else 0,
+        "duration_ms": max(0, int(duration_ms)),
+        "owasp_api": str(owasp_api or "")[:32],
+        "cwe": str(cwe or "")[:32],
+    }
+    if baseline_resp is not None and probe_resp is not None:
+        b_st, b_hdrs, b_body = baseline_resp
+        p_st, p_hdrs, p_body = probe_resp
+        added_keys, removed_keys, changed_keys = _json_key_diff(
+            b_hdrs, b_body or b"", p_hdrs, p_body or b""
+        )
+        diag["baseline_vs_probe"] = {
+            "baseline_status": int(b_st),
+            "baseline_bytes": max(0, len(b_body)) if b_body is not None else 0,
+            "probe_status": int(p_st),
+            "probe_bytes": max(0, len(p_body)) if p_body is not None else 0,
+            "added_keys": added_keys,
+            "removed_keys": removed_keys,
+            "changed_keys": changed_keys,
+        }
+    return diag
 
 
 def _safe_obs_url(raw_url: str) -> str:
@@ -1107,10 +1329,23 @@ def run_assessment(
                     _mutate_body(request_body_template, location, parameter, "")
             except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
                 aborted_detail = _format_fetch_error(exc)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, http.client.HTTPException) as exc:
                 aborted_detail = str(exc)[:_MAX_DETAIL_CHARS] if isinstance(exc, AssessmentInputError) else _format_fetch_error(exc)
 
         path = parsed.path or "/"
+
+        def _scenario_method(scen: str) -> str:
+            if scen == "cors":
+                return "OPTIONS"
+            if scen == "trace":
+                return "TRACE"
+            return method
+
+        def _scenario_tags(scen: str, added_findings: list[dict]) -> tuple[str, str]:
+            if added_findings:
+                first_f = added_findings[0]
+                return first_f.get("owasp_api", ""), first_f.get("cwe", "")
+            return SCENARIO_CLASSIFICATION.get(scen, ("API8:2023", "CWE-693"))
 
         def fetch(target, request_method=None, headers=None, *, read_body=True, body=None):
             if requests > 1:
@@ -1149,9 +1384,11 @@ def run_assessment(
 
         baseline = None
         baseline_error = ""
+        baseline_duration_ms = 0
         baseline_scenarios = {"headers", "reflection", "sql_error", "template"}
         if not aborted_detail and any(item in baseline_scenarios for item in scenarios):
             requests += 1
+            b_started = time.monotonic()
             try:
                 needs_body = any(
                     item in scenarios for item in ("reflection", "sql_error", "template")
@@ -1160,28 +1397,92 @@ def run_assessment(
             except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
                 aborted_detail = _format_fetch_error(exc)
                 baseline_error = aborted_detail
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, http.client.HTTPException) as exc:
                 baseline_error = _format_fetch_error(exc)
+            finally:
+                baseline_duration_ms = int(round((time.monotonic() - b_started) * 1000))
 
         for scenario in scenarios:
+            sc_owasp, sc_cwe = _scenario_tags(scenario, [])
             if aborted_detail:
-                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
+                results.append({
+                    "scenario": scenario,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=0,
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
                 continue
             if cancel_event is not None and cancel_event.is_set():
                 aborted_detail = "Проверка отменена"
-                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
+                results.append({
+                    "scenario": scenario,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=0,
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
                 continue
             if time.monotonic() > overall_deadline:
                 aborted_detail = "Превышен общий лимит времени проверки"
-                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
+                results.append({
+                    "scenario": scenario,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=0,
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
                 continue
             if scenario in baseline_scenarios and baseline is None:
-                results.append({"scenario": scenario, "status": "error", "detail": baseline_error})
+                results.append({
+                    "scenario": scenario,
+                    "status": "error",
+                    "detail": baseline_error,
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=baseline_duration_ms,
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
                 continue
+            sc_started = time.monotonic()
+            last_resp = None
+            bvp_baseline = None
+            bvp_probe = None
             try:
                 before = len(findings)
                 if scenario == "headers":
                     status, headers, _ = baseline
+                    last_resp = baseline
                     if status < 400 and "text/html" in headers.get("content-type", "").lower():
                         raw_csp = (
                             headers.get_all("content-security-policy")
@@ -1217,11 +1518,12 @@ def run_assessment(
                 elif scenario == "cors":
                     requests += 1
                     origin = f"https://audit-{probe_id}.invalid"
-                    status, headers, _ = fetch(
+                    last_resp = fetch(
                         url, "OPTIONS",
                         {"Origin": origin, "Access-Control-Request-Method": "GET"},
                         read_body=False,
                     )
+                    status, headers, _ = last_resp
                     if (
                         status < 400
                         and headers.get("access-control-allow-origin") == origin
@@ -1237,7 +1539,10 @@ def run_assessment(
                     requests += 1
                     target = _mutate_query(url, parameter, marker) if location == "query" else url
                     payload = _mutate_body(request_body_template, location, parameter, marker) if location in ("json", "form") else None
-                    status, headers, response_body = fetch(target, body=payload)
+                    last_resp = fetch(target, body=payload)
+                    bvp_baseline = baseline
+                    bvp_probe = last_resp
+                    status, headers, response_body = last_resp
                     baseline_body = baseline[2]
                     if (
                         status < 400
@@ -1255,9 +1560,10 @@ def run_assessment(
                     requests += 1
                     target = _mutate_query(url, parameter, destination) if location == "query" else url
                     payload = _mutate_body(request_body_template, location, parameter, destination) if location in ("json", "form") else None
-                    status, headers, _ = fetch(
+                    last_resp = fetch(
                         target, read_body=False, body=payload
                     )
+                    status, headers, _ = last_resp
                     loc_val = headers.get("location", "").strip()
                     try:
                         loc_parsed = urlsplit(loc_val) if loc_val else None
@@ -1279,7 +1585,10 @@ def run_assessment(
                     existing = dict(parse_qsl(parsed.query, keep_blank_values=True)).get(parameter, "")
                     target = _mutate_query(url, parameter, existing + "'") if location == "query" else url
                     payload = _mutate_body(request_body_template, location, parameter, "'", append=True) if location in ("json", "form") else None
-                    status, _, response_body = fetch(target, body=payload)
+                    last_resp = fetch(target, body=payload)
+                    bvp_baseline = baseline
+                    bvp_probe = last_resp
+                    status, _, response_body = last_resp
                     baseline_text = baseline[2].decode("utf-8", "replace")
                     probe_text = response_body.decode("utf-8", "replace")
                     errors = (
@@ -1303,9 +1612,10 @@ def run_assessment(
                     injected = f"probe\r\n{header_name}: {marker}"
                     target = _mutate_query(url, parameter, injected) if location == "query" else url
                     payload = _mutate_body(request_body_template, location, parameter, injected) if location in ("json", "form") else None
-                    status, headers, _ = fetch(
+                    last_resp = fetch(
                         target, read_body=False, body=payload
                     )
+                    status, headers, _ = last_resp
                     if headers.get(header_name.lower()) == marker:
                         findings.append(_finding(
                             "active.header-injection", "medium", "Параметр добавляет HTTP-заголовок ответа",
@@ -1319,7 +1629,10 @@ def run_assessment(
                     expected = f"{marker}91-end".encode()
                     target = _mutate_query(url, parameter, probe) if location == "query" else url
                     payload = _mutate_body(request_body_template, location, parameter, probe) if location in ("json", "form") else None
-                    status, headers, response_body = fetch(target, body=payload)
+                    last_resp = fetch(target, body=payload)
+                    bvp_baseline = baseline
+                    bvp_probe = last_resp
+                    status, headers, response_body = last_resp
                     if (
                         status < 400
                         and expected in response_body
@@ -1333,9 +1646,10 @@ def run_assessment(
                 elif scenario == "trace":
                     requests += 1
                     marker = f"audit-{probe_id}"
-                    status, _, body = fetch(
+                    last_resp = fetch(
                         url, "TRACE", {"X-Qwen-Audit": marker}
                     )
+                    status, _, body = last_resp
                     if (
                         status == 200
                         and b"x-qwen-audit" in body.lower()
@@ -1346,16 +1660,62 @@ def run_assessment(
                             f"TRACE {path}: HTTP {status}; в ответе отражён пробный заголовок X-Qwen-Audit.",
                             "Отключите TRACE, если он не требуется приложению.",
                         ))
+                sc_owasp, sc_cwe = _scenario_tags(scenario, findings[before:])
+                sc_dur = (
+                    baseline_duration_ms
+                    if scenario == "headers"
+                    else int(round((time.monotonic() - sc_started) * 1000))
+                )
                 results.append({
                     "scenario": scenario,
                     "status": "finding" if len(findings) > before else "clear",
                     "detail": f"Находок: {len(findings) - before}",
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=last_resp[0] if last_resp else None,
+                        headers=last_resp[1] if last_resp else None,
+                        body=last_resp[2] if last_resp else None,
+                        duration_ms=sc_dur,
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                        baseline_resp=bvp_baseline,
+                        probe_resp=bvp_probe,
+                    ),
                 })
             except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
                 aborted_detail = _format_fetch_error(exc)
-                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
-            except (OSError, ValueError) as exc:
-                results.append({"scenario": scenario, "status": "error", "detail": _format_fetch_error(exc)})
+                results.append({
+                    "scenario": scenario,
+                    "status": "error",
+                    "detail": aborted_detail,
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=int(round((time.monotonic() - sc_started) * 1000)),
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                results.append({
+                    "scenario": scenario,
+                    "status": "error",
+                    "detail": _format_fetch_error(exc),
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=int(round((time.monotonic() - sc_started) * 1000)),
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
     return {"results": results, "findings": findings, "requests": requests, "method": method}
 
 
@@ -1490,9 +1850,51 @@ def run_access_comparison(
     _validate_target_ip_literal(parsed, scope_text)
     scope_targets = tuple({p for p in (parsed, owner_parsed, other_parsed)})
     overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
+    access_started = time.monotonic()
     observations: list[dict] = []
     captured_responses: list[tuple[int, object, bytes]] = []
     requests_made = 0
+    rule = "active.function-access" if access_kind == "function" else "active.access-comparison"
+    default_owasp, default_cwe = RULE_CLASSIFICATION[rule]
+    method_label = (
+        owner_tmpl["method"]
+        if owner_tmpl["method"] == other_tmpl["method"]
+        else f"{owner_tmpl['method']}/{other_tmpl['method']}"
+    )
+    findings: list[dict] = []
+
+    def _access_diag(*, method_str: str, resp=None, baseline_r=None, probe_r=None) -> dict:
+        eff_owasp = findings[0].get("owasp_api", default_owasp) if findings else default_owasp
+        eff_cwe = findings[0].get("cwe", default_cwe) if findings else default_cwe
+        return _build_diagnostics(
+            method=method_str,
+            path=owner_parsed.path or "/",
+            status=resp[0] if resp else None,
+            headers=resp[1] if resp else None,
+            body=resp[2] if resp else None,
+            duration_ms=int(round((time.monotonic() - access_started) * 1000)),
+            owasp_api=eff_owasp,
+            cwe=eff_cwe,
+            baseline_resp=baseline_r,
+            probe_resp=probe_r,
+        )
+
+    def _access_error(err_detail: str, *, method_str: str) -> dict:
+        last_r = captured_responses[-1] if captured_responses else None
+        b_r = captured_responses[0] if len(captured_responses) >= 2 else None
+        p_r = captured_responses[1] if len(captured_responses) >= 2 else None
+        return {
+            "results": [{
+                "scenario": "access",
+                "status": "error",
+                "detail": err_detail,
+                "diagnostics": _access_diag(method_str=method_str, resp=last_r, baseline_r=b_r, probe_r=p_r),
+            }],
+            "findings": findings,
+            "requests": requests_made,
+            "comparison": observations,
+            "method": method_str,
+        }
 
     def _run_step(client, step_url: str, req_method: str, headers: dict, req_body: bytes | None, err_idx: int):
         nonlocal requests_made
@@ -1524,16 +1926,8 @@ def run_access_comparison(
                 cancel_event=cancel_event,
             )
             return (status, resp_headers, resp_body), ""
-        except (OSError, ValueError, AssessmentCancelled, AssessmentTimedOut) as exc:
-            reason = (
-                str(exc)
-                if isinstance(
-                    exc,
-                    (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError),
-                )
-                else type(exc).__name__
-            )
-            detail = f"Ошибка запроса {err_idx}: {reason}."[:_MAX_DETAIL_CHARS]
+        except (OSError, ValueError, http.client.HTTPException, AssessmentCancelled, AssessmentTimedOut) as exc:
+            detail = f"Ошибка запроса {err_idx}: {_format_fetch_error(exc)}."[:_MAX_DETAIL_CHARS]
             return None, detail
 
     with _scoped_ip_policy(scope_text, *scope_targets), _opener() as client:
@@ -1542,13 +1936,7 @@ def run_access_comparison(
             headers, req_body = _build_access_request(tmpl)
             resp, err_detail = _run_step(client, owner_url, tmpl["method"], headers, req_body, index + 1)
             if resp is None:
-                return {
-                    "results": [{"scenario": "access", "status": "error", "detail": err_detail}],
-                    "findings": [],
-                    "requests": requests_made,
-                    "comparison": observations,
-                    "method": owner_tmpl["method"],
-                }
+                return _access_error(err_detail, method_str=owner_tmpl["method"])
             status, resp_headers, resp_body = resp
             captured_responses.append((status, resp_headers, resp_body))
             observations.append(
@@ -1572,13 +1960,6 @@ def run_access_comparison(
         )
         accessible = all(200 <= item["status"] < 300 for item in observations[:2])
         both_empty = observations[0]["bytes"] == 0 and observations[1]["bytes"] == 0
-        findings = []
-        rule = "active.function-access" if access_kind == "function" else "active.access-comparison"
-        method_label = (
-            owner_tmpl["method"]
-            if owner_tmpl["method"] == other_tmpl["method"]
-            else f"{owner_tmpl['method']}/{other_tmpl['method']}"
-        )
 
         if accessible and same:
             title = (
@@ -1614,13 +1995,7 @@ def run_access_comparison(
                 client, owner_url, owner_tmpl["method"], unauth_headers, unauth_body, requests_made + 1
             )
             if resp_unauth is None:
-                return {
-                    "results": [{"scenario": "access", "status": "error", "detail": err_detail}],
-                    "findings": findings,
-                    "requests": requests_made,
-                    "comparison": observations,
-                    "method": method_label,
-                }
+                return _access_error(err_detail, method_str=method_label)
             u_status, u_headers, u_body = resp_unauth
             observations.append(
                 {
@@ -1647,6 +2022,8 @@ def run_access_comparison(
                     "Ресурс доступен без аутентификации",
                     f"{owner_tmpl['method']} {owner_parsed.path or '/'}: запрос без учётных данных получил HTTP {u_status}, эквивалентный ответу владельца.",
                     "Требуйте аутентификацию и проверяйте права доступа перед выдачей ресурса.",
+                    owasp_api="API2:2023",
+                    cwe="CWE-287",
                 ))
 
         # 3. Optional cross-ID BOLA comparison when other_url != owner_url
@@ -1657,13 +2034,7 @@ def run_access_comparison(
                 client, other_target_url, other_tmpl["method"], other_headers, other_body, requests_made + 1
             )
             if resp_other_own is None:
-                return {
-                    "results": [{"scenario": "access", "status": "error", "detail": err_detail}],
-                    "findings": findings,
-                    "requests": requests_made,
-                    "comparison": observations,
-                    "method": method_label,
-                }
+                return _access_error(err_detail, method_str=method_label)
             o_own_st, o_own_h, o_own_b = resp_other_own
             observations.append(
                 {
@@ -1681,13 +2052,7 @@ def run_access_comparison(
                 client, other_target_url, owner_tmpl["method"], owner_headers, owner_body, requests_made + 1
             )
             if resp_owner_on_other is None:
-                return {
-                    "results": [{"scenario": "access", "status": "error", "detail": err_detail}],
-                    "findings": findings,
-                    "requests": requests_made,
-                    "comparison": observations,
-                    "method": method_label,
-                }
+                return _access_error(err_detail, method_str=method_label)
             ow_o_st, ow_o_h, ow_o_b = resp_owner_on_other
             observations.append(
                 {
@@ -1735,13 +2100,7 @@ def run_access_comparison(
                 client, owner_url, alt_method, alt_headers, None, requests_made + 1
             )
             if resp_alt is None:
-                return {
-                    "results": [{"scenario": "access", "status": "error", "detail": err_detail}],
-                    "findings": findings,
-                    "requests": requests_made,
-                    "comparison": observations,
-                    "method": method_label,
-                }
+                return _access_error(err_detail, method_str=method_label)
             a_st, a_h, a_b = resp_alt
             observations.append(
                 {
@@ -1775,13 +2134,7 @@ def run_access_comparison(
                     client, owner_url, "POST", ov_headers, ov_body, requests_made + 1
                 )
                 if resp_ov is None:
-                    return {
-                        "results": [{"scenario": "access", "status": "error", "detail": err_detail}],
-                        "findings": findings,
-                        "requests": requests_made,
-                        "comparison": observations,
-                        "method": method_label,
-                    }
+                    return _access_error(err_detail, method_str=method_label)
                 ov_st, ov_h, ov_b = resp_ov
                 observations.append(
                     {
@@ -1832,8 +2185,17 @@ def run_access_comparison(
     if extras:
         detail_str += "; " + "; ".join(extras)
     return {
-        "results": [{"scenario": "access", "status": "finding" if findings else "clear",
-                     "detail": detail_str[:_MAX_DETAIL_CHARS]}],
+        "results": [{
+            "scenario": "access",
+            "status": "finding" if findings else "clear",
+            "detail": detail_str[:_MAX_DETAIL_CHARS],
+            "diagnostics": _access_diag(
+                method_str=method_label,
+                resp=other_resp,
+                baseline_r=owner_resp,
+                probe_r=other_resp,
+            ),
+        }],
         "findings": findings,
         "requests": requests_made,
         "comparison": observations,

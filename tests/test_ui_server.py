@@ -4448,5 +4448,636 @@ class TestP1HostAssessmentEndpoints:
             isolated_controller.remove_subscriber(q)
 
 
+class TestP2BridgeDiagnosticsAndIntegrationGaps:
+    """Tests for Wave 3 (P2) diagnostics/OWASP/CWE SSE propagation and bridge/server gaps."""
+
+    def test_assessment_lock_contention_409_ui_vs_chat_http_and_rpc(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        ctrl.scope_path.write_text(
+            "## Разрешённые цели\n- http://127.0.0.1:9999/\n", encoding="utf-8"
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_runner(body, scope_text, *, cancel_event=None):
+            started.set()
+            assert release.wait(timeout=3.0)
+            return {
+                "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+                "findings": [],
+                "requests": 1,
+                "method": "GET",
+            }
+
+        monkeypatch.setattr("qwen_ui_server.controller.run_assessment", blocking_runner)
+        payload = {"mode": "http", "url": "http://127.0.0.1:9999/", "scenarios": ["headers"]}
+
+        # 1) UI check active -> chat HTTP /api/assessment/tool-run & RPC pipe get 409
+        ui_results: list[tuple[int, dict]] = []
+
+        def _run_ui():
+            with httpx.Client(trust_env=False, timeout=5.0) as client:
+                r = client.post(
+                    f"{base}/api/assessment/run",
+                    json=payload,
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+                ui_results.append((r.status_code, r.json()))
+
+        ui_thread = threading.Thread(target=_run_ui, daemon=True)
+        ui_thread.start()
+        try:
+            assert started.wait(timeout=2.0)
+
+            written_rpc: list[dict] = []
+            write_done = threading.Event()
+
+            class _Pipe:
+                closed = False
+
+                def write(self, data):
+                    written_rpc.append(json.loads(data))
+                    write_done.set()
+                    return len(data)
+
+                def flush(self):
+                    pass
+
+            with ctrl._lock:
+                ctrl._session_gen = 1
+                ctrl._session["status"] = "running"
+                ctrl._client_proc = types.SimpleNamespace(stdin=_Pipe())
+
+            with httpx.Client(trust_env=False, timeout=2.0) as client:
+                r_chat_409 = client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                )
+            assert r_chat_409.status_code == 409
+            assert "Другая проверка" in r_chat_409.json()["error"]
+            assert len(ctrl._chat_assessment_timestamps) == 0
+
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "assessment_request",
+                    "request_id": "rpc-409-while-ui",
+                    "args": payload,
+                },
+            )
+            assert write_done.wait(timeout=2.0)
+            assert written_rpc == [
+                {
+                    "cmd": "assessment_result",
+                    "request_id": "rpc-409-while-ui",
+                    "status": 409,
+                    "payload": {"error": "Другая проверка уже выполняется."},
+                }
+            ]
+        finally:
+            release.set()
+            ui_thread.join(timeout=2.0)
+
+        assert ui_results and ui_results[0][0] == 200
+        assert not ctrl._assessment_lock.locked()
+
+        # 2) Chat HTTP /api/assessment/tool-run active -> UI /api/assessment/run gets 409
+        started.clear()
+        release.clear()
+        chat_results: list[tuple[int, dict]] = []
+
+        def _run_chat_http():
+            with httpx.Client(trust_env=False, timeout=5.0) as client:
+                r = client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                )
+                chat_results.append((r.status_code, r.json()))
+
+        chat_thread = threading.Thread(target=_run_chat_http, daemon=True)
+        chat_thread.start()
+        try:
+            assert started.wait(timeout=2.0)
+            with httpx.Client(trust_env=False, timeout=2.0) as client:
+                r_ui_409 = client.post(
+                    f"{base}/api/assessment/run",
+                    json=payload,
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+            assert r_ui_409.status_code == 409
+            assert "Другая проверка" in r_ui_409.json()["error"]
+        finally:
+            release.set()
+            chat_thread.join(timeout=2.0)
+
+        assert chat_results and chat_results[0][0] == 200
+        assert not ctrl._assessment_lock.locked()
+
+        # 3) Chat RPC pipe assessment active -> UI /api/assessment/run gets 409
+        started.clear()
+        release.clear()
+        written_ok: list[dict] = []
+        write_ok_done = threading.Event()
+
+        class _PipeOk:
+            closed = False
+
+            def write(self, data):
+                written_ok.append(json.loads(data))
+                write_ok_done.set()
+                return len(data)
+
+            def flush(self):
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 2
+            ctrl._session["status"] = "running"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_PipeOk())
+
+        ctrl._handle_rpc_event(
+            2,
+            {"event": "assessment_request", "request_id": "rpc-active", "args": payload},
+        )
+        try:
+            assert started.wait(timeout=2.0)
+            with httpx.Client(trust_env=False, timeout=2.0) as client:
+                r_ui_409_rpc = client.post(
+                    f"{base}/api/assessment/run",
+                    json=payload,
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+            assert r_ui_409_rpc.status_code == 409
+            assert "Другая проверка" in r_ui_409_rpc.json()["error"]
+        finally:
+            release.set()
+        assert write_ok_done.wait(timeout=2.0)
+        assert written_ok[0]["request_id"] == "rpc-active"
+        assert written_ok[0]["status"] == 200
+        assert not ctrl._assessment_lock.locked()
+
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            r_ui_after = client.post(
+                f"{base}/api/assessment/run",
+                json=payload,
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+        assert r_ui_after.status_code == 200
+
+    def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_and_releases_lock(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        ctrl.scope_path.write_text(
+            "## Разрешённые цели\n- http://127.0.0.1:9999/\n", encoding="utf-8"
+        )
+        started = threading.Event()
+        cancelled_seen = threading.Event()
+        pipe_writes: list[dict] = []
+        cancel_cmd_written = threading.Event()
+        result_written = threading.Event()
+
+        class _Pipe:
+            closed = False
+
+            def write(self, data):
+                obj = json.loads(data)
+                pipe_writes.append(obj)
+                if obj.get("cmd") == "cancel":
+                    cancel_cmd_written.set()
+                elif obj.get("cmd") == "assessment_result":
+                    result_written.set()
+                return len(data)
+
+            def flush(self):
+                pass
+
+        def slow_runner(body, scope_text, *, cancel_event=None):
+            started.set()
+            assert cancel_event is not None
+            if cancel_event.wait(timeout=3.0):
+                cancelled_seen.set()
+            return {
+                "results": [
+                    {
+                        "scenario": "headers",
+                        "status": "error",
+                        "detail": "Проверка отменена",
+                        "diagnostics": {
+                            "method": "GET",
+                            "path": "/",
+                            "status": None,
+                            "content_type": "",
+                            "bytes": 0,
+                            "duration_ms": 1,
+                            "owasp_api": "API8:2023",
+                            "cwe": "CWE-693",
+                        },
+                    }
+                ],
+                "findings": [],
+                "requests": 0,
+            }
+
+        monkeypatch.setattr("qwen_ui_server.controller.run_assessment", slow_runner)
+        q, _ = ctrl.subscribe_with_snapshot()
+        try:
+            with ctrl._lock:
+                ctrl._session_gen = 1
+                ctrl._session["status"] = "running"
+                ctrl._session["phase"] = "running_tool"
+                ctrl._client_proc = types.SimpleNamespace(stdin=_Pipe())
+
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "assessment_request",
+                    "request_id": "rpc-inflight-1",
+                    "args": {
+                        "mode": "http",
+                        "url": "http://127.0.0.1:9999/",
+                        "scenarios": ["headers"],
+                    },
+                },
+            )
+            assert started.wait(timeout=2.0)
+            assert ctrl._assessment_lock.locked()
+
+            with httpx.Client(trust_env=False, timeout=2.0) as client:
+                r_cancel = client.post(
+                    f"{base}/api/chat/cancel",
+                    json={},
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+            assert r_cancel.status_code == 200
+            assert r_cancel.json() == {"ok": True}
+            assert cancel_cmd_written.wait(timeout=2.0)
+            assert cancelled_seen.wait(timeout=2.0)
+            assert result_written.wait(timeout=2.0)
+            assert not ctrl._assessment_lock.locked()
+
+            fin_events: list[dict] = []
+            while True:
+                try:
+                    ev_name, data_json = q.get_nowait()
+                except queue.Empty:
+                    break
+                if ev_name == "assessment_finished":
+                    fin_events.append(json.loads(data_json))
+            assert len(fin_events) == 1
+            assert fin_events[0]["status"] == "cancelled"
+            assert fin_events[0]["source"] == "chat"
+
+            # Subsequent UI run is not stuck on lock or stale cancel event
+            def next_ok_runner(body, scope_text, *, cancel_event=None):
+                assert cancel_event is not None and not cancel_event.is_set()
+                return {
+                    "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+                    "findings": [],
+                    "requests": 1,
+                }
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_assessment", next_ok_runner)
+            with httpx.Client(trust_env=False, timeout=2.0) as client:
+                r_next = client.post(
+                    f"{base}/api/assessment/run",
+                    json={"mode": "http", "url": "http://127.0.0.1:9999/", "scenarios": ["headers"]},
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+            assert r_next.status_code == 200
+        finally:
+            ctrl.remove_subscriber(q)
+
+    def test_assessment_tool_token_rotation_on_crash_exit_and_stop_session_http(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        ctrl.scope_path.write_text(
+            "## Разрешённые цели\n- http://127.0.0.1:9999/\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.run_assessment",
+            lambda *_a, **_kw: {
+                "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+                "findings": [],
+                "requests": 1,
+            },
+        )
+        rc_holder = {"rc": 0}
+
+        class _FakeProc:
+            def __init__(self, cmd, **kwargs):
+                self.stdin = io.StringIO()
+                self.stdout = iter(['{"event":"ready","tools":["assessment_run"]}\n'])
+                self.stderr = iter([])
+
+            def wait(self, timeout=None):
+                return rc_holder["rc"]
+
+            def poll(self):
+                return rc_holder["rc"]
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(
+            ctrl,
+            "_probe_docker",
+            lambda: {
+                "ok": True,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+                "apparmor_loaded": False,
+                "apparmor_enabled": False,
+                "selinux": False,
+            },
+        )
+        monkeypatch.setattr("qwen_ui_server.controller.ensure_scope_file", lambda *_a, **_kw: False)
+        monkeypatch.setattr("qwen_ui_server.controller.cleanup_session_resources", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.run",
+            lambda cmd, **_kw: types.SimpleNamespace(
+                returncode=0,
+                stdout="ipc-vol\n" if cmd[:3] == ["docker", "volume", "create"] else "shell-cid\n",
+                stderr="",
+            ),
+        )
+        monkeypatch.setattr("qwen_ui_server.controller.subprocess.Popen", _FakeProc)
+
+        payload = {"mode": "http", "url": "http://127.0.0.1:9999/", "scenarios": ["headers"]}
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            tok_1 = ctrl._assessment_tool_token
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": tok_1},
+                ).status_code
+                == 200
+            )
+
+            # Natural exit (rc=0) rotates token and invalidates tok_1 over HTTP
+            with ctrl._lock:
+                ctrl._session_gen = 20
+                ctrl._session["status"] = "starting"
+            ctrl._run_session_thread(20, SessionResources(20))
+            tok_2 = ctrl._assessment_tool_token
+            assert tok_2 != tok_1
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": tok_1},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": tok_2},
+                ).status_code
+                == 200
+            )
+
+            # Crash exit (rc=1 -> _fail_session) rotates token and invalidates tok_2
+            rc_holder["rc"] = 1
+            with ctrl._lock:
+                ctrl._session_gen = 21
+                ctrl._session["status"] = "starting"
+            ctrl._run_session_thread(21, SessionResources(21))
+            tok_3 = ctrl._assessment_tool_token
+            assert tok_3 != tok_2
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": tok_2},
+                ).status_code
+                == 403
+            )
+
+            # POST /api/session/stop also rotates token
+            r_stop = client.post(
+                f"{base}/api/session/stop",
+                json={},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_stop.status_code == 200
+            tok_4 = ctrl._assessment_tool_token
+            assert tok_4 != tok_3
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": tok_3},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": tok_4},
+                ).status_code
+                == 200
+            )
+
+    def test_assessment_finished_sse_propagates_sanitized_diagnostics_and_owasp_cwe(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        ctrl.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+
+        def fake_api_runner(body, scope_text, *, cancel_event=None):
+            return {
+                "results": [
+                    {
+                        "scenario": "mass_assignment",
+                        "status": "finding",
+                        "detail": "PATCH HTTP 200; GET HTTP 200",
+                        "diagnostics": {
+                            "method": "PATCH",
+                            "path": "/api/orders?token=qry-secret-222#frag",
+                            "status": 200,
+                            "content_type": "Application/JSON; charset=utf-8",
+                            "bytes": 160,
+                            "duration_ms": 12,
+                            "owasp_api": "API3:2023",
+                            "cwe": "CWE-915",
+                            "baseline_vs_probe": {
+                                "baseline_status": 200,
+                                "baseline_bytes": 100,
+                                "probe_status": 200,
+                                "probe_bytes": 160,
+                                "added_keys": ["qwen_audit_marker", "token=key-secret-333"],
+                                "removed_keys": ["old_field"],
+                                "changed_keys": ["status"],
+                                "raw_body": "body-secret-444",
+                            },
+                            "raw_headers": {"Authorization": "Bearer diag-secret-111"},
+                        },
+                    },
+                    {
+                        "scenario": "rate_limit",
+                        "status": "error",
+                        "detail": "Превышен лимит времени",
+                        "diagnostics": {
+                            "method": "GET",
+                            "path": "/api/orders",
+                            "status": None,
+                            "content_type": "",
+                            "bytes": 0,
+                            "duration_ms": 5000,
+                            "owasp_api": "API4:2023",
+                            "cwe": "CWE-770",
+                        },
+                    },
+                ],
+                "findings": [
+                    {
+                        "rule": "api.mass-assignment",
+                        "severity": "low",
+                        "title": "Неожиданное поле сохранилось в объекте",
+                        "evidence": "PATCH /api/orders: поле qwen_audit_marker сохранилось.",
+                        "recommendation": "Применяйте список разрешённых полей.",
+                        "owasp_api": "API3:2023",
+                        "cwe": "CWE-915",
+                        "raw_payload": "payload-secret-555",
+                    }
+                ],
+                "requests": 2,
+                "method": "PATCH",
+            }
+
+        monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", fake_api_runner)
+
+        frames: list[dict] = []
+        stream_ready = threading.Event()
+
+        def _read_sse():
+            with httpx.Client(trust_env=False, timeout=5.0) as client:
+                with client.stream("GET", f"{base}/api/events?token={ctrl.token}") as resp:
+                    assert resp.status_code == 200
+                    cur_event = ""
+                    for line in resp.iter_lines():
+                        if line.startswith("event: "):
+                            cur_event = line[7:]
+                        elif line.startswith("data: "):
+                            if cur_event == "snapshot":
+                                stream_ready.set()
+                            elif cur_event == "assessment_finished":
+                                frames.append(json.loads(line[6:]))
+                                break
+
+        reader = threading.Thread(target=_read_sse, daemon=True)
+        reader.start()
+        try:
+            assert stream_ready.wait(timeout=2.0)
+            st, _ = ctrl.run_http_assessment(
+                {
+                    "mode": "api",
+                    "url": "https://app.example.com/api/orders",
+                    "request_method": "PATCH",
+                    "checks": ["mass_assignment", "rate_limit"],
+                    "authorization": "Bearer hdr-secret-666",
+                    "custom_headers": {"X-API-Key": "key-secret-333"},
+                },
+                source="chat",
+            )
+            assert st == 200
+        finally:
+            reader.join(timeout=3.0)
+
+        assert len(frames) == 1
+        ev = frames[0]
+        assert len(ev["results"]) == 2
+        diag0 = ev["results"][0]["diagnostics"]
+        assert diag0 == {
+            "method": "PATCH",
+            "path": "/api/orders",
+            "status": 200,
+            "content_type": "application/json",
+            "bytes": 160,
+            "duration_ms": 12,
+            "owasp_api": "API3:2023",
+            "cwe": "CWE-915",
+            "baseline_vs_probe": {
+                "baseline_status": 200,
+                "baseline_bytes": 100,
+                "probe_status": 200,
+                "probe_bytes": 160,
+                "added_keys": ["qwen_audit_marker", "token=***"],
+                "removed_keys": ["old_field"],
+                "changed_keys": ["status"],
+            },
+        }
+        diag1 = ev["results"][1]["diagnostics"]
+        assert diag1["status"] is None
+        assert diag1["owasp_api"] == "API4:2023"
+        assert diag1["cwe"] == "CWE-770"
+
+        assert len(ev["findings"]) == 1
+        f0 = ev["findings"][0]
+        assert f0["owasp_api"] == "API3:2023"
+        assert f0["cwe"] == "CWE-915"
+        assert "raw_payload" not in f0
+
+        serialized = json.dumps(ev)
+        for secret_val in (
+            "diag-secret-111",
+            "qry-secret-222",
+            "key-secret-333",
+            "body-secret-444",
+            "payload-secret-555",
+            "hdr-secret-666",
+        ):
+            assert secret_val not in serialized
+
+    def test_malformed_json_and_non_object_bodies_on_assessment_endpoints(
+        self, running_server
+    ):
+        _, ctrl, base = running_server
+        ui_headers = {"X-Qwen-Token": ctrl.token, "Content-Type": "application/json"}
+        tool_headers = {
+            "X-Qwen-Assessment-Token": ctrl._assessment_tool_token,
+            "Content-Type": "application/json",
+        }
+        bad_bodies = [b"{not-valid-json", b"[]", b'"scalar"', b"123", b"\xff\xfe\xfd"]
+
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            for endpoint, hdrs in (
+                ("/api/assessment/run", ui_headers),
+                ("/api/assessment/openapi-parse", ui_headers),
+                ("/api/assessment/cancel", ui_headers),
+                ("/api/assessment/tool-run", tool_headers),
+            ):
+                for raw_body in bad_bodies:
+                    resp = client.post(f"{base}{endpoint}", content=raw_body, headers=hdrs)
+                    assert resp.status_code == 400, (endpoint, raw_body, resp.status_code)
+                    data = resp.json()
+                    assert isinstance(data.get("error"), str) and data["error"]
+
+            assert not ctrl._assessment_lock.locked()
+            assert (
+                client.post(
+                    f"{base}/api/assessment/cancel",
+                    json={},
+                    headers={"X-Qwen-Token": ctrl.token},
+                ).status_code
+                == 200
+            )
+
+
+
 
 

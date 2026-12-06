@@ -7,6 +7,7 @@ import http.client
 import ipaddress
 import re
 import socket
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -367,7 +368,62 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         _connect_pinned(self, self._ip_validator)
         server_hostname = self._tunnel_host if self._tunnel_host else self.host
-        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        try:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        except Exception:
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+            raise
+
+
+def format_network_error(exc: BaseException) -> str | None:
+    """Map TLS, DNS, timeout, and connection exceptions to concise messages without internal paths."""
+    root: object = (
+        exc.reason
+        if isinstance(exc, urllib.error.URLError) and exc.reason is not None
+        else exc
+    )
+    if isinstance(root, SSRFBlockedError):
+        return str(root)
+    if isinstance(root, ssl.SSLCertVerificationError):
+        return "Ошибка TLS: проверка сертификата цели не пройдена"
+    if isinstance(root, ssl.SSLError):
+        return "Ошибка TLS-соединения с целью"
+    if isinstance(root, socket.gaierror):
+        return "Ошибка DNS: не удалось разрешить имя хоста цели"
+    if isinstance(root, TimeoutError):
+        return "Превышен таймаут соединения или ответа цели"
+    if isinstance(root, ConnectionRefusedError):
+        return "Ошибка соединения: цель отклонила подключение"
+    if isinstance(root, ConnectionResetError):
+        return "Ошибка соединения: цель разорвала соединение"
+    if isinstance(root, ConnectionError):
+        return "Ошибка сетевого соединения с целью"
+    if isinstance(root, http.client.HTTPException):
+        return f"Некорректный HTTP-ответ цели ({type(root).__name__})"
+    if isinstance(root, OSError):
+        err_no = getattr(root, "errno", None)
+        if err_no == errno.ETIMEDOUT:
+            return "Превышен таймаут соединения или ответа цели"
+        if err_no == errno.ECONNREFUSED:
+            return "Ошибка соединения: цель отклонила подключение"
+        if err_no in (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE):
+            return "Ошибка соединения: цель разорвала соединение"
+        if err_no in (
+            errno.EHOSTUNREACH,
+            errno.ENETUNREACH,
+            errno.ENETDOWN,
+            errno.EHOSTDOWN,
+        ):
+            return "Сеть или узел цели недоступны"
+        return f"Ошибка сетевого запроса ({type(root).__name__})"
+    if isinstance(exc, urllib.error.URLError):
+        return "Ошибка запроса: не удалось открыть соединение с целью"
+    return None
 
 
 class PinnedHTTPHandler(urllib.request.HTTPHandler):

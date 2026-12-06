@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -12,6 +13,7 @@ import secrets
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 
 from qwen_common import _SENSITIVE_HEADER_NAMES
@@ -132,6 +134,109 @@ def _sanitize_assessment_text(text: object, extra_secrets: tuple[str, ...]) -> s
     return redact_secret(raw, extra_secrets=extra_secrets)
 
 
+def _clean_assessment_single_line(
+    raw: object, extra_secrets: tuple[str, ...], limit: int
+) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(ch if (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in raw)
+    collapsed = " ".join(cleaned.split())
+    if not collapsed:
+        return ""
+    return _sanitize_assessment_text(collapsed, extra_secrets)[:limit]
+
+
+def _sanitize_assessment_path(
+    raw: object, extra_secrets: tuple[str, ...], limit: int = 256
+) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(ch for ch in raw.strip() if ord(ch) >= 32 and ord(ch) != 127)
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        cleaned = redact_url_credentials(cleaned)
+        try:
+            cleaned = urllib.parse.urlsplit(cleaned).path or "/"
+        except ValueError:
+            cleaned = cleaned.split("?", 1)[0].split("#", 1)[0]
+    else:
+        cleaned = cleaned.split("?", 1)[0].split("#", 1)[0]
+    return _sanitize_assessment_text(cleaned, extra_secrets)[:limit]
+
+
+def _sanitize_assessment_diagnostics(
+    raw_diag: object, extra_secrets: tuple[str, ...]
+) -> dict | None:
+    """Allowlist and redact per-result diagnostics for SSE emission."""
+    if not isinstance(raw_diag, dict):
+        return None
+    safe: dict = {}
+    if "method" in raw_diag and isinstance(raw_diag["method"], str):
+        safe["method"] = _clean_assessment_single_line(
+            raw_diag["method"], extra_secrets, 32
+        )
+    if "path" in raw_diag and isinstance(raw_diag["path"], str):
+        safe["path"] = _sanitize_assessment_path(
+            raw_diag["path"], extra_secrets, 256
+        )
+    if "status" in raw_diag:
+        st_val = raw_diag["status"]
+        if st_val is None or (isinstance(st_val, int) and not isinstance(st_val, bool)):
+            safe["status"] = st_val
+    if "content_type" in raw_diag and isinstance(raw_diag["content_type"], str):
+        ct_raw = raw_diag["content_type"].split(";", 1)[0].strip().lower()
+        safe["content_type"] = _clean_assessment_single_line(
+            ct_raw, extra_secrets, 128
+        )
+    for int_key in ("bytes", "duration_ms"):
+        if int_key in raw_diag:
+            iv = raw_diag[int_key]
+            if isinstance(iv, int) and not isinstance(iv, bool) and iv >= 0:
+                safe[int_key] = iv
+            elif (
+                int_key == "duration_ms"
+                and isinstance(iv, float)
+                and math.isfinite(iv)
+                and iv >= 0
+            ):
+                safe[int_key] = int(iv)
+    for tag_key in ("owasp_api", "cwe"):
+        if tag_key in raw_diag and isinstance(raw_diag[tag_key], str):
+            safe[tag_key] = _clean_assessment_single_line(
+                raw_diag[tag_key], extra_secrets, 32
+            )
+    raw_bvp = raw_diag.get("baseline_vs_probe")
+    if isinstance(raw_bvp, dict):
+        safe_bvp: dict = {}
+        for st_key in ("baseline_status", "probe_status"):
+            if st_key in raw_bvp:
+                val = raw_bvp[st_key]
+                if val is None or (isinstance(val, int) and not isinstance(val, bool)):
+                    safe_bvp[st_key] = val
+        for b_key in ("baseline_bytes", "probe_bytes"):
+            if b_key in raw_bvp:
+                val = raw_bvp[b_key]
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    safe_bvp[b_key] = val
+        for list_key in ("added_keys", "removed_keys", "changed_keys"):
+            raw_list = raw_bvp.get(list_key)
+            if isinstance(raw_list, list):
+                clean_items: list[str] = []
+                for k_item in raw_list[:20]:
+                    if not isinstance(k_item, str):
+                        continue
+                    cleaned_k = _clean_assessment_single_line(
+                        k_item, extra_secrets, 64
+                    )
+                    if cleaned_k:
+                        clean_items.append(cleaned_k)
+                safe_bvp[list_key] = clean_items
+        if safe_bvp:
+            safe["baseline_vs_probe"] = safe_bvp
+    return safe or None
+
+
 def _sanitize_assessment_output(
     result: object, extra_secrets: tuple[str, ...]
 ) -> tuple[list[dict], list[dict]]:
@@ -142,15 +247,19 @@ def _sanitize_assessment_output(
         for item in raw_results:
             if not isinstance(item, dict):
                 continue
-            safe_results.append(
-                {
-                    "scenario": str(item.get("scenario") or ""),
-                    "status": str(item.get("status") or ""),
-                    "detail": _sanitize_assessment_text(
-                        item.get("detail") or "", extra_secrets
-                    ),
-                }
+            entry: dict = {
+                "scenario": str(item.get("scenario") or ""),
+                "status": str(item.get("status") or ""),
+                "detail": _sanitize_assessment_text(
+                    item.get("detail") or "", extra_secrets
+                ),
+            }
+            safe_diag = _sanitize_assessment_diagnostics(
+                item.get("diagnostics"), extra_secrets
             )
+            if safe_diag is not None:
+                entry["diagnostics"] = safe_diag
+            safe_results.append(entry)
 
     safe_findings: list[dict] = []
     raw_findings = result.get("findings") if isinstance(result, dict) else None
@@ -158,21 +267,28 @@ def _sanitize_assessment_output(
         for item in raw_findings:
             if not isinstance(item, dict):
                 continue
-            safe_findings.append(
-                {
-                    "rule": str(item.get("rule") or ""),
-                    "severity": str(item.get("severity") or ""),
-                    "title": _sanitize_assessment_text(
-                        item.get("title") or "", extra_secrets
-                    ),
-                    "evidence": _sanitize_assessment_text(
-                        item.get("evidence") or "", extra_secrets
-                    ),
-                    "recommendation": _sanitize_assessment_text(
-                        item.get("recommendation") or "", extra_secrets
-                    ),
-                }
-            )
+            entry = {
+                "rule": str(item.get("rule") or ""),
+                "severity": str(item.get("severity") or ""),
+                "title": _sanitize_assessment_text(
+                    item.get("title") or "", extra_secrets
+                ),
+                "evidence": _sanitize_assessment_text(
+                    item.get("evidence") or "", extra_secrets
+                ),
+                "recommendation": _sanitize_assessment_text(
+                    item.get("recommendation") or "", extra_secrets
+                ),
+            }
+            for tag_key in ("owasp_api", "cwe"):
+                tag_val = item.get(tag_key)
+                if isinstance(tag_val, str):
+                    clean_tag = _clean_assessment_single_line(
+                        tag_val, extra_secrets, 32
+                    )
+                    if clean_tag:
+                        entry[tag_key] = clean_tag
+            safe_findings.append(entry)
     return safe_results, safe_findings
 
 

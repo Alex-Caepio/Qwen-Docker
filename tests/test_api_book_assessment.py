@@ -197,8 +197,12 @@ def test_all_checks_stay_within_bounded_request_budget(fake_http):
         "json_body": '{"filter":{"name":"test"}}', "field": "filter.name",
         "readback_url": READBACK, "authorization": f"Bearer {jwt_token()}",
     }, MUTATION_SCOPE)
-    assert 1 <= result["requests"] == len(fake_http) <= api_assessment.MAX_API_REQUESTS
+    assert result["requests"] == len(fake_http) == api_assessment.MAX_API_REQUESTS == 16
     assert len(result["results"]) == len(api_assessment.API_CHECKS)
+    for item in result["results"]:
+        diag = item["diagnostics"]
+        assert set(diag.keys()) >= {"method", "path", "status", "content_type", "bytes", "duration_ms", "owasp_api", "cwe"}
+        assert diag["path"] == "/api/items"
 
 
 def test_controller_uses_current_scope_for_api_mode(tmp_path, fake_http):
@@ -1144,5 +1148,323 @@ def test_max_api_requests_hard_cap_enforced_across_heavy_run(monkeypatch):
     )
     assert res["requests"] == len(calls) <= api_assessment.MAX_API_REQUESTS
     assert len(res["results"]) == len(api_assessment.API_CHECKS)
+
+
+def test_api_diagnostics_baseline_diff_owasp_cwe_and_zero_secrets(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    class Resp(Response):
+        def __init__(self, status=200, body=b"{}", headers=None):
+            super().__init__(status=status, body=body)
+            for k, v in (headers or {}).items():
+                self.headers[k] = v
+
+    mode = {"kind": "main"}
+
+    class Client:
+        def __init__(self):
+            self.seq = 0
+
+        def open(self, request, timeout):
+            self.seq += 1
+            parsed = urlsplit(request.full_url)
+            if parsed.path == "/openapi.json":
+                return Resp(body=json.dumps({
+                    "openapi": "3.0.3",
+                    "info": {"title": "Items", "version": "1.0.0"},
+                    "paths": {
+                        "/api/items": {
+                            "get": {
+                                "deprecated": True,
+                                "responses": {
+                                    "200": {
+                                        "description": "ok",
+                                        "content": {
+                                            "application/json": {
+                                                "schema": {
+                                                    "type": "object",
+                                                    "properties": {"items": {"type": "array"}},
+                                                }
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }).encode())
+            if mode["kind"] == "debug":
+                return Resp(status=500, body=b'{"stacktrace":"Traceback (most recent call last):\\nFile \\"/srv/app.py\\", line 1","error":"db-secret"}')
+            if parsed.path == "/api/items" and request.get_method() == "GET":
+                q = parse_qs(parsed.query)
+                if q.get("limit") == ["10000"]:
+                    return Resp(body=json.dumps({"items": [{"id": i} for i in range(6)], "page_max": True}).encode())
+                if "url" in q and ("qwen_ssrf" in q["url"][0] or q["url"][0].startswith("ftp://")):
+                    if q["url"][0].startswith("https://"):
+                        return Resp(body=b'{"fetched":true,"target_ok":1}')
+                    return Resp(status=400, body=b'{"error":"unsupported scheme","blocked":true}')
+                auth = request.headers.get("Authorization", "")
+                if not auth:
+                    return Resp(status=401, body=b'{"error":"auth required"}')
+                h_part = auth.split()[1].split(".")[0]
+                h_alg = json.loads(base64.urlsafe_b64decode(h_part + "=" * (-len(h_part) % 4))).get("alg")
+                if h_alg == "none":
+                    return Resp(body=b'{"account":{"password_hash":"secret-pw-hash"},"items":[{"id":1}]}')
+                return Resp(body=b'{"account":{"password_hash":"secret-pw-hash"},"items":[{"id":1}]}')
+            payload = json.loads(request.data)
+            if isinstance(payload, list):
+                return Resp(body=json.dumps([{"data": {"__typename": "Query"}} for _ in payload]).encode())
+            if "query" in payload:
+                q_text = payload["query"]
+                if "__schema" in q_text:
+                    return Resp(body=b'{"data":{"__schema":{"queryType":{"name":"Query"}}}}')
+                if "qwenAuditInvalidField" in q_text:
+                    return Resp(body=b'{"errors":[{"message":"Cannot query. Did you mean \\"items\\"?"}]}')
+                return Resp(status=400, body=b'{"errors":[{"message":"aliases disabled"}]}')
+            if payload.get("filter", {}).get("name") == {"$ne": "test"}:
+                return Resp(body=b'{"items":[],"empty":true}')
+            if "filter" in payload:
+                return Resp(body=b'{"items":[{"id":1,"name":"test"}]}')
+            return Resp(status=200, body=json.dumps({"data": {"qwen_audit_marker": payload.get("qwen_audit_marker"), "role": payload.get("role")}}).encode())
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    token = jwt_token()
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n## Разрешённые изменения\n- https://staging.example.org/api/items\n"
+
+    res_jwt_nosql = run_api_assessment(
+        {
+            "url": f"{URL}?limit=1&url=https://staging.example.org/ok&secret=topsecret",
+            "checks": ["json_exposure", "jwt_none", "nosql_operator", "rate_limit", "ssrf_probe"],
+            "json_body": '{"filter":{"name":"test"}}',
+            "field": "filter.name",
+            "authorization": f"Bearer {token}",
+        },
+        scope,
+    )
+    by_sc = {r["scenario"]: r for r in res_jwt_nosql["results"]}
+    for r in res_jwt_nosql["results"]:
+        diag = r["diagnostics"]
+        assert diag["path"] == "/api/items"
+        assert "topsecret" not in json.dumps(diag)
+        assert diag["owasp_api"] and diag["cwe"]
+    assert "baseline_vs_probe" not in by_sc["json_exposure"]["diagnostics"]
+    assert by_sc["nosql_operator"]["diagnostics"]["baseline_vs_probe"]["added_keys"] == ["empty"]
+    assert by_sc["nosql_operator"]["diagnostics"]["baseline_vs_probe"]["changed_keys"] == ["items"]
+    assert by_sc["rate_limit"]["diagnostics"]["baseline_vs_probe"]["added_keys"] == ["page_max"]
+    assert by_sc["ssrf_probe"]["diagnostics"]["baseline_vs_probe"]["baseline_status"] == 200
+    assert by_sc["ssrf_probe"]["diagnostics"]["baseline_vs_probe"]["probe_status"] == 400
+    assert by_sc["ssrf_probe"]["diagnostics"]["baseline_vs_probe"]["added_keys"] == ["blocked", "error"]
+    assert by_sc["ssrf_probe"]["diagnostics"]["baseline_vs_probe"]["removed_keys"] == ["fetched", "target_ok"]
+
+    res_rest = run_api_assessment(
+        {
+            "url": URL,
+            "checks": ["graphql_schema", "mass_assignment", "openapi_inventory"],
+            "json_body": '{"name":"test"}',
+            "extra_fields": {"role": "admin-secret"},
+            "authorization": f"Bearer {token}",
+        },
+        scope,
+    )
+    all_findings = res_jwt_nosql["findings"] + res_rest["findings"]
+    expected_tags = {
+        "api.sensitive-fields": ("API3:2023", "CWE-200"),
+        "api.jwt-none": ("API2:2023", "CWE-287"),
+        "api.nosql-operator": ("API8:2023", "CWE-943"),
+        "api.rate-limit-missing": ("API4:2023", "CWE-770"),
+        "api.ssrf-surface": ("API7:2023", "CWE-918"),
+        "api.graphql-introspection": ("API8:2023", "CWE-200"),
+        "api.graphql-suggestions": ("API8:2023", "CWE-209"),
+        "api.graphql-batching": ("API4:2023", "CWE-770"),
+        "api.mass-assignment": ("API3:2023", "CWE-915"),
+        "api.openapi-exposed": ("API9:2023", "CWE-200"),
+        "api.openapi-drift": ("API9:2023", "CWE-1059"),
+        "api.undocumented-fields": ("API3:2023", "CWE-200"),
+    }
+    for rule, (exp_owasp, exp_cwe) in expected_tags.items():
+        match = next(f for f in all_findings if f["rule"] == rule)
+        assert match["owasp_api"] == exp_owasp
+        assert match["cwe"] == exp_cwe
+
+    mode["kind"] = "debug"
+    res_dbg = run_api_assessment({"url": URL, "checks": ["json_exposure"]}, scope)
+    assert res_dbg["findings"][0]["owasp_api"] == "API8:2023"
+    assert res_dbg["findings"][0]["cwe"] == "CWE-209"
+
+    for secret in (token, "secret-pw-hash", "topsecret", "admin-secret", "db-secret"):
+        assert secret not in json.dumps(res_jwt_nosql)
+        assert secret not in json.dumps(res_rest)
+        assert secret not in json.dumps(res_dbg)
+
+
+def test_live_threading_server_api_assessment_all_checks():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    token = jwt_token()
+    store = {"name": "seed", "role": "user"}
+
+    class LiveApiHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            if parsed.path == "/openapi.json":
+                self._send_json(200, {
+                    "openapi": "3.0.3",
+                    "info": {"title": "Live API", "version": "1.0.0"},
+                    "paths": {
+                        "/api/items": {
+                            "get": {
+                                "responses": {
+                                    "200": {
+                                        "description": "ok",
+                                        "content": {
+                                            "application/json": {
+                                                "schema": {
+                                                    "type": "object",
+                                                    "properties": {"items": {"type": "array"}},
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    },
+                })
+                return
+            if parsed.path == "/api/items":
+                q = parse_qs(parsed.query)
+                if "url" in q and ("qwen_ssrf" in q["url"][0] or q["url"][0].startswith("ftp://")):
+                    if q["url"][0].startswith("http://"):
+                        self._send_json(200, {"fetched": True})
+                    else:
+                        self._send_json(400, {"error": "unsupported scheme"})
+                    return
+                auth = self.headers.get("Authorization", "")
+                if not auth:
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                items = [{"id": i} for i in range(120 if q.get("limit") == ["10000"] else 2)]
+                self._send_json(200, {"items": items, "account": {"password_hash": "live-secret-pw"}, "data": store})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            parsed = urlsplit(self.path)
+            payload = self._read_json()
+            if parsed.path == "/graphql":
+                q = payload.get("query", "")
+                if "__schema" in q:
+                    self._send_json(200, {"data": {"__schema": {"queryType": {"name": "Query"}}}})
+                elif "qwenAuditInvalidField" in q:
+                    self._send_json(200, {"errors": [{"message": 'Did you mean "items"?'}]})
+                elif "a1:" in q:
+                    self._send_json(200, {"data": {"a1": "Query", "a2": "Query", "a3": "Query"}})
+                else:
+                    self._send_json(400, {"errors": [{"message": "unknown"}]})
+                return
+            if parsed.path == "/api/items":
+                val = payload.get("filter", {}).get("name")
+                if val in ("test", {"$eq": "test"}):
+                    self._send_json(200, {"items": [{"id": 1}]})
+                elif val == {"$ne": "test"}:
+                    self._send_json(200, {"items": []})
+                else:
+                    self._send_json(400, {"error": "bad"})
+                return
+            self._send_json(404, {})
+
+        def do_PUT(self):
+            payload = self._read_json()
+            store.clear()
+            store.update(payload)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LiveApiHandler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        items_url = f"{base}/api/items"
+        scope = (
+            f"## Разрешённые цели\n- {base}/\n"
+            f"## Разрешённые изменения\n- {items_url}\n- {base}/graphql\n"
+        )
+        res_get_post = run_api_assessment(
+            {
+                "url": f"{items_url}?limit=2&url={base}/ok",
+                "checks": ["json_exposure", "jwt_none", "rate_limit", "ssrf_probe", "openapi_inventory"],
+                "authorization": f"Bearer {token}",
+            },
+            scope,
+        )
+        rules_1 = {f["rule"] for f in res_get_post["findings"]}
+        assert {
+            "api.sensitive-fields",
+            "api.jwt-none",
+            "api.rate-limit-missing",
+            "api.ssrf-surface",
+            "api.openapi-exposed",
+            "api.undocumented-fields",
+        } <= rules_1
+
+        res_put = run_api_assessment(
+            {
+                "url": items_url,
+                "request_method": "PUT",
+                "checks": ["mass_assignment"],
+                "json_body": '{"name":"seed","role":"user"}',
+                "extra_fields": {"role": "admin"},
+                "cleanup": True,
+                "authorization": f"Bearer {token}",
+            },
+            scope,
+        )
+        assert res_put["requests"] == 3  # PUT + GET readback + PUT cleanup
+        assert res_put["findings"][0]["rule"] == "api.mass-assignment"
+        assert res_put["findings"][0]["owasp_api"] == "API3:2023"
+        assert res_put["findings"][0]["cwe"] == "CWE-915"
+        assert store == {"name": "seed", "role": "user"}
+
+        res_gql = run_api_assessment(
+            {"url": f"{base}/graphql", "checks": ["graphql_schema"]},
+            scope,
+        )
+        assert {f["rule"] for f in res_gql["findings"]} == {
+            "api.graphql-introspection",
+            "api.graphql-suggestions",
+            "api.graphql-batching",
+        }
+
+        for secret in (token, "live-secret-pw", "admin"):
+            assert secret not in json.dumps(res_get_post)
+            assert secret not in json.dumps(res_put)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
