@@ -56,20 +56,66 @@ def test_assessment_html_csp_and_no_inline_handlers():
     assert '<script type="module" src="/assessment.js"></script>' in html
     for elem_id in (
         "assessment-theme-toggle",
+        "assessment-auth-banner",
+        "assessment-reauth-form",
+        "assessment-reauth-token-input",
+        "assessment-reauth-submit",
+        "assessment-sync-message",
         "assessment-reset-draft",
         "assessment-rename-asset",
         "assessment-delete-asset",
         "assessment-severity-bar",
         "assessment-severity-filter",
+        "assessment-owasp-filter",
+        "assessment-source-filter",
+        "assessment-status-filter",
+        "assessment-scope-viewer",
+        "assessment-scope-refresh",
+        "assessment-scope-targets",
+        "assessment-scope-mutations",
+        "assessment-scope-raw",
+        "assessment-credentials-panel",
+        "assessment-profile-role",
+        "assessment-profile-auth",
+        "assessment-profile-cookie",
+        "assessment-profile-save",
+        "assessment-profile-apply-single",
+        "assessment-profile-apply-owner",
+        "assessment-profile-apply-other",
+        "assessment-clear-secrets",
+        "assessment-auto-clear-secrets",
+        "assessment-openapi-panel",
+        "assessment-openapi-spec",
+        "assessment-openapi-file",
+        "assessment-openapi-base-url",
+        "assessment-openapi-parse",
+        "assessment-openapi-endpoint",
+        "assessment-openapi-fill-api",
+        "assessment-openapi-fill-active",
+        "assessment-openapi-fill-access",
+        "assessment-access-method",
+        "assessment-access-other-url",
+        "assessment-access-body",
+        "assessment-access-raw",
+        "assessment-access-include-unauth",
+        "assessment-access-delay",
+        "assessment-api-method",
+        "assessment-api-headers",
+        "assessment-api-raw",
+        "assessment-api-hints",
+        "assessment-api-delay",
     ):
         assert f'id="{elem_id}"' in html, f"Missing #{elem_id} in web/assessment.html"
+    for check_val in ("rate_limit", "ssrf_probe", "openapi_inventory"):
+        assert f'value="{check_val}"' in html, f"Missing api-check {check_val!r} in web/assessment.html"
 
 
 def test_index_html_preserves_open_assessment():
-    """web/index.html preserves #open-assessment link pointing to /assessment."""
+    """web/index.html preserves #open-assessment link pointing to /assessment without token leakage."""
     html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
     assert 'id="open-assessment"' in html
     assert 'href="/assessment"' in html
+    assert 'href="/assessment?' not in html
 
 
 def test_styles_css_preserves_assessment_styles():
@@ -77,7 +123,19 @@ def test_styles_css_preserves_assessment_styles():
     entry_css = (REPO_ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     assert "/styles/assessment.css" in entry_css
     css = (REPO_ROOT / "web" / "styles" / "assessment.css").read_text(encoding="utf-8")
-    for cls in (".assessment-page", ".assessment-shell", ".assessment-grid", ".assessment-panel"):
+    for cls in (
+        ".assessment-page",
+        ".assessment-shell",
+        ".assessment-grid",
+        ".assessment-panel",
+        ".assessment-scope-columns",
+        ".assessment-profile-grid",
+        ".assessment-openapi-body",
+        ".assessment-filter-controls",
+        ".assessment-tag-strip",
+        ".assessment-diag-details",
+        ".assessment-cmp-table",
+    ):
         assert cls in css, f"Missing assessment CSS rule for {cls}"
 
 

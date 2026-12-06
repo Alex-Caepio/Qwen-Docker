@@ -3,19 +3,48 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import inspect
 import json
 import queue
 import sys
 import threading
 
+from qwen_client import config as _config
 from qwen_client.config import HISTORY_LIMIT, _emit as _default_emit
 
 
 def _rpc_emit(payload: dict) -> None:
-    """Emit JSON event honoring monkeypatches on qwen_client.rpc._emit."""
+    """Emit JSON event honoring monkeypatches on qwen_client.rpc._emit or config._emit."""
     rpc_mod = sys.modules.get("qwen_client.rpc")
-    emit_fn = getattr(rpc_mod, "_emit", _default_emit) if rpc_mod is not None else _default_emit
-    emit_fn(payload)
+    if rpc_mod is not None:
+        emit_fn = getattr(rpc_mod, "_emit", None)
+        if callable(emit_fn) and emit_fn is not _default_emit:
+            emit_fn(payload)
+            return
+    _config._emit(payload)
+
+
+_ACTIVE_ASSESSMENT_DISPATCHER: contextvars.ContextVar[_AsyncStdinDispatcher | None] = (
+    contextvars.ContextVar("_active_assessment_dispatcher", default=None)
+)
+
+
+def get_assessment_dispatcher() -> _AsyncStdinDispatcher | None:
+    """Return the active _AsyncStdinDispatcher for the current async context, if any."""
+    return _ACTIVE_ASSESSMENT_DISPATCHER.get()
+
+
+def set_assessment_dispatcher(
+    dispatcher: _AsyncStdinDispatcher | None,
+) -> contextvars.Token:
+    """Bind the active _AsyncStdinDispatcher in contextvars and return a reset token."""
+    return _ACTIVE_ASSESSMENT_DISPATCHER.set(dispatcher)
+
+
+def reset_assessment_dispatcher(token: contextvars.Token) -> None:
+    """Restore the active _AsyncStdinDispatcher binding using a ContextVar token."""
+    _ACTIVE_ASSESSMENT_DISPATCHER.reset(token)
 
 
 class _AsyncLineReader:
@@ -128,10 +157,39 @@ class _AsyncStdinDispatcher:
         self._last_cancel_seq: int = 0
         self._latest_prompt_seq: int = 0
         self._prompt_seqs: dict[int, int] = {}
+        self._pending_assessments: dict[str, asyncio.Future[tuple[int, dict]]] = {}
 
     def start(self) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._reader_loop())
+
+    def register_assessment(
+        self, request_id: str
+    ) -> asyncio.Future[tuple[int, dict]]:
+        """Register and return a Future awaiting an assessment_result reply."""
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[int, dict]] = loop.create_future()
+        if self.quit_event.is_set() or self.eof_event.is_set():
+            fut.cancel()
+            return fut
+        self._pending_assessments[request_id] = fut
+        return fut
+
+    def discard_assessment(
+        self, request_id: str, fut: asyncio.Future | None = None
+    ) -> None:
+        """Remove a pending assessment future if still registered."""
+        if fut is None:
+            self._pending_assessments.pop(request_id, None)
+        elif self._pending_assessments.get(request_id) is fut:
+            self._pending_assessments.pop(request_id, None)
+
+    def _cancel_pending_assessments(self) -> None:
+        """Cancel and clear all pending assessment futures."""
+        for fut in list(self._pending_assessments.values()):
+            if not fut.done():
+                fut.cancel()
+        self._pending_assessments.clear()
 
     def set_active_turn(
         self,
@@ -152,6 +210,7 @@ class _AsyncStdinDispatcher:
                 msg = await _read_rpc_command(self._reader)
                 if msg is None:
                     self.eof_event.set()
+                    self._cancel_pending_assessments()
                     await self.cmd_queue.put(None)
                     await self.approval_queue.put(None)
                     return
@@ -173,6 +232,30 @@ class _AsyncStdinDispatcher:
                     continue
 
                 cmd = msg.get("cmd")
+                if cmd in ("assessment_result", "assessment_catalog_result"):
+                    req_id = msg.get("request_id")
+                    fut = (
+                        self._pending_assessments.pop(req_id, None)
+                        if isinstance(req_id, str) and req_id
+                        else None
+                    )
+                    if fut is not None and not fut.done():
+                        raw_status = msg.get("status", 500)
+                        status = (
+                            raw_status
+                            if isinstance(raw_status, int)
+                            and not isinstance(raw_status, bool)
+                            else 500
+                        )
+                        payload = msg.get("payload")
+                        if not isinstance(payload, dict):
+                            status = 500
+                            payload = {
+                                "error": "Сервер проверок вернул некорректный ответ"
+                            }
+                        fut.set_result((status, payload))
+                    continue
+
                 if cmd == "set_bypass":
                     _apply_set_bypass(msg, self._bypass_state)
                     self.bypass_event.set()
@@ -183,6 +266,7 @@ class _AsyncStdinDispatcher:
                     self.cancel_event.set()
                     if self._active_cancel_event is not None:
                         self._active_cancel_event.set()
+                    self._cancel_pending_assessments()
                     if (
                         self._active_turn_task is not None
                         and not self._active_turn_task.done()
@@ -200,6 +284,7 @@ class _AsyncStdinDispatcher:
                     self.quit_event.set()
                     if self._active_cancel_event is not None:
                         self._active_cancel_event.set()
+                    self._cancel_pending_assessments()
                     if (
                         self._active_turn_task is not None
                         and not self._active_turn_task.done()
@@ -220,6 +305,8 @@ class _AsyncStdinDispatcher:
                 await self.cmd_queue.put(msg)
         except asyncio.CancelledError:
             return
+        finally:
+            self._cancel_pending_assessments()
 
     async def next_command(self) -> dict | None:
         """Return next main command from queue, or None on quit/EOF."""
@@ -227,36 +314,45 @@ class _AsyncStdinDispatcher:
             return None
         return await self.cmd_queue.get()
 
-    async def wait_for_approval_reply(self, call_id: str) -> bool | None:
+    async def wait_for_approval_reply(
+        self, call_id: str, *, allow_bypass: bool = True
+    ) -> bool | None:
         """Wait for matching approval command or immediate bypass/quit notification."""
         while True:
             if self.quit_event.is_set() or self.eof_event.is_set():
                 return None
-            if self._bypass_state.get("enabled"):
+            if allow_bypass and self._bypass_state.get("enabled"):
                 return True
             self.bypass_event.clear()
-            if self._bypass_state.get("enabled"):
+            if allow_bypass and self._bypass_state.get("enabled"):
                 return True
 
             app_task = asyncio.create_task(self.approval_queue.get())
-            bypass_task = asyncio.create_task(self.bypass_event.wait())
             quit_task = asyncio.create_task(self.quit_event.wait())
+            wait_tasks = {app_task, quit_task}
+            bypass_task = None
+            if allow_bypass:
+                bypass_task = asyncio.create_task(self.bypass_event.wait())
+                wait_tasks.add(bypass_task)
             try:
                 done, _pending = await asyncio.wait(
-                    {app_task, bypass_task, quit_task},
+                    wait_tasks,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
-                for task in (app_task, bypass_task, quit_task):
+                for task in wait_tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(
-                    app_task, bypass_task, quit_task, return_exceptions=True
-                )
+                await asyncio.gather(*wait_tasks, return_exceptions=True)
 
             if quit_task in done or self.quit_event.is_set():
                 return None
-            if bypass_task in done and self._bypass_state.get("enabled"):
+            if (
+                allow_bypass
+                and bypass_task is not None
+                and bypass_task in done
+                and self._bypass_state.get("enabled")
+            ):
                 return True
             if app_task in done:
                 msg = app_task.result()
@@ -275,6 +371,7 @@ class _AsyncStdinDispatcher:
                     return allow
 
     async def close(self) -> None:
+        self._cancel_pending_assessments()
         if self._task is not None and not self._task.done():
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
@@ -288,6 +385,8 @@ async def _wait_for_approval(
     args: dict,
     bypass_state: dict | None = None,
     history_limit: int = HISTORY_LIMIT,
+    *,
+    allow_bypass: bool = True,
 ) -> bool | None:
     """Emit approval_request and wait for matching approval/set_bypass command."""
     _rpc_emit({"event": "status", "state": "waiting_approval"})
@@ -298,7 +397,20 @@ async def _wait_for_approval(
     if isinstance(reader, _AsyncStdinDispatcher) or hasattr(
         reader, "wait_for_approval_reply"
     ):
+        try:
+            sig = inspect.signature(reader.wait_for_approval_reply)
+            if "allow_bypass" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                return await reader.wait_for_approval_reply(
+                    call_id, allow_bypass=allow_bypass
+                )
+        except (TypeError, ValueError):
+            pass
         return await reader.wait_for_approval_reply(call_id)
+    if reader is None:
+        return None
 
     while True:
         msg = await _read_rpc_command(reader)
@@ -320,7 +432,7 @@ async def _wait_for_approval(
         if cmd == "cancel":
             raise asyncio.CancelledError()
         if cmd == "set_bypass":
-            if _apply_set_bypass(msg, bypass_state):
+            if _apply_set_bypass(msg, bypass_state) and allow_bypass:
                 return True
             continue
         if cmd == "approval" and msg.get("id") == call_id:
@@ -345,4 +457,7 @@ __all__ = [
     "_read_rpc_command",
     "_rpc_emit",
     "_wait_for_approval",
+    "get_assessment_dispatcher",
+    "reset_assessment_dispatcher",
+    "set_assessment_dispatcher",
 ]

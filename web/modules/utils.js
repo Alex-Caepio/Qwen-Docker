@@ -131,6 +131,9 @@ export function getToolCategory(name) {
   if (n.startsWith("browser_")) {
     return { id: "playwright", label: "Playwright", cls: "cat-playwright" };
   }
+  if (n.startsWith("assessment_")) {
+    return { id: "assessment", label: "Аудит", cls: "cat-mcp" };
+  }
   return { id: "mcp", label: "MCP", cls: "cat-mcp" };
 }
 

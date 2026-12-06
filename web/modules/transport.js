@@ -18,10 +18,15 @@ import {
   store,
 } from "./state.js";
 
+const TAB_SYNC_CHANNEL_NAME = "qwen-ui-tab-sync";
+
 let memoryAuthToken = "";
 let memoryCsrfToken = "";
 let cookielessMode = false;
 let authInvalidated = false;
+let syncChannel = null;
+let syncChannelListener = null;
+const syncAssessmentListeners = new Set();
 
 let sseSource = null;
 let sseStatus = "connecting"; // connecting | connected | fallback | disconnected
@@ -70,6 +75,149 @@ function persistCookielessToken(token) {
   }
 }
 
+function ensureSyncChannel() {
+  if (syncChannel) return syncChannel;
+  if (typeof BroadcastChannel !== "function") return null;
+  try {
+    const ch = new BroadcastChannel(TAB_SYNC_CHANNEL_NAME);
+    syncChannelListener = (event) => {
+      const msg = event?.data;
+      if (!msg || typeof msg !== "object") return;
+      if (
+        msg.type === "auth-token-request" &&
+        typeof msg.requestId === "string" &&
+        msg.requestId
+      ) {
+        const token = getAuthToken();
+        if (token && !authInvalidated) {
+          try {
+            ch.postMessage({
+              type: "auth-token-response",
+              requestId: msg.requestId,
+              token,
+            });
+          } catch (_) {
+            /* ignore closed channel */
+          }
+        }
+        return;
+      }
+      if (
+        msg.type === "sse-assessment-event" &&
+        (msg.eventName === "assessment_started" || msg.eventName === "assessment_finished") &&
+        msg.payload &&
+        typeof msg.payload === "object"
+      ) {
+        for (const listener of syncAssessmentListeners) {
+          try {
+            listener(msg.eventName, msg.payload);
+          } catch (_) {
+            /* ignore listener error */
+          }
+        }
+      }
+    };
+    if (typeof ch.addEventListener === "function") {
+      ch.addEventListener("message", syncChannelListener);
+    } else {
+      ch.onmessage = syncChannelListener;
+    }
+    syncChannel = ch;
+    return ch;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function isCookielessMode() {
+  return Boolean(cookielessMode);
+}
+
+export function setMemoryAuthToken(token, { persist = false } = {}) {
+  const clean = String(token || "").trim();
+  if (!clean) return false;
+  memoryAuthToken = clean;
+  authInvalidated = false;
+  store.authFailed = false;
+  if (persist && cookielessMode) {
+    persistCookielessToken(clean);
+  }
+  ensureSyncChannel();
+  return true;
+}
+
+export function clearAuthTokens() {
+  memoryAuthToken = "";
+  memoryCsrfToken = "";
+  clearSessionStorageToken();
+}
+
+export function requestAuthTokenFromTabs({ timeoutMs = 250 } = {}) {
+  const ch = ensureSyncChannel();
+  if (!ch) return Promise.resolve("");
+  const requestId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `req-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return new Promise((resolve) => {
+    let settled = false;
+    let timerId = null;
+    const finish = (token) => {
+      if (settled) return;
+      settled = true;
+      if (timerId !== null) clearTimeout(timerId);
+      if (typeof ch.removeEventListener === "function") {
+        ch.removeEventListener("message", onResponse);
+      }
+      resolve(token);
+    };
+    const onResponse = (event) => {
+      const msg = event?.data;
+      if (
+        msg &&
+        msg.type === "auth-token-response" &&
+        msg.requestId === requestId &&
+        typeof msg.token === "string" &&
+        msg.token.trim()
+      ) {
+        finish(msg.token.trim());
+      }
+    };
+    if (typeof ch.addEventListener === "function") {
+      ch.addEventListener("message", onResponse);
+    } else {
+      const prevHandler = ch.onmessage;
+      ch.onmessage = (ev) => {
+        if (typeof prevHandler === "function") prevHandler(ev);
+        onResponse(ev);
+      };
+    }
+    timerId = setTimeout(() => finish(""), Math.max(0, Number(timeoutMs) || 0));
+    try {
+      ch.postMessage({ type: "auth-token-request", requestId });
+    } catch (_) {
+      finish("");
+    }
+  });
+}
+
+export function subscribeTabAssessmentEvents(listener) {
+  if (typeof listener !== "function") return () => {};
+  ensureSyncChannel();
+  syncAssessmentListeners.add(listener);
+  return () => syncAssessmentListeners.delete(listener);
+}
+
+function broadcastAssessmentSseEvent(eventName, payload) {
+  const ch = ensureSyncChannel();
+  if (!ch || !payload || typeof payload !== "object") return;
+  try {
+    ch.postMessage({ type: "sse-assessment-event", eventName, payload });
+  } catch (_) {
+    /* ignore */
+  }
+}
+
 export function initAuthToken() {
   cookielessMode = typeof navigator !== "undefined" && navigator.cookieEnabled === false;
 
@@ -99,6 +247,7 @@ export function initAuthToken() {
     } else {
       clearSessionStorageToken();
     }
+    ensureSyncChannel();
     return;
   }
 
@@ -112,6 +261,7 @@ export function initAuthToken() {
   } else {
     clearSessionStorageToken();
   }
+  ensureSyncChannel();
 }
 
 export function getAuthToken() {
@@ -611,6 +761,8 @@ const INCREMENTAL_SSE_EVENTS = new Set([
   "session_status",
   "caido_login",
   "message",
+  "assessment_started",
+  "assessment_finished",
 ]);
 
 function dispatchSseEvent(eventName, rawData) {
@@ -629,6 +781,9 @@ function dispatchSseEvent(eventName, rawData) {
       const data = JSON.parse(rawData);
       captureCsrfToken(data);
       applyIncrementalEvent(eventName, data);
+      if (eventName === "assessment_started" || eventName === "assessment_finished") {
+        broadcastAssessmentSseEvent(eventName, data);
+      }
     } catch (_) {
       /* ignore parse errors */
     }
@@ -675,7 +830,7 @@ function dispatchSseEvent(eventName, rawData) {
   }
 }
 
-async function verifyCookieRejection() {
+export async function verifyCookieRejection() {
   try {
     await apiGet("/api/state", { skipAuthHeader: true });
     return { rejected: false, reachable: true };
@@ -687,46 +842,55 @@ async function verifyCookieRejection() {
   }
 }
 
-async function connectFetchSSE(handle, abortCtrl, onConnectedEvent) {
+export async function openFetchSseConnection({
+  path = "/api/events",
+  signal,
+  shouldContinue = () => !signal?.aborted,
+  onOpen,
+  onComment,
+  onEvent,
+  onUnauthorized,
+  onFallback,
+  onDisconnect,
+} = {}) {
   let reader = null;
   try {
-    const res = await fetch("/api/events", {
+    const res = await fetch(path, {
       method: "GET",
       credentials: "same-origin",
       headers: buildApiHeaders(
         { Accept: "text/event-stream", "Cache-Control": "no-cache" },
         { includeAuth: true, includeCsrf: false }
       ),
-      signal: abortCtrl.signal,
+      ...(signal ? { signal } : {}),
     });
-    if (sseSource !== handle || isPageUnloading || authInvalidated) return;
+    if (!shouldContinue()) return;
     if (res.status === 401 || res.status === 403) {
-      handleAuthFailure();
+      onUnauthorized?.(res.status);
       return;
     }
     if (!res.ok || !res.body || typeof res.body.getReader !== "function") {
-      enterFallbackMode({ checkStateNow: true });
+      onFallback?.(res.status);
       return;
     }
 
-    onConnectedEvent();
+    onOpen?.();
     reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     const parser = createSseFrameParser({
-      onComment: () => {
-        if (sseSource !== handle || isPageUnloading || authInvalidated) return;
-        onConnectedEvent();
+      onComment: (c) => {
+        if (!shouldContinue()) return;
+        onComment?.(c);
       },
       onEvent: (eventName, dataStr) => {
-        if (sseSource !== handle || isPageUnloading || authInvalidated) return;
-        onConnectedEvent();
-        dispatchSseEvent(eventName, dataStr);
+        if (!shouldContinue()) return;
+        onEvent?.(eventName, dataStr);
       },
     });
 
     while (true) {
       const { done, value } = await reader.read();
-      if (sseSource !== handle || isPageUnloading || authInvalidated) {
+      if (!shouldContinue()) {
         try {
           await reader.cancel();
         } catch (_) {
@@ -743,14 +907,14 @@ async function connectFetchSSE(handle, abortCtrl, onConnectedEvent) {
       }
     }
 
-    if (sseSource === handle && !isPageUnloading && !authInvalidated) {
-      handleSseDisconnect({ forceHeaderAuth: true, silent: true });
+    if (shouldContinue()) {
+      onDisconnect?.();
     }
   } catch (_) {
-    if (abortCtrl.signal.aborted || sseSource !== handle || isPageUnloading || authInvalidated) {
+    if (signal?.aborted || !shouldContinue()) {
       return;
     }
-    handleSseDisconnect({ forceHeaderAuth: true, silent: true });
+    onDisconnect?.();
   } finally {
     if (reader) {
       try {
@@ -760,6 +924,25 @@ async function connectFetchSSE(handle, abortCtrl, onConnectedEvent) {
       }
     }
   }
+}
+
+async function connectFetchSSE(handle, abortCtrl, onConnectedEvent) {
+  const shouldContinue = () =>
+    sseSource === handle && !isPageUnloading && !authInvalidated && !abortCtrl.signal.aborted;
+  await openFetchSseConnection({
+    path: "/api/events",
+    signal: abortCtrl.signal,
+    shouldContinue,
+    onOpen: onConnectedEvent,
+    onComment: onConnectedEvent,
+    onEvent: (eventName, dataStr) => {
+      onConnectedEvent();
+      dispatchSseEvent(eventName, dataStr);
+    },
+    onUnauthorized: () => handleAuthFailure(),
+    onFallback: () => enterFallbackMode({ checkStateNow: true }),
+    onDisconnect: () => handleSseDisconnect({ forceHeaderAuth: true, silent: true }),
+  });
 }
 
 export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
@@ -841,6 +1024,8 @@ export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
     "log",
     "heartbeat",
     "resync",
+    "assessment_started",
+    "assessment_finished",
   ]) {
     source.addEventListener(eventName, (ev) => {
       if (sseSource !== handle || isPageUnloading || authInvalidated) return;
@@ -953,6 +1138,21 @@ export function resetTransportStateForTest() {
   closeSSE();
   stopPolling();
   clearSseRetryTimer();
+  if (syncChannel) {
+    try {
+      if (typeof syncChannel.removeEventListener === "function" && syncChannelListener) {
+        syncChannel.removeEventListener("message", syncChannelListener);
+      }
+      if (typeof syncChannel.close === "function") {
+        syncChannel.close();
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    syncChannel = null;
+    syncChannelListener = null;
+  }
+  syncAssessmentListeners.clear();
   memoryAuthToken = "";
   memoryCsrfToken = "";
   cookielessMode = false;

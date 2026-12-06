@@ -50,6 +50,9 @@ MAX_TOOL_OUTPUT_CHARS = 65536
 MAX_SSE_SUBSCRIBERS = 32
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+MAX_OPENAPI_SPEC_BYTES = 512 * 1024
+DEFAULT_CHAT_ASSESSMENT_RPM = 12
+CHAT_ASSESSMENT_WINDOW_SECONDS = 60.0
 
 WATCH_FILES = (
     "Dockerfile",
@@ -167,6 +170,16 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 def now_iso() -> str:
     """Return local wall-clock HH:MM:SS timestamp for UI logs and messages."""
     return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+def now_utc_iso() -> str:
+    """Return 24-character UTC ISO-8601 timestamp with millisecond precision."""
+    return (
+        datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[
+            :-3
+        ]
+        + "Z"
+    )
 
 
 def strip_ansi(text: str) -> str:

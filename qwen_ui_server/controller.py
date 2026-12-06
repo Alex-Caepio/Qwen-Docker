@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -12,21 +13,35 @@ import secrets
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 
-from .assessment_runner import AssessmentInputError, run_access_comparison, run_assessment
+from qwen_common import _SENSITIVE_HEADER_NAMES
+
+from .assessment_runner import (
+    AssessmentInputError,
+    AssessmentTimedOut,
+    ResponseTooLarge,
+    get_assessment_catalog,
+    run_access_comparison,
+    run_assessment,
+)
 from .api_assessment import run_api_assessment
 from .constants import (
     BASE_DIR,
+    CHAT_ASSESSMENT_WINDOW_SECONDS,
     CLIENT_IMAGE_NAME,
+    DEFAULT_CHAT_ASSESSMENT_RPM,
     DEFAULT_PORT,
     MAX_LOGS,
+    MAX_OPENAPI_SPEC_BYTES,
     SHELL_IMAGE_NAME,
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
     history_limit_for_provider,
     normalize_caido_url,
     now_iso,
+    now_utc_iso,
     redact_secret,
     redact_url_credentials,
     resolve_api_key,
@@ -52,11 +67,359 @@ from .host_probe import (
     read_scope_safe,
     write_scope_inplace,
 )
-from .http_client import build_safe_opener
+from .http_client import SSRFBlockedError, build_safe_opener
 from .llm_probe import fallback_models_for, fetch_llm_models
+from .openapi_assessment import fetch_and_parse_openapi_spec, parse_openapi_spec
 from .rpc_reducer import RpcEventReducer, new_assistant_message, truncate_tool_output
 from .runners import BuildRunner, CaidoLoginRunner
 from .session_supervisor import SessionSupervisor
+
+
+def _is_sensitive_header_name(name: str) -> bool:
+    low = name.strip().lower()
+    if low in _SENSITIVE_HEADER_NAMES:
+        return True
+    return any(
+        marker in low
+        for marker in (
+            "api-key",
+            "apikey",
+            "api_key",
+            "auth",
+            "token",
+            "secret",
+            "cookie",
+            "session",
+            "pass",
+            "csrf",
+            "xsrf",
+        )
+    )
+
+
+def _extract_dict_secrets(obj: object, out: list[str]) -> None:
+    if not isinstance(obj, dict):
+        return
+    for key in ("authorization", "cookie"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(val.strip())
+    for hdr_map_key in ("custom_headers", "headers"):
+        hdr_map = obj.get(hdr_map_key)
+        if isinstance(hdr_map, dict):
+            for hdr_name, hdr_val in hdr_map.items():
+                if (
+                    isinstance(hdr_name, str)
+                    and isinstance(hdr_val, str)
+                    and hdr_val.strip()
+                    and _is_sensitive_header_name(hdr_name)
+                ):
+                    out.append(hdr_val.strip())
+
+
+def _assessment_body_secrets(body: dict) -> tuple[str, ...]:
+    """Extract credential strings from an assessment payload for defensive redaction."""
+    secrets_list: list[str] = []
+    _extract_dict_secrets(body, secrets_list)
+    for nested_key in ("owner", "other", "setup_request"):
+        _extract_dict_secrets(body.get(nested_key), secrets_list)
+    return tuple(dict.fromkeys(secrets_list))
+
+
+def _sanitize_assessment_text(text: object, extra_secrets: tuple[str, ...]) -> str:
+    """Scrub URL credentials, auth headers, and known secrets from assessment text."""
+    raw = "" if text is None else str(text)
+    if not raw:
+        return ""
+    return redact_secret(raw, extra_secrets=extra_secrets)
+
+
+def _clean_assessment_single_line(
+    raw: object, extra_secrets: tuple[str, ...], limit: int
+) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(ch if (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in raw)
+    collapsed = " ".join(cleaned.split())
+    if not collapsed:
+        return ""
+    return _sanitize_assessment_text(collapsed, extra_secrets)[:limit]
+
+
+def _sanitize_assessment_path(
+    raw: object, extra_secrets: tuple[str, ...], limit: int = 256
+) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(ch for ch in raw.strip() if ord(ch) >= 32 and ord(ch) != 127)
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        cleaned = redact_url_credentials(cleaned)
+        try:
+            cleaned = urllib.parse.urlsplit(cleaned).path or "/"
+        except ValueError:
+            cleaned = cleaned.split("?", 1)[0].split("#", 1)[0]
+    else:
+        cleaned = cleaned.split("?", 1)[0].split("#", 1)[0]
+    return _sanitize_assessment_text(cleaned, extra_secrets)[:limit]
+
+
+def _sanitize_assessment_diagnostics(
+    raw_diag: object, extra_secrets: tuple[str, ...]
+) -> dict | None:
+    """Allowlist and redact per-result diagnostics for SSE emission."""
+    if not isinstance(raw_diag, dict):
+        return None
+    safe: dict = {}
+    if "method" in raw_diag and isinstance(raw_diag["method"], str):
+        safe["method"] = _clean_assessment_single_line(
+            raw_diag["method"], extra_secrets, 32
+        )
+    if "path" in raw_diag and isinstance(raw_diag["path"], str):
+        safe["path"] = _sanitize_assessment_path(
+            raw_diag["path"], extra_secrets, 256
+        )
+    if "status" in raw_diag:
+        st_val = raw_diag["status"]
+        if st_val is None or (isinstance(st_val, int) and not isinstance(st_val, bool)):
+            safe["status"] = st_val
+    if "content_type" in raw_diag and isinstance(raw_diag["content_type"], str):
+        ct_raw = raw_diag["content_type"].split(";", 1)[0].strip().lower()
+        safe["content_type"] = _clean_assessment_single_line(
+            ct_raw, extra_secrets, 128
+        )
+    for int_key in ("bytes", "duration_ms"):
+        if int_key in raw_diag:
+            iv = raw_diag[int_key]
+            if isinstance(iv, int) and not isinstance(iv, bool) and iv >= 0:
+                safe[int_key] = iv
+            elif (
+                int_key == "duration_ms"
+                and isinstance(iv, float)
+                and math.isfinite(iv)
+                and iv >= 0
+            ):
+                safe[int_key] = int(iv)
+    for tag_key in ("owasp_api", "cwe"):
+        if tag_key in raw_diag and isinstance(raw_diag[tag_key], str):
+            safe[tag_key] = _clean_assessment_single_line(
+                raw_diag[tag_key], extra_secrets, 32
+            )
+    raw_bvp = raw_diag.get("baseline_vs_probe")
+    if isinstance(raw_bvp, dict):
+        safe_bvp: dict = {}
+        for st_key in ("baseline_status", "probe_status"):
+            if st_key in raw_bvp:
+                val = raw_bvp[st_key]
+                if val is None or (isinstance(val, int) and not isinstance(val, bool)):
+                    safe_bvp[st_key] = val
+        for b_key in ("baseline_bytes", "probe_bytes"):
+            if b_key in raw_bvp:
+                val = raw_bvp[b_key]
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    safe_bvp[b_key] = val
+        for list_key in ("added_keys", "removed_keys", "changed_keys"):
+            raw_list = raw_bvp.get(list_key)
+            if isinstance(raw_list, list):
+                clean_items: list[str] = []
+                for k_item in raw_list[:20]:
+                    if not isinstance(k_item, str):
+                        continue
+                    cleaned_k = _clean_assessment_single_line(
+                        k_item, extra_secrets, 64
+                    )
+                    if cleaned_k:
+                        clean_items.append(cleaned_k)
+                safe_bvp[list_key] = clean_items
+        if safe_bvp:
+            safe["baseline_vs_probe"] = safe_bvp
+    return safe or None
+
+
+def _sanitize_assessment_output(
+    result: object, extra_secrets: tuple[str, ...]
+) -> tuple[list[dict], list[dict]]:
+    """Return allowlisted, redacted `results` and `findings` lists for SSE emission."""
+    safe_results: list[dict] = []
+    raw_results = result.get("results") if isinstance(result, dict) else None
+    if isinstance(raw_results, list):
+        for item in raw_results:
+            if not isinstance(item, dict):
+                continue
+            entry: dict = {
+                "scenario": str(item.get("scenario") or ""),
+                "status": str(item.get("status") or ""),
+                "detail": _sanitize_assessment_text(
+                    item.get("detail") or "", extra_secrets
+                ),
+            }
+            safe_diag = _sanitize_assessment_diagnostics(
+                item.get("diagnostics"), extra_secrets
+            )
+            if safe_diag is not None:
+                entry["diagnostics"] = safe_diag
+            safe_results.append(entry)
+
+    safe_findings: list[dict] = []
+    raw_findings = result.get("findings") if isinstance(result, dict) else None
+    if isinstance(raw_findings, list):
+        for item in raw_findings:
+            if not isinstance(item, dict):
+                continue
+            entry = {
+                "rule": str(item.get("rule") or ""),
+                "severity": str(item.get("severity") or ""),
+                "title": _sanitize_assessment_text(
+                    item.get("title") or "", extra_secrets
+                ),
+                "evidence": _sanitize_assessment_text(
+                    item.get("evidence") or "", extra_secrets
+                ),
+                "recommendation": _sanitize_assessment_text(
+                    item.get("recommendation") or "", extra_secrets
+                ),
+            }
+            for tag_key in ("owasp_api", "cwe"):
+                tag_val = item.get(tag_key)
+                if isinstance(tag_val, str):
+                    clean_tag = _clean_assessment_single_line(
+                        tag_val, extra_secrets, 32
+                    )
+                    if clean_tag:
+                        entry[tag_key] = clean_tag
+            safe_findings.append(entry)
+    return safe_results, safe_findings
+
+
+def _build_assessment_meta(
+    body: dict,
+    *,
+    run_id: str,
+    source: str,
+    mode: str,
+    extra_secrets: tuple[str, ...],
+) -> dict:
+    """Build the strictly allowlisted, credential-free assessment metadata for SSE."""
+    raw_url = body.get("url")
+    safe_url = redact_url_credentials(raw_url.strip()) if isinstance(raw_url, str) else ""
+    safe_url = _sanitize_assessment_text(safe_url, extra_secrets)
+    raw_access_kind = body.get("access_kind")
+    access_kind = (
+        raw_access_kind[:32]
+        if mode == "access" and isinstance(raw_access_kind, str) and raw_access_kind
+        else None
+    )
+    raw_scenarios = body.get("scenarios")
+    scenarios = (
+        [s[:64] for s in raw_scenarios if isinstance(s, str)][:32]
+        if mode in ("http", "assessment") and isinstance(raw_scenarios, list)
+        else []
+    )
+    raw_checks = body.get("checks")
+    checks = (
+        [c[:64] for c in raw_checks if isinstance(c, str)][:32]
+        if mode == "api" and isinstance(raw_checks, list)
+        else []
+    )
+    return {
+        "run_id": run_id,
+        "source": source,
+        "mode": mode,
+        "url": safe_url,
+        "access_kind": access_kind,
+        "scenarios": scenarios,
+        "checks": checks,
+    }
+
+
+def _sanitize_sse_url(raw: object, extra_secrets: tuple[str, ...], limit: int = 512) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    scrubbed = redact_url_credentials(raw.strip())
+    return _sanitize_assessment_text(scrubbed, extra_secrets)[:limit]
+
+
+def _extract_safe_assessment_p1_meta(
+    result: object, extra_secrets: tuple[str, ...]
+) -> dict:
+    """Allowlist and sanitize optional P1 runner metadata for assessment_finished SSE."""
+    if not isinstance(result, dict):
+        return {}
+    meta: dict = {}
+
+    raw_method = result.get("method")
+    if isinstance(raw_method, str) and raw_method.strip():
+        clean_method = _sanitize_assessment_text(
+            " ".join(raw_method.split()), extra_secrets
+        )[:64]
+        if clean_method:
+            meta["method"] = clean_method
+
+    if "comparison" in result and isinstance(result.get("comparison"), list):
+        safe_comparison: list[dict] = []
+        for item in result["comparison"][:16]:
+            if not isinstance(item, dict):
+                continue
+            entry: dict = {}
+            for str_key, limit in (("role", 32), ("sha256", 128)):
+                val = item.get(str_key)
+                if isinstance(val, str) and val.strip():
+                    entry[str_key] = _sanitize_assessment_text(
+                        val.strip(), extra_secrets
+                    )[:limit]
+            raw_item_method = item.get("method")
+            if isinstance(raw_item_method, str) and raw_item_method.strip():
+                entry["method"] = _sanitize_assessment_text(
+                    " ".join(raw_item_method.split()), extra_secrets
+                )[:64]
+            safe_item_url = _sanitize_sse_url(item.get("url"), extra_secrets)
+            if safe_item_url:
+                entry["url"] = safe_item_url
+            for int_key in ("status", "bytes"):
+                val = item.get(int_key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    entry[int_key] = val
+            if entry:
+                safe_comparison.append(entry)
+        meta["comparison"] = safe_comparison
+
+    raw_summary = result.get("spec_summary")
+    if isinstance(raw_summary, dict) and raw_summary:
+        safe_summary: dict = {}
+        for key in ("format", "spec_version", "title", "api_version"):
+            val = raw_summary.get(key)
+            if isinstance(val, str):
+                cleaned = (
+                    redact_url_credentials(val.strip())
+                    if "://" in val
+                    else val.strip()
+                )
+                safe_summary[key] = _sanitize_assessment_text(
+                    cleaned, extra_secrets
+                )[:160]
+        for key in ("path_count", "endpoint_count"):
+            val = raw_summary.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                safe_summary[key] = val
+        raw_servers = raw_summary.get("server_urls")
+        if isinstance(raw_servers, list):
+            safe_summary["server_urls"] = [
+                safe_u
+                for s in raw_servers[:16]
+                if (safe_u := _sanitize_sse_url(s, extra_secrets, limit=256))
+            ]
+        raw_prefixes = raw_summary.get("version_prefixes")
+        if isinstance(raw_prefixes, list):
+            safe_summary["version_prefixes"] = [
+                _sanitize_assessment_text(p.strip(), extra_secrets)[:64]
+                for p in raw_prefixes[:16]
+                if isinstance(p, str) and p.strip()
+            ]
+        if safe_summary:
+            meta["spec_summary"] = safe_summary
+
+    return meta
 
 
 class AppController:
@@ -68,6 +431,7 @@ class AppController:
         base_dir: Path = BASE_DIR,
         initial_flags: dict | None = None,
         token: str | None = None,
+        chat_assessment_rpm: int | None = None,
     ) -> None:
         self.base_dir = base_dir
         self.web_dir = base_dir / "web"
@@ -77,6 +441,29 @@ class AppController:
         self._cookie_token = secrets.token_urlsafe(24)
         self._csrf_token = secrets.token_urlsafe(24)
         self.port: int = DEFAULT_PORT
+
+        if chat_assessment_rpm is None:
+            raw_rpm = (os.getenv("QWEN_CHAT_ASSESSMENT_RPM") or "").strip()
+            if raw_rpm:
+                try:
+                    parsed_rpm = int(raw_rpm)
+                    if parsed_rpm >= 0:
+                        chat_assessment_rpm = parsed_rpm
+                except ValueError:
+                    pass
+        elif isinstance(chat_assessment_rpm, bool) or not isinstance(
+            chat_assessment_rpm, int
+        ):
+            raise ValueError("chat_assessment_rpm must be an integer")
+        self.chat_assessment_rpm: int = (
+            DEFAULT_CHAT_ASSESSMENT_RPM
+            if chat_assessment_rpm is None
+            else chat_assessment_rpm
+        )
+        self._chat_assessment_window_seconds: float = CHAT_ASSESSMENT_WINDOW_SECONDS
+        self._chat_assessment_timestamps: collections.deque[float] = (
+            collections.deque()
+        )
 
         # Strict lock acquisition order: _lifecycle_lock -> _lock -> _event_bus._sub_lock.
         # _scope_io_lock -> _lock -> _event_bus._sub_lock (never acquire _scope_io_lock under _lock).
@@ -370,10 +757,15 @@ class AppController:
             extra = self._all_known_secrets_unlocked()
         return redact_secret(text, extra_secrets=extra)
 
-    def run_http_assessment(self, body: dict) -> tuple[int, dict]:
+    def run_http_assessment(
+        self, body: dict, *, source: str = "ui"
+    ) -> tuple[int, dict]:
         """Run bounded checks using the current on-disk scope, one run at a time."""
         if self._shutdown_event.is_set():
             return 503, {"error": "Сервер завершает работу"}
+        if not isinstance(body, dict):
+            return 400, {"error": "Тело запроса должно быть JSON-объектом."}
+        norm_source = "chat" if source == "chat" else "ui"
         raw_mode = body.get("mode")
         mode = "http" if raw_mode in (None, "") else raw_mode
         if mode not in ("http", "assessment", "access", "api"):
@@ -383,9 +775,58 @@ class AppController:
         try:
             if self._shutdown_event.is_set():
                 return 503, {"error": "Сервер завершает работу"}
+            if norm_source == "chat":
+                now_ts = time.monotonic()
+                with self._lock:
+                    window_s = max(0.001, float(self._chat_assessment_window_seconds))
+                    rpm_limit = int(self.chat_assessment_rpm)
+                    while (
+                        self._chat_assessment_timestamps
+                        and (now_ts - self._chat_assessment_timestamps[0]) >= window_s
+                    ):
+                        self._chat_assessment_timestamps.popleft()
+                    if (
+                        rpm_limit <= 0
+                        or len(self._chat_assessment_timestamps) >= rpm_limit
+                    ):
+                        self._append_log_unlocked(
+                            "assessment",
+                            f"Отклонён запуск проверки из чата: превышен лимит {max(0, rpm_limit)}/мин.",
+                        )
+                        return 429, {
+                            "error": (
+                                f"Превышен лимит запусков проверок из чата "
+                                f"({max(0, rpm_limit)} за 60 с). Повторите попытку позже."
+                            )
+                        }
+                    self._chat_assessment_timestamps.append(now_ts)
             self._assessment_cancel_event.clear()
             if self._shutdown_event.is_set():
                 self._assessment_cancel_event.set()
+
+            with self._lock:
+                known_secrets = self._all_known_secrets_unlocked()
+            all_secrets = known_secrets + _assessment_body_secrets(body)
+            base_meta = _build_assessment_meta(
+                body,
+                run_id=uuid.uuid4().hex,
+                source=norm_source,
+                mode=mode,
+                extra_secrets=all_secrets,
+            )
+            safe_url = base_meta["url"] or "-"
+            started_payload = {
+                **base_meta,
+                "status": "running",
+                "timestamp": now_utc_iso(),
+            }
+            with self._lock:
+                self._append_log_unlocked(
+                    "assessment",
+                    f"Старт проверки ({norm_source}, режим={mode}, цель={safe_url})",
+                )
+                self._emit_event_unlocked("assessment_started", started_payload)
+
             try:
                 with self._scope_io_lock:
                     scope_text = read_scope_safe(self.scope_path)
@@ -399,16 +840,150 @@ class AppController:
                     cancel_event=self._assessment_cancel_event,
                 )
             except AssessmentInputError as exc:
+                safe_err = _sanitize_assessment_text(str(exc), all_secrets)
+                finished_payload = {
+                    **base_meta,
+                    "results": [],
+                    "findings": [],
+                    "requests": 0,
+                    "status": "error",
+                    "error": safe_err,
+                    "timestamp": now_utc_iso(),
+                }
+                with self._lock:
+                    self._append_log_unlocked(
+                        "assessment",
+                        f"Проверка отклонена ({norm_source}, режим={mode}, цель={safe_url}): {safe_err}",
+                    )
+                    self._emit_event_unlocked("assessment_finished", finished_payload)
                 return 400, {"error": str(exc)}
+            except Exception as exc:
+                safe_err = _sanitize_assessment_text(
+                    f"Внутренняя ошибка проверки: {type(exc).__name__}",
+                    all_secrets,
+                )
+                finished_payload = {
+                    **base_meta,
+                    "results": [],
+                    "findings": [],
+                    "requests": 0,
+                    "status": "error",
+                    "error": safe_err,
+                    "timestamp": now_utc_iso(),
+                }
+                with self._lock:
+                    self._append_log_unlocked(
+                        "assessment",
+                        f"Сбой проверки ({norm_source}, режим={mode}, цель={safe_url}): {safe_err}",
+                    )
+                    self._emit_event_unlocked("assessment_finished", finished_payload)
+                raise
+
+            safe_results, safe_findings = _sanitize_assessment_output(
+                result, all_secrets
+            )
+            p1_meta = _extract_safe_assessment_p1_meta(result, all_secrets)
+            requests_count = (
+                int(result.get("requests") or 0) if isinstance(result, dict) else 0
+            )
+            cancelled = self._assessment_cancel_event.is_set()
+            fin_status = "cancelled" if cancelled else "completed"
+            finished_payload = {
+                **base_meta,
+                **p1_meta,
+                "results": safe_results,
+                "findings": safe_findings,
+                "requests": requests_count,
+                "status": fin_status,
+                "error": None,
+                "timestamp": now_utc_iso(),
+            }
+            with self._lock:
+                verb = "отменена" if cancelled else "завершена"
+                self._append_log_unlocked(
+                    "assessment",
+                    f"Проверка {verb} ({norm_source}, режим={mode}, цель={safe_url}, запросов={requests_count}, находок={len(safe_findings)})",
+                )
+                self._emit_event_unlocked("assessment_finished", finished_payload)
             return 200, result
         finally:
             self._assessment_lock.release()
+
+    def cancel_http_assessment(self) -> dict:
+        """Signal cancellation for any active host-side HTTP/API assessment."""
+        cancelling = self._assessment_lock.locked()
+        self._assessment_cancel_event.set()
+        if cancelling:
+            self.append_log("assessment", "Запрошена отмена активной проверки.")
+        return {"ok": True, "cancelling": cancelling}
 
     def authorize_assessment_tool(self, candidate: str) -> bool:
         """Authenticate the Qwen client's narrow assessment-only endpoint."""
         with self._lock:
             token = self._assessment_tool_token
         return bool(candidate) and secrets.compare_digest(candidate, token)
+
+    def get_assessment_catalog(self) -> dict:
+        """Return the canonical assessment catalog from the runner."""
+        return copy.deepcopy(get_assessment_catalog())
+
+    def parse_openapi(self, body: dict) -> tuple[int, dict]:
+        """Parse an OpenAPI/Swagger spec from text or an explicitly scoped URL."""
+        if self._shutdown_event.is_set():
+            return 503, {"error": "Сервер завершает работу"}
+        if not isinstance(body, dict):
+            return 400, {"error": "Тело запроса должно быть JSON-объектом."}
+
+        raw_spec_text = body.get("spec_text")
+        raw_spec_url = body.get("spec_url")
+        raw_base_url = body.get("base_url")
+        if raw_spec_text is not None and not isinstance(raw_spec_text, str):
+            return 400, {"error": "Поле spec_text должно быть строкой."}
+        if raw_spec_url is not None and not isinstance(raw_spec_url, str):
+            return 400, {"error": "Поле spec_url должно быть строкой."}
+        if raw_base_url is not None and not isinstance(raw_base_url, str):
+            return 400, {"error": "Поле base_url должно быть строкой."}
+
+        spec_text = raw_spec_text or ""
+        has_spec_text = bool(spec_text.strip())
+        spec_url = (raw_spec_url or "").strip()
+        base_url = (raw_base_url or "").strip()
+
+        if not has_spec_text and not spec_url:
+            return 400, {"error": "Укажите spec_text или spec_url для разбора OpenAPI."}
+        if has_spec_text and spec_url:
+            return 400, {"error": "Передайте либо spec_text, либо spec_url."}
+
+        with self._lock:
+            known_secrets = self._all_known_secrets_unlocked()
+
+        try:
+            if has_spec_text:
+                if len(spec_text.encode("utf-8")) > MAX_OPENAPI_SPEC_BYTES:
+                    return 400, {
+                        "error": f"Спецификация OpenAPI превышает лимит {MAX_OPENAPI_SPEC_BYTES // 1024} КиБ."
+                    }
+                parsed_spec = parse_openapi_spec(spec_text, base_url=base_url)
+            else:
+                with self._scope_io_lock:
+                    scope_text = read_scope_safe(self.scope_path)
+                parsed_spec = fetch_and_parse_openapi_spec(
+                    spec_url,
+                    scope_text,
+                    base_url=base_url,
+                )
+        except (AssessmentInputError, SSRFBlockedError, ResponseTooLarge, ValueError) as exc:
+            return 400, {"error": _sanitize_assessment_text(str(exc), known_secrets)}
+        except AssessmentTimedOut as exc:
+            return 504, {"error": _sanitize_assessment_text(str(exc), known_secrets)}
+        except OSError as exc:
+            return 502, {
+                "error": _sanitize_assessment_text(
+                    f"Не удалось загрузить спецификацию OpenAPI: {type(exc).__name__}",
+                    known_secrets,
+                )
+            }
+        return 200, parsed_spec
 
     # ------------------------------------------------------------------
     # Scope disk caching & state snapshot / SSE pub/sub
@@ -599,6 +1174,13 @@ class AppController:
             raise ValueError(f"Unknown SSE domain event: {event_name}")
         payload = json.dumps(payload_obj, ensure_ascii=False)
         self._publish_unlocked(event_name, payload, state_seq=seq)
+
+    def _emit_event_unlocked(self, event_name: str, payload_obj: dict) -> None:
+        """Build and atomically enqueue a custom SSE event while holding self._lock."""
+        if self._shutdown_event.is_set() or not self._event_bus.has_subscribers():
+            return
+        payload = json.dumps(payload_obj, ensure_ascii=False)
+        self._publish_unlocked(event_name, payload, state_seq=self._state_seq)
 
     def _broadcast_state(self) -> None:
         with self._lock:
@@ -1078,7 +1660,94 @@ class AppController:
         self._rpc_reducer.finalize_streaming_messages_unlocked()
 
     def _handle_rpc_event(self, gen: int, ev: dict) -> None:
+        if isinstance(ev, dict):
+            event_name = ev.get("event")
+            if event_name == "assessment_request":
+                self._handle_assessment_request_event(gen, ev)
+                return
+            if event_name == "assessment_catalog_request":
+                self._handle_assessment_catalog_request_event(gen, ev)
+                return
         self._rpc_reducer.handle_event(gen, ev)
+
+    def _handle_assessment_catalog_request_event(self, gen: int, ev: dict) -> None:
+        """Reply to a chat assessment_catalog_request RPC event on container stdin."""
+        request_id = ev.get("request_id")
+        if not isinstance(request_id, str) or not request_id.strip():
+            return
+
+        with self._lock:
+            if gen != self._session_gen or self._shutdown_event.is_set():
+                return
+            snap_proc = self._client_proc
+
+        try:
+            payload = self.get_assessment_catalog()
+            if not isinstance(payload, dict):
+                status = 500
+                payload = {"error": "Некорректный формат каталога проверок"}
+            else:
+                status = 200
+        except Exception as exc:
+            status = 500
+            payload = {
+                "error": f"Ошибка получения каталога проверок: {type(exc).__name__}"
+            }
+
+        self._send_rpc_cmd(
+            {
+                "cmd": "assessment_catalog_result",
+                "request_id": request_id,
+                "status": status,
+                "payload": payload,
+            },
+            expected_gen=gen,
+            expected_proc=snap_proc,
+        )
+
+    def _handle_assessment_request_event(self, gen: int, ev: dict) -> None:
+        """Dispatch pipe-based chat assessment_request in a daemon thread and reply on stdin."""
+        request_id = ev.get("request_id")
+        args = ev.get("args")
+        if (
+            not isinstance(request_id, str)
+            or not request_id.strip()
+            or not isinstance(args, dict)
+        ):
+            return
+
+        with self._lock:
+            if gen != self._session_gen or self._shutdown_event.is_set():
+                return
+            snap_proc = self._client_proc
+
+        def _worker() -> None:
+            with self._lock:
+                if gen != self._session_gen or self._shutdown_event.is_set():
+                    return
+            try:
+                status, payload = self.run_http_assessment(args, source="chat")
+            except Exception as exc:
+                status = 500
+                payload = {
+                    "error": f"Ошибка выполнения проверки: {type(exc).__name__}"
+                }
+            self._send_rpc_cmd(
+                {
+                    "cmd": "assessment_result",
+                    "request_id": request_id,
+                    "status": status,
+                    "payload": payload,
+                },
+                expected_gen=gen,
+                expected_proc=snap_proc,
+            )
+
+        threading.Thread(
+            target=_worker,
+            name=f"qwen-assessment-rpc-{gen}",
+            daemon=True,
+        ).start()
 
     # ------------------------------------------------------------------
     # Chat actions (pipe I/O outside _lock, with rollback on failure)
@@ -1170,6 +1839,7 @@ class AppController:
             snap_gen = self._session_gen
             snap_proc = self._client_proc
 
+        self._assessment_cancel_event.set()
         ok, err = self._send_rpc_cmd(
             {"cmd": "cancel"},
             expected_gen=snap_gen,

@@ -1688,3 +1688,176 @@ class TestStage4DevExAndTooling:
         assert "не удалось разобрать время сборки" in res_bad_ts.stderr
         builds2 = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if l.startswith("build ")]
         assert len(builds2) == 2
+
+    def test_assessment_rpc_no_secret_env_in_docker_cmd_and_cancel_auth_boundary(
+        self, tmp_path, monkeypatch
+    ):
+        import threading
+        import httpx
+        from qwen_ui_server import AppController, CLIENT_IMAGE_NAME, create_http_server
+        from qwen_ui_server.docker_ops import build_child_env, build_client_container_cmd
+
+        monkeypatch.setenv("QWEN_ASSESSMENT_TOKEN", "do-not-pass-into-docker")
+        monkeypatch.setenv("QWEN_ASSESSMENT_PORT", "8765")
+        cmd = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="sec-client",
+            ipc_vol="sec-ipc",
+            flags={"provider": "ollama", "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+            enable_assessment_tool=True,
+        )
+        assert "QWEN_ASSESSMENT_RPC=1" in cmd
+        assert "QWEN_ASSESSMENT_TOKEN" not in cmd
+        assert "QWEN_ASSESSMENT_PORT" not in cmd
+        child_env = build_child_env(
+            provider="ollama",
+            model="",
+            base_url="",
+            api_key_override=None,
+        )
+        assert "QWEN_ASSESSMENT_TOKEN" not in child_env
+        assert "QWEN_ASSESSMENT_PORT" not in child_env
+
+        ctrl = AppController(base_dir=tmp_path, token="ui-sec-tok")
+        srv = create_http_server(ctrl, 0)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{ctrl.port}"
+        try:
+            with httpx.Client(trust_env=False) as client:
+                assert client.post(f"{base}/api/assessment/cancel", json={}).status_code == 403
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/cancel",
+                        json={},
+                        headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/cancel",
+                        json={},
+                        headers={
+                            "X-Qwen-Token": ctrl.token,
+                            "Origin": "https://evil.example",
+                        },
+                    ).status_code
+                    == 403
+                )
+                r_ok = client.post(
+                    f"{base}/api/assessment/cancel",
+                    json={},
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+                assert r_ok.status_code == 200
+                assert r_ok.json() == {"ok": True, "cancelling": False}
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+            ctrl.shutdown()
+
+    def test_p1_catalog_and_openapi_parse_auth_and_ssrf_boundaries(self, tmp_path):
+        import threading
+        import httpx
+        from qwen_ui_server import AppController, create_http_server
+
+        ctrl = AppController(base_dir=tmp_path, token="ui-sec-tok")
+        ctrl.web_dir = REPO_ROOT / "web"
+        ctrl.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        srv = create_http_server(ctrl, 0)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{ctrl.port}"
+        try:
+            with httpx.Client(trust_env=False) as client:
+                # Catalog endpoint rejects unauthenticated, query-token, assessment-token, and cross-origin
+                assert client.get(f"{base}/api/assessment/catalog").status_code == 403
+                assert (
+                    client.get(
+                        f"{base}/api/assessment/catalog?token={ctrl.token}"
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.get(
+                        f"{base}/api/assessment/catalog",
+                        headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.get(
+                        f"{base}/api/assessment/catalog",
+                        headers={
+                            "X-Qwen-Token": ctrl.token,
+                            "Origin": "https://evil.example",
+                        },
+                    ).status_code
+                    == 403
+                )
+
+                # OpenAPI parse rejects container capability token, cookie-without-CSRF, cross-origin
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_text": "{}"},
+                        headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_text": "{}"},
+                        headers={
+                            "X-Qwen-Token": ctrl.token,
+                            "Origin": "https://evil.example",
+                        },
+                    ).status_code
+                    == 403
+                )
+                assert client.get(f"{base}/?token={ctrl.token}").status_code == 200
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_text": "{}"},
+                        headers={"Origin": base},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.get(
+                        f"{base}/api/assessment/catalog",
+                        headers={"Sec-Fetch-Site": "cross-site"},
+                    ).status_code
+                    == 403
+                )
+
+                # Metadata/private spec_url blocked by scope & SSRF guard
+                for bad_url in (
+                    "http://169.254.169.254/latest/meta-data/",
+                    "http://10.0.0.1/openapi.json",
+                    "https://evil.example/openapi.json",
+                ):
+                    r_ssrf = client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_url": bad_url},
+                        headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+                    )
+                    assert r_ssrf.status_code == 400
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+            ctrl.shutdown()
+

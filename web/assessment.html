@@ -24,8 +24,31 @@
         </button>
       </div>
       <h1>Защитный аудит</h1>
-      <p>Проверяйте сохранённые материалы и запускайте выбранные HTTP-сценарии для согласованных целей.</p>
+      <p>Проверяйте сохранённые материалы и запускайте выбранные HTTP/API-сценарии для согласованных целей.</p>
     </header>
+
+    <section id="assessment-auth-banner" class="panel assessment-panel" hidden role="alert" aria-labelledby="assessment-auth-title">
+      <div class="assessment-toolbar">
+        <div>
+          <strong id="assessment-auth-title">Требуется повторная авторизация (403)</strong>
+          <p id="assessment-auth-detail">Сессионный токен недействителен или cookie заблокированы. Откройте ссылку из терминала или введите токен:</p>
+        </div>
+        <form id="assessment-reauth-form" autocomplete="off">
+          <div class="assessment-actions">
+            <input
+              type="password"
+              id="assessment-reauth-token-input"
+              class="text-input mono"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Токен из терминала..."
+              aria-label="Токен авторизации"
+            />
+            <button type="submit" id="assessment-reauth-submit" class="btn btn-primary btn-xs">Войти</button>
+          </div>
+        </form>
+      </div>
+    </section>
 
     <div class="assessment-toolbar">
       <p>Черновик хранится в текущей вкладке. Скачайте отчёт, чтобы продолжить позже.</p>
@@ -39,8 +62,105 @@
       </div>
     </div>
     <p id="assessment-report-message" class="assessment-message" role="status"></p>
+    <p id="assessment-sync-message" class="assessment-message" role="status"></p>
 
     <div class="assessment-grid">
+      <details id="assessment-scope-viewer" class="panel assessment-panel assessment-results">
+        <summary>SCOPE.md: разрешённые цели и изменения</summary>
+        <div class="assessment-scope-viewer-body">
+          <div class="assessment-actions">
+            <button id="assessment-scope-refresh" class="btn btn-secondary btn-xs" type="button">Обновить SCOPE.md</button>
+            <span id="assessment-scope-dirty-hint" class="badge badge-amber" hidden>Изменён после старта сессии</span>
+          </div>
+          <p id="assessment-scope-viewer-message" class="assessment-message" role="status"></p>
+          <div class="assessment-scope-columns">
+            <div>
+              <h3>Разрешённые цели</h3>
+              <ul id="assessment-scope-targets" class="assessment-scope-list"></ul>
+            </div>
+            <div>
+              <h3>Разрешённые изменения</h3>
+              <ul id="assessment-scope-mutations" class="assessment-scope-list"></ul>
+            </div>
+            <div id="assessment-scope-private-wrap" hidden>
+              <h3>Разрешённые локальные адреса</h3>
+              <ul id="assessment-scope-private" class="assessment-scope-list"></ul>
+            </div>
+          </div>
+          <details id="assessment-scope-raw-details">
+            <summary>Исходный текст SCOPE.md</summary>
+            <pre id="assessment-scope-raw" class="mono assessment-scope-raw"></pre>
+          </details>
+        </div>
+      </details>
+
+      <section id="assessment-credentials-panel" class="panel assessment-panel assessment-results" aria-labelledby="assessment-credentials-title">
+        <div class="assessment-toolbar assessment-panel-toolbar">
+          <div>
+            <h2 id="assessment-credentials-title">Профили учётных данных (в памяти вкладки)</h2>
+            <p class="assessment-hint">Профили Admin / User A / User B хранятся только в памяти JavaScript и не записываются в хранилище браузера.</p>
+          </div>
+          <div class="assessment-actions">
+            <span id="assessment-profiles-status" class="assessment-hint"></span>
+            <button id="assessment-clear-secrets" class="btn btn-danger-outline btn-xs" type="button">Очистить секреты</button>
+          </div>
+        </div>
+        <div class="assessment-profile-grid">
+          <div>
+            <label for="assessment-profile-role">Профиль</label>
+            <select id="assessment-profile-role" class="select-input">
+              <option value="admin">Admin</option>
+              <option value="user_a">User A</option>
+              <option value="user_b">User B</option>
+            </select>
+          </div>
+          <div>
+            <label for="assessment-profile-auth">Authorization</label>
+            <input id="assessment-profile-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="Bearer …" />
+          </div>
+          <div>
+            <label for="assessment-profile-cookie">Cookie</label>
+            <input id="assessment-profile-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="session=…" />
+          </div>
+        </div>
+        <div class="assessment-actions assessment-profile-actions">
+          <button id="assessment-profile-save" class="btn btn-secondary btn-xs" type="button">Сохранить профиль</button>
+          <button id="assessment-profile-apply-single" class="btn btn-secondary btn-xs" type="button">Подставить в HTTP и API</button>
+          <button id="assessment-profile-apply-owner" class="btn btn-secondary btn-xs" type="button">Подставить как Owner</button>
+          <button id="assessment-profile-apply-other" class="btn btn-secondary btn-xs" type="button">Подставить как Other</button>
+          <label class="assessment-inline-check">
+            <input id="assessment-auto-clear-secrets" type="checkbox" />
+            <span>Очищать секреты после успешного запуска (200)</span>
+          </label>
+        </div>
+        <p id="assessment-profile-message" class="assessment-message" role="status"></p>
+      </section>
+
+      <details id="assessment-openapi-panel" class="panel assessment-panel assessment-results">
+        <summary>Импорт OpenAPI / Swagger спецификации</summary>
+        <div class="assessment-openapi-body">
+          <label for="assessment-openapi-spec">Вставьте OpenAPI 3.x / Swagger 2.0 (JSON или YAML)</label>
+          <textarea id="assessment-openapi-spec" class="text-input mono" rows="4" placeholder='{"openapi":"3.0.0","paths":{"/api/items":{"get":{"summary":"List items"}}}}'></textarea>
+          <label for="assessment-openapi-file">Или выберите файл спецификации</label>
+          <input id="assessment-openapi-file" type="file" accept=".json,.yaml,.yml,application/json,text/yaml" />
+          <div class="assessment-actions">
+            <input id="assessment-openapi-base-url" class="text-input assessment-openapi-base-url" type="url" maxlength="2048" placeholder="Базовый URL (например https://staging.example.org)" />
+            <button id="assessment-openapi-parse" class="btn btn-primary btn-xs" type="button">Разобрать OpenAPI</button>
+          </div>
+          <p id="assessment-openapi-message" class="assessment-message" role="status"></p>
+          <div id="assessment-openapi-results" class="assessment-openapi-results" hidden>
+            <label for="assessment-openapi-endpoint">Найденные endpoints</label>
+            <select id="assessment-openapi-endpoint" class="select-input"></select>
+            <p id="assessment-openapi-endpoint-info" class="assessment-hint"></p>
+            <div class="assessment-actions">
+              <button id="assessment-openapi-fill-api" class="btn btn-primary btn-xs" type="button">Подставить в API-проверку</button>
+              <button id="assessment-openapi-fill-active" class="btn btn-secondary btn-xs" type="button">Подставить в HTTP-проверку</button>
+              <button id="assessment-openapi-fill-access" class="btn btn-secondary btn-xs" type="button">Подставить в сравнение доступа</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
       <section class="panel assessment-panel" aria-labelledby="assessment-scope-title">
         <h2 id="assessment-scope-title">Область проверки</h2>
         <form id="assessment-asset-form">
@@ -96,8 +216,14 @@
               <option value="GET:query">GET, query</option>
               <option value="POST:form">POST, form-urlencoded</option>
               <option value="POST:json">POST, JSON</option>
+              <option value="PUT:form">PUT, form-urlencoded</option>
+              <option value="PUT:json">PUT, JSON</option>
+              <option value="PATCH:form">PATCH, form-urlencoded</option>
+              <option value="PATCH:json">PATCH, JSON</option>
+              <option value="DELETE:query">DELETE, query</option>
+              <option value="DELETE:json">DELETE, JSON</option>
             </select>
-            <label for="assessment-active-body">Тело POST (до 16 КиБ)</label>
+            <label for="assessment-active-body">Тело POST/PUT/PATCH (до 16 КиБ)</label>
             <textarea id="assessment-active-body" class="text-input mono" rows="3" placeholder='{"q":"тест"}'></textarea>
             <label for="assessment-active-raw">Или вставьте HTTP/1.x запрос из Caido Replay</label>
             <textarea id="assessment-active-raw" class="text-input mono" rows="5" placeholder="POST /search HTTP/1.1&#10;Host: staging.example.org&#10;Content-Type: application/json&#10;&#10;{&quot;q&quot;:&quot;test&quot;}"></textarea>
@@ -107,7 +233,7 @@
             <label for="assessment-active-cookie">Cookie для этой проверки (необязательно)</label>
             <input id="assessment-active-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="session=…" />
             <p>Учётные данные используются один раз, не сохраняются в отчёте и принимаются только для HTTPS или loopback.</p>
-            <fieldset>
+            <fieldset id="assessment-active-scenarios-box">
               <legend>Сценарии</legend>
               <label><input type="checkbox" name="scenario" value="headers" checked /> Заголовки защиты</label>
               <label><input type="checkbox" name="scenario" value="cors" /> CORS с пробным Origin</label>
@@ -145,8 +271,22 @@
               <option value="object">Доступ к объекту (BOLA/IDOR)</option>
               <option value="function">Доступ к функции (BFLA)</option>
             </select>
+            <label for="assessment-access-method">HTTP-метод</label>
+            <select id="assessment-access-method" class="select-input">
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+              <option value="PUT">PUT</option>
+              <option value="PATCH">PATCH</option>
+              <option value="DELETE">DELETE</option>
+            </select>
             <label for="assessment-access-url">Точный URL объекта или функции</label>
             <input id="assessment-access-url" class="text-input" type="url" required maxlength="2048" />
+            <label for="assessment-access-other-url">URL для второй учётной записи — cross-ID BOLA (необязательно)</label>
+            <input id="assessment-access-other-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/api/orders/102" />
+            <label for="assessment-access-body">Тело запроса (для POST/PUT/PATCH, необязательно)</label>
+            <textarea id="assessment-access-body" class="text-input mono" rows="3" placeholder='{"action":"approve"}'></textarea>
+            <label for="assessment-access-raw">Или вставьте HTTP/1.x запрос из Caido Replay (необязательно)</label>
+            <textarea id="assessment-access-raw" class="text-input mono" rows="4" placeholder="GET /api/orders/101 HTTP/1.1&#10;Host: staging.example.org"></textarea>
             <label for="assessment-access-owner-auth">Authorization владельца или разрешённой роли</label>
             <input id="assessment-access-owner-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" />
             <label for="assessment-access-owner-cookie">Cookie владельца или разрешённой роли</label>
@@ -155,6 +295,12 @@
             <input id="assessment-access-other-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" />
             <label for="assessment-access-other-cookie">Cookie второй записи</label>
             <input id="assessment-access-other-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" />
+            <label class="assessment-inline-check">
+              <input id="assessment-access-include-unauth" type="checkbox" />
+              <span>Также сравнить с неавторизованным запросом (include_unauth)</span>
+            </label>
+            <label for="assessment-access-delay">Пауза между запросами, мс (0–2000)</label>
+            <input id="assessment-access-delay" class="text-input" type="number" min="0" max="2000" step="100" value="250" />
             <button type="submit" class="btn btn-primary">Сравнить два ответа</button>
           </fieldset>
         </form>
@@ -164,30 +310,48 @@
 
       <section class="panel assessment-panel" aria-labelledby="assessment-api-title">
         <h2 id="assessment-api-title">Точечные проверки API</h2>
-        <p>Проверки по темам глав 3, 8, 11, 12 и 14 книги «Хакинг API». Выберите точный endpoint и сценарии. За запуск — не более восьми запросов.</p>
+        <p>Проверки по главам книги «Хакинг API» и OWASP API Top 10. Выберите точный endpoint, метод и сценарии (до 16 запросов за запуск).</p>
         <form id="assessment-api-form">
           <fieldset id="assessment-api-fields" disabled>
             <label for="assessment-api-url">Точный URL API</label>
             <input id="assessment-api-url" class="text-input" type="url" required maxlength="2048" placeholder="https://staging.example.org/api/items" />
+            <label for="assessment-api-method">HTTP-метод</label>
+            <select id="assessment-api-method" class="select-input">
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+              <option value="PUT">PUT</option>
+              <option value="PATCH">PATCH</option>
+              <option value="DELETE">DELETE</option>
+            </select>
             <label for="assessment-api-authorization">Authorization (необязательно)</label>
             <input id="assessment-api-authorization" class="text-input" type="password" autocomplete="off" maxlength="2048" />
             <label for="assessment-api-cookie">Cookie (необязательно)</label>
             <input id="assessment-api-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" />
-            <fieldset>
+            <label for="assessment-api-headers">Дополнительные заголовки (Header: Value или JSON, необязательно)</label>
+            <textarea id="assessment-api-headers" class="text-input mono" rows="2" placeholder="X-API-Key: ...&#10;X-Tenant-ID: tenant-1"></textarea>
+            <label for="assessment-api-raw">Или вставьте HTTP/1.x запрос из Caido Replay (необязательно)</label>
+            <textarea id="assessment-api-raw" class="text-input mono" rows="4" placeholder="PATCH /api/items/1 HTTP/1.1&#10;Host: staging.example.org&#10;Content-Type: application/json&#10;&#10;{&quot;name&quot;:&quot;test&quot;}"></textarea>
+            <fieldset id="assessment-api-checks-box">
               <legend>Сценарии</legend>
-              <label><input type="checkbox" name="api-check" value="json_exposure" /> Имена чувствительных полей в JSON</label>
-              <label><input type="checkbox" name="api-check" value="graphql_schema" /> GraphQL introspection</label>
-              <label><input type="checkbox" name="api-check" value="jwt_none" /> Подписанный JWT против alg=none на приватном GET</label>
+              <label><input type="checkbox" name="api-check" value="json_exposure" /> Чувствительные поля JSON и утечки ошибок</label>
+              <label><input type="checkbox" name="api-check" value="graphql_schema" /> GraphQL schema, suggestions и batching</label>
+              <label><input type="checkbox" name="api-check" value="jwt_none" /> Подписанный JWT против alg=none на приватном endpoint</label>
               <label><input type="checkbox" name="api-check" value="nosql_operator" /> Диагностика NoSQL-оператора</label>
-              <label><input type="checkbox" name="api-check" value="mass_assignment" /> Проба массового назначения</label>
+              <label><input type="checkbox" name="api-check" value="mass_assignment" /> Проба массового назначения (BOPLA)</label>
+              <label><input type="checkbox" name="api-check" value="rate_limit" /> Ограничение частоты запросов (Rate Limit)</label>
+              <label><input type="checkbox" name="api-check" value="ssrf_probe" /> Безопасная проверка поверхности SSRF</label>
+              <label><input type="checkbox" name="api-check" value="openapi_inventory" /> OpenAPI инвентаризация и расхождения схемы</label>
             </fieldset>
-            <label for="assessment-api-json-body">Исходное тело POST в JSON (для NoSQL и массового назначения)</label>
+            <p id="assessment-api-hints" class="assessment-hint" aria-live="polite"></p>
+            <label for="assessment-api-json-body">Исходное тело JSON (для NoSQL и массового назначения)</label>
             <textarea id="assessment-api-json-body" class="text-input mono" rows="4" placeholder='{"filter":{"name":"test"}}'></textarea>
-            <label for="assessment-api-field">Путь к строковому полю JSON для NoSQL-пробы</label>
+            <label for="assessment-api-field">Путь к полю JSON или имя параметра (для NoSQL / SSRF / BOPLA)</label>
             <input id="assessment-api-field" class="text-input" maxlength="64" placeholder="filter.name" />
-            <label for="assessment-api-readback-url">URL чтения тестового объекта после POST (для массового назначения)</label>
+            <label for="assessment-api-readback-url">URL чтения тестового объекта (необязательно, для массового назначения)</label>
             <input id="assessment-api-readback-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/api/items/test-id" />
-            <p>POST-пробы требуют точного URL в разделе «Разрешённые изменения» SCOPE.md. Используйте тестовую запись: проба массового назначения добавляет поле qwen_audit_marker и затем читает объект. После проверки удалите маркер в тестовом приложении. Тело, токены и значения ответа не сохраняются в отчёте.</p>
+            <label for="assessment-api-delay">Пауза между запросами, мс (0–2000)</label>
+            <input id="assessment-api-delay" class="text-input" type="number" min="0" max="2000" step="100" value="250" />
+            <p>Изменяющие пробы (POST/PUT/PATCH/DELETE, NoSQL, массовое назначение) требуют точного URL в разделе «Разрешённые изменения» SCOPE.md. Тело, токены и значения ответа не сохраняются в отчёте.</p>
             <button type="submit" class="btn btn-primary">Проверить API</button>
           </fieldset>
         </form>
@@ -225,17 +389,48 @@
         </details>
         <div id="assessment-severity-bar" class="assessment-severity-bar" hidden>
           <div id="assessment-severity-summary" class="assessment-severity-summary" aria-label="Сводка по критичности"></div>
-          <label class="assessment-severity-filter">
-            <span>Критичность</span>
-            <select id="assessment-severity-filter" class="select-input">
-              <option value="all">Все</option>
-              <option value="critical">Критический</option>
-              <option value="high">Высокий</option>
-              <option value="medium">Средний</option>
-              <option value="low">Низкий</option>
-              <option value="info">Информация</option>
-            </select>
-          </label>
+          <div class="assessment-filter-controls">
+            <label class="assessment-severity-filter">
+              <span>Критичность</span>
+              <select id="assessment-severity-filter" class="select-input">
+                <option value="all">Все</option>
+                <option value="critical">Критический</option>
+                <option value="high">Высокий</option>
+                <option value="medium">Средний</option>
+                <option value="low">Низкий</option>
+                <option value="info">Информация</option>
+              </select>
+            </label>
+            <label class="assessment-severity-filter">
+              <span>OWASP API</span>
+              <select id="assessment-owasp-filter" class="select-input">
+                <option value="all">Все</option>
+              </select>
+            </label>
+            <label class="assessment-severity-filter">
+              <span>Источник</span>
+              <select id="assessment-source-filter" class="select-input">
+                <option value="all">Все</option>
+                <option value="active">Целевая HTTP-проверка</option>
+                <option value="http">Сохранённый HTTP-ответ</option>
+                <option value="docker">Конфигурация контейнера</option>
+                <option value="dependencies">Зависимости Node.js</option>
+                <option value="source">Исходный код Python</option>
+                <option value="sarif">SARIF</option>
+                <option value="manual">Ручная проверка</option>
+              </select>
+            </label>
+            <label class="assessment-severity-filter">
+              <span>Статус</span>
+              <select id="assessment-status-filter" class="select-input">
+                <option value="all">Все</option>
+                <option value="open">Открыта</option>
+                <option value="fixed">Исправлена, ждёт проверки</option>
+                <option value="verified">Исправление подтверждено</option>
+                <option value="reopened">Открыта повторно</option>
+              </select>
+            </label>
+          </div>
         </div>
         <p id="assessment-findings-empty">Сначала добавьте актив.</p>
         <ol id="assessment-findings" class="assessment-findings"></ol>

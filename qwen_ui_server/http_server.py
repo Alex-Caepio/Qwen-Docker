@@ -505,6 +505,9 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if path == "/api/scope":
                 self._send_json(200, self.controller.get_scope())
                 return
+            if path == "/api/assessment/catalog":
+                self._send_json(200, self.controller.get_assessment_catalog())
+                return
             if path == "/api/llm/models":
                 req_provider = (params.get("provider") or [None])[0]
                 req_base_url = (params.get("base_url") or [None])[0]
@@ -643,7 +646,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if err is not None or body is None:
                 self._send_json(body_status, {"error": err or "Bad request"})
                 return
-            status, payload = self.controller.run_http_assessment(body)
+            status, payload = self.controller.run_http_assessment(body, source="chat")
             self._send_json(status, payload)
             return
         ok_auth, auth_err = self._authorize_post()
@@ -747,6 +750,16 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         if path == "/api/assessment/run":
             status, payload = self.controller.run_http_assessment(body)
             self._send_json(status, payload)
+            return
+
+        if path == "/api/assessment/openapi-parse":
+            status, payload = self.controller.parse_openapi(body)
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/assessment/cancel":
+            payload = self.controller.cancel_http_assessment()
+            self._send_json(200, payload)
             return
 
         if path == "/api/health/refresh":

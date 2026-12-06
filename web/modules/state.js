@@ -34,6 +34,8 @@ export const store = {
   initialStateLoaded: false,
   initialModelsLoaded: false,
   authFailed: false,
+  activeAssessment: null,
+  lastAssessmentEvent: null,
   mobileErrorDismissedKey: "",
   activeLogFilter: "all",
   apparmorBannerDismissed: false,
@@ -91,6 +93,7 @@ const DEFAULT_CALLBACKS = {
   onCancelStreamFlush: () => {},
   onStreamRecovered: () => {},
   onApprovalChanged: () => {},
+  onAssessmentEvent: () => {},
   isLogsModalOpen: () => false,
   isCaidoLoginModalOpen: () => false,
 };
@@ -133,6 +136,8 @@ export function resetStateStoreForTest() {
   store.initialStateLoaded = false;
   store.initialModelsLoaded = false;
   store.authFailed = false;
+  store.activeAssessment = null;
+  store.lastAssessmentEvent = null;
   store.mobileErrorDismissedKey = "";
   store.activeLogFilter = "all";
   store.apparmorBannerDismissed = false;
@@ -423,6 +428,26 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
 
 export function applyIncrementalEvent(eventName, raw) {
   if (!raw || typeof raw !== "object") return false;
+
+  if (eventName === "assessment_started") {
+    store.activeAssessment = { ...raw };
+    store.lastAssessmentEvent = { event: "assessment_started", ...raw };
+    callbacks.onAssessmentEvent("assessment_started", raw);
+    return true;
+  }
+
+  if (eventName === "assessment_finished") {
+    if (
+      !raw.run_id ||
+      (store.activeAssessment?.run_id && store.activeAssessment.run_id === raw.run_id)
+    ) {
+      store.activeAssessment = null;
+    }
+    store.lastAssessmentEvent = { event: "assessment_finished", ...raw };
+    callbacks.onAssessmentEvent("assessment_finished", raw);
+    return true;
+  }
+
   if (!store.initialStateLoaded) return false;
 
   const seq = Number(raw.state_seq);

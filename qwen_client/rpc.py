@@ -44,6 +44,8 @@ from qwen_client.rpc_protocol import (
     _apply_set_bypass,
     _read_rpc_command,
     _wait_for_approval,
+    reset_assessment_dispatcher,
+    set_assessment_dispatcher,
 )
 from qwen_client.tool_guardrails import (
     _build_redaction_secrets,
@@ -160,10 +162,17 @@ async def _run_turn(
     """Run one conversation turn (up to max_steps iterations) for CLI or RPC."""
     if bypass_state is None:
         bypass_state = {"enabled": False}
+    turn_secrets: set[str] = (
+        redact_secrets
+        if isinstance(redact_secrets, set)
+        else set(redact_secrets or ())
+    )
     active_max_steps = MAX_TOOL_STEPS if max_steps is None else max_steps
     prev_len = len(h)
 
     h, raw_scope = _prepare_turn_scope(h, text, history_limit, is_rpc=is_rpc)
+    active_turn_state = turn_state if turn_state is not None else {}
+    active_turn_state["assessment_runs"] = 0
     if turn_state is not None:
         turn_state["history"] = h
         turn_state["cancelled"] = False
@@ -277,7 +286,7 @@ async def _run_turn(
                 raise
             err_msg = redact_secret(
                 str(exc) or type(exc).__name__,
-                extra_secrets=_build_redaction_secrets(redact_secrets),
+                extra_secrets=_build_redaction_secrets(turn_secrets),
             )
             if step == 0:
                 del h[prev_len:]
@@ -372,7 +381,8 @@ async def _run_turn(
                     bypass_state=bypass_state,
                     history_limit=history_limit,
                     scope_text=raw_scope,
-                    redact_secrets=redact_secrets,
+                    redact_secrets=turn_secrets,
+                    turn_state=active_turn_state,
                 )
                 if should_quit:
                     del h[step_base_len:]
@@ -590,6 +600,7 @@ async def _run_rpc(
         bypass_state,
         get_history_stats=lambda: (_history_bytes(h), active_history_limit),
     )
+    dispatcher_token = set_assessment_dispatcher(dispatcher)
     dispatcher.start()
     try:
         while True:
@@ -669,7 +680,7 @@ async def _run_rpc(
                         max_steps=active_max_steps,
                         max_tokens=cfg.get("max_tokens"),
                         cancel_event=cancel_ev,
-                        redact_secrets=tuple(active_secrets),
+                        redact_secrets=active_secrets,
                         turn_state=turn_state,
                     )
                 )
@@ -677,11 +688,14 @@ async def _run_rpc(
                 try:
                     h, should_quit = await turn_task
                 except asyncio.CancelledError:
+                    was_user_cancel = (
+                        dispatcher.cancel_event.is_set() or cancel_ev.is_set()
+                    )
                     turn_state["cancelled"] = True
                     cancel_ev.set()
-                    if dispatcher.quit_event.is_set():
+                    if dispatcher.quit_event.is_set() or dispatcher.eof_event.is_set():
                         return
-                    if dispatcher.cancel_event.is_set() or cancel_ev.is_set():
+                    if was_user_cancel:
                         dispatcher.cancel_event.clear()
                         h = turn_state.get("history", h)
                         ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
@@ -724,6 +738,7 @@ async def _run_rpc(
                 }
             )
     finally:
+        reset_assessment_dispatcher(dispatcher_token)
         await dispatcher.close()
         reader.close()
 

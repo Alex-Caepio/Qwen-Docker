@@ -1,5 +1,17 @@
 import { els } from "./dom.js";
 import {
+  ACTIVE_SCENARIOS,
+  SEVERITIES,
+  SEVERITY_BADGES,
+  buildDiagnosticsDetailItems,
+  formatDiagnosticsSummary,
+  getAssessmentResultStatusMeta,
+  sanitizeComparison,
+  sanitizeDiagnostics,
+  sanitizeFindingTag,
+  sanitizeSpecSummary,
+} from "./assessment_helpers.js";
+import {
   cancelFrame,
   copyText,
   formatTimestamp,
@@ -402,6 +414,274 @@ function renderAssistantToolCalls(toolCallsContainer, toolCalls) {
   toolCallsContainer.replaceChildren(...pills);
 }
 
+function parseAssessmentToolPayload(toolName, outputText) {
+  if (toolName !== "assessment_run") return null;
+  const trimmed = String(outputText || "").trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!Array.isArray(parsed.results) && typeof parsed.error !== "string") return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
+  const results = Array.isArray(data.results) ? data.results : [];
+  const findings = Array.isArray(data.findings) ? data.findings : [];
+  const reqCount = Number.isFinite(Number(data.requests)) ? Number(data.requests) : 0;
+
+  if (data.error) {
+    const errBox = document.createElement("div");
+    errBox.className = "inline-alert inline-alert-red";
+    errBox.textContent = String(data.error);
+    wrap.appendChild(errBox);
+  }
+
+  if (results.length > 0 || findings.length > 0 || !data.error) {
+    const summaryStrip = document.createElement("div");
+    summaryStrip.className = "health-pills";
+    const addPill = (text, cls = "badge-neutral") => {
+      const span = document.createElement("span");
+      span.className = `badge ${cls}`;
+      span.textContent = text;
+      summaryStrip.appendChild(span);
+    };
+    addPill(`Режим: ${argsObj?.mode || "http"}`);
+    const effMethod = data?.method || argsObj?.request_method;
+    if (effMethod) {
+      addPill(`Метод: ${String(effMethod).toUpperCase()}`);
+    }
+    addPill(`Запросов: ${reqCount}`);
+    addPill(`Проверок: ${results.length}`);
+    addPill(`Находок: ${findings.length}`, findings.length > 0 ? "badge-amber" : "badge-ok");
+    if (argsObj?.other_url) {
+      addPill(`Другой URL: ${argsObj.other_url}`);
+    }
+    if (argsObj?.include_unauth === true) {
+      addPill("Без авторизации: да");
+    }
+    wrap.appendChild(summaryStrip);
+  }
+
+  const safeComparison = sanitizeComparison(data.comparison);
+  if (safeComparison && safeComparison.length > 0) {
+    const cmpLine = document.createElement("p");
+    cmpLine.className = "muted-empty";
+    const parts = safeComparison.map((item, idx) => {
+      const role = item.role || (idx === 0 ? "Владелец" : idx === 1 ? "Вторая запись" : "Без авторизации");
+      const statusText = item.status ?? "—";
+      const bytesText = Number.isFinite(Number(item.bytes)) ? `${Number(item.bytes)} Б` : "";
+      return `${role}: HTTP ${statusText}${bytesText ? ` (${bytesText})` : ""}`;
+    }).filter(Boolean);
+    if (parts.length > 0) {
+      cmpLine.textContent = `Сравнение ответов — ${parts.join(" · ")}`;
+      wrap.appendChild(cmpLine);
+    }
+
+    const cmpDetails = document.createElement("details");
+    cmpDetails.className = "approval-json-details";
+    const cmpSummary = document.createElement("summary");
+    cmpSummary.textContent = `Таблица сравнения ответов (${safeComparison.length})`;
+    const cmpWrap = document.createElement("div");
+    cmpWrap.className = "md-table-wrap";
+    const cmpTable = document.createElement("table");
+    const cmpHead = document.createElement("thead");
+    const cmpHeadTr = document.createElement("tr");
+    for (const label of ["Роль", "Метод", "URL", "HTTP", "Байт", "SHA-256"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      cmpHeadTr.appendChild(th);
+    }
+    cmpHead.appendChild(cmpHeadTr);
+    const cmpBody = document.createElement("tbody");
+    safeComparison.forEach((entry, idx) => {
+      const tr = document.createElement("tr");
+      const roleTd = document.createElement("td");
+      roleTd.textContent = entry.role || `Запись ${idx + 1}`;
+      const methodTd = document.createElement("td");
+      methodTd.className = "mono";
+      methodTd.textContent = entry.method || "—";
+      const urlTd = document.createElement("td");
+      urlTd.className = "mono";
+      urlTd.textContent = entry.url || "—";
+      const stTd = document.createElement("td");
+      stTd.className = "mono";
+      stTd.textContent = Number.isInteger(entry.status) ? String(entry.status) : "—";
+      const bytesTd = document.createElement("td");
+      bytesTd.className = "mono";
+      bytesTd.textContent = Number.isInteger(entry.bytes) ? String(entry.bytes) : "—";
+      const shaTd = document.createElement("td");
+      shaTd.className = "mono";
+      if (entry.sha256) {
+        shaTd.textContent = entry.sha256.slice(0, 12);
+        shaTd.title = entry.sha256;
+      } else {
+        shaTd.textContent = "—";
+      }
+      tr.append(roleTd, methodTd, urlTd, stTd, bytesTd, shaTd);
+      cmpBody.appendChild(tr);
+    });
+    cmpTable.append(cmpHead, cmpBody);
+    cmpWrap.appendChild(cmpTable);
+    cmpDetails.append(cmpSummary, cmpWrap);
+    wrap.appendChild(cmpDetails);
+  }
+
+  const safeSpec = sanitizeSpecSummary(data.spec_summary);
+  if (safeSpec) {
+    const specLine = document.createElement("p");
+    specLine.className = "muted-empty";
+    const title = safeSpec.title ? String(safeSpec.title) : "OpenAPI";
+    const ver = safeSpec.api_version ? ` v${safeSpec.api_version}` : "";
+    const count = Number.isFinite(Number(safeSpec.endpoint_count)) ? Number(safeSpec.endpoint_count) : null;
+    specLine.textContent = `Спецификация: ${title}${ver}${count !== null ? ` · endpoints: ${count}` : ""}`;
+    wrap.appendChild(specLine);
+  }
+
+  if (results.length > 0) {
+    const tableWrap = document.createElement("div");
+    tableWrap.className = "md-table-wrap";
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const label of ["Проверка", "Статус", "Детали"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    const tbody = document.createElement("tbody");
+    for (const item of results) {
+      if (!item || typeof item !== "object") continue;
+      const diag = sanitizeDiagnostics(item.diagnostics);
+      const tr = document.createElement("tr");
+      const nameTd = document.createElement("td");
+      nameTd.textContent = ACTIVE_SCENARIOS[item.scenario] || String(item.scenario || "—");
+
+      const statusTd = document.createElement("td");
+      const statusMeta = getAssessmentResultStatusMeta(item.status);
+      const badge = document.createElement("span");
+      badge.className = `badge ${statusMeta.badgeCls}`;
+      badge.textContent = statusMeta.label;
+      statusTd.appendChild(badge);
+      if (diag?.owasp_api) {
+        const owaspBadge = document.createElement("span");
+        owaspBadge.className = "badge badge-cyan mono";
+        owaspBadge.textContent = diag.owasp_api;
+        statusTd.append(" ", owaspBadge);
+      }
+      if (diag?.cwe) {
+        const cweBadge = document.createElement("span");
+        cweBadge.className = "badge badge-neutral mono";
+        cweBadge.textContent = diag.cwe;
+        statusTd.append(" ", cweBadge);
+      }
+
+      const detailTd = document.createElement("td");
+      const detailSpan = document.createElement("span");
+      detailSpan.textContent = String(item.detail || "");
+      detailTd.appendChild(detailSpan);
+
+      const diagItems = buildDiagnosticsDetailItems(diag);
+      if (diagItems.length > 0) {
+        const diagDetails = document.createElement("details");
+        diagDetails.className = "approval-json-details";
+        const diagSummary = document.createElement("summary");
+        const summaryText = formatDiagnosticsSummary(diag);
+        diagSummary.textContent = summaryText ? `Диагностика: ${summaryText}` : "Диагностика";
+        const diagList = document.createElement("ul");
+        for (const entry of diagItems) {
+          const li = document.createElement("li");
+          const lbl = document.createElement("strong");
+          lbl.textContent = `${entry.label}: `;
+          const val = document.createElement(entry.mono ? "code" : "span");
+          val.textContent = entry.value;
+          li.append(lbl, val);
+          diagList.appendChild(li);
+        }
+        diagDetails.append(diagSummary, diagList);
+        detailTd.appendChild(diagDetails);
+      }
+
+      tr.append(nameTd, statusTd, detailTd);
+      tbody.appendChild(tr);
+    }
+    table.append(thead, tbody);
+    tableWrap.appendChild(table);
+    wrap.appendChild(tableWrap);
+  }
+
+  const findingsWrap = document.createElement("div");
+  findingsWrap.className = "md-body";
+  if (findings.length > 0) {
+    const heading = document.createElement("h4");
+    heading.textContent = `Находки (${findings.length})`;
+    const list = document.createElement("ul");
+    for (const f of findings) {
+      if (!f || typeof f !== "object") continue;
+      const li = document.createElement("li");
+      const sev = String(f.severity || "info");
+      const sevBadge = document.createElement("span");
+      sevBadge.className = Object.hasOwn(SEVERITY_BADGES, sev) ? SEVERITY_BADGES[sev] : "badge badge-neutral";
+      sevBadge.textContent = Object.hasOwn(SEVERITIES, sev) ? SEVERITIES[sev] : sev;
+      li.appendChild(sevBadge);
+
+      const owaspTag = sanitizeFindingTag(f.owasp_api, 48);
+      if (owaspTag) {
+        const owaspBadge = document.createElement("span");
+        owaspBadge.className = "badge badge-cyan mono";
+        owaspBadge.textContent = owaspTag;
+        li.append(" ", owaspBadge);
+      }
+      const cweTag = sanitizeFindingTag(f.cwe, 48);
+      if (cweTag) {
+        const cweBadge = document.createElement("span");
+        cweBadge.className = "badge badge-neutral mono";
+        cweBadge.textContent = cweTag;
+        li.append(" ", cweBadge);
+      }
+
+      const title = document.createElement("strong");
+      title.textContent = ` ${f.title || f.rule || "Находка"}`;
+      li.appendChild(title);
+
+      if (f.rule) {
+        const ruleCode = document.createElement("code");
+        ruleCode.textContent = String(f.rule);
+        li.append(" ", ruleCode);
+      }
+      if (f.evidence) {
+        const ev = document.createElement("p");
+        ev.textContent = String(f.evidence);
+        li.appendChild(ev);
+      }
+      if (f.recommendation) {
+        const rec = document.createElement("p");
+        rec.textContent = `Рекомендация: ${f.recommendation}`;
+        li.appendChild(rec);
+      }
+      list.appendChild(li);
+    }
+    findingsWrap.append(heading, list);
+  } else if (!data.error) {
+    const emptyNote = document.createElement("p");
+    emptyNote.className = "muted-empty";
+    emptyNote.textContent = "Находок не обнаружено.";
+    findingsWrap.appendChild(emptyNote);
+  }
+  wrap.appendChild(findingsWrap);
+
+  const rawDetails = document.createElement("details");
+  rawDetails.className = "approval-json-details";
+  const rawSummary = document.createElement("summary");
+  rawSummary.textContent = "Исходный JSON ответа";
+  rawDetails.append(rawSummary, rawBar, rawPre);
+  wrap.appendChild(rawDetails);
+}
+
 function updateAssistantCardNode(entry, msg, { bodyOnly = false } = {}) {
   const isStreaming = Boolean(msg.streaming);
   entry.card.classList.toggle("is-streaming", isStreaming);
@@ -487,6 +767,7 @@ export function createMessageEntry(msg) {
     const cat = getToolCategory(toolName);
     const argsObj = parseArguments(msg.arguments);
     const outputText = String(msg.content ?? "");
+    const assessmentData = parseAssessmentToolPayload(toolName, outputText);
 
     const head = document.createElement("div");
     head.className = "tool-card-head";
@@ -504,7 +785,9 @@ export function createMessageEntry(msg) {
 
     const previewText =
       argsObj.command ||
-      argsObj.url ||
+      (toolName === "assessment_run" && argsObj.request_method && argsObj.url
+        ? `${argsObj.request_method} ${argsObj.url}`
+        : argsObj.url) ||
       argsObj.httpql ||
       (Object.keys(argsObj).length ? JSON.stringify(argsObj) : "");
     titleGroup.append(catBadge, nameEl);
@@ -526,6 +809,26 @@ export function createMessageEntry(msg) {
       exitBadge.className = `badge ${exitCode === 0 ? "badge-ok" : "badge-amber"} mono`;
       exitBadge.textContent = `exit=${exitCode}`;
       rightGroup.appendChild(exitBadge);
+    }
+    if (assessmentData) {
+      if (assessmentData.error) {
+        const errBadge = document.createElement("span");
+        errBadge.className = "badge badge-red";
+        errBadge.textContent = "Ошибка";
+        rightGroup.appendChild(errBadge);
+      } else {
+        const findingsLen = Array.isArray(assessmentData.findings) ? assessmentData.findings.length : 0;
+        const reqLen = Number.isFinite(Number(assessmentData.requests))
+          ? Number(assessmentData.requests)
+          : 0;
+        const findingsBadge = document.createElement("span");
+        findingsBadge.className = `badge ${findingsLen > 0 ? "badge-amber" : "badge-ok"}`;
+        findingsBadge.textContent = `Находок: ${findingsLen}`;
+        const reqBadge = document.createElement("span");
+        reqBadge.className = "badge badge-neutral";
+        reqBadge.textContent = `Запросов: ${reqLen}`;
+        rightGroup.append(findingsBadge, reqBadge);
+      }
     }
 
     const approvalBadge = document.createElement("span");
@@ -554,7 +857,10 @@ export function createMessageEntry(msg) {
     const details = document.createElement("details");
     details.className = "tool-details";
     const lineCount = outputText ? outputText.split("\n").length : 0;
-    const defaultOpen = msg.approved === false || (lineCount <= 6 && outputText.length <= 360);
+    const defaultOpen =
+      Boolean(assessmentData) ||
+      msg.approved === false ||
+      (lineCount <= 6 && outputText.length <= 360);
     if (!store.toolOpenState.has(msg.id)) {
       store.toolOpenState.set(msg.id, defaultOpen);
     }
@@ -564,7 +870,20 @@ export function createMessageEntry(msg) {
     });
 
     const summary = document.createElement("summary");
-    summary.textContent = `Результат выполнения (${lineCount} строк, ${outputText.length} симв.)`;
+    if (assessmentData) {
+      if (assessmentData.error && !Array.isArray(assessmentData.results)) {
+        summary.textContent = `Ошибка проверки: ${assessmentData.error}`;
+      } else {
+        const resCount = Array.isArray(assessmentData.results) ? assessmentData.results.length : 0;
+        const fCount = Array.isArray(assessmentData.findings) ? assessmentData.findings.length : 0;
+        const reqs = Number.isFinite(Number(assessmentData.requests))
+          ? Number(assessmentData.requests)
+          : 0;
+        summary.textContent = `Сводка проверки: запросов ${reqs}, проверок ${resCount}, находок ${fCount}`;
+      }
+    } else {
+      summary.textContent = `Результат выполнения (${lineCount} строк, ${outputText.length} симв.)`;
+    }
     details.appendChild(summary);
 
     const wrap = document.createElement("div");
@@ -592,7 +911,11 @@ export function createMessageEntry(msg) {
     outPre.className = "tool-output-pre mono";
     outPre.textContent = outputText || "(пустой вывод)";
 
-    wrap.append(bar, outPre);
+    if (assessmentData) {
+      renderAssessmentToolBody(wrap, assessmentData, argsObj, bar, outPre);
+    } else {
+      wrap.append(bar, outPre);
+    }
     details.appendChild(wrap);
     card.appendChild(details);
     row.appendChild(card);

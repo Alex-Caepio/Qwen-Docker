@@ -512,6 +512,7 @@ function installMockDom({
     sessionStorage: Object.getOwnPropertyDescriptor(globalThis, "sessionStorage"),
     Option: Object.getOwnPropertyDescriptor(globalThis, "Option"),
     EventSource: Object.getOwnPropertyDescriptor(globalThis, "EventSource"),
+    BroadcastChannel: Object.getOwnPropertyDescriptor(globalThis, "BroadcastChannel"),
     fetch: Object.getOwnPropertyDescriptor(globalThis, "fetch"),
   };
 
@@ -637,6 +638,39 @@ function installMockDom({
     opt.value = value ?? text;
     return opt;
   };
+  const bcChannels = new Map();
+  globalThis.BroadcastChannel = class MockBroadcastChannel {
+    constructor(name) {
+      this.name = String(name);
+      this.listeners = new Set();
+      this.onmessage = null;
+      this._closed = false;
+      if (!bcChannels.has(this.name)) bcChannels.set(this.name, new Set());
+      bcChannels.get(this.name).add(this);
+    }
+    addEventListener(type, fn) {
+      if (type === "message" && typeof fn === "function") this.listeners.add(fn);
+    }
+    removeEventListener(type, fn) {
+      if (type === "message") this.listeners.delete(fn);
+    }
+    postMessage(data) {
+      if (this._closed) return;
+      const peers = bcChannels.get(this.name);
+      if (!peers) return;
+      const cloned = structuredClone(data);
+      for (const peer of peers) {
+        if (peer === this || peer._closed) continue;
+        const ev = { data: structuredClone(cloned) };
+        if (typeof peer.onmessage === "function") peer.onmessage(ev);
+        for (const fn of peer.listeners) fn(ev);
+      }
+    }
+    close() {
+      this._closed = true;
+      bcChannels.get(this.name)?.delete(this);
+    }
+  };
   globalThis.EventSource = class MockEventSource {
     constructor(url) {
       this.url = url;
@@ -658,7 +692,11 @@ function installMockDom({
     localStore,
     sessionStore,
     historyCalls,
+    bcChannels,
     restore() {
+      for (const chSet of bcChannels.values()) {
+        for (const ch of [...chSet]) ch.close();
+      }
       for (const [k, desc] of Object.entries(prevDescriptors)) {
         if (!desc) delete globalThis[k];
         else Object.defineProperty(globalThis, k, desc);
@@ -676,6 +714,7 @@ import {
 import {
   applyIncrementalEvent,
   applyState,
+  registerStateCallbacks,
   resetStateCallbacksForTest,
   resetStateStoreForTest,
   store,
@@ -718,7 +757,11 @@ import {
   resetModalStateForTest,
   syncScopeOriginalContent,
 } from "../web/modules/modals.js";
-import { initTheme, toggleTheme } from "../web/modules/utils.js";
+import {
+  initTheme,
+  getToolCategory,
+  toggleTheme,
+} from "../web/modules/utils.js";
 import {
   renderApprovalDock,
   renderComposer,
@@ -744,16 +787,29 @@ import {
 } from "../web/assessment_checks.js";
 import { toHtml, toSarif } from "../web/assessment_exports.js";
 import {
+  MAX_CHECKS,
+  MAX_OUTCOMES,
+  buildAccessPayload,
   buildActivePayload,
+  buildApiPayload,
+  buildFindingDedupKey,
+  cancelAssessment,
   checkedReport,
   getRetestScenario,
   initAssessmentPage,
+  parseCustomHeadersInput,
   parseQueueDelayMs,
+  parseScopeSections,
   prepareRetestForm,
   sarifFindings,
   sendAssessment,
+  teardownAssessmentPageForTest,
 } from "../web/assessment.js";
-import { readJsonFile } from "../web/modules/assessment_helpers.js";
+import {
+  findMatchingAsset,
+  normalizeChatAssessmentEvent,
+  readJsonFile,
+} from "../web/modules/assessment_helpers.js";
 import { MAX_LOGS, THEME_STORAGE_KEY, TOKEN_STORAGE_KEY } from "../web/modules/constants.js";
 
 function installWorkbenchElements(env) {
@@ -941,6 +997,12 @@ function installWorkbenchElements(env) {
 function installAssessmentDom(env) {
   const ids = [
     ["assessment-theme-toggle", "button"],
+    ["assessment-auth-banner", "section", { hidden: true }],
+    ["assessment-auth-title", "strong", {}, "assessment-auth-banner"],
+    ["assessment-auth-detail", "p", {}, "assessment-auth-banner"],
+    ["assessment-reauth-form", "form", {}, "assessment-auth-banner"],
+    ["assessment-reauth-token-input", "input", { type: "password" }, "assessment-reauth-form"],
+    ["assessment-reauth-submit", "button", {}, "assessment-reauth-form"],
     ["assessment-open-report", "button"],
     ["assessment-report-file", "input", { type: "file" }],
     ["assessment-export", "button"],
@@ -948,6 +1010,40 @@ function installAssessmentDom(env) {
     ["assessment-export-html", "button"],
     ["assessment-reset-draft", "button"],
     ["assessment-report-message", "p"],
+    ["assessment-sync-message", "p"],
+    ["assessment-scope-viewer", "details"],
+    ["assessment-scope-refresh", "button", {}, "assessment-scope-viewer"],
+    ["assessment-scope-dirty-hint", "span", { hidden: true }, "assessment-scope-viewer"],
+    ["assessment-scope-viewer-message", "p", {}, "assessment-scope-viewer"],
+    ["assessment-scope-targets", "ul", {}, "assessment-scope-viewer"],
+    ["assessment-scope-mutations", "ul", {}, "assessment-scope-viewer"],
+    ["assessment-scope-private-wrap", "div", { hidden: true }, "assessment-scope-viewer"],
+    ["assessment-scope-private", "ul", {}, "assessment-scope-private-wrap"],
+    ["assessment-scope-raw", "pre", {}, "assessment-scope-viewer"],
+    ["assessment-credentials-panel", "section"],
+    ["assessment-profiles-status", "span", {}, "assessment-credentials-panel"],
+    ["assessment-clear-secrets", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-role", "select", { value: "admin" }, "assessment-credentials-panel"],
+    ["assessment-profile-auth", "input", { type: "password" }, "assessment-credentials-panel"],
+    ["assessment-profile-cookie", "input", { type: "password" }, "assessment-credentials-panel"],
+    ["assessment-profile-save", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-apply-single", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-apply-owner", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-apply-other", "button", {}, "assessment-credentials-panel"],
+    ["assessment-auto-clear-secrets", "input", { type: "checkbox" }, "assessment-credentials-panel"],
+    ["assessment-profile-message", "p", {}, "assessment-credentials-panel"],
+    ["assessment-openapi-panel", "details"],
+    ["assessment-openapi-spec", "textarea", {}, "assessment-openapi-panel"],
+    ["assessment-openapi-file", "input", { type: "file" }, "assessment-openapi-panel"],
+    ["assessment-openapi-base-url", "input", { type: "url" }, "assessment-openapi-panel"],
+    ["assessment-openapi-parse", "button", {}, "assessment-openapi-panel"],
+    ["assessment-openapi-message", "p", {}, "assessment-openapi-panel"],
+    ["assessment-openapi-results", "div", { hidden: true }, "assessment-openapi-panel"],
+    ["assessment-openapi-endpoint", "select", {}, "assessment-openapi-results"],
+    ["assessment-openapi-endpoint-info", "p", {}, "assessment-openapi-results"],
+    ["assessment-openapi-fill-api", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-fill-active", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-fill-access", "button", {}, "assessment-openapi-results"],
     ["assessment-asset-form", "form"],
     ["assessment-asset-name", "input", { type: "text" }, "assessment-asset-form"],
     ["assessment-asset-scope", "textarea", {}, "assessment-asset-form"],
@@ -983,21 +1079,33 @@ function installAssessmentDom(env) {
     ["assessment-access-form", "form"],
     ["assessment-access-fields", "fieldset", {}, "assessment-access-form"],
     ["assessment-access-kind", "select", { value: "object" }, "assessment-access-fields"],
+    ["assessment-access-method", "select", { value: "GET" }, "assessment-access-fields"],
     ["assessment-access-url", "input", { type: "url" }, "assessment-access-fields"],
+    ["assessment-access-other-url", "input", { type: "url" }, "assessment-access-fields"],
+    ["assessment-access-body", "textarea", {}, "assessment-access-fields"],
+    ["assessment-access-raw", "textarea", {}, "assessment-access-fields"],
     ["assessment-access-owner-auth", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-owner-cookie", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-other-auth", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-other-cookie", "input", { type: "password" }, "assessment-access-fields"],
+    ["assessment-access-include-unauth", "input", { type: "checkbox" }, "assessment-access-fields"],
+    ["assessment-access-delay", "input", { type: "number", value: "250" }, "assessment-access-fields"],
     ["assessment-access-message", "p"],
     ["assessment-access-results", "ol"],
     ["assessment-api-form", "form"],
     ["assessment-api-fields", "fieldset", {}, "assessment-api-form"],
     ["assessment-api-url", "input", { type: "url" }, "assessment-api-fields"],
+    ["assessment-api-method", "select", { value: "GET" }, "assessment-api-fields"],
     ["assessment-api-authorization", "input", { type: "password" }, "assessment-api-fields"],
     ["assessment-api-cookie", "input", { type: "password" }, "assessment-api-fields"],
+    ["assessment-api-headers", "textarea", {}, "assessment-api-fields"],
+    ["assessment-api-raw", "textarea", {}, "assessment-api-fields"],
+    ["assessment-api-checks-box", "fieldset", {}, "assessment-api-fields"],
+    ["assessment-api-hints", "p", {}, "assessment-api-fields"],
     ["assessment-api-json-body", "textarea", {}, "assessment-api-fields"],
     ["assessment-api-field", "input", { type: "text" }, "assessment-api-fields"],
     ["assessment-api-readback-url", "input", { type: "url" }, "assessment-api-fields"],
+    ["assessment-api-delay", "input", { type: "number", value: "250" }, "assessment-api-fields"],
     ["assessment-api-message", "p"],
     ["assessment-api-results", "ol"],
     ["assessment-import", "button"],
@@ -1013,6 +1121,9 @@ function installAssessmentDom(env) {
     ["assessment-severity-bar", "div"],
     ["assessment-severity-summary", "div"],
     ["assessment-severity-filter", "select", { value: "all" }],
+    ["assessment-owasp-filter", "select", { value: "all" }],
+    ["assessment-source-filter", "select", { value: "all" }],
+    ["assessment-status-filter", "select", { value: "all" }],
     ["assessment-findings-empty", "p"],
     ["assessment-findings", "ol"],
     ["assessment-history-empty", "p"],
@@ -1051,6 +1162,22 @@ function installAssessmentDom(env) {
   accessSubmit.type = "submit";
   env.byId.get("assessment-access-fields").appendChild(accessSubmit);
 
+  const activeMethodSelect = env.byId.get("assessment-active-method");
+  for (const val of [
+    "GET:query",
+    "POST:form",
+    "POST:json",
+    "PUT:form",
+    "PUT:json",
+    "PATCH:form",
+    "PATCH:json",
+    "DELETE:query",
+    "DELETE:json",
+  ]) {
+    activeMethodSelect.appendChild(new globalThis.Option(val, val));
+  }
+
+  const apiChecksBox = env.byId.get("assessment-api-checks-box");
   const apiFields = env.byId.get("assessment-api-fields");
   const apiSubmit = env.doc.createElement("button");
   apiSubmit.type = "submit";
@@ -1061,13 +1188,16 @@ function installAssessmentDom(env) {
     "jwt_none",
     "nosql_operator",
     "mass_assignment",
+    "rate_limit",
+    "ssrf_probe",
+    "openapi_inventory",
   ]) {
     const cb = env.doc.createElement("input");
     cb.type = "checkbox";
     cb.name = "api-check";
     cb.setAttribute("name", "api-check");
     cb.value = apiCheck;
-    apiFields.appendChild(cb);
+    apiChecksBox.appendChild(cb);
   }
 }
 
@@ -1088,6 +1218,154 @@ describe("assessment_exports.js", () => {
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
     assert.ok(!html.includes("<script>"));
+  });
+
+  it("enriches SARIF rule descriptors/check history and escapes all P2 HTML fields against XSS", () => {
+    const report = {
+      assets: [{ id: "a1", name: "https://api.example.org", scope: "scoped <b>api</b>" }],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "high",
+          status: "open",
+          title: "BOPLA <svg onload=alert(1)>",
+          evidence: "PATCH /api/users: role accepted",
+          recommendation: "Allowlist fields",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+          method: "PATCH",
+          target_url: "https://user:pass@api.example.org/api/users?token=secret123&page=1",
+        },
+        {
+          id: "f2",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "high",
+          status: "verified",
+          title: "BOPLA duplicate rule",
+          evidence: "PUT /api/profile",
+          recommendation: "Allowlist fields",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+          method: "PUT",
+          target_url: "https://api.example.org/api/profile",
+        },
+        {
+          id: "f3",
+          assetId: "a1",
+          source: "manual",
+          rule: "MANUAL",
+          severity: "low",
+          status: "open",
+          title: "Manual XSS tag check",
+          evidence: "Manual note",
+          recommendation: "Fix",
+          owasp_api: 'API8:2023<img src=x onerror="alert(2)">',
+          cwe: "CWE-79<script>bad()</script>",
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:30:00.000Z",
+          count: 1,
+          method: "PATCH",
+          summary: "https://api.example.org/api/users; <script>bad</script>",
+          spec_summary: {
+            title: "Shop <script>API</script>",
+            api_version: "1.0",
+            endpoint_count: 4,
+          },
+          comparison: [
+            {
+              role: "<owner>",
+              method: "GET",
+              url: "https://api.example.org/api/orders/1?api_key=leak",
+              status: 200,
+              bytes: 64,
+              sha256: "abcdef1234567890",
+            },
+          ],
+          outcomes: [
+            {
+              scenario: "mass_assignment",
+              status: "clear",
+              detail: "Поля отклонены <img src=x onerror=alert(3)>",
+              diagnostics: {
+                method: "PATCH",
+                path: "/api/users?<script>=1",
+                status: 400,
+                content_type: "application/json<script>",
+                bytes: 48,
+                duration_ms: 12,
+                owasp_api: "API3:2023",
+                cwe: "CWE-915",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 120,
+                  probe_status: 400,
+                  probe_bytes: 48,
+                  added_keys: ["<xss_key>"],
+                  removed_keys: ["old_key"],
+                  changed_keys: ["status"],
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const sarif = toSarif(report);
+    const rules = sarif.runs[0].tool.driver.rules;
+    assert.equal(rules.length, 2);
+    assert.equal(rules[0].id, "api.mass-assignment");
+    assert.equal(rules[0].shortDescription.text, "BOPLA <svg onload=alert(1)>");
+    assert.deepEqual(rules[0].properties.tags, ["API3:2023", "CWE-915"]);
+
+    const res0 = sarif.runs[0].results[0];
+    assert.equal(res0.properties.owasp_api, "API3:2023");
+    assert.equal(res0.properties.cwe, "CWE-915");
+    assert.equal(res0.properties.source, "active");
+    assert.equal(res0.properties.method, "PATCH");
+    assert.equal(res0.properties.status, "open");
+    assert.equal(res0.properties.target_url, "https://api.example.org/api/users?token=%5BREDACTED%5D&page=1");
+    assert.equal(JSON.stringify(sarif).includes("secret123"), false);
+    assert.equal(JSON.stringify(sarif).includes("user:pass"), false);
+
+    assert.equal(sarif.runs[0].properties.checkCount, 1);
+    assert.equal(sarif.runs[0].properties.findingCount, 3);
+    assert.equal(sarif.runs[0].properties.checks[0].method, "PATCH");
+    assert.equal(sarif.runs[0].properties.checks[0].outcomes[0].diagnostics.status, 400);
+    assert.equal(sarif.runs[0].properties.checks[0].comparison[0].url, "https://api.example.org/api/orders/1?api_key=%5BREDACTED%5D");
+
+    const html = toHtml(report);
+    assert.match(html, /default-src 'none'/);
+    assert.ok(html.includes("История проверок (1)"));
+    assert.ok(html.includes("API3:2023"));
+    assert.ok(html.includes("CWE-915"));
+    assert.ok(html.includes("Поля отклонены"));
+    assert.ok(html.includes("12 мс"));
+    assert.ok(html.includes("48 Б"));
+    assert.ok(html.includes("abcdef123456"));
+    // XSS payload must never appear unescaped in HTML output
+    assert.ok(!html.includes("<script>"));
+    assert.ok(!html.includes("<svg"));
+    assert.ok(!html.includes("<img"));
+    assert.ok(!html.includes("<owner>"));
+    assert.ok(!html.includes("<xss_key>"));
+    assert.ok(html.includes("&lt;svg onload=alert(1)&gt;"));
+    assert.ok(html.includes("&lt;img src=x onerror=&quot;alert(2)&quot;&gt;"));
+    assert.ok(html.includes("&lt;script&gt;bad()&lt;/script&gt;"));
+    assert.ok(html.includes("&lt;img src=x onerror=alert(3)&gt;"));
+    assert.ok(html.includes("&lt;xss_key&gt;"));
+    assert.ok(!html.includes("secret123"));
+    assert.ok(!html.includes("api_key=leak"));
   });
 });
 
@@ -1212,6 +1490,41 @@ describe("state.js, flags.js & security_hints.js", () => {
     assert.equal(store.state.messages[0].id, "m-1");
     assert.equal(store.state.messages[0].content, "partial final");
     assert.equal(store.state.session.phase, "idle");
+  });
+
+  it("applyIncrementalEvent tracks assessment_started and assessment_finished events", () => {
+    const seenEvents = [];
+    registerStateCallbacks({
+      onAssessmentEvent: (evName, payload) => seenEvents.push({ evName, payload }),
+    });
+    assert.equal(
+      applyIncrementalEvent("assessment_started", {
+        run_id: "run-1",
+        source: "chat",
+        mode: "api",
+        url: "https://staging.example.org/api/items",
+        status: "running",
+      }),
+      true
+    );
+    assert.equal(store.activeAssessment?.run_id, "run-1");
+
+    assert.equal(
+      applyIncrementalEvent("assessment_finished", {
+        run_id: "run-1",
+        source: "chat",
+        mode: "api",
+        url: "https://staging.example.org/api/items",
+        results: [{ scenario: "jwt_none", status: "inconclusive", detail: "HTTP 401" }],
+        findings: [],
+        requests: 1,
+        status: "completed",
+      }),
+      true
+    );
+    assert.equal(store.activeAssessment, null);
+    assert.equal(store.lastAssessmentEvent?.event, "assessment_finished");
+    assert.equal(seenEvents.length, 2);
   });
 
   it("preserveActiveStreamDeltas keeps longer active streamed content across stale snapshot polls", () => {
@@ -1434,6 +1747,39 @@ describe("transport.js", () => {
     await createdSource.onerror();
     assert.equal(els.sseIndicator.classList.contains("sse-connecting"), true);
   });
+
+  it("connectSSE broadcasts assessment_started and assessment_finished events over BroadcastChannel", () => {
+    let createdSource = null;
+    const OrigEventSource = globalThis.EventSource;
+    globalThis.EventSource = class CapturingEventSource extends OrigEventSource {
+      constructor(url) {
+        super(url);
+        createdSource = this;
+      }
+    };
+    const peerChannel = new globalThis.BroadcastChannel("qwen-ui-tab-sync");
+    const received = [];
+    peerChannel.addEventListener("message", (ev) => received.push(ev.data));
+
+    connectSSE({ silent: true });
+    const startPayload = {
+      run_id: "chat-sse-1",
+      source: "chat",
+      mode: "api",
+      url: "https://staging.example.org/api/items",
+      status: "running",
+      timestamp: "2026-12-06T12:00:00.000Z",
+    };
+    for (const fn of createdSource.listeners.get("assessment_started") || []) {
+      fn({ data: JSON.stringify(startPayload) });
+    }
+    assert.equal(store.activeAssessment?.run_id, "chat-sse-1");
+    assert.equal(received.length, 1);
+    assert.equal(received[0].type, "sse-assessment-event");
+    assert.equal(received[0].eventName, "assessment_started");
+    assert.equal(received[0].payload.run_id, "chat-sse-1");
+    peerChannel.close();
+  });
 });
 
 describe("messages.js", () => {
@@ -1526,6 +1872,187 @@ describe("messages.js", () => {
     store.state.health.docker = { image: "", image_exists: false };
     renderMessages();
     assert.equal(els.emptyStatusHint.textContent.includes("qwen-caido:1"), false);
+  });
+
+  it("renderMessages formats assessment_run tool outputs with summary, per-check table, and findings list", () => {
+    store.state.messages = [
+      {
+        id: "t-assess-1",
+        role: "tool",
+        name: "assessment_run",
+        arguments: {
+          mode: "api",
+          url: "https://staging.example.org/api/items",
+          checks: ["json_exposure", "jwt_none"],
+        },
+        content: JSON.stringify({
+          requests: 3,
+          results: [
+            { scenario: "json_exposure", status: "finding", detail: "GET HTTP 200; JSON: да; подозрительных имён: 1" },
+            { scenario: "jwt_none", status: "inconclusive", detail: "GET HTTP 401/401; отклонено" },
+          ],
+          findings: [
+            {
+              rule: "api.sensitive-fields",
+              severity: "info",
+              title: "Ответ JSON содержит потенциально чувствительные поля",
+              evidence: "GET /api/items: HTTP 200; имена полей: api_key",
+              recommendation: "Возвращайте только нужные клиенту поля.",
+            },
+          ],
+        }),
+        approved: true,
+        auto_approved: false,
+      },
+      {
+        id: "t-assess-err",
+        role: "tool",
+        name: "assessment_run",
+        arguments: { mode: "http", url: "https://evil.invalid/" },
+        content: JSON.stringify({ error: "URL отсутствует в SCOPE.md" }),
+        approved: true,
+        auto_approved: false,
+      },
+    ];
+    renderMessages();
+    assert.equal(els.messagesList.children.length, 2);
+
+    const okCard = els.messagesList.children[0];
+    assert.equal(okCard.querySelector(".cat-badge").textContent, "Аудит");
+    const outerDetails = okCard.querySelector("details");
+    assert.equal(outerDetails.open, true);
+    assert.match(okCard.querySelector("summary").textContent, /запросов 3, проверок 2, находок 1/);
+    const rows = okCard.querySelector("tbody").querySelectorAll("tr");
+    assert.equal(rows.length, 2);
+    assert.match(rows[0].textContent, /Чувствительные поля JSON/);
+    assert.match(rows[0].textContent, /находка/);
+    assert.match(rows[1].textContent, /JWT alg=none/);
+    assert.match(rows[1].textContent, /неопределённо/);
+    assert.match(okCard.textContent, /Находки \(1\)/);
+    assert.match(okCard.textContent, /api\.sensitive-fields/);
+    assert.match(okCard.textContent, /Возвращайте только нужные клиенту поля/);
+    const nestedRawDetails = okCard.querySelectorAll("details")[1];
+    assert.ok(nestedRawDetails);
+    assert.equal(nestedRawDetails.open, false);
+
+    const errCard = els.messagesList.children[1];
+    assert.match(errCard.textContent, /URL отсутствует в SCOPE\.md/);
+  });
+
+  it("renderMessages renders P1 comparison, spec_summary, and request_method on assessment_run cards", () => {
+    store.state.messages = [
+      {
+        id: "t-assess-p1",
+        role: "tool",
+        name: "assessment_run",
+        arguments: {
+          mode: "access",
+          request_method: "PUT",
+          url: "https://staging.example.org/api/orders/1",
+          other_url: "https://staging.example.org/api/orders/2",
+          include_unauth: true,
+        },
+        content: JSON.stringify({
+          requests: 3,
+          method: "PUT",
+          results: [{ scenario: "access", status: "finding", detail: "Одинаковый HTTP 200" }],
+          findings: [],
+          comparison: [
+            { role: "owner", status: 200, bytes: 120 },
+            { role: "other", status: 200, bytes: 120 },
+            { role: "unauth", status: 401, bytes: 18 },
+          ],
+          spec_summary: { title: "Shop API", api_version: "2.0", endpoint_count: 6 },
+        }),
+        approved: true,
+        auto_approved: false,
+      },
+    ];
+    renderMessages();
+    const card = els.messagesList.children[0];
+    assert.match(card.querySelector(".tool-arg-preview").textContent, /PUT https:\/\/staging\.example\.org\/api\/orders\/1/);
+    assert.match(card.textContent, /Метод: PUT/);
+    assert.match(card.textContent, /Другой URL: https:\/\/staging\.example\.org\/api\/orders\/2/);
+    assert.match(card.textContent, /Без авторизации: да/);
+    assert.match(card.textContent, /owner: HTTP 200 \(120 Б\)/);
+    assert.match(card.textContent, /Shop API v2\.0 · endpoints: 6/);
+  });
+
+  it("renderMessages renders P2 diagnostics baseline_vs_probe details, comparison table, and OWASP/CWE badges", () => {
+    store.state.messages = [
+      {
+        id: "t-assess-p2",
+        role: "tool",
+        name: "assessment_run",
+        arguments: {
+          mode: "api",
+          request_method: "POST",
+          url: "https://staging.example.org/api/users",
+          checks: ["mass_assignment"],
+        },
+        content: JSON.stringify({
+          requests: 3,
+          method: "POST",
+          comparison: [
+            { role: "owner", method: "GET", url: "https://staging.example.org/api/orders/1", status: 200, bytes: 95, sha256: "deadbeef12345678" },
+            { role: "other", method: "GET", url: "https://staging.example.org/api/orders/1", status: 403, bytes: 24, sha256: "cafebabe87654321" },
+          ],
+          results: [
+            {
+              scenario: "mass_assignment",
+              status: "finding",
+              detail: "POST HTTP 200; приняты лишние поля",
+              diagnostics: {
+                method: "POST",
+                path: "/api/users",
+                status: 200,
+                content_type: "application/json",
+                bytes: 184,
+                duration_ms: 19,
+                owasp_api: "API3:2023",
+                cwe: "CWE-915",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 140,
+                  probe_status: 200,
+                  probe_bytes: 184,
+                  added_keys: ["role", "is_admin"],
+                  removed_keys: [],
+                  changed_keys: ["updated_at"],
+                  added_count: 3,
+                },
+              },
+            },
+          ],
+          findings: [
+            {
+              rule: "api.mass-assignment",
+              severity: "medium",
+              title: "Возможное массовое назначение (BOPLA)",
+              evidence: "POST /api/users: добавлено поле role",
+              recommendation: "Используйте явный allowlist полей.",
+              owasp_api: "API3:2023",
+              cwe: "CWE-915",
+            },
+          ],
+        }),
+        approved: true,
+        auto_approved: false,
+      },
+    ];
+    renderMessages();
+    const card = els.messagesList.children[0];
+    // Results table still has 1 row (diagnostics uses list, not nested tr)
+    const resultRows = card.querySelectorAll("tbody")[1].querySelectorAll("tr");
+    assert.equal(resultRows.length, 1);
+    assert.match(card.textContent, /API3:2023/);
+    assert.match(card.textContent, /CWE-915/);
+    assert.match(card.textContent, /POST \/api\/users/);
+    assert.match(card.textContent, /184 Б/);
+    assert.match(card.textContent, /19 мс/);
+    assert.match(card.textContent, /role, is_admin \(всего 3\)/);
+    assert.match(card.textContent, /deadbeef1234/);
+    assert.match(card.textContent, /owner: HTTP 200 \(95 Б\)/);
   });
 });
 
@@ -1732,6 +2259,167 @@ describe("views.js", () => {
     store.state.session.phase = "idle";
     renderComposer();
     assert.equal(els.composerSendBtn.disabled, false);
+  });
+
+  it("getToolCategory classifies assessment_ tools and renderMcpTools merges session.tools with non-empty mcp_servers", () => {
+    assert.deepEqual(getToolCategory("assessment_run"), {
+      id: "assessment",
+      label: "Аудит",
+      cls: "cat-mcp",
+    });
+    assert.deepEqual(getToolCategory("assessment_catalog"), {
+      id: "assessment",
+      label: "Аудит",
+      cls: "cat-mcp",
+    });
+
+    store.state.session.mcp_servers = {
+      Shell: ["bash"],
+      Caido: ["caido_list_requests"],
+    };
+    store.state.session.tools = [
+      "bash",
+      "caido_list_requests",
+      "assessment_catalog",
+      "assessment_run",
+      "custom_extra_tool",
+    ];
+    renderMcpTools();
+    assert.equal(els.toolsTotalBadge.textContent, "5");
+    const groups = els.mcpToolsContainer.querySelectorAll(".tool-group");
+    assert.equal(groups.length, 4);
+    const groupTexts = groups.map((g) => g.textContent);
+    assert.ok(groupTexts.some((t) => t.includes("Аудит") && t.includes("assessment_catalog") && t.includes("assessment_run")));
+    assert.ok(groupTexts.some((t) => t.includes("Прочие") && t.includes("custom_extra_tool")));
+    assert.ok(groupTexts.some((t) => t.includes("Shell") && t.includes("bash")));
+    assert.ok(groupTexts.some((t) => t.includes("Caido") && t.includes("caido_list_requests")));
+  });
+
+  it("renderApprovalDock highlights assessment_run fields and clearly flags state-changing checks", () => {
+    store.state.pending_approval = {
+      id: "apr-assess-mut",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        url: "https://staging.example.org/api/items",
+        checks: ["nosql_operator", "mass_assignment"],
+        request_method: "POST",
+        parameter: "filter.name",
+        field: "filter.name",
+        readback_url: "https://staging.example.org/api/items/test-1",
+      }),
+    };
+    renderApprovalDock();
+    assert.equal(els.approvalDock.hidden, false);
+    assert.equal(els.approvalCategoryBadge.textContent, "Аудит");
+    assert.equal(els.approvalHighlights.hidden, false);
+    const hlText = els.approvalHighlights.textContent;
+    assert.match(hlText, /State-Changing/);
+    assert.match(hlText, /POST/);
+    assert.match(hlText, /nosql_operator/);
+    assert.match(hlText, /mass_assignment/);
+    assert.match(hlText, /https:\/\/staging\.example\.org\/api\/items/);
+    assert.match(hlText, /https:\/\/staging\.example\.org\/api\/items\/test-1/);
+    assert.match(hlText, /filter\.name/);
+    assert.match(hlText, /api/);
+
+    store.state.pending_approval = {
+      id: "apr-assess-access",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "access",
+        access_kind: "function",
+        url: "https://staging.example.org/api/admin",
+        scenarios: ["headers"],
+      }),
+    };
+    renderApprovalDock();
+    const accessHlText = els.approvalHighlights.textContent;
+    assert.equal(accessHlText.includes("State-Changing"), false);
+    assert.match(accessHlText, /access/);
+    assert.match(accessHlText, /function/);
+    assert.match(accessHlText, /headers/);
+  });
+
+  it("renderApprovalDock renders P1 public_assessment_args fields and flags PUT/PATCH/DELETE as State-Changing", () => {
+    store.state.pending_approval = {
+      id: "apr-assess-p1",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        request_method: "PATCH",
+        content_type: "application/json",
+        url: "https://staging.example.org/api/orders/1?view=full&token=***",
+        other_url: "https://staging.example.org/api/orders/2",
+        checks: ["mass_assignment", "rate_limit"],
+        body_keys: ["status", "role"],
+        json_body_keys: ["status", "role"],
+        raw_request_summary: "PATCH /api/orders/1",
+        setup_summary: "POST /api/login",
+        has_authorization: true,
+        has_cookie: true,
+        has_owner_creds: true,
+        has_other_creds: true,
+        has_custom_headers: true,
+        include_unauth: true,
+      }),
+    };
+    renderApprovalDock();
+    const hlText = els.approvalHighlights.textContent;
+    assert.match(hlText, /State-Changing/);
+    assert.match(hlText, /Изменяющий метод/);
+    assert.match(hlText, /PATCH/);
+    assert.match(hlText, /application\/json/);
+    assert.match(hlText, /https:\/\/staging\.example\.org\/api\/orders\/2/);
+    assert.match(hlText, /status, role/);
+    assert.match(hlText, /PATCH \/api\/orders\/1/);
+    assert.match(hlText, /POST \/api\/login/);
+    assert.match(hlText, /Authorization/);
+    assert.match(hlText, /Cookie/);
+    assert.match(hlText, /Custom Headers/);
+    assert.match(hlText, /Owner creds/);
+    assert.match(hlText, /Other creds/);
+    assert.match(hlText, /Да \(без токена\)/);
+
+    // graphql_schema defaults to POST unless explicit GET
+    store.state.pending_approval = {
+      id: "apr-gql-post",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        url: "https://staging.example.org/graphql",
+        checks: ["graphql_schema"],
+      }),
+    };
+    renderApprovalDock();
+    assert.match(els.approvalHighlights.textContent, /State-Changing/);
+    assert.match(els.approvalHighlights.textContent, /graphql_schema/);
+
+    store.state.pending_approval = {
+      id: "apr-gql-get",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        request_method: "GET",
+        url: "https://staging.example.org/graphql",
+        checks: ["graphql_schema"],
+      }),
+    };
+    renderApprovalDock();
+    assert.equal(els.approvalHighlights.textContent.includes("State-Changing"), false);
+
+    store.state.pending_approval = {
+      id: "apr-gql-raw-get",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        raw_request_summary: "GET /graphql",
+        url: "https://staging.example.org/graphql",
+        checks: ["graphql_schema"],
+      }),
+    };
+    renderApprovalDock();
+    assert.equal(els.approvalHighlights.textContent.includes("State-Changing"), false);
   });
 });
 
@@ -2020,6 +2708,7 @@ describe("assessment.js", () => {
   });
 
   afterEach(() => {
+    teardownAssessmentPageForTest();
     resetTransportStateForTest();
     domEnv.restore();
   });
@@ -2091,7 +2780,15 @@ describe("assessment.js", () => {
 
     assert.equal(getRetestScenario("active.csp"), "headers");
     assert.equal(getRetestScenario("api.jwt-none"), "jwt_none");
-    assert.equal(getRetestScenario("active.access-comparison"), "");
+    assert.equal(getRetestScenario("active.access-comparison"), "access");
+    assert.equal(getRetestScenario("active.function-access"), "access");
+    assert.equal(getRetestScenario("api.rate-limit-missing"), "rate_limit");
+    assert.equal(getRetestScenario("api.ssrf-surface"), "ssrf_probe");
+    assert.equal(getRetestScenario("api.openapi-drift"), "openapi_inventory");
+    assert.equal(getRetestScenario("api.undocumented-fields"), "openapi_inventory");
+    assert.equal(getRetestScenario("api.graphql-suggestions"), "graphql_schema");
+    assert.equal(getRetestScenario("api.graphql-batching"), "graphql_schema");
+    assert.equal(getRetestScenario("api.debug-error"), "json_exposure");
 
     assert.equal(parseQueueDelayMs(""), 0);
     assert.equal(parseQueueDelayMs("0"), 0);
@@ -2163,6 +2860,15 @@ describe("assessment.js", () => {
       if (url === "/api/state") {
         return new Response(JSON.stringify({ csrf_token: "csrf-dom" }), { status: 200 });
       }
+      if (url === "/api/events") {
+        return new Response("", { status: 200 });
+      }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response("{}", { status: 200 });
+      }
+      if (url === "/api/assessment/cancel") {
+        return new Response(JSON.stringify({ ok: true, cancelling: false }), { status: 200 });
+      }
       const body = JSON.parse(init.body);
       sentPayloads.push(body);
       if (sentPayloads.length === 1) {
@@ -2186,7 +2892,9 @@ describe("assessment.js", () => {
       return new Promise((resolve) => activeResolvers.push(resolve));
     };
 
-    initAssessmentPage({ initAuth: true });
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
 
     // Create an asset
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/app";
@@ -2276,10 +2984,21 @@ describe("assessment.js", () => {
 
   it("assessment queue validates delay 0..2000, supports pause + cancel unlock, and resets method on asset switch", async () => {
     let runCalls = 0;
+    let cancelCalls = 0;
     let resolveFirst = null;
     globalThis.fetch = async (url) => {
       if (url === "/api/state") {
         return new Response(JSON.stringify({ csrf_token: "csrf-q" }), { status: 200 });
+      }
+      if (url === "/api/events") {
+        return new Response("", { status: 200 });
+      }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response("{}", { status: 200 });
+      }
+      if (url === "/api/assessment/cancel") {
+        cancelCalls += 1;
+        return new Response(JSON.stringify({ ok: true, cancelling: true }), { status: 200 });
       }
       runCalls += 1;
       return new Promise((resolve) => {
@@ -2287,7 +3006,9 @@ describe("assessment.js", () => {
       });
     };
 
-    initAssessmentPage({ initAuth: true });
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
 
     const assetNameEl = domEnv.byId.get("assessment-asset-name");
     assetNameEl.value = "https://staging.example.org/a1";
@@ -2356,6 +3077,7 @@ describe("assessment.js", () => {
 
     cancelBtn.click();
     await new Promise((r) => setTimeout(r, 10));
+    assert.equal(cancelCalls, 1);
     assert.match(domEnv.byId.get("assessment-active-message").textContent, /Серия отменена после 1 проверок/);
     assert.equal(startBtn.disabled, false);
     assert.equal(pauseBtn.disabled, true);
@@ -2412,5 +3134,1490 @@ describe("assessment.js", () => {
         ),
       /1 КиБ/
     );
+  });
+
+  it("cancelAssessment sends X-Qwen-Token + X-Qwen-CSRF to POST /api/assessment/cancel", async () => {
+    initAuthToken();
+    const calls = [];
+    const res = await cancelAssessment({
+      fetchImpl: async (url, init = {}) => {
+        calls.push({ url, method: init.method, headers: init.headers, body: init.body });
+        if (url === "/api/state") {
+          return new Response(JSON.stringify({ csrf_token: "csrf-cancel-1" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, cancelling: true }), { status: 200 });
+      },
+    });
+    assert.deepEqual(res, { ok: true, cancelling: true });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, "/api/assessment/cancel");
+    assert.equal(calls[1].method, "POST");
+    assert.equal(calls[1].headers["X-Qwen-Token"], "cookieless-tok");
+    assert.equal(calls[1].headers["X-Qwen-CSRF"], "csrf-cancel-1");
+
+    // Second call reuses captured CSRF token without extra /api/state fetch
+    await cancelAssessment({
+      fetchImpl: async (url, init = {}) => {
+        calls.push({ url, method: init.method, headers: init.headers });
+        return new Response(JSON.stringify({ ok: true, cancelling: false }), { status: 200 });
+      },
+    });
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].url, "/api/assessment/cancel");
+    assert.equal(calls[2].headers["X-Qwen-CSRF"], "csrf-cancel-1");
+  });
+
+  it("renders inconclusive status cleanly and avoids false verified on inconclusive retest", async () => {
+    const reportWithInconclusive = checkedReport({
+      version: 1,
+      assets: [{ id: "a1", name: "https://staging.example.org", scope: "" }],
+      findings: [],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:00:00.000Z",
+          count: 0,
+          summary: "api",
+          outcomes: [{ scenario: "jwt_none", status: "inconclusive", detail: "GET HTTP 401/401" }],
+        },
+      ],
+    });
+    assert.equal(reportWithInconclusive.checks[0].outcomes[0].status, "inconclusive");
+
+    let step = 0;
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-inc" }), { status: 200 });
+      }
+      if (url === "/api/events") {
+        return new Response("", { status: 200 });
+      }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response("{}", { status: 200 });
+      }
+      step += 1;
+      if (step === 1) {
+        return new Response(
+          JSON.stringify({
+            requests: 2,
+            results: [{ scenario: "jwt_none", status: "finding", detail: "GET HTTP 200/200" }],
+            findings: [
+              {
+                rule: "api.jwt-none",
+                severity: "medium",
+                title: "Unsigned JWT accepted",
+                evidence: "GET /api/me",
+                recommendation: "Reject alg=none",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          requests: 1,
+          results: [{ scenario: "jwt_none", status: "inconclusive", detail: "GET HTTP 429; rate limited" }],
+          findings: [],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/me";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "jwt_none";
+    }
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Retest returns inconclusive (HTTP 429) -> must display неопределённо and keep finding open
+    domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.match(domEnv.byId.get("assessment-api-results").textContent, /неопределённо/);
+    assert.match(domEnv.byId.get("assessment-history").textContent, /неопределённо · GET HTTP 429/);
+    const saved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(saved.report.findings[0].status, "open");
+  });
+
+  it("authenticates cookieless /assessment via BroadcastChannel in-memory and supports reauth banner on 403/missing token", async () => {
+    // 1. Cookieless new tab without ?token= or sessionStorage recovers token from workbench peer in-memory only
+    teardownAssessmentPageForTest();
+    resetTransportStateForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "", cookieEnabled: false });
+    installAssessmentDom(domEnv);
+
+    const peer = new globalThis.BroadcastChannel("qwen-ui-tab-sync");
+    peer.addEventListener("message", (ev) => {
+      if (ev.data?.type === "auth-token-request") {
+        peer.postMessage({
+          type: "auth-token-response",
+          requestId: ev.data.requestId,
+          token: "peer-mem-token",
+        });
+      }
+    });
+
+    const sseHeadersSeen = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/events") {
+        sseHeadersSeen.push(init.headers);
+        return new Response("", { status: 200 });
+      }
+      return new Response(JSON.stringify({ csrf_token: "csrf-ok" }), { status: 200 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 5));
+
+    assert.equal(getAuthToken(), "peer-mem-token");
+    assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), null);
+    assert.equal(domEnv.localStore.getItem(TOKEN_STORAGE_KEY), null);
+    assert.equal(domEnv.byId.get("assessment-auth-banner").hidden, true);
+    assert.equal(sseHeadersSeen[0]["X-Qwen-Token"], "peer-mem-token");
+    peer.close();
+
+    // 2. When no peer responds in cookieless mode, auth banner opens and #assessment-reauth-form recovers
+    teardownAssessmentPageForTest();
+    resetTransportStateForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "", cookieEnabled: false });
+    installAssessmentDom(domEnv);
+
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        if (init.headers["X-Qwen-Token"] === "valid-manual-tok") {
+          return new Response(JSON.stringify({ csrf_token: "csrf-reauth" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+      }
+      if (url === "/api/events") {
+        sseHeadersSeen.push(init.headers);
+        return new Response("", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const pageNoPeer = initAssessmentPage({ initAuth: true });
+    await pageNoPeer.syncReady;
+    assert.equal(domEnv.byId.get("assessment-auth-banner").hidden, false);
+
+    domEnv.byId.get("assessment-reauth-token-input").value = "valid-manual-tok";
+    domEnv.byId.get("assessment-reauth-form").dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(domEnv.byId.get("assessment-auth-banner").hidden, true);
+    assert.equal(getAuthToken(), "valid-manual-tok");
+    assert.equal(getCsrfToken(), "csrf-reauth");
+    assert.equal(sseHeadersSeen.at(-1)["X-Qwen-Token"], "valid-manual-tok");
+  });
+
+  it("syncs source === 'chat' assessments live via SSE + BroadcastChannel, auto-creates asset, and deduplicates run_id", async () => {
+    const encoder = new TextEncoder();
+    const startedEvent = {
+      run_id: "chat-run-42",
+      source: "chat",
+      mode: "api",
+      url: "https://api.staging.example.org/v1/users?token=[REDACTED]",
+      access_kind: null,
+      scenarios: [],
+      checks: ["json_exposure", "jwt_none"],
+      status: "running",
+      timestamp: "2026-12-06T12:10:00.000Z",
+    };
+    const finishedEvent = {
+      run_id: "chat-run-42",
+      source: "chat",
+      mode: "api",
+      url: "https://api.staging.example.org/v1/users",
+      access_kind: null,
+      scenarios: [],
+      checks: ["json_exposure", "jwt_none"],
+      results: [
+        { scenario: "json_exposure", status: "finding", detail: "GET HTTP 200; JSON: да; подозрительных имён: 1" },
+        { scenario: "jwt_none", status: "inconclusive", detail: "GET HTTP 401/401" },
+      ],
+      findings: [
+        {
+          rule: "api.sensitive-fields",
+          severity: "info",
+          title: "Ответ JSON содержит потенциально чувствительные поля",
+          evidence: "GET /v1/users: HTTP 200; имена полей: password_hash",
+          recommendation: "Ограничьте выдачу полей.",
+        },
+      ],
+      requests: 2,
+      status: "completed",
+      error: null,
+      timestamp: "2026-12-06T12:10:02.000Z",
+    };
+    const uiEvent = {
+      ...finishedEvent,
+      run_id: "ui-run-99",
+      source: "ui",
+    };
+
+    const sseBody = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `event: assessment_started\ndata: ${JSON.stringify(startedEvent)}\n\n` +
+              `event: assessment_finished\ndata: ${JSON.stringify(finishedEvent)}\n\n` +
+              `event: assessment_finished\ndata: ${JSON.stringify(uiEvent)}\n\n`
+          )
+        );
+        controller.close();
+      },
+    });
+
+    globalThis.fetch = async (url) => {
+      if (url === "/api/events") {
+        return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      return new Response(JSON.stringify({ csrf_token: "csrf-sync" }), { status: 200 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Also deliver the exact same run_id over BroadcastChannel -> must deduplicate cleanly
+    const peer = new globalThis.BroadcastChannel("qwen-ui-tab-sync");
+    peer.postMessage({
+      type: "sse-assessment-event",
+      eventName: "assessment_finished",
+      payload: finishedEvent,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Second chat run on same origin with path -> must match existing asset instead of creating duplicate
+    peer.postMessage({
+      type: "sse-assessment-event",
+      eventName: "assessment_finished",
+      payload: {
+        ...finishedEvent,
+        run_id: "chat-run-43",
+        url: "https://api.staging.example.org/v2/profile",
+        findings: [],
+        results: [{ scenario: "jwt_none", status: "clear", detail: "GET HTTP 200/401" }],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    peer.close();
+
+    const saved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(saved.report.assets.length, 1);
+    assert.equal(saved.report.assets[0].name, "https://api.staging.example.org");
+    assert.equal(saved.report.findings.length, 1);
+    assert.equal(saved.report.findings[0].rule, "api.sensitive-fields");
+    assert.equal(saved.report.checks.length, 2);
+    assert.match(domEnv.byId.get("assessment-findings").textContent, /api\.sensitive-fields/);
+    assert.match(domEnv.byId.get("assessment-history").textContent, /неопределённо · GET HTTP 401\/401/);
+    assert.match(domEnv.byId.get("assessment-sync-message").textContent, /Синхронизация из чата/);
+    assert.deepEqual(
+      findMatchingAsset(saved.report.assets, "https://api.staging.example.org/other")?.id,
+      saved.report.assets[0].id
+    );
+    assert.ok(normalizeChatAssessmentEvent(finishedEvent));
+  });
+
+  it("preserves credentials and bodies on validation/400/409 errors, validates MAX_CHECKS on access/api forms, and syncs rename + delay + in-memory profiles", async () => {
+    let runMode = "400";
+    const apiPayloads = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-p1" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      apiPayloads.push(JSON.parse(init.body));
+      if (runMode === "400") {
+        return new Response(JSON.stringify({ error: "Плохой запрос теста" }), { status: 400 });
+      }
+      if (runMode === "409") {
+        return new Response(JSON.stringify({ error: "Другая проверка уже выполняется." }), { status: 409 });
+      }
+      return new Response(
+        JSON.stringify({
+          requests: 2,
+          results: [{ scenario: "rate_limit", status: "clear", detail: "OK" }],
+          findings: [],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/v1";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/v1");
+    assert.equal(domEnv.byId.get("assessment-access-url").value, "https://staging.example.org/v1");
+    assert.equal(domEnv.byId.get("assessment-api-url").value, "https://staging.example.org/v1");
+
+    // Rename asset syncs all three URL inputs
+    domEnv.win.prompt = () => "https://staging.example.org/v2";
+    domEnv.byId.get("assessment-rename-asset").click();
+    assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/v2");
+    assert.equal(domEnv.byId.get("assessment-access-url").value, "https://staging.example.org/v2");
+    assert.equal(domEnv.byId.get("assessment-api-url").value, "https://staging.example.org/v2");
+
+    // Sync delay across active, access, and api forms
+    const apiDelay = domEnv.byId.get("assessment-api-delay");
+    apiDelay.value = "450";
+    apiDelay.dispatchEvent({ type: "input" });
+    assert.equal(domEnv.byId.get("assessment-active-delay").value, "450");
+    assert.equal(domEnv.byId.get("assessment-access-delay").value, "450");
+
+    // In-memory credential profiles (Admin / User A / User B) never touch sessionStorage/localStorage
+    const roleSelect = domEnv.byId.get("assessment-profile-role");
+    roleSelect.value = "admin";
+    domEnv.byId.get("assessment-profile-auth").value = "Bearer admin-mem-tok";
+    domEnv.byId.get("assessment-profile-cookie").value = "sid=admin-mem";
+    domEnv.byId.get("assessment-profile-save").click();
+
+    roleSelect.value = "user_a";
+    roleSelect.dispatchEvent({ type: "change" });
+    assert.equal(domEnv.byId.get("assessment-profile-auth").value, "");
+    domEnv.byId.get("assessment-profile-auth").value = "Bearer userA-mem-tok";
+    domEnv.byId.get("assessment-profile-save").click();
+
+    roleSelect.value = "user_b";
+    roleSelect.dispatchEvent({ type: "change" });
+    domEnv.byId.get("assessment-profile-auth").value = "Bearer userB-mem-tok";
+    domEnv.byId.get("assessment-profile-save").click();
+
+    const dumpedSession = JSON.stringify([...domEnv.sessionStore._map.entries()]);
+    const dumpedLocal = JSON.stringify([...domEnv.localStore._map.entries()]);
+    assert.equal(dumpedSession.includes("admin-mem-tok"), false);
+    assert.equal(dumpedSession.includes("userA-mem-tok"), false);
+    assert.equal(dumpedLocal.includes("admin-mem-tok"), false);
+
+    // Apply User A to single forms and User A/B to access form
+    roleSelect.value = "user_a";
+    roleSelect.dispatchEvent({ type: "change" });
+    domEnv.byId.get("assessment-profile-apply-single").click();
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+    domEnv.byId.get("assessment-profile-apply-owner").click();
+    assert.equal(domEnv.byId.get("assessment-access-owner-auth").value, "Bearer userA-mem-tok");
+
+    roleSelect.value = "user_b";
+    roleSelect.dispatchEvent({ type: "change" });
+    domEnv.byId.get("assessment-profile-apply-other").click();
+    assert.equal(domEnv.byId.get("assessment-access-other-auth").value, "Bearer userB-mem-tok");
+
+    // Conditional hints & non-wipe on validation / 400 / 409 on #assessment-api-form
+    domEnv.byId.get("assessment-api-method").value = "PATCH";
+    domEnv.byId.get("assessment-api-cookie").value = "sid=temp";
+    domEnv.byId.get("assessment-api-headers").value = "X-API-Key: k1\nX-Tenant-ID: t9";
+    domEnv.byId.get("assessment-api-json-body").value = '{"filter":{"name":"ok"}}';
+    domEnv.byId.get("assessment-api-field").value = "filter.name";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "jwt_none" || cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-form").dispatchEvent({ type: "change" });
+    assert.match(domEnv.byId.get("assessment-api-hints").textContent, /очистите поле Cookie/i);
+    assert.match(domEnv.byId.get("assessment-api-hints").textContent, /PATCH/);
+
+    // 400 error must NOT wipe credentials or body
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(domEnv.byId.get("assessment-api-message").textContent, /Плохой запрос теста/);
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+    assert.equal(domEnv.byId.get("assessment-api-cookie").value, "sid=temp");
+    assert.equal(domEnv.byId.get("assessment-api-json-body").value, '{"filter":{"name":"ok"}}');
+    assert.equal(domEnv.byId.get("assessment-api-headers").value, "X-API-Key: k1\nX-Tenant-ID: t9");
+
+    // 409 error must NOT wipe credentials or body
+    runMode = "409";
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(domEnv.byId.get("assessment-api-message").textContent, /уже выполняется/);
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+    assert.equal(domEnv.byId.get("assessment-api-json-body").value, '{"filter":{"name":"ok"}}');
+
+    // 200 run sends custom_headers + request_method + delay_ms and retains creds until explicit Clear Secrets
+    runMode = "200";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+    const okPayload = apiPayloads.at(-1);
+    assert.equal(okPayload.request_method, "PATCH");
+    assert.deepEqual(okPayload.custom_headers, { "X-API-Key": "k1", "X-Tenant-ID": "t9" });
+    assert.equal(okPayload.delay_ms, 450);
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+
+    // Explicit "Очистить секреты" clears all credentials & in-memory profiles
+    domEnv.byId.get("assessment-clear-secrets").click();
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "");
+    assert.equal(domEnv.byId.get("assessment-access-owner-auth").value, "");
+    assert.equal(domEnv.byId.get("assessment-access-other-auth").value, "");
+    assert.match(domEnv.byId.get("assessment-profiles-status").textContent, /Admin: пусто · User A: пусто · User B: пусто/);
+
+    // MAX_CHECKS displays explicit error on access-form and api-form
+    const fullReport = {
+      version: 1,
+      assets: [{ id: "a-full", name: "https://staging.example.org", scope: "" }],
+      findings: [],
+      checks: Array.from({ length: MAX_CHECKS }, () => ({
+        assetId: "a-full",
+        kind: "http",
+        at: "2026-12-06T12:00:00.000Z",
+        count: 0,
+        summary: "",
+        outcomes: [],
+      })),
+    };
+    domEnv.sessionStore.setItem("qwen-ui-assessment-v1", JSON.stringify({ report: fullReport, assetId: "a-full" }));
+    teardownAssessmentPageForTest();
+    initAssessmentPage({ initAuth: false });
+    domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/api/items/1";
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    assert.equal(domEnv.byId.get("assessment-access-message").dataset.error, "true");
+    assert.match(domEnv.byId.get("assessment-access-message").textContent, new RegExp(`до ${MAX_CHECKS}`));
+
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/items";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    assert.equal(domEnv.byId.get("assessment-api-message").dataset.error, "true");
+    assert.match(domEnv.byId.get("assessment-api-message").textContent, new RegExp(`до ${MAX_CHECKS}`));
+  });
+
+  it("supports #assessment-access-form P1 fields, OpenAPI import autofill, SCOPE.md viewer, and checkedReport > 8 outcomes", async () => {
+    // 1. checkedReport allows > 8 outcomes (up to MAX_OUTCOMES) and preserves non-secret metadata
+    const bigOutcomes = Object.keys({
+      headers: 1,
+      cors: 1,
+      reflection: 1,
+      redirect: 1,
+      sql_error: 1,
+      header_injection: 1,
+      template: 1,
+      trace: 1,
+      json_exposure: 1,
+      graphql_schema: 1,
+      jwt_none: 1,
+      rate_limit: 1,
+    }).map((scenario) => ({ scenario, status: "clear", detail: "OK" }));
+    assert.ok(bigOutcomes.length > 8 && bigOutcomes.length <= MAX_OUTCOMES);
+    const parsedBig = checkedReport({
+      version: 1,
+      assets: [{ id: "a1", name: "https://staging.example.org", scope: "" }],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "api.rate-limit-missing",
+          severity: "low",
+          title: "Missing rate limit",
+          evidence: "GET /api/items",
+          recommendation: "Add limits",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+          target_url: "https://staging.example.org/api/items?token=secret123",
+          method: "GET",
+          checks: ["rate_limit"],
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:00:00.000Z",
+          count: 1,
+          summary: "many checks",
+          outcomes: bigOutcomes,
+        },
+      ],
+    });
+    assert.equal(parsedBig.checks[0].outcomes.length, 12);
+    assert.equal(parsedBig.findings[0].target_url, "https://staging.example.org/api/items?token=%5BREDACTED%5D");
+
+    const seenCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      seenCalls.push({ url, method: init.method || "GET", headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-oa" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      if (url === "/api/scope") {
+        return new Response(
+          JSON.stringify({
+            content: [
+              "# Scope",
+              "## Разрешённые цели",
+              "- https://staging.example.org/api",
+              "## Разрешённые изменения",
+              "- https://staging.example.org/api/orders/101",
+              "## Разрешённые локальные адреса",
+              "- 127.0.0.1",
+            ].join("\n"),
+            dirty_since_session: true,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/assessment/openapi-parse") {
+        return new Response(
+          JSON.stringify({
+            format: "openapi3",
+            spec_version: "3.0.1",
+            title: "Orders API",
+            api_version: "1.0",
+            endpoints: [
+              {
+                path: "/api/orders/101",
+                method: "PUT",
+                url: "https://staging.example.org/api/orders/101",
+                summary: "Update order",
+                requires_auth: true,
+                deprecated: false,
+                query_params: ["expand"],
+                sample_query: "expand=items",
+                request_content_type: "application/json",
+                sample_body: { status: "shipped", note: "ok" },
+                request_fields: ["status", "note"],
+              },
+            ],
+            warnings: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/assessment/run") {
+        return new Response(
+          JSON.stringify({
+            requests: 3,
+            results: [{ scenario: "access", status: "finding", detail: "HTTP 200" }],
+            findings: [
+              {
+                rule: "active.access-comparison",
+                severity: "medium",
+                title: "Cross-ID BOLA",
+                evidence: "PUT /api/orders/101",
+                recommendation: "Check ownership",
+              },
+            ],
+            comparison: [
+              { role: "owner", status: 200, bytes: 42 },
+              { role: "other", status: 200, bytes: 42 },
+              { role: "unauth", status: 401, bytes: 12 },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // SCOPE.md collapsible viewer
+    const scopeViewer = domEnv.byId.get("assessment-scope-viewer");
+    scopeViewer.open = true;
+    scopeViewer.dispatchEvent({ type: "toggle" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/staging\.example\.org\/api/);
+    assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/staging\.example\.org\/api\/orders\/101/);
+    assert.match(domEnv.byId.get("assessment-scope-private").textContent, /127\.0\.0\.1/);
+    assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, false);
+    assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
+
+    // OpenAPI import & autofill into API, Active, and Access forms
+    domEnv.byId.get("assessment-openapi-spec").value = '{"openapi":"3.0.1"}';
+    domEnv.byId.get("assessment-openapi-base-url").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-openapi-parse").click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(domEnv.byId.get("assessment-openapi-results").hidden, false);
+    assert.match(domEnv.byId.get("assessment-openapi-endpoint-info").textContent, /Update order/);
+
+    domEnv.byId.get("assessment-openapi-fill-api").click();
+    assert.equal(domEnv.byId.get("assessment-api-url").value, "https://staging.example.org/api/orders/101");
+    assert.equal(domEnv.byId.get("assessment-api-method").value, "PUT");
+    assert.match(domEnv.byId.get("assessment-api-json-body").value, /"status": "shipped"/);
+    assert.equal(domEnv.byId.get("assessment-api-field").value, "status");
+
+    domEnv.byId.get("assessment-openapi-fill-active").click();
+    assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/api/orders/101?expand=items");
+    assert.equal(domEnv.byId.get("assessment-active-method").value, "PUT:json");
+
+    domEnv.byId.get("assessment-openapi-fill-access").click();
+    assert.equal(domEnv.byId.get("assessment-access-url").value, "https://staging.example.org/api/orders/101");
+    assert.equal(domEnv.byId.get("assessment-access-method").value, "PUT");
+    assert.match(domEnv.byId.get("assessment-access-body").value, /"status": "shipped"/);
+
+    // Submit #assessment-access-form with P1 fields (other_url, include_unauth, request_method, body)
+    domEnv.byId.get("assessment-access-other-url").value = "https://staging.example.org/api/orders/102";
+    domEnv.byId.get("assessment-access-owner-auth").value = "Bearer tok-owner";
+    domEnv.byId.get("assessment-access-other-auth").value = "Bearer tok-other";
+    domEnv.byId.get("assessment-access-include-unauth").checked = true;
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const runCall = seenCalls.find((c) => c.url === "/api/assessment/run");
+    assert.ok(runCall);
+    assert.equal(runCall.body.mode, "access");
+    assert.equal(runCall.body.access_kind, "object");
+    assert.equal(runCall.body.request_method, "PUT");
+    assert.equal(runCall.body.other_url, "https://staging.example.org/api/orders/102");
+    assert.equal(runCall.body.include_unauth, true);
+    assert.equal(runCall.body.parameter_location, "json");
+    assert.match(domEnv.byId.get("assessment-access-results").textContent, /owner HTTP 200 \(42 Б\)/);
+  });
+
+  it("deduplicates findings by endpoint/method without storing secrets and supports api.* & access retests", async () => {
+    const runHistory = [];
+    let nextResponseQueue = [
+      // 1. GET /api/users -> rate-limit finding
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "finding", detail: "Missing" }],
+        findings: [
+          {
+            rule: "api.rate-limit-missing",
+            severity: "low",
+            title: "No rate limit",
+            evidence: "No X-RateLimit header",
+            recommendation: "Add rate limit",
+          },
+        ],
+      },
+      // 2. POST /api/users -> same rule/title/evidence, different method -> MUST NOT collapse!
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "finding", detail: "Missing" }],
+        findings: [
+          {
+            rule: "api.rate-limit-missing",
+            severity: "low",
+            title: "No rate limit",
+            evidence: "No X-RateLimit header",
+            recommendation: "Add rate limit",
+          },
+        ],
+      },
+      // 3. GET /api/orders -> same rule/title/evidence/method, different URL -> MUST NOT collapse!
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "finding", detail: "Missing" }],
+        findings: [
+          {
+            rule: "api.rate-limit-missing",
+            severity: "low",
+            title: "No rate limit",
+            evidence: "No X-RateLimit header",
+            recommendation: "Add rate limit",
+          },
+        ],
+      },
+      // 4. Retest finding #1 (GET /api/users) -> clear -> verified!
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "clear", detail: "OK" }],
+        findings: [],
+      },
+      // 5. Access comparison function finding (BFLA)
+      {
+        requests: 2,
+        results: [{ scenario: "access", status: "finding", detail: "HTTP 200/200" }],
+        findings: [
+          {
+            rule: "active.function-access",
+            severity: "medium",
+            title: "BFLA on admin export",
+            evidence: "POST /api/admin/export",
+            recommendation: "Check role",
+          },
+        ],
+      },
+      // 6. Retest BFLA finding -> clear -> verified!
+      {
+        requests: 2,
+        results: [{ scenario: "access", status: "clear", detail: "HTTP 200/403" }],
+        findings: [],
+      },
+    ];
+
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-dedup" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      runHistory.push(JSON.parse(init.body));
+      return new Response(JSON.stringify(nextResponseQueue.shift()), { status: 200 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    const apiForm = domEnv.byId.get("assessment-api-form");
+    for (const cb of apiForm.querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-authorization").value = "Bearer ultra-secret-tok";
+
+    // Run 1: GET /api/users
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/users";
+    domEnv.byId.get("assessment-api-method").value = "GET";
+    apiForm.requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Run 2: POST /api/users
+    domEnv.byId.get("assessment-api-method").value = "POST";
+    apiForm.requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Run 3: GET /api/orders
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/orders";
+    domEnv.byId.get("assessment-api-method").value = "GET";
+    apiForm.requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedMid = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(savedMid.report.findings.length, 3);
+    // Stored metadata must never contain secrets
+    const serializedFindings = JSON.stringify(savedMid.report.findings);
+    assert.equal(serializedFindings.includes("ultra-secret-tok"), false);
+    assert.equal(savedMid.report.findings[0].target_url, "https://staging.example.org/api/users");
+    assert.equal(savedMid.report.findings[0].method, "GET");
+    assert.equal(savedMid.report.findings[1].method, "POST");
+    assert.equal(savedMid.report.findings[2].target_url, "https://staging.example.org/api/orders");
+
+    // Retest finding #1 (GET /api/users) while form currently holds GET /api/orders -> restores /api/users & GET!
+    const retestBtns = domEnv.byId.get("assessment-findings").querySelectorAll(".assessment-retest-btn");
+    assert.equal(retestBtns.length, 3);
+    retestBtns[0].click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(runHistory[3].url, "https://staging.example.org/api/users");
+    assert.equal(runHistory[3].request_method, "GET");
+    assert.equal(runHistory[3].authorization, "Bearer ultra-secret-tok");
+    const savedAfterApiRetest = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(savedAfterApiRetest.report.findings[0].status, "verified");
+    assert.equal(savedAfterApiRetest.report.findings[1].status, "open");
+
+    // Access comparison (function / BFLA) finding -> retest targets #assessment-access-form and verifies!
+    domEnv.byId.get("assessment-access-kind").value = "function";
+    domEnv.byId.get("assessment-access-method").value = "POST";
+    domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/api/admin/export";
+    domEnv.byId.get("assessment-access-owner-auth").value = "Bearer admin-tok";
+    domEnv.byId.get("assessment-access-other-auth").value = "Bearer user-tok";
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Change access-url/kind away, then click retest on active.function-access finding (sorted first because medium > low)
+    domEnv.byId.get("assessment-access-kind").value = "object";
+    domEnv.byId.get("assessment-access-method").value = "GET";
+    domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/other";
+    const allRetests = domEnv.byId.get("assessment-findings").querySelectorAll(".assessment-retest-btn");
+    allRetests[0].click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(runHistory[5].mode, "access");
+    assert.equal(runHistory[5].access_kind, "function");
+    assert.equal(runHistory[5].request_method, "POST");
+    assert.equal(runHistory[5].url, "https://staging.example.org/api/admin/export");
+    const savedFinal = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    const bflaFinding = savedFinal.report.findings.find((f) => f.rule === "active.function-access");
+    assert.equal(bflaFinding?.status, "verified");
+
+    // Helper unit assertions for custom headers & scope parsing
+    assert.deepEqual(parseCustomHeadersInput("X-API-Key: abc\nX-Tenant-ID: t1"), {
+      "X-API-Key": "abc",
+      "X-Tenant-ID": "t1",
+    });
+    assert.throws(() => parseCustomHeadersInput("Host: evil.invalid"), /запрещён/);
+    assert.deepEqual(
+      parseScopeSections("## Разрешённые цели\n- https://a.test\n## Разрешённые изменения\n- https://a.test/post"),
+      { targets: ["https://a.test"], mutations: ["https://a.test/post"], privateIps: [] }
+    );
+    assert.notEqual(
+      buildFindingDedupKey({ source: "active", rule: "r", title: "t", evidence: "e", method: "GET", target_url: "https://a.test/1" }),
+      buildFindingDedupKey({ source: "active", rule: "r", title: "t", evidence: "e", method: "POST", target_url: "https://a.test/1" })
+    );
+    const customAccess = buildAccessPayload({
+      accessKind: "object",
+      requestMethod: "PATCH",
+      url: "https://a.test/1",
+      otherUrl: "https://a.test/2",
+      body: '{"x":1}',
+      includeUnauth: true,
+    });
+    assert.equal(customAccess.parameter_location, "json");
+    assert.equal(customAccess.other_url, "https://a.test/2");
+    const customApi = buildApiPayload({
+      url: "https://a.test/items",
+      requestMethod: "PUT",
+      checks: ["openapi_inventory"],
+      openapiSpec: '{"openapi":"3.0.0"}',
+      customHeaders: '{"X-API-Key":"v"}',
+    });
+    assert.equal(customApi.request_method, "PUT");
+    assert.deepEqual(customApi.custom_headers, { "X-API-Key": "v" });
+    assert.equal(customApi.openapi_spec, '{"openapi":"3.0.0"}');
+  });
+
+  it("loads /api/assessment/catalog dynamically and merges new API checks/rules cleanly", async () => {
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-cat" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") {
+        return new Response(
+          JSON.stringify({
+            version: 2,
+            api: {
+              checks: ["rate_limit", "custom_future_probe"],
+              labels: { custom_future_probe: "Будущая проверка" },
+              rules: { custom_future_probe: ["api.custom-future"] },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(getRetestScenario("api.custom-future"), "custom_future_probe");
+    const checkboxes = domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]');
+    assert.ok(checkboxes.some((cb) => cb.value === "custom_future_probe"));
+  });
+
+  it("updates open SCOPE.md viewer cleanly on controller-wrapped SSE scope events", async () => {
+    const encoder = new TextEncoder();
+    const sseScopeEvent = {
+      state_seq: 9,
+      scope: {
+        content: [
+          "## Разрешённые цели",
+          "- https://live-sse.example.org/api",
+          "## Разрешённые изменения",
+          "- https://live-sse.example.org/api/items",
+        ].join("\n"),
+        dirty_since_session: true,
+      },
+    };
+    const sseBody = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode(`event: scope\ndata: ${JSON.stringify(sseScopeEvent)}\n\n`));
+        controller.close();
+      },
+    });
+    globalThis.fetch = async (url) => {
+      if (url === "/api/events") {
+        return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url === "/api/scope") {
+        return new Response(JSON.stringify({ content: "", dirty_since_session: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ csrf_token: "csrf-scope" }), { status: 200 });
+    };
+
+    const scopeViewer = domEnv.byId.get("assessment-scope-viewer");
+    scopeViewer.open = true;
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/live-sse\.example\.org\/api/);
+    assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/live-sse\.example\.org\/api\/items/);
+    assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
+  });
+
+  it("preserves and renders non-error detail, diagnostics, comparison, and OWASP/CWE across asset switches & checkedReport", async () => {
+    // 1. checkedReport preserves diagnostics (including status: null), comparison, spec_summary, method, owasp_api, cwe
+    // and strips unexpected keys / redacts query secrets in path
+    const reportObj = {
+      version: 1,
+      assets: [
+        { id: "a1", name: "https://staging.example.org", scope: "" },
+        { id: "a2", name: "https://other.example.org", scope: "" },
+      ],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "high",
+          title: "BOPLA",
+          evidence: "POST /api/users",
+          recommendation: "Allowlist",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+          method: "POST",
+          target_url: "https://staging.example.org/api/users",
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:00:00.000Z",
+          count: 1,
+          method: "POST",
+          summary: "https://staging.example.org/api/users; запросов: 2",
+          spec_summary: { title: "Users API", api_version: "1.2", endpoint_count: 5 },
+          comparison: [
+            { role: "owner", method: "GET", url: "https://staging.example.org/api/orders/1", status: 200, bytes: 80, sha256: "abc123def456" },
+          ],
+          outcomes: [
+            {
+              scenario: "headers",
+              status: "clear",
+              detail: "Все обязательные заголовки присутствуют",
+              diagnostics: {
+                method: "GET",
+                path: "/api/users?token=leak123",
+                status: 200,
+                content_type: "application/json",
+                bytes: 80,
+                duration_ms: 9,
+                owasp_api: "API8:2023",
+                cwe: "CWE-693",
+                secret_leak: "should-be-stripped",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 80,
+                  probe_status: 200,
+                  probe_bytes: 112,
+                  added_keys: ["role"],
+                  removed_keys: [],
+                  changed_keys: ["updated_at"],
+                },
+              },
+            },
+            {
+              scenario: "reflection",
+              status: "error",
+              detail: "Таймаут соединения",
+              diagnostics: {
+                method: "GET",
+                path: "/search",
+                status: null,
+                content_type: "",
+                bytes: 0,
+                duration_ms: 5000,
+                owasp_api: "API8:2023",
+                cwe: "CWE-79",
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const validated = checkedReport(reportObj);
+    assert.equal(validated.findings[0].owasp_api, "API3:2023");
+    assert.equal(validated.findings[0].cwe, "CWE-915");
+    assert.equal(validated.checks[0].method, "POST");
+    assert.equal(validated.checks[0].spec_summary.title, "Users API");
+    assert.equal(validated.checks[0].comparison[0].sha256, "abc123def456");
+    assert.equal(validated.checks[0].outcomes[0].diagnostics.path, "/api/users?token=%5BREDACTED%5D");
+    assert.equal(validated.checks[0].outcomes[0].diagnostics.secret_leak, undefined);
+    assert.deepEqual(validated.checks[0].outcomes[0].diagnostics.baseline_vs_probe.added_keys, ["role"]);
+    assert.equal(validated.checks[0].outcomes[1].diagnostics.status, null);
+
+    // 2. normalizeChatAssessmentEvent preserves diagnostics, comparison, spec_summary, method, owasp_api, cwe
+    const normChat = normalizeChatAssessmentEvent({
+      source: "chat",
+      mode: "api",
+      url: "https://staging.example.org/api/users",
+      method: "POST",
+      requests: 2,
+      results: [
+        {
+          scenario: "mass_assignment",
+          status: "finding",
+          detail: "Добавлено поле role",
+          diagnostics: {
+            method: "POST",
+            path: "/api/users",
+            status: 200,
+            content_type: "application/json",
+            bytes: 128,
+            duration_ms: 11,
+            owasp_api: "API3:2023",
+            cwe: "CWE-915",
+            baseline_vs_probe: {
+              baseline_status: 200,
+              baseline_bytes: 96,
+              probe_status: 200,
+              probe_bytes: 128,
+              added_keys: ["role"],
+              removed_keys: [],
+              changed_keys: [],
+            },
+          },
+        },
+      ],
+      findings: [
+        {
+          rule: "api.mass-assignment",
+          severity: "medium",
+          title: "BOPLA",
+          evidence: "role accepted",
+          recommendation: "Allowlist",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+        },
+      ],
+      comparison: reportObj.checks[0].comparison,
+      spec_summary: reportObj.checks[0].spec_summary,
+      timestamp: "2026-12-06T12:00:00.000Z",
+    });
+    assert.equal(normChat.method, "POST");
+    assert.equal(normChat.outcomes[0].diagnostics.owasp_api, "API3:2023");
+    assert.equal(normChat.findings[0].cwe, "CWE-915");
+    assert.equal(normChat.comparison.length, 1);
+    assert.equal(normChat.spec_summary.endpoint_count, 5);
+
+    // 3. UI renders clear/finding detail + diagnostics + comparison in active/history panels and preserves across asset switches
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-p2" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      return new Response(
+        JSON.stringify({
+          requests: 2,
+          method: "POST",
+          results: [
+            {
+              scenario: "headers",
+              status: "clear",
+              detail: "Заголовки в порядке (clear detail)",
+              diagnostics: {
+                method: "GET",
+                path: "/api/items",
+                status: 200,
+                content_type: "application/json",
+                bytes: 64,
+                duration_ms: 5,
+                owasp_api: "API8:2023",
+                cwe: "CWE-693",
+              },
+            },
+            {
+              scenario: "reflection",
+              status: "finding",
+              detail: "Маркер отражён (finding detail)",
+              diagnostics: {
+                method: "POST",
+                path: "/api/items",
+                status: 200,
+                content_type: "text/html",
+                bytes: 256,
+                duration_ms: 14,
+                owasp_api: "API8:2023",
+                cwe: "CWE-79",
+                baseline_vs_probe: {
+                  baseline_status: 200,
+                  baseline_bytes: 210,
+                  probe_status: 200,
+                  probe_bytes: 256,
+                  added_keys: ["debug_html"],
+                  removed_keys: [],
+                  changed_keys: [],
+                },
+              },
+            },
+          ],
+          findings: [
+            {
+              rule: "active.reflection",
+              severity: "medium",
+              title: "XSS reflection",
+              evidence: "POST /api/items",
+              recommendation: "Escape HTML",
+              owasp_api: "API8:2023",
+              cwe: "CWE-79",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+    domEnv.byId.get("assessment-asset-name").value = "https://other.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // Switch back to first asset and run active check
+    const assetSelect = domEnv.byId.get("assessment-asset");
+    const firstAssetId = assetSelect.children[0].value;
+    const secondAssetId = assetSelect.children[1].value;
+    assetSelect.value = firstAssetId;
+    assetSelect.dispatchEvent(new Event("change"));
+
+    domEnv.byId.get("assessment-active-url").value = "https://staging.example.org/api/items";
+    domEnv.byId.get("assessment-active-parameter").value = "q";
+    for (const cb of domEnv.byId.get("assessment-active-form").querySelectorAll('input[name="scenario"]')) {
+      cb.checked = cb.value === "headers" || cb.value === "reflection";
+    }
+    domEnv.byId.get("assessment-active-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const activeResultsText = domEnv.byId.get("assessment-active-results").textContent;
+    assert.match(activeResultsText, /Заголовки в порядке \(clear detail\)/);
+    assert.match(activeResultsText, /Маркер отражён \(finding detail\)/);
+    assert.match(activeResultsText, /debug_html/);
+    assert.match(activeResultsText, /API8:2023/);
+    assert.match(activeResultsText, /CWE-79/);
+
+    // History displays detail for ALL statuses (clear AND finding!)
+    const historyBeforeSwitch = domEnv.byId.get("assessment-history").textContent;
+    assert.match(historyBeforeSwitch, /без срабатываний · Заголовки в порядке \(clear detail\)/);
+    assert.match(historyBeforeSwitch, /находка · Маркер отражён \(finding detail\)/);
+    assert.match(historyBeforeSwitch, /debug_html/);
+
+    // Switch to asset 2 then back to asset 1 -> history details and diagnostics MUST survive!
+    assetSelect.value = secondAssetId;
+    assetSelect.dispatchEvent(new Event("change"));
+    assert.equal(domEnv.byId.get("assessment-history").children.length, 0);
+
+    assetSelect.value = firstAssetId;
+    assetSelect.dispatchEvent(new Event("change"));
+    const historyAfterSwitch = domEnv.byId.get("assessment-history").textContent;
+    assert.match(historyAfterSwitch, /Заголовки в порядке \(clear detail\)/);
+    assert.match(historyAfterSwitch, /Маркер отражён \(finding detail\)/);
+    assert.match(historyAfterSwitch, /debug_html/);
+    assert.match(domEnv.byId.get("assessment-findings").textContent, /API8:2023/);
+    assert.match(domEnv.byId.get("assessment-findings").textContent, /CWE-79/);
+  });
+
+  it("filters findings by OWASP API, source, status, and severity and resets filters on asset switch", async () => {
+    const seededReport = {
+      version: 1,
+      assets: [
+        { id: "a1", name: "https://api.example.org", scope: "" },
+        { id: "a2", name: "https://second.example.org", scope: "" },
+      ],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "active.access-comparison",
+          severity: "high",
+          title: "BOLA Finding",
+          evidence: "GET /orders/1",
+          recommendation: "Check authz",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+          owasp_api: "API1:2023",
+          cwe: "CWE-639",
+        },
+        {
+          id: "f2",
+          assetId: "a1",
+          source: "active",
+          rule: "api.mass-assignment",
+          severity: "medium",
+          title: "BOPLA Finding",
+          evidence: "PATCH /users",
+          recommendation: "Allowlist",
+          status: "verified",
+          updatedAt: "2026-12-06T12:01:00.000Z",
+          owasp_api: "API3:2023",
+          cwe: "CWE-915",
+        },
+        {
+          id: "f3",
+          assetId: "a1",
+          source: "manual",
+          rule: "MANUAL",
+          severity: "low",
+          title: "Manual Finding",
+          evidence: "Manual review",
+          recommendation: "Review",
+          status: "fixed",
+          updatedAt: "2026-12-06T12:02:00.000Z",
+        },
+      ],
+      checks: [],
+    };
+    domEnv.sessionStore.setItem("qwen-ui-assessment-v1", JSON.stringify({ report: seededReport, assetId: "a1" }));
+    initAssessmentPage({ initAuth: false });
+
+    const findingsList = domEnv.byId.get("assessment-findings");
+    const owaspEl = domEnv.byId.get("assessment-owasp-filter");
+    const sourceEl = domEnv.byId.get("assessment-source-filter");
+    const statusEl = domEnv.byId.get("assessment-status-filter");
+    const severityEl = domEnv.byId.get("assessment-severity-filter");
+
+    assert.equal(findingsList.children.length, 3);
+    const owaspOpts = owaspEl.children.map((o) => o.value);
+    assert.deepEqual(owaspOpts, ["all", "API1:2023", "API3:2023"]);
+
+    // Filter by OWASP API
+    owaspEl.value = "API1:2023";
+    owaspEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 1);
+    assert.match(findingsList.textContent, /BOLA Finding/);
+
+    // Reset OWASP, filter by source === 'manual'
+    owaspEl.value = "all";
+    owaspEl.dispatchEvent(new Event("change"));
+    sourceEl.value = "manual";
+    sourceEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 1);
+    assert.match(findingsList.textContent, /Manual Finding/);
+
+    // Reset source, filter by status === 'verified'
+    sourceEl.value = "all";
+    sourceEl.dispatchEvent(new Event("change"));
+    statusEl.value = "verified";
+    statusEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 1);
+    assert.match(findingsList.textContent, /BOPLA Finding/);
+
+    // Combine conflicting severity filter -> empty message
+    severityEl.value = "critical";
+    severityEl.dispatchEvent(new Event("change"));
+    assert.equal(findingsList.children.length, 0);
+    assert.equal(domEnv.byId.get("assessment-findings-empty").hidden, false);
+    assert.match(domEnv.byId.get("assessment-findings-empty").textContent, /По выбранным фильтрам находок нет/);
+
+    // Switch asset -> resets all filters back to "all"
+    const assetSelect = domEnv.byId.get("assessment-asset");
+    assetSelect.value = "a2";
+    assetSelect.dispatchEvent(new Event("change"));
+    assert.equal(severityEl.value, "all");
+    assert.equal(owaspEl.value, "all");
+    assert.equal(sourceEl.value, "all");
+    assert.equal(statusEl.value, "all");
+  });
+
+  it("renders diagnostics/comparison/spec_summary in access & api panels, preserves across JSON round-trip, and rejects malformed P2 metadata", async () => {
+    // Reject malformed P2 fields in checkedReport
+    const baseValid = {
+      version: 1,
+      assets: [{ id: "a1", name: "https://api.example.org", scope: "" }],
+      findings: [],
+      checks: [],
+    };
+    assert.throws(
+      () =>
+        checkedReport({
+          ...baseValid,
+          findings: [
+            {
+              id: "f1",
+              assetId: "a1",
+              source: "active",
+              rule: "api.jwt-none",
+              severity: "high",
+              title: "JWT",
+              evidence: "ev",
+              recommendation: "",
+              status: "open",
+              updatedAt: "2026-12-06T12:00:00.000Z",
+              owasp_api: { bad: true },
+            },
+          ],
+        }),
+      /версии 1/
+    );
+    assert.throws(
+      () =>
+        checkedReport({
+          ...baseValid,
+          checks: [
+            {
+              assetId: "a1",
+              kind: "active",
+              at: "2026-12-06T12:00:00.000Z",
+              count: 0,
+              summary: "ok",
+              outcomes: [{ scenario: "headers", status: "clear", detail: "ok", diagnostics: "bad" }],
+            },
+          ],
+        }),
+      /версии 1/
+    );
+    assert.throws(
+      () =>
+        checkedReport({
+          ...baseValid,
+          checks: [
+            {
+              assetId: "a1",
+              kind: "active",
+              at: "2026-12-06T12:00:00.000Z",
+              count: 0,
+              summary: "ok",
+              outcomes: [],
+              comparison: ["bad-entry"],
+            },
+          ],
+        }),
+      /версии 1/
+    );
+
+    let step = 0;
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-panels" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      step += 1;
+      if (step === 1) {
+        // Access comparison run
+        return new Response(
+          JSON.stringify({
+            requests: 2,
+            method: "GET",
+            comparison: [
+              { role: "owner", method: "GET", url: "https://api.example.org/orders/1", status: 200, bytes: 77, sha256: "1122334455667788" },
+              { role: "other", method: "GET", url: "https://api.example.org/orders/1", status: 403, bytes: 19, sha256: "8877665544332211" },
+            ],
+            results: [
+              {
+                scenario: "access",
+                status: "clear",
+                detail: "Доступ ограничен (403)",
+                diagnostics: {
+                  method: "GET",
+                  path: "/orders/1",
+                  status: 403,
+                  content_type: "application/json",
+                  bytes: 19,
+                  duration_ms: 8,
+                  owasp_api: "API1:2023",
+                  cwe: "CWE-639",
+                  baseline_vs_probe: {
+                    baseline_status: 200,
+                    baseline_bytes: 77,
+                    probe_status: 403,
+                    probe_bytes: 19,
+                    added_keys: [],
+                    removed_keys: ["total"],
+                    changed_keys: [],
+                  },
+                },
+              },
+            ],
+            findings: [],
+          }),
+          { status: 200 }
+        );
+      }
+      // API run
+      return new Response(
+        JSON.stringify({
+          requests: 2,
+          method: "GET",
+          spec_summary: { format: "openapi3", spec_version: "3.0.0", title: "Inventory API", api_version: "1.0", endpoint_count: 3 },
+          results: [
+            {
+              scenario: "openapi_inventory",
+              status: "finding",
+              detail: "Найдены недокументированные поля",
+              diagnostics: {
+                method: "GET",
+                path: "/openapi.json",
+                status: 200,
+                content_type: "application/json",
+                bytes: 512,
+                duration_ms: 15,
+                owasp_api: "API9:2023",
+                cwe: "CWE-1059",
+              },
+            },
+          ],
+          findings: [
+            {
+              rule: "api.openapi-drift",
+              severity: "low",
+              title: "OpenAPI drift",
+              evidence: "GET /openapi.json",
+              recommendation: "Update spec",
+              owasp_api: "API9:2023",
+              cwe: "CWE-1059",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+
+    domEnv.byId.get("assessment-asset-name").value = "https://api.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // Submit access comparison form
+    domEnv.byId.get("assessment-access-url").value = "https://api.example.org/orders/1";
+    domEnv.byId.get("assessment-access-owner-auth").value = "Bearer tok1";
+    domEnv.byId.get("assessment-access-other-auth").value = "Bearer tok2";
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const accessResultsText = domEnv.byId.get("assessment-access-results").textContent;
+    assert.match(accessResultsText, /Доступ ограничен \(403\)/);
+    assert.match(accessResultsText, /API1:2023/);
+    assert.match(accessResultsText, /CWE-639/);
+    assert.match(accessResultsText, /112233445566/);
+    assert.match(accessResultsText, /total/);
+
+    // Submit API form
+    domEnv.byId.get("assessment-api-url").value = "https://api.example.org/items";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "openapi_inventory";
+    }
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const apiResultsText = domEnv.byId.get("assessment-api-results").textContent;
+    assert.match(apiResultsText, /Найдены недокументированные поля/);
+    assert.match(apiResultsText, /Inventory API v1\.0 · endpoints: 3/);
+    assert.match(apiResultsText, /API9:2023/);
+    assert.match(apiResultsText, /CWE-1059/);
+
+    // JSON export/import round-trip preserves everything via checkedReport
+    const saved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    const reimported = checkedReport(JSON.parse(JSON.stringify(saved.report)));
+    assert.equal(reimported.checks.length, 2);
+    assert.equal(reimported.checks[0].comparison[0].sha256, "1122334455667788");
+    assert.deepEqual(reimported.checks[0].outcomes[0].diagnostics.baseline_vs_probe.removed_keys, ["total"]);
+    assert.equal(reimported.checks[1].spec_summary.title, "Inventory API");
+    assert.equal(reimported.findings[0].owasp_api, "API9:2023");
+    assert.equal(reimported.findings[0].cwe, "CWE-1059");
+
+    // SARIF round-trip preserves OWASP/CWE tags
+    const sarifRoundTrip = sarifFindings(toSarif(reimported));
+    assert.equal(sarifRoundTrip[0].owasp_api, "API9:2023");
+    assert.equal(sarifRoundTrip[0].cwe, "CWE-1059");
   });
 });

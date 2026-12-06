@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket as _socket
 import threading
+import types
 
 import httpx
 import pytest
@@ -12,12 +14,36 @@ import pytest
 from tests.conftest import REPO_ROOT, ensure_mcp_available
 
 ensure_mcp_available()
-from qwen_client import assessment_tools, rpc  # noqa: E402
+from qwen_client import app, assessment_tools, config, rpc, rpc_protocol  # noqa: E402
 from qwen_client import tool_guardrails  # noqa: E402
 from qwen_ui_server import AppController, create_http_server  # noqa: E402
 from qwen_ui_server.api_assessment import API_CHECKS  # noqa: E402
 from qwen_ui_server.assessment_runner import SCENARIOS  # noqa: E402
 from qwen_ui_server.docker_ops import build_client_container_cmd  # noqa: E402
+
+
+class _TestPipeReader:
+    """Async line reader test double allowing dynamic push/eof injection."""
+
+    def __init__(self, initial: list[dict] | None = None):
+        self._lines: list[str] = [json.dumps(obj) + "\n" for obj in (initial or [])]
+        self._eof = False
+
+    def push(self, obj: dict) -> None:
+        self._lines.append(json.dumps(obj) + "\n")
+
+    def push_eof(self) -> None:
+        self._eof = True
+
+    async def readline(self) -> str:
+        while not self._lines:
+            if self._eof:
+                return ""
+            await asyncio.sleep(0.01)
+        return self._lines.pop(0)
+
+    def close(self) -> None:
+        pass
 
 
 @pytest.fixture
@@ -39,10 +65,24 @@ def assessment_server(tmp_path):
 def test_catalog_and_runtime_registration(monkeypatch, tmp_path):
     assert tuple(assessment_tools.CATALOG["http"]["scenarios"]) == SCENARIOS
     assert tuple(assessment_tools.CATALOG["api"]["checks"]) == API_CHECKS
+    monkeypatch.setenv("QWEN_ASSESSMENT_RPC", "1")
+    assert assessment_tools.load_assessment_runtime() == ("rpc", 0)
+    assert assessment_tools.load_assessment_runtime() is None
+
+    # Explicit token/port fallback remains supported when QWEN_ASSESSMENT_RPC != "1"
+    monkeypatch.setenv("QWEN_ASSESSMENT_RPC", "0")
     monkeypatch.setenv("QWEN_ASSESSMENT_TOKEN", "narrow-token")
     monkeypatch.setenv("QWEN_ASSESSMENT_PORT", "8123")
     assert assessment_tools.load_assessment_runtime() == ("narrow-token", 8123)
     assert assessment_tools.load_assessment_runtime() is None
+
+    # QWEN_ASSESSMENT_RPC=1 takes precedence and scrubs any stray token/port env vars
+    monkeypatch.setenv("QWEN_ASSESSMENT_RPC", "1")
+    monkeypatch.setenv("QWEN_ASSESSMENT_TOKEN", "stray-token")
+    monkeypatch.setenv("QWEN_ASSESSMENT_PORT", "8123")
+    assert assessment_tools.load_assessment_runtime() == ("rpc", 0)
+    assert assessment_tools.load_assessment_runtime() is None
+
     assert "assessment_run" in assessment_tools.TOOL_DEFINITIONS
     assert "assessment_catalog" in assessment_tools.TOOL_DEFINITIONS
     cmd = build_client_container_cmd(
@@ -51,8 +91,16 @@ def test_catalog_and_runtime_registration(monkeypatch, tmp_path):
         apparmor_loaded=False, apparmor_enabled=False, selinux_enforcing=False,
         client_image="qwen-caido-client:1", enable_assessment_tool=True,
     )
-    assert cmd.count("QWEN_ASSESSMENT_TOKEN") == 1
-    assert cmd.count("QWEN_ASSESSMENT_PORT") == 1
+    assert "QWEN_ASSESSMENT_RPC=1" in cmd
+    assert not any("QWEN_ASSESSMENT_TOKEN" in item for item in cmd)
+    assert not any("QWEN_ASSESSMENT_PORT" in item for item in cmd)
+    cmd_disabled = build_client_container_cmd(
+        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md", caido_cert_path=tmp_path / "caido.crt",
+        client_name="client", ipc_vol="ipc", flags={"security": "seccomp"},
+        apparmor_loaded=False, apparmor_enabled=False, selinux_enforcing=False,
+        client_image="qwen-caido-client:1", enable_assessment_tool=False,
+    )
+    assert not any("QWEN_ASSESSMENT_RPC" in item for item in cmd_disabled)
 
 
 def test_capability_is_restricted_to_assessment_and_scope(assessment_server):
@@ -88,7 +136,7 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
     body = '{"password":"private-body-789","q":"x"}'
     args = {
         "mode": "http",
-        "url": "https://alice:private-password@example.org/search?api_key=private-query-key",
+        "url": "https://alice:private-password@example.org/search?q=books&api_key=private-query-key#frag",
         "scenarios": ["reflection"],
         "parameter": "q",
         "authorization": secret,
@@ -99,9 +147,16 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
     }
     events = []
     executed = []
+    approval_prompts = []
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(rpc, "_read_scope", lambda: "")
+
+    async def fake_wait_for_approval(*wait_args, **wait_kwargs):
+        approval_prompts.append((wait_args, wait_kwargs))
+        return True
+
+    monkeypatch.setattr(rpc, "_wait_for_approval", fake_wait_for_approval)
 
     async def chat(history, registry, on_delta=None, **kwargs):
         if any(item.get("role") == "tool" for item in history):
@@ -118,9 +173,2001 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
         [], "Проверь URL", assessment_tools.TOOL_DEFINITIONS, chat, call,
         is_rpc=True, bypass_state={"enabled": True}, max_steps=3,
     ))
+    assert len(approval_prompts) == 1
     assert executed == [("assessment_run", args)]
     public = json.dumps({"events": events, "history": history}, ensure_ascii=False)
-    for private in (secret, cookie, "private-body-789", "private-password", "private-query-key"):
+    for private in (secret, cookie, "private-body-789", "private-password", "private-query-key", "frag"):
         assert private not in public
-    assert "https://example.org/search" in public
-    assert any(event.get("event") == "tool_start" and event["arguments"]["scenarios"] == ["reflection"] for event in events)
+    assert "https://example.org/search?q=books&api_key=***" in public
+    ts = next(event for event in events if event.get("event") == "tool_start")
+    assert ts["auto_approved"] is False
+    assert ts["arguments"]["scenarios"] == ["reflection"]
+    assert ts["arguments"]["body_keys"] == ["password", "q"]
+    assert ts["arguments"]["has_authorization"] is True
+    assert ts["arguments"]["has_cookie"] is True
+    assert ts["arguments"]["has_custom_headers"] is False
+
+
+def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    req_payload = {"mode": "http", "url": "https://example.org/api", "scenarios": ["headers"]}
+
+    async def call_fn(name, arguments):
+        return await assessment_tools.call_assessment_tool(name, arguments, ("rpc", 0))
+
+    async def _scenario():
+        pipe = _TestPipeReader()
+        monkeypatch.setattr(rpc, "_AsyncLineReader", lambda _s: pipe)
+
+        turn_num = {"i": 0}
+
+        def chat_fn(h, registry, on_delta=None):
+            if h and h[-1].get("role") == "tool":
+                last_tool = h[-1]
+                return {"role": "assistant", "content": f"tool_out={last_tool['content']}"}
+            turn_num["i"] += 1
+            if turn_num["i"] == 1:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c_cat", "function": {"name": "assessment_catalog", "arguments": {}}},
+                        {"id": "c_ok", "function": {"name": "assessment_run", "arguments": req_payload}},
+                    ],
+                }
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c_err", "function": {"name": "assessment_run", "arguments": req_payload}},
+                ],
+            }
+
+        rpc_task = asyncio.create_task(
+            rpc._run_rpc(
+                config.build_parser().parse_args(["--rpc", "--bypass-permissions"]),
+                assessment_tools.TOOL_DEFINITIONS,
+                chat_fn,
+                call_fn,
+                bypass_state={"enabled": True},
+                llm_config={
+                    "provider": "ollama",
+                    "model": "m",
+                    "base_url": "http://127.0.0.1:11434",
+                    "api_key": "",
+                    "history_limit": 240000,
+                    "max_steps": 4,
+                },
+            )
+        )
+
+        # Prompt 1: assessment_catalog runs via live RPC, assessment_run emits assessment_request
+        pipe.push({"cmd": "prompt", "text": "run 1"})
+        for _ in range(100):
+            if any(e.get("event") == "assessment_catalog_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        cat_ev = next(e for e in events if e.get("event") == "assessment_catalog_request")
+        pipe.push(
+            {
+                "cmd": "assessment_catalog_result",
+                "request_id": cat_ev["request_id"],
+                "status": 200,
+                "payload": {"version": 2, "api": {"checks": list(API_CHECKS)}, "live": True},
+            }
+        )
+        for _ in range(100):
+            if any(e.get("event") == "assessment_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        tr_cat = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "c_cat")
+        assert tr_cat["is_error"] is False
+        assert json.loads(tr_cat["output"])["live"] is True
+        req_ev = next(e for e in events if e.get("event") == "assessment_request")
+        assert req_ev["args"] == req_payload
+        pipe.push(
+            {
+                "cmd": "assessment_result",
+                "request_id": req_ev["request_id"],
+                "status": 200,
+                "payload": {"results": [{"scenario": "headers", "status": "clear", "detail": "ok"}], "findings": [], "requests": 1},
+            }
+        )
+        for _ in range(100):
+            if any(e.get("event") == "tool_result" and e.get("id") == "c_ok" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        tr_ok = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "c_ok")
+        assert tr_ok["is_error"] is False
+        assert json.loads(tr_ok["output"])["requests"] == 1
+
+        # Prompt 2: non-200 status (409) marks tool_result as error
+        for _ in range(100):
+            if any(e.get("event") == "status" and e.get("state") == "idle" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        events.clear()
+        pipe.push({"cmd": "prompt", "text": "run 2"})
+        for _ in range(100):
+            if any(e.get("event") == "assessment_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        req_ev2 = next(e for e in events if e.get("event") == "assessment_request")
+        pipe.push(
+            {
+                "cmd": "assessment_result",
+                "request_id": req_ev2["request_id"],
+                "status": 409,
+                "payload": {"error": "Другая проверка уже выполняется."},
+            }
+        )
+        for _ in range(100):
+            if any(e.get("event") == "tool_result" and e.get("id") == "c_err" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        tr_err = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "c_err")
+        assert tr_err["is_error"] is True
+        assert "Другая проверка" in tr_err["output"]
+
+        pipe.push({"cmd": "quit"})
+        await asyncio.wait_for(rpc_task, timeout=2.0)
+
+        # Direct call_assessment_tool timeout & missing dispatcher error handling
+        no_disp_out, no_disp_err = await assessment_tools.call_assessment_tool(
+            "assessment_run", req_payload, ("rpc", 0)
+        )
+        assert no_disp_err and "RPC-диспетчер" in no_disp_out
+
+        disp = rpc_protocol._AsyncStdinDispatcher(_TestPipeReader(), {"enabled": True})
+        disp.start()
+        try:
+            t_out, t_err = await assessment_tools.call_assessment_tool(
+                "assessment_run", req_payload, ("rpc", 0), dispatcher=disp, timeout=0.05
+            )
+            assert t_err and "TimeoutError" in t_out
+            assert disp._pending_assessments == {}
+        finally:
+            await disp.close()
+
+    asyncio.run(_scenario())
+
+
+def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    req_payload = {"mode": "http", "url": "https://example.org/api", "scenarios": ["headers"]}
+
+    async def call_fn(name, arguments):
+        return await assessment_tools.call_assessment_tool(name, arguments, ("rpc", 0))
+
+    async def _scenario_cancel():
+        pipe = _TestPipeReader()
+        monkeypatch.setattr(rpc, "_AsyncLineReader", lambda _s: pipe)
+
+        def chat_fn(h, registry, on_delta=None):
+            if any(item.get("role") == "tool" for item in h):
+                return {"role": "assistant", "content": "ok after cancel"}
+            if len(h) == 2 and h[-1]["content"] == "after":
+                return {"role": "assistant", "content": "recovered"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c_wait", "function": {"name": "assessment_run", "arguments": req_payload}}],
+            }
+
+        rpc_task = asyncio.create_task(
+            rpc._run_rpc(
+                config.build_parser().parse_args(["--rpc", "--bypass-permissions"]),
+                assessment_tools.TOOL_DEFINITIONS,
+                chat_fn,
+                call_fn,
+                bypass_state={"enabled": True},
+                llm_config={
+                    "provider": "ollama",
+                    "model": "m",
+                    "base_url": "http://127.0.0.1:11434",
+                    "api_key": "",
+                    "history_limit": 240000,
+                    "max_steps": 4,
+                },
+            )
+        )
+        pipe.push({"cmd": "prompt", "text": "slow"})
+        for _ in range(100):
+            if any(e.get("event") == "assessment_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        req_id = next(e["request_id"] for e in events if e.get("event") == "assessment_request")
+
+        # Cancel mid-assessment -> cancels pending future & turn, ignores late result
+        pipe.push({"cmd": "cancel"})
+        for _ in range(100):
+            if any(e.get("event") == "cancelled" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        assert any(e.get("event") == "cancelled" for e in events)
+
+        pipe.push({"cmd": "assessment_result", "request_id": req_id, "status": 200, "payload": {"results": []}})
+        pipe.push({"cmd": "prompt", "text": "after"})
+        for _ in range(100):
+            if any(e.get("event") == "assistant" and e.get("content") == "recovered" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        assert not any(e.get("event") == "error" for e in events)
+        pipe.push({"cmd": "quit"})
+        await asyncio.wait_for(rpc_task, timeout=2.0)
+
+    async def _scenario_eof():
+        events.clear()
+        pipe = _TestPipeReader()
+        monkeypatch.setattr(rpc, "_AsyncLineReader", lambda _s: pipe)
+        rpc_task = asyncio.create_task(
+            rpc._run_rpc(
+                config.build_parser().parse_args(["--rpc", "--bypass-permissions"]),
+                assessment_tools.TOOL_DEFINITIONS,
+                lambda h, reg, on_delta=None: {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c_eof", "function": {"name": "assessment_run", "arguments": req_payload}}],
+                },
+                call_fn,
+                bypass_state={"enabled": True},
+                llm_config={
+                    "provider": "ollama",
+                    "model": "m",
+                    "base_url": "http://127.0.0.1:11434",
+                    "api_key": "",
+                    "history_limit": 240000,
+                    "max_steps": 4,
+                },
+            )
+        )
+        pipe.push({"cmd": "prompt", "text": "eof test"})
+        for _ in range(100):
+            if any(e.get("event") == "assessment_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        pipe.push_eof()
+        await asyncio.wait_for(rpc_task, timeout=2.0)
+        assert not any(e.get("event") == "cancelled" for e in events)
+
+    asyncio.run(_scenario_cancel())
+    asyncio.run(_scenario_eof())
+
+
+def test_app_main_registers_rpc_assessment_tools_and_wires_dispatcher(monkeypatch):
+    monkeypatch.setenv("QWEN_ASSESSMENT_RPC", "1")
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(config, "_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    class _FakeTransport:
+        def __init__(self, label: str):
+            self.label = label
+
+        async def __aenter__(self):
+            return (self.label, self.label)
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _FakeSession:
+        def __init__(self, r, w):
+            self.label = r
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def initialize(self):
+            return None
+
+        async def list_tools(self):
+            name = "bash" if self.label == "Shell" else "browser_navigate"
+            return types.SimpleNamespace(tools=[types.SimpleNamespace(name=name, description="d", inputSchema={})])
+
+    monkeypatch.setattr(app, "stdio_client", lambda params: _FakeTransport("Shell" if params.command == "socat" else "Playwright"))
+    monkeypatch.setattr("qwen_client.mcp_tools.ClientSession", _FakeSession)
+
+    async def fake_apost_chat(h, tool_defs, on_delta=None, **_kw):
+        names = {t["function"]["name"] for t in tool_defs}
+        assert {"assessment_catalog", "assessment_run"} <= names
+        if any(m.get("role") == "tool" for m in h):
+            return {"role": "assistant", "content": "done"}
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_app",
+                    "function": {
+                        "name": "assessment_run",
+                        "arguments": {"mode": "http", "url": "https://example.org/app", "scenarios": ["headers"]},
+                    },
+                }
+            ],
+        }
+
+    monkeypatch.setattr("qwen_client.providers._apost_chat", fake_apost_chat)
+    pipe = _TestPipeReader([{"cmd": "prompt", "text": "go"}])
+    monkeypatch.setattr(rpc, "_AsyncLineReader", lambda _s: pipe)
+
+    async def _driver():
+        main_task = asyncio.create_task(
+            app.main(config.build_parser().parse_args(["--rpc", "--bypass-permissions", "--provider", "ollama"]))
+        )
+        for _ in range(100):
+            if any(e.get("event") == "assessment_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        req = next(e for e in events if e.get("event") == "assessment_request")
+        pipe.push(
+            {
+                "cmd": "assessment_result",
+                "request_id": req["request_id"],
+                "status": 200,
+                "payload": {"results": [{"scenario": "headers", "status": "clear", "detail": "ok"}], "findings": [], "requests": 1},
+            }
+        )
+        for _ in range(100):
+            if any(e.get("event") == "assistant" and e.get("content") == "done" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        pipe.push({"cmd": "quit"})
+        rc = await asyncio.wait_for(main_task, timeout=2.0)
+        assert rc == 0
+
+    asyncio.run(_driver())
+    ready_ev = next(e for e in events if e.get("event") == "ready")
+    assert "assessment_catalog" in ready_ev["tools"]
+    assert "assessment_run" in ready_ev["tools"]
+    assert any(e.get("event") == "tool_result" and e.get("id") == "call_app" and not e.get("is_error") for e in events)
+
+
+def test_assessment_run_pre_validation_blocks_before_approval_and_host(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+
+    def fake_getaddrinfo(host, port, *a, **kw):
+        if host == "rebind-loopback.example":
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+        if host == "rebind-meta.example":
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]
+        raise _socket.gaierror("offline")
+
+    monkeypatch.setattr(tool_guardrails.socket, "getaddrinfo", fake_getaddrinfo)
+
+    approval_prompts = []
+    host_calls = []
+
+    async def fake_wait_for_approval(*args, **kwargs):
+        approval_prompts.append(args)
+        return True
+
+    async def fake_call_fn(name, args):
+        host_calls.append((name, args))
+        return '{"results":[],"findings":[]}', False
+
+    monkeypatch.setattr(rpc, "_wait_for_approval", fake_wait_for_approval)
+
+    scope_txt = (
+        "## Разрешённые цели\n"
+        "- https://example.org/api\n"
+        "- https://rebind-loopback.example/api\n"
+        "- https://rebind-meta.example/api\n"
+    )
+    registry = {"assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"])}
+
+    blocked_args = [
+        {"mode": "http", "url": "file:///etc/passwd", "scenarios": ["headers"]},
+        {"mode": "http", "url": "javascript:alert(1)", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://169.254.169.254/latest/meta-data/", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://127.0.0.1:8080/admin", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://10.0.0.5/internal", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://localhost:8080/admin", "scenarios": ["headers"]},
+        {"mode": "http", "url": "https://rebind-loopback.example/api", "scenarios": ["headers"]},
+        {"mode": "http", "url": "https://rebind-meta.example/api", "scenarios": ["headers"]},
+        {"mode": "http", "url": "https://disallowed.example/api", "scenarios": ["headers"]},
+        {"mode": "http", "url": "https://example.org/api/%2e%2e/secret", "scenarios": ["headers"]},
+        {"mode": "http", "scenarios": ["headers"]},
+        {
+            "mode": "api",
+            "url": "https://example.org/api/users",
+            "checks": ["mass_assignment"],
+            "json_body": '{"name":"x"}',
+            "readback_url": "http://169.254.169.254/latest/",
+        },
+        {
+            "mode": "api",
+            "url": "https://example.org/api/users",
+            "checks": ["mass_assignment"],
+            "json_body": '{"name":"x"}',
+            "readback_url": "https://other-origin.example/users",
+        },
+        {
+            "mode": "http",
+            "url": "https://example.org/api",
+            "raw_request": "GET /api HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
+        },
+        {
+            "mode": "http",
+            "url": "https://example.org/api",
+            "raw_request": "GET http://127.0.0.1:8080/api HTTP/1.1\r\nHost: example.org\r\n\r\n",
+        },
+        {
+            "mode": "http",
+            "url": "https://example.org/api",
+            "raw_request": "GET /api HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        },
+        {
+            "mode": "access",
+            "url": "https://example.org/api",
+            "owner": {"raw_request": "GET /api HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"},
+            "other": {"authorization": "Bearer y"},
+        },
+    ]
+
+    async def _run():
+        for idx, bad in enumerate(blocked_args):
+            msg, quit_flag = await tool_guardrails._handle_tool_call(
+                {"id": f"bad_{idx}", "function": {"name": "assessment_run", "arguments": bad}},
+                0,
+                idx,
+                registry,
+                fake_call_fn,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": False},
+                scope_text=scope_txt,
+            )
+            assert not quit_flag
+            assert "Ошибка безопасности" in msg["content"], (bad, msg)
+
+        # Valid target with valid readback_url reaches approval and host
+        ok_msg, _ = await tool_guardrails._handle_tool_call(
+            {
+                "id": "ok_ma",
+                "function": {
+                    "name": "assessment_run",
+                    "arguments": {
+                        "mode": "api",
+                        "url": "https://example.org/api/users",
+                        "checks": ["mass_assignment"],
+                        "json_body": '{"name":"x"}',
+                        "readback_url": "https://example.org/api/users",
+                    },
+                },
+            },
+            1,
+            0,
+            registry,
+            fake_call_fn,
+            is_rpc=True,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": False},
+            scope_text=scope_txt,
+        )
+        assert '"results"' in ok_msg["content"]
+
+        # Explicitly scoped 127.0.0.1 is allowed
+        ok_local, _ = await tool_guardrails._handle_tool_call(
+            {
+                "id": "ok_local",
+                "function": {
+                    "name": "assessment_run",
+                    "arguments": {"mode": "http", "url": "http://127.0.0.1:8080/api", "scenarios": ["headers"]},
+                },
+            },
+            2,
+            0,
+            registry,
+            fake_call_fn,
+            is_rpc=True,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": False},
+            scope_text="## Разрешённые цели\n- http://127.0.0.1:8080\n",
+        )
+        assert '"results"' in ok_local["content"]
+
+        # Comments/prose mentioning localhost/127.0.0.1/::1 do NOT bypass SSRF checks
+        comment_scope = (
+            "# Example: localhost 127.0.0.1 ::1\n"
+            "## Разрешённые цели\n"
+            "- https://rebind-loopback.example/api\n"
+            "## Разрешённые локальные адреса\n"
+            "# - 127.0.0.1\n"
+            "# - localhost\n"
+            "# - rebind-loopback.example\n"
+        )
+        for idx, bad_comment_arg in enumerate(
+            [
+                {"mode": "http", "url": "http://127.0.0.1:8080/api", "scenarios": ["headers"]},
+                {"mode": "http", "url": "http://localhost:8080/api", "scenarios": ["headers"]},
+                {"mode": "http", "url": "http://[::1]:8080/api", "scenarios": ["headers"]},
+                {"mode": "http", "url": "https://rebind-loopback.example/api", "scenarios": ["headers"]},
+            ]
+        ):
+            msg_c, _ = await tool_guardrails._handle_tool_call(
+                {"id": f"cmt_{idx}", "function": {"name": "assessment_run", "arguments": bad_comment_arg}},
+                3,
+                idx,
+                registry,
+                fake_call_fn,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": False},
+                scope_text=comment_scope,
+            )
+            assert "Ошибка безопасности" in msg_c["content"], bad_comment_arg
+
+        # Unconditional block on link_local/metadata/multicast/unspecified/reserved even with opt-in
+        optin_meta_scope = (
+            "## Разрешённые цели\n"
+            "- http://169.254.169.254/latest/meta-data/\n"
+            "- http://0.0.0.0/\n"
+            "- http://224.0.0.1/\n"
+            "- https://rebind-meta.example/api\n"
+            "## allow private ips\n"
+            "- 169.254.169.254\n"
+            "- 169.254.0.0/16\n"
+            "- 0.0.0.0/8\n"
+            "- 224.0.0.0/4\n"
+            "- rebind-meta.example\n"
+        )
+        for idx, bad_meta_arg in enumerate(
+            [
+                {"mode": "http", "url": "http://169.254.169.254/latest/meta-data/", "scenarios": ["headers"]},
+                {"mode": "http", "url": "http://0.0.0.0/", "scenarios": ["headers"]},
+                {"mode": "http", "url": "http://224.0.0.1/", "scenarios": ["headers"]},
+                {"mode": "http", "url": "https://rebind-meta.example/api", "scenarios": ["headers"]},
+            ]
+        ):
+            msg_m, _ = await tool_guardrails._handle_tool_call(
+                {"id": f"meta_{idx}", "function": {"name": "assessment_run", "arguments": bad_meta_arg}},
+                4,
+                idx,
+                registry,
+                fake_call_fn,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": False},
+                scope_text=optin_meta_scope,
+            )
+            assert "Ошибка безопасности" in msg_m["content"], bad_meta_arg
+
+        # Hostname bullet opt-in in ## Разрешённые локальные адреса allows private DNS resolution
+        monkeypatch.setattr(
+            tool_guardrails.socket,
+            "getaddrinfo",
+            lambda host, *_a, **_kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("10.20.30.40", 0))]
+            if host == "internal.example.local"
+            else fake_getaddrinfo(host, *_a, **_kw),
+        )
+        ok_optin_host, _ = await tool_guardrails._handle_tool_call(
+            {
+                "id": "ok_optin_host",
+                "function": {
+                    "name": "assessment_run",
+                    "arguments": {"mode": "http", "url": "https://internal.example.local/api", "scenarios": ["headers"]},
+                },
+            },
+            5,
+            0,
+            registry,
+            fake_call_fn,
+            is_rpc=True,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": False},
+            scope_text=(
+                "## Разрешённые цели\n"
+                "- https://internal.example.local\n"
+                "## Разрешённые локальные адреса\n"
+                "- internal.example.local\n"
+            ),
+        )
+        assert '"results"' in ok_optin_host["content"]
+
+    asyncio.run(_run())
+    assert len(approval_prompts) == 3
+    assert len(host_calls) == 3
+
+
+def test_assessment_run_redacts_target_credentials_in_downstream_outputs(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    auth_tok = "target-jwt-secret-111"
+    ck_val = "target-cookie-secret-222"
+    owner_tok = "owner-jwt-secret-333"
+    owner_ck = "owner-cookie-secret-444"
+    owner_custom = "owner-apikey-secret-555"
+    other_tok = "other-token-secret-666"
+    other_ck = "other-cookie-secret-777"
+
+    args = {
+        "mode": "access",
+        "url": "https://example.org/api/items/1",
+        "access_kind": "object",
+        "authorization": f"Bearer {auth_tok}",
+        "cookie": f"sid={ck_val}; theme=light",
+        "owner": {
+            "authorization": f"Bearer {owner_tok}",
+            "cookie": f"o_sid={owner_ck}",
+            "api_key": owner_custom,
+        },
+        "other": {
+            "authorization": f"ApiKey {other_tok}",
+            "cookie": f"x_sid={other_ck}",
+        },
+    }
+
+    executed = []
+
+    def chat_fn(h, registry, on_delta=None):
+        tool_msgs = [m for m in h if m.get("role") == "tool"]
+        if len(tool_msgs) == 0:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "a1", "function": {"name": "assessment_run", "arguments": args}}],
+            }
+        if len(tool_msgs) == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "b1", "function": {"name": "bash", "arguments": {"command": "echo check"}}}],
+            }
+        return {"role": "assistant", "content": "done"}
+
+    async def call_fn(name, tool_args):
+        executed.append((name, tool_args))
+        if name == "assessment_run":
+            return (
+                f"echoed {auth_tok} and {ck_val} and {owner_tok} and {owner_ck} "
+                f"and {owner_custom} and {other_tok} and {other_ck}",
+                False,
+            )
+        return f"downstream bash leaked {owner_tok} and {other_ck}", False
+
+    registry = {
+        "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
+        "bash": (None, {"type": "function", "function": {"name": "bash"}}),
+    }
+
+    history, _ = asyncio.run(
+        rpc._run_turn(
+            [],
+            "check access",
+            registry,
+            chat_fn,
+            call_fn,
+            is_rpc=True,
+            bypass_state={"enabled": True},
+            max_steps=4,
+        )
+    )
+
+    assert executed[0] == ("assessment_run", args)
+    public = json.dumps({"events": events, "history": history}, ensure_ascii=False)
+    for secret_val in (auth_tok, ck_val, owner_tok, owner_ck, owner_custom, other_tok, other_ck):
+        assert secret_val not in public
+    tool_outputs = [m["content"] for m in history if m.get("role") == "tool"]
+    assert len(tool_outputs) == 2
+    assert "***" in tool_outputs[0]
+    assert "***" in tool_outputs[1]
+
+
+def test_pipe_rpc_end_to_end_with_app_controller(assessment_server):
+    """End-to-end pipe RPC: call_assessment_tool -> AppController._handle_rpc_event -> _AsyncStdinDispatcher."""
+    ctrl, base = assessment_server
+    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
+
+    async def _scenario():
+        pipe = _TestPipeReader()
+
+        class _ControllerStdin:
+            closed = False
+
+            def __init__(self):
+                self._buf = ""
+
+            def write(self, data: str) -> int:
+                self._buf += data
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    if line.strip():
+                        pipe.push(json.loads(line))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+
+        orig_emit = rpc_protocol._rpc_emit
+
+        def bridge_emit(ev: dict) -> None:
+            if ev.get("event") in ("assessment_request", "assessment_catalog_request"):
+                ctrl._handle_rpc_event(1, ev)
+            else:
+                orig_emit(ev)
+
+        try:
+            # Temporarily bridge _rpc_emit -> AppController._handle_rpc_event
+            old_fn = assessment_tools._rpc_emit
+            assessment_tools._rpc_emit = bridge_emit
+            try:
+                cat_out, cat_failed = await assessment_tools.call_assessment_tool(
+                    "assessment_catalog",
+                    {},
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+                assert not cat_failed
+                assert json.loads(cat_out)["api"]["checks"] == list(API_CHECKS)
+
+                out, failed = await assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]},
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+            finally:
+                assessment_tools._rpc_emit = old_fn
+            assert not failed
+            assert json.loads(out)["requests"] == 1
+        finally:
+            await disp.close()
+
+    asyncio.run(_scenario())
+
+
+def test_public_assessment_args_transparency_and_strict_bool():
+    raw_args = {
+        "mode": "api",
+        "url": "https://user:pw-top@api.example.org:8443/v2/users?page=2&author=alice&design=dark&token=sec-tok&api_key=sec-k&hmac_sig=sec-sig&clientSecret=sec-cs#sec-frag",
+        "readback_url": "https://api.example.org:8443/v2/users/1?include=profile&auth_code=sec-auth",
+        "other_url": "https://api.example.org:8443/v2/users/2?tab=info&password=sec-other-pw",
+        "openapi_url": "https://api.example.org:8443/openapi.json?key=sec-oa",
+        "checks": ["mass_assignment", "openapi_inventory"],
+        "request_method": "PATCH",
+        "parameter_location": "json",
+        "content_type": "application/json",
+        "include_unauth": True,
+        "cleanup": False,
+        "delay_ms": True,
+        "authorization": "Bearer top-secret-bearer",
+        "cookie": "sid=top-secret-cookie",
+        "custom_headers": {"X-API-Key": "custom-hdr-secret", "X-Tenant": "acme"},
+        "json_body": json.dumps({"role": "admin", "secretNote": "hidden-json-val"}),
+        "body": "email=user%40example.org&secretField=hidden-form-val",
+        "raw_request": (
+            "PUT /v2/users/1?api_key=raw-secret HTTP/1.1\r\n"
+            "Host: api.example.org:8443\r\n"
+            "Authorization: Bearer raw-hdr-secret\r\n"
+            "\r\n"
+            '{"name":"hidden-raw-val"}'
+        ),
+        "setup_request": {
+            "url": "https://api.example.org:8443/v2/sessions?token=setup-secret",
+            "request_method": "POST",
+            "authorization": "Bearer setup-secret-auth",
+            "body": '{"username":"alice","password":"setup-body-secret"}',
+            "extract": {"sid": "data.id"},
+        },
+        "owner": {
+            "authorization": "Bearer owner-secret-tok",
+            "url": "https://api.example.org:8443/v2/users/1",
+        },
+        "other": {
+            "cookie": "o_sid=other-secret-ck",
+        },
+    }
+    pub = assessment_tools.public_assessment_args(raw_args)
+    dumped = json.dumps(pub, ensure_ascii=False)
+    for leaked in (
+        "pw-top",
+        "sec-tok",
+        "sec-k",
+        "sec-sig",
+        "sec-cs",
+        "sec-frag",
+        "sec-auth",
+        "sec-other-pw",
+        "sec-oa",
+        "top-secret-bearer",
+        "top-secret-cookie",
+        "custom-hdr-secret",
+        "acme",
+        "hidden-json-val",
+        "hidden-form-val",
+        "raw-secret",
+        "raw-hdr-secret",
+        "hidden-raw-val",
+        "setup-secret",
+        "setup-secret-auth",
+        "setup-body-secret",
+        "owner-secret-tok",
+        "other-secret-ck",
+    ):
+        assert leaked not in dumped
+
+    assert "delay_ms" not in pub
+    assert pub["url"] == (
+        "https://api.example.org:8443/v2/users?page=2&author=alice&design=dark"
+        "&token=***&api_key=***&hmac_sig=***&clientSecret=***"
+    )
+    assert pub["readback_url"] == "https://api.example.org:8443/v2/users/1?include=profile&auth_code=***"
+    assert pub["other_url"] == "https://api.example.org:8443/v2/users/2?tab=info&password=***"
+    assert pub["openapi_url"] == "https://api.example.org:8443/openapi.json?key=***"
+    assert pub["owner_url"] == "https://api.example.org:8443/v2/users/1"
+    assert pub["json_body_keys"] == ["role", "secretNote"]
+    assert pub["body_keys"] == ["email", "secretField"]
+    assert pub["raw_request_summary"] == "PUT /v2/users/1"
+    assert pub["setup_summary"] == "POST /v2/sessions"
+    assert pub["has_authorization"] is True
+    assert pub["has_cookie"] is True
+    assert pub["has_custom_headers"] is True
+    assert pub["has_owner_creds"] is True
+    assert pub["has_other_creds"] is True
+    assert pub["include_unauth"] is True
+    assert pub["cleanup"] is False
+
+    # Valid int delay_ms is kept; non-'=' raw string is never treated as a body key; raw_request auth flags work
+    pub2 = assessment_tools.public_assessment_args(
+        {
+            "mode": "http",
+            "url": "https://example.org/items",
+            "delay_ms": 250,
+            "body": "secret-token-without-equals",
+            "raw_request": "GET /items HTTP/1.1\r\nHost: example.org\r\nCookie: sid=abc\r\nX-Custom-Hdr: val\r\n\r\n",
+            "other": {"url": "https://example.org/items/2?view=full"},
+        }
+    )
+    assert pub2["delay_ms"] == 250
+    assert "body_keys" not in pub2
+    assert pub2["raw_request_summary"] == "GET /items"
+    assert pub2["other_url"] == "https://example.org/items/2?view=full"
+    assert pub2["has_authorization"] is False
+    assert pub2["has_cookie"] is True
+    assert pub2["has_custom_headers"] is True
+    assert pub2["has_owner_creds"] is False
+    assert pub2["has_other_creds"] is False
+
+
+def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    executed = []
+
+    async def call_fn(name, args):
+        executed.append((name, args))
+        return json.dumps({"ok": True}), False
+
+    registry = {
+        "assessment_catalog": (None, assessment_tools.TOOL_DEFINITIONS["assessment_catalog"]),
+        "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
+    }
+
+    async def _scenario():
+        # 1) assessment_catalog is exempt from approval prompts even when bypass is False
+        pipe_cat = _TestPipeReader()
+        disp_cat = rpc_protocol._AsyncStdinDispatcher(pipe_cat, {"enabled": False})
+        disp_cat.start()
+        try:
+            msg_cat, quit_cat = await tool_guardrails._handle_tool_call(
+                {"id": "cat1", "function": {"name": "assessment_catalog", "arguments": {}}},
+                0,
+                0,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=disp_cat,
+                history_bytes=10,
+                bypass_state={"enabled": False},
+                scope_text="",
+            )
+            assert not quit_cat
+            assert not any(e.get("event") == "approval_request" for e in events)
+            tr_cat = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "cat1")
+            assert tr_cat["approved"] is True and tr_cat["auto_approved"] is True
+        finally:
+            await disp_cat.close()
+
+        # 2) Read-only GET assessment_run (including explicit GET graphql_schema) auto-approves when bypass is True
+        for ro_idx, ro_args in enumerate(
+            [
+                {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure", "rate_limit"]},
+                {"mode": "api", "url": "https://example.org/graphql", "request_method": "GET", "checks": ["graphql_schema"]},
+                {
+                    "mode": "api",
+                    "url": "https://example.org/graphql",
+                    "raw_request": "GET /graphql HTTP/1.1\r\nHost: example.org\r\n\r\n",
+                    "checks": ["graphql_schema"],
+                },
+            ]
+        ):
+            events.clear()
+            executed.clear()
+            pipe_ro = _TestPipeReader()
+            disp_ro = rpc_protocol._AsyncStdinDispatcher(pipe_ro, {"enabled": True})
+            disp_ro.start()
+            try:
+                msg_ro, _ = await tool_guardrails._handle_tool_call(
+                    {
+                        "id": f"ro_{ro_idx}",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": ro_args,
+                        },
+                    },
+                    0,
+                    ro_idx,
+                    registry,
+                    call_fn,
+                    is_rpc=True,
+                    reader=disp_ro,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text="## Разрешённые цели\n- https://example.org\n",
+                )
+                assert not any(e.get("event") == "approval_request" for e in events), ro_args
+                assert len(executed) == 1
+            finally:
+                await disp_ro.close()
+
+        # 3) Mutating assessment_run (including graphql_schema without explicit GET) NEVER auto-approves
+        mutating_cases = [
+            {"mode": "api", "url": "https://example.org/graphql", "checks": ["graphql_schema"]},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["nosql_operator"], "json_body": '{"k":"v"}', "field": "k"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["mass_assignment"], "json_body": '{"k":"v"}'},
+            {"mode": "http", "url": "https://example.org/api", "request_method": "PUT", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "http", "url": "https://example.org/api", "request_method": "PATCH", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "http", "url": "https://example.org/api", "request_method": "DELETE", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "http", "url": "https://example.org/api", "raw_request": "DELETE /api HTTP/1.1\r\nHost: example.org\r\n\r\n", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "setup_request": {"url": "https://example.org/login", "request_method": "POST", "body": '{"u":"a"}'}},
+            {"mode": "access", "url": "https://example.org/api", "owner": {"request_method": "PATCH", "authorization": "Bearer a"}, "other": {"authorization": "Bearer b"}},
+        ]
+        for idx, mut_args in enumerate(mutating_cases):
+            events.clear()
+            executed.clear()
+            pipe_m = _TestPipeReader()
+            bypass_state = {"enabled": True}
+            disp_m = rpc_protocol._AsyncStdinDispatcher(pipe_m, bypass_state)
+            disp_m.start()
+            try:
+                call_id = f"mut_{idx}"
+                task = asyncio.create_task(
+                    tool_guardrails._handle_tool_call(
+                        {"id": call_id, "function": {"name": "assessment_run", "arguments": mut_args}},
+                        idx,
+                        0,
+                        registry,
+                        call_fn,
+                        is_rpc=True,
+                        reader=disp_m,
+                        history_bytes=10,
+                        bypass_state=bypass_state,
+                        scope_text="## Разрешённые цели\n- https://example.org\n",
+                    )
+                )
+                for _ in range(50):
+                    if any(e.get("event") == "approval_request" and e.get("id") == call_id for e in events):
+                        break
+                    await asyncio.sleep(0.01)
+                assert any(e.get("event") == "approval_request" and e.get("id") == call_id for e in events), mut_args
+                # Even sending set_bypass=True mid-wait must NOT approve mutating assessment_run
+                pipe_m.push({"cmd": "set_bypass", "enabled": True})
+                await asyncio.sleep(0.05)
+                assert not task.done(), mut_args
+                assert executed == []
+                # Deny on odd indices, approve on even indices
+                allow = idx % 2 == 0
+                pipe_m.push({"cmd": "approval", "id": call_id, "allow": allow})
+                msg_m, _ = await asyncio.wait_for(task, timeout=1.0)
+                tr_m = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == call_id)
+                assert tr_m["auto_approved"] is False
+                if allow:
+                    assert tr_m["approved"] is True
+                    assert len(executed) == 1
+                else:
+                    assert tr_m["approved"] is False
+                    assert msg_m["content"] == "Отказано"
+                    assert executed == []
+            finally:
+                await disp_m.close()
+
+    asyncio.run(_scenario())
+
+    # 4) CLI mode: assessment_catalog auto-allows without input(), while mutating assessment_run still prompts even under bypass=True
+    cli_shown = []
+    monkeypatch.setattr(tool_guardrails, "_show_output", cli_shown.append)
+    cli_prompts = []
+
+    def fake_input(prompt=""):
+        cli_prompts.append(prompt)
+        return "n"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    async def _cli_scenario():
+        msg_cat, _ = await tool_guardrails._handle_tool_call(
+            {"id": "cli_cat", "function": {"name": "assessment_catalog", "arguments": {}}},
+            0,
+            0,
+            registry,
+            call_fn,
+            is_rpc=False,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": False},
+            scope_text="",
+        )
+        assert cli_prompts == []
+        assert msg_cat["content"] == json.dumps({"ok": True})
+
+        msg_mut, _ = await tool_guardrails._handle_tool_call(
+            {
+                "id": "cli_mut",
+                "function": {
+                    "name": "assessment_run",
+                    "arguments": {"mode": "http", "url": "https://example.org/api", "request_method": "DELETE", "scenarios": ["reflection"], "parameter": "q"},
+                },
+            },
+            0,
+            1,
+            registry,
+            call_fn,
+            is_rpc=False,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": True},
+            scope_text="## Разрешённые цели\n- https://example.org\n",
+        )
+        assert len(cli_prompts) == 1
+        assert msg_mut["content"] == "Отказано"
+
+    asyncio.run(_cli_scenario())
+
+
+def test_per_turn_assessment_run_rate_cap(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    executed = []
+    step_idx = {"n": 0}
+
+    def chat_fn(h, registry, on_delta=None):
+        step_idx["n"] += 1
+        if step_idx["n"] == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "cat_0", "function": {"name": "assessment_catalog", "arguments": {}}},
+                    *[
+                        {
+                            "id": f"run_{i}",
+                            "function": {
+                                "name": "assessment_run",
+                                "arguments": {"mode": "http", "url": "https://example.org/a", "scenarios": ["headers"]},
+                            },
+                        }
+                        for i in range(8)
+                    ],
+                ],
+            }
+        return {"role": "assistant", "content": "finished"}
+
+    async def call_fn(name, args):
+        executed.append(name)
+        if name == "assessment_catalog":
+            return json.dumps(assessment_tools.CATALOG), False
+        return '{"results":[],"findings":[],"requests":1}', False
+
+    registry = {
+        "assessment_catalog": (None, assessment_tools.TOOL_DEFINITIONS["assessment_catalog"]),
+        "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
+    }
+
+    history1, _ = asyncio.run(
+        rpc._run_turn(
+            [],
+            "scan loop",
+            registry,
+            chat_fn,
+            call_fn,
+            is_rpc=True,
+            bypass_state={"enabled": True},
+            max_steps=4,
+        )
+    )
+    assert executed.count("assessment_catalog") == 1
+    assert executed.count("assessment_run") == tool_guardrails.MAX_ASSESSMENT_RUNS_PER_TURN
+    tool_msgs = [m for m in history1 if m.get("role") == "tool"]
+    assert len(tool_msgs) == 9
+    for blocked_id in ("run_6", "run_7"):
+        blocked_res = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == blocked_id)
+        assert blocked_res["is_error"] is True
+        assert "лимит" in blocked_res["output"].lower()
+
+    # A new user turn resets the per-turn assessment_run budget
+    step_idx["n"] = 0
+    executed.clear()
+    events.clear()
+    asyncio.run(
+        rpc._run_turn(
+            [],
+            "second turn",
+            registry,
+            chat_fn,
+            call_fn,
+            is_rpc=True,
+            bypass_state={"enabled": True},
+            max_steps=4,
+        )
+    )
+    assert executed.count("assessment_run") == tool_guardrails.MAX_ASSESSMENT_RUNS_PER_TURN
+
+
+def test_bounded_assessment_output_and_non_json_http_error(monkeypatch):
+    huge_payload = {
+        "requests": 14,
+        "method": "GET",
+        "results": [
+            {"scenario": f"check_{i}", "status": "finding", "detail": "D" * 300}
+            for i in range(12)
+        ],
+        "findings": [
+            {
+                "rule": f"api.rule-{i}",
+                "severity": "medium",
+                "title": f"Finding {i} " + ("T" * 120),
+                "evidence": "E" * 900,
+                "recommendation": "R" * 400,
+            }
+            for i in range(15)
+        ],
+        "spec_summary": {"server_urls": [f"https://example.org/v{i}" for i in range(20)]},
+    }
+
+    captured = []
+    monkeypatch.setattr(assessment_tools, "_rpc_emit", captured.append)
+
+    async def _test_rpc_bound():
+        disp = rpc_protocol._AsyncStdinDispatcher(_TestPipeReader(), {"enabled": True})
+        disp.start()
+        try:
+            task = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"]},
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+            )
+            for _ in range(50):
+                if captured:
+                    break
+                await asyncio.sleep(0.01)
+            req_id = captured[0]["request_id"]
+            fut = disp._pending_assessments.pop(req_id)
+            fut.set_result((200, huge_payload))
+            out, is_err = await task
+            assert not is_err
+            assert len(out) <= config.TOOL_OUTPUT_MAX_CHARS
+            parsed = json.loads(out)
+            assert isinstance(parsed, dict)
+            assert isinstance(parsed["results"], list)
+            assert isinstance(parsed["findings"], list)
+            assert parsed["requests"] == 14
+        finally:
+            await disp.close()
+
+    asyncio.run(_test_rpc_bound())
+
+    # Even a huge single error string bounds cleanly as valid JSON <= TOOL_OUTPUT_MAX_CHARS
+    bounded_err = assessment_tools._bounded_assessment_json(
+        {"results": [], "findings": [], "requests": 0, "error": "X" * 10000}
+    )
+    assert len(bounded_err) <= config.TOOL_OUTPUT_MAX_CHARS
+    assert json.loads(bounded_err)["error"].startswith("X")
+
+    # Non-JSON HTTP errors propagate exact HTTP status codes cleanly
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str):
+            self.status_code = status_code
+            self.text = text
+
+        def json(self):
+            raise ValueError("not json")
+
+    for status_code, body_text in ((429, "Rate limit exceeded"), (502, "<html>Bad Gateway</html>")):
+        class _FakeAsyncClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, *a, **kw):
+                return _FakeResp(status_code, body_text)
+
+        monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeAsyncClient)
+        out, err = asyncio.run(
+            assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "http", "url": "https://example.org", "scenarios": ["headers"]},
+                ("tok", 9999),
+            )
+        )
+        assert err is True
+        assert f"HTTP {status_code}" in out
+
+
+def test_schema_sync_live_catalog_fallback_and_p1_guardrails(monkeypatch):
+    params = assessment_tools.TOOL_DEFINITIONS["assessment_run"]["function"]["parameters"]
+    assert params["additionalProperties"] is False
+    props = params["properties"]
+    assert props["request_method"]["enum"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    assert props["checks"]["items"]["enum"] == list(API_CHECKS)
+    for expected_prop in (
+        "custom_headers",
+        "content_type",
+        "other_url",
+        "include_unauth",
+        "verb_tampering",
+        "openapi_spec",
+        "openapi_url",
+        "extra_fields",
+        "cleanup",
+        "setup_request",
+        "owner",
+        "other",
+    ):
+        assert expected_prop in props
+
+    # Live assessment_catalog RPC fallback on missing dispatcher, timeout, and non-200
+    async def _test_catalog_fallback():
+        out_missing, err_missing = await assessment_tools.call_assessment_tool(
+            "assessment_catalog", {}, ("rpc", 0)
+        )
+        assert not err_missing
+        assert json.loads(out_missing)["api"]["checks"] == list(API_CHECKS)
+
+        disp = rpc_protocol._AsyncStdinDispatcher(_TestPipeReader(), {"enabled": True})
+        disp.start()
+        try:
+            out_to, err_to = await assessment_tools.call_assessment_tool(
+                "assessment_catalog", {}, ("rpc", 0), dispatcher=disp, timeout=0.05
+            )
+            assert not err_to
+            assert json.loads(out_to)["api"]["checks"] == list(API_CHECKS)
+            assert disp._pending_assessments == {}
+
+            # Non-200 assessment_catalog_result also falls back cleanly to local CATALOG
+            cat_events = []
+            monkeypatch.setattr(assessment_tools, "_rpc_emit", cat_events.append)
+            task_non200 = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_catalog", {}, ("rpc", 0), dispatcher=disp
+                )
+            )
+            for _ in range(50):
+                if cat_events:
+                    break
+                await asyncio.sleep(0.01)
+            req_id = cat_events[0]["request_id"]
+            disp._pending_assessments.pop(req_id).set_result((500, {"error": "boom"}))
+            out_500, err_500 = await asyncio.wait_for(task_non200, timeout=1.0)
+            assert not err_500
+            assert json.loads(out_500)["api"]["checks"] == list(API_CHECKS)
+        finally:
+            await disp.close()
+
+    asyncio.run(_test_catalog_fallback())
+
+    # P1 guardrail validation for custom_headers, other_url, openapi_url, setup_request, mass_assignment without readback_url
+    events = []
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    scope_txt = "## Разрешённые цели\n- https://example.org\n"
+    registry = {"assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"])}
+
+    async def _noop_call(name, args):
+        return '{"results":[],"findings":[]}', False
+
+    async def _test_guardrails():
+        bad_cases = [
+            {"mode": "access", "url": "https://example.org/items/1", "other_url": "http://169.254.169.254/latest"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["openapi_inventory"], "openapi_url": "https://evil.example/openapi.json"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "custom_headers": {"X-Test": "bad\r\nInjected: 1"}},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "custom_headers": {"Host": "evil.example"}},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "setup_request": {"url": "http://127.0.0.1:8080/init", "request_method": "GET"}},
+            {"mode": "http", "url": "https://example.org/api", "scenarios": ["headers"], "delay_ms": True},
+        ]
+        for idx, bad in enumerate(bad_cases):
+            msg, _ = await tool_guardrails._handle_tool_call(
+                {"id": f"p1_bad_{idx}", "function": {"name": "assessment_run", "arguments": bad}},
+                0,
+                idx,
+                registry,
+                _noop_call,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": True},
+                scope_text=scope_txt,
+            )
+            assert "Ошибка" in msg["content"], (bad, msg)
+
+        # mass_assignment without explicit readback_url is permitted in P1 (and prompts manually)
+        pipe = _TestPipeReader()
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+        try:
+            task = asyncio.create_task(
+                tool_guardrails._handle_tool_call(
+                    {
+                        "id": "ma_auto_rb",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {
+                                "mode": "api",
+                                "url": "https://example.org/users",
+                                "checks": ["mass_assignment"],
+                                "json_body": '{"name":"a"}',
+                            },
+                        },
+                    },
+                    1,
+                    0,
+                    registry,
+                    _noop_call,
+                    is_rpc=True,
+                    reader=disp,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text=scope_txt,
+                )
+            )
+            for _ in range(50):
+                if any(e.get("event") == "approval_request" and e.get("id") == "ma_auto_rb" for e in events):
+                    break
+                await asyncio.sleep(0.01)
+            pipe.push({"cmd": "approval", "id": "ma_auto_rb", "allow": True})
+            ok_msg, _ = await asyncio.wait_for(task, timeout=1.0)
+            assert '"results"' in ok_msg["content"]
+        finally:
+            await disp.close()
+
+    asyncio.run(_test_guardrails())
+
+
+def test_bounded_assessment_json_preserves_owasp_cwe_and_compact_diagnostics(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
+
+    # 1) Large payload > 4000 chars preserves owasp_api/cwe and compact diagnostics + baseline_vs_probe
+    large_payload = {
+        "requests": 12,
+        "method": "PATCH",
+        "results": [
+            {
+                "scenario": f"check_{i}",
+                "status": "finding",
+                "detail": f"Check {i}: " + ("D" * 240),
+                "diagnostics": {
+                    "method": "PATCH",
+                    "path": f"/api/v2/orders/{i}/items",
+                    "status": 200,
+                    "content_type": "application/json",
+                    "bytes": 512 + i,
+                    "duration_ms": 14 + i,
+                    "owasp_api": "API3:2023",
+                    "cwe": "CWE-915",
+                    "baseline_vs_probe": {
+                        "baseline_status": 200,
+                        "baseline_bytes": 400,
+                        "probe_status": 200,
+                        "probe_bytes": 512 + i,
+                        "added_keys": [f"added_{i}_{k}" for k in range(16)],
+                        "removed_keys": [f"removed_{i}_{k}" for k in range(10)],
+                        "changed_keys": [f"changed_{i}_{k}" for k in range(10)],
+                    },
+                },
+            }
+            for i in range(6)
+        ],
+        "findings": [
+            {
+                "rule": "api.mass-assignment",
+                "severity": "low",
+                "title": f"Mass assignment {i} " + ("T" * 100),
+                "evidence": "E" * 600,
+                "recommendation": "R" * 300,
+                "owasp_api": "API3:2023",
+                "cwe": "CWE-915",
+            }
+            for i in range(6)
+        ],
+    }
+
+    bounded = assessment_tools._bounded_assessment_json(large_payload)
+    assert len(bounded) <= config.TOOL_OUTPUT_MAX_CHARS
+    parsed = json.loads(bounded)
+    assert parsed["requests"] == 12
+    assert len(parsed["results"]) == 6
+    assert len(parsed["findings"]) >= 1
+    for f in parsed["findings"]:
+        assert f["owasp_api"] == "API3:2023"
+        assert f["cwe"] == "CWE-915"
+    for r in parsed["results"]:
+        d = r["diagnostics"]
+        assert d["method"] == "PATCH"
+        assert d["path"].startswith("/api/v2/orders/")
+        assert d["status"] == 200
+        assert d["bytes"] >= 512
+        assert d["duration_ms"] >= 14
+        assert d["owasp_api"] == "API3:2023"
+        assert d["cwe"] == "CWE-915"
+        bvp = d["baseline_vs_probe"]
+        assert bvp["baseline_status"] == 200
+        assert bvp["baseline_bytes"] == 400
+        assert bvp["probe_status"] == 200
+        assert bvp["probe_bytes"] >= 512
+        assert bvp.get("added_count") == 16 or len(bvp.get("added_keys", [])) > 0
+
+    # 2) Extreme compaction collapses baseline_vs_probe key lists into *_count cleanly
+    extreme_payload = {
+        "requests": 16,
+        "results": [
+            {
+                "scenario": f"s_{i}",
+                "status": "finding",
+                "detail": "D" * 150,
+                "diagnostics": {
+                    "method": "POST",
+                    "path": f"/api/resource/{i}/very-long-segment-" + ("x" * 80),
+                    "status": 200,
+                    "content_type": "application/json",
+                    "bytes": 1000,
+                    "duration_ms": 25,
+                    "owasp_api": "API1:2023",
+                    "cwe": "CWE-639",
+                    "baseline_vs_probe": {
+                        "baseline_status": 200,
+                        "baseline_bytes": 900,
+                        "probe_status": 200,
+                        "probe_bytes": 1000,
+                        "added_keys": [f"extra_added_key_{i}_{k}" for k in range(20)],
+                        "removed_keys": [f"extra_removed_key_{i}_{k}" for k in range(20)],
+                        "changed_keys": [f"extra_changed_key_{i}_{k}" for k in range(20)],
+                    },
+                },
+            }
+            for i in range(12)
+        ],
+        "findings": [
+            {
+                "rule": "active.access-comparison",
+                "severity": "medium",
+                "title": f"BOLA {i}",
+                "evidence": "Ev" * 200,
+                "recommendation": "Rec" * 100,
+                "owasp_api": "API1:2023",
+                "cwe": "CWE-639",
+            }
+            for i in range(8)
+        ],
+    }
+    bounded_extreme = assessment_tools._bounded_assessment_json(extreme_payload)
+    assert len(bounded_extreme) <= config.TOOL_OUTPUT_MAX_CHARS
+    parsed_extreme = json.loads(bounded_extreme)
+    assert parsed_extreme["results"], parsed_extreme
+    d0 = parsed_extreme["results"][0]["diagnostics"]
+    assert d0["owasp_api"] == "API1:2023"
+    assert d0["cwe"] == "CWE-639"
+    assert d0["baseline_vs_probe"]["added_count"] == 20
+    assert d0["baseline_vs_probe"]["removed_count"] == 20
+    assert d0["baseline_vs_probe"]["changed_count"] == 20
+
+    # 3) End-to-end through call_assessment_tool (both HTTP and RPC pipe)
+    def fake_api_runner(body, scope_text, *, cancel_event=None):
+        return {
+            "results": [
+                {
+                    "scenario": "json_exposure",
+                    "status": "finding",
+                    "detail": "Найдено 1 чувствительное поле",
+                    "diagnostics": {
+                        "method": "GET",
+                        "path": "/api/profile",
+                        "status": 200,
+                        "content_type": "application/json",
+                        "bytes": 256,
+                        "duration_ms": 5,
+                        "owasp_api": "API3:2023",
+                        "cwe": "CWE-200",
+                    },
+                }
+            ],
+            "findings": [
+                {
+                    "rule": "api.sensitive-fields",
+                    "severity": "medium",
+                    "title": "Чувствительные поля",
+                    "evidence": "GET /api/profile: api_key",
+                    "recommendation": "Удалите лишние поля.",
+                    "owasp_api": "API3:2023",
+                    "cwe": "CWE-200",
+                }
+            ],
+            "requests": 1,
+            "method": "GET",
+        }
+
+    monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", fake_api_runner)
+
+    async def _roundtrip():
+        http_out, http_err = await assessment_tools.call_assessment_tool(
+            "assessment_run",
+            {"mode": "api", "url": f"{base}/api/profile", "checks": ["json_exposure"]},
+            (ctrl._assessment_tool_token, ctrl.port),
+        )
+        assert not http_err
+        http_data = json.loads(http_out)
+        assert http_data["results"][0]["diagnostics"]["owasp_api"] == "API3:2023"
+        assert http_data["results"][0]["diagnostics"]["cwe"] == "CWE-200"
+        assert http_data["findings"][0]["owasp_api"] == "API3:2023"
+        assert http_data["findings"][0]["cwe"] == "CWE-200"
+
+        pipe = _TestPipeReader()
+
+        class _ControllerStdin:
+            closed = False
+
+            def __init__(self):
+                self._buf = ""
+
+            def write(self, data: str) -> int:
+                self._buf += data
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    if line.strip():
+                        pipe.push(json.loads(line))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+        old_emit = assessment_tools._rpc_emit
+        assessment_tools._rpc_emit = lambda ev: ctrl._handle_rpc_event(1, ev)
+        try:
+            rpc_out, rpc_err = await assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "api", "url": f"{base}/api/profile", "checks": ["json_exposure"]},
+                ("rpc", 0),
+                dispatcher=disp,
+            )
+            assert not rpc_err
+            rpc_data = json.loads(rpc_out)
+            assert rpc_data["results"][0]["diagnostics"]["cwe"] == "CWE-200"
+            assert rpc_data["findings"][0]["owasp_api"] == "API3:2023"
+        finally:
+            assessment_tools._rpc_emit = old_emit
+            await disp.close()
+
+    asyncio.run(_roundtrip())
+
+
+def test_lock_contention_409_and_token_rotation_through_call_assessment_tool(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_runner(body, scope_text, *, cancel_event=None):
+        started.set()
+        if not release.wait(timeout=3.0):
+            raise RuntimeError("timed out waiting for release")
+        return {
+            "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+            "findings": [],
+            "requests": 1,
+        }
+
+    monkeypatch.setattr("qwen_ui_server.controller.run_assessment", slow_runner)
+    payload = {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]}
+
+    ui_results: list[tuple[int, dict]] = []
+
+    def _run_ui():
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            r = client.post(
+                f"{base}/api/assessment/run",
+                json=payload,
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            ui_results.append((r.status_code, r.json()))
+
+    ui_thread = threading.Thread(target=_run_ui, daemon=True)
+    ui_thread.start()
+    try:
+        assert started.wait(timeout=2.0)
+
+        async def _contend():
+            # HTTP chat bridge gets 409 error
+            out_http, err_http = await assessment_tools.call_assessment_tool(
+                "assessment_run",
+                payload,
+                (ctrl._assessment_tool_token, ctrl.port),
+            )
+            assert err_http is True
+            assert "Другая проверка" in json.loads(out_http)["error"]
+
+            # Pipe RPC bridge also gets 409 error from AppController
+            pipe = _TestPipeReader()
+
+            class _ControllerStdin:
+                closed = False
+
+                def __init__(self):
+                    self._buf = ""
+
+                def write(self, data: str) -> int:
+                    self._buf += data
+                    while "\n" in self._buf:
+                        line, self._buf = self._buf.split("\n", 1)
+                        if line.strip():
+                            pipe.push(json.loads(line))
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+            with ctrl._lock:
+                ctrl._session_gen = 1
+                ctrl._session["status"] = "running"
+                ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+
+            disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+            disp.start()
+            old_emit = assessment_tools._rpc_emit
+            assessment_tools._rpc_emit = lambda ev: ctrl._handle_rpc_event(1, ev)
+            try:
+                out_rpc, err_rpc = await assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    payload,
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+                assert err_rpc is True
+                assert "Другая проверка" in json.loads(out_rpc)["error"]
+            finally:
+                assessment_tools._rpc_emit = old_emit
+                await disp.close()
+
+        asyncio.run(_contend())
+    finally:
+        release.set()
+        ui_thread.join(timeout=2.0)
+
+    assert ui_results and ui_results[0][0] == 200
+    assert not ctrl._assessment_lock.locked()
+
+    # Once UI finishes, chat assessment succeeds; after crash rotation, old token is rejected with HTTP 403
+    async def _after_release_and_rotation():
+        ok_out, ok_err = await assessment_tools.call_assessment_tool(
+            "assessment_run",
+            payload,
+            (ctrl._assessment_tool_token, ctrl.port),
+        )
+        assert not ok_err and json.loads(ok_out)["requests"] == 1
+
+        old_tok = ctrl._assessment_tool_token
+        ctrl._fail_session(ctrl._session_gen, "container crashed")
+        rot_out, rot_err = await assessment_tools.call_assessment_tool(
+            "assessment_run",
+            payload,
+            (old_tok, ctrl.port),
+        )
+        assert rot_err is True and json.loads(rot_out)["error"] == "Forbidden"
+
+    asyncio.run(_after_release_and_rotation())
+
+
+def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_end_to_end(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
+
+    events: list[dict] = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(config, "SCOPE_PATH", ctrl.scope_path)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: ctrl.scope_path.read_text(encoding="utf-8"))
+    monkeypatch.setattr(
+        rpc,
+        "_read_scope_with_status",
+        lambda: (ctrl.scope_path.read_text(encoding="utf-8"), False),
+    )
+
+    started = threading.Event()
+    host_cancelled = threading.Event()
+
+    def slow_runner(body, scope_text, *, cancel_event=None):
+        started.set()
+        assert cancel_event is not None
+        if cancel_event.wait(timeout=3.0):
+            host_cancelled.set()
+        return {
+            "results": [{"scenario": "headers", "status": "error", "detail": "cancelled"}],
+            "findings": [],
+            "requests": 0,
+        }
+
+    monkeypatch.setattr("qwen_ui_server.controller.run_assessment", slow_runner)
+    req_payload = {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]}
+
+    async def call_fn(name, arguments):
+        return await assessment_tools.call_assessment_tool(name, arguments, ("rpc", 0))
+
+    async def _scenario():
+        pipe = _TestPipeReader()
+        monkeypatch.setattr(rpc, "_AsyncLineReader", lambda _s: pipe)
+
+        class _ControllerStdin:
+            closed = False
+
+            def __init__(self):
+                self._buf = ""
+
+            def write(self, data: str) -> int:
+                self._buf += data
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    if line.strip():
+                        pipe.push(json.loads(line))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+            ctrl._session["phase"] = "running_tool"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+
+        orig_emit = rpc_protocol._rpc_emit
+
+        def bridge_emit(ev: dict) -> None:
+            if ev.get("event") in ("assessment_request", "assessment_catalog_request"):
+                ctrl._handle_rpc_event(1, ev)
+            else:
+                orig_emit(ev)
+
+        old_assess_emit = assessment_tools._rpc_emit
+        assessment_tools._rpc_emit = bridge_emit
+
+        def chat_fn(h, registry, on_delta=None):
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c_inflight", "function": {"name": "assessment_run", "arguments": req_payload}}
+                ],
+            }
+
+        rpc_task = asyncio.create_task(
+            rpc._run_rpc(
+                config.build_parser().parse_args(["--rpc", "--bypass-permissions"]),
+                assessment_tools.TOOL_DEFINITIONS,
+                chat_fn,
+                call_fn,
+                bypass_state={"enabled": True},
+                llm_config={
+                    "provider": "ollama",
+                    "model": "m",
+                    "base_url": "http://127.0.0.1:11434",
+                    "api_key": "",
+                    "history_limit": 240000,
+                    "max_steps": 4,
+                },
+            )
+        )
+        try:
+            pipe.push({"cmd": "prompt", "text": "run slow check"})
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+            assert ctrl._assessment_lock.locked()
+
+            st_cancel, _ = ctrl.cancel_turn()
+            assert st_cancel == 200
+
+            for _ in range(200):
+                if any(e.get("event") == "cancelled" for e in events) and host_cancelled.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert any(e.get("event") == "cancelled" for e in events)
+            assert host_cancelled.is_set()
+
+            for _ in range(100):
+                if not ctrl._assessment_lock.locked():
+                    break
+                await asyncio.sleep(0.01)
+            assert not ctrl._assessment_lock.locked()
+        finally:
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=2.0)
+            assessment_tools._rpc_emit = old_assess_emit
+
+    asyncio.run(_scenario())
+
+    # After cancel_turn() releases _assessment_lock, subsequent assessment runs cleanly
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.run_assessment",
+        lambda body, scope_text, *, cancel_event=None: {
+            "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+            "findings": [],
+            "requests": 1,
+        },
+    )
+    st_after, out_after = ctrl.run_http_assessment(req_payload)
+    assert st_after == 200
+    assert out_after["requests"] == 1
+
+
+def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
+    assessment_server, monkeypatch
+):
+    ctrl, base = assessment_server
+    req_payload = {"mode": "http", "url": "https://example.org", "scenarios": ["headers"]}
+
+    # 1) Live server rejects malformed JSON body with HTTP 400 JSON error
+    with httpx.Client(trust_env=False, timeout=2.0) as client:
+        r_bad = client.post(
+            f"{base}/api/assessment/tool-run",
+            content=b"{malformed",
+            headers={
+                "X-Qwen-Assessment-Token": ctrl._assessment_tool_token,
+                "Content-Type": "application/json",
+            },
+        )
+        assert r_bad.status_code == 400
+        assert "JSON" in r_bad.json()["error"]
+
+    # 2) call_assessment_tool HTTP error handling for malformed JSON / non-dict JSON / non-JSON error status
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str, json_val=None, json_exc: Exception | None = None):
+            self.status_code = status_code
+            self.text = text
+            self._json_val = json_val
+            self._json_exc = json_exc
+
+        def json(self):
+            if self._json_exc is not None:
+                raise self._json_exc
+            return self._json_val
+
+    cases = [
+        (200, "{not json", None, ValueError("bad json"), "не JSON"),
+        (200, "[]", [], None, "некорректный ответ"),
+        (502, "[]", [], None, "HTTP 502"),
+        (400, "Bad Request text", None, ValueError("no json"), "HTTP 400"),
+        (503, "Service Unavailable", None, ValueError("no json"), "HTTP 503"),
+    ]
+    for status_code, body_text, json_val, json_exc, expected_sub in cases:
+        class _FakeClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, *a, **kw):
+                return _FakeResp(status_code, body_text, json_val=json_val, json_exc=json_exc)
+
+        monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeClient)
+        out, err = asyncio.run(
+            assessment_tools.call_assessment_tool(
+                "assessment_run",
+                req_payload,
+                ("tok", 9999),
+            )
+        )
+        assert err is True
+        assert expected_sub in out
+
+    # 3) RPC malformed JSON line on pipe emits error without crashing and non-dict payload returns error
+    events: list[dict] = []
+    monkeypatch.setattr(rpc_protocol, "_rpc_emit", events.append)
+    monkeypatch.setattr(assessment_tools, "_rpc_emit", events.append)
+
+    async def _rpc_malformed():
+        pipe = _TestPipeReader()
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+        try:
+            # Push raw malformed JSON line directly into _lines
+            pipe._lines.append("{not-valid-json\n")
+            for _ in range(50):
+                if any(e.get("event") == "error" for e in events):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(e.get("event") == "error" for e in events)
+
+            task = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    req_payload,
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+            )
+            for _ in range(50):
+                if any(e.get("event") == "assessment_request" for e in events):
+                    break
+                await asyncio.sleep(0.01)
+            req_id = next(e["request_id"] for e in events if e.get("event") == "assessment_request")
+            pipe.push({"cmd": "assessment_result", "request_id": req_id, "status": 200, "payload": ["not-a-dict"]})
+            out, is_err = await asyncio.wait_for(task, timeout=1.0)
+            assert is_err is True
+            assert "некорректный ответ" in json.loads(out)["error"]
+        finally:
+            await disp.close()
+
+    asyncio.run(_rpc_malformed())
+
+
