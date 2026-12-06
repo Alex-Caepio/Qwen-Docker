@@ -5,32 +5,250 @@ class MockTextNode {
   constructor(value) {
     this.nodeType = 3;
     this.nodeValue = String(value ?? "");
+    this.parentNode = null;
   }
 
   get textContent() {
     return this.nodeValue;
   }
+
+  remove() {
+    if (this.parentNode) {
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx !== -1) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+  }
+}
+
+class MockClassList {
+  constructor(owner) {
+    this.owner = owner;
+  }
+
+  _tokens() {
+    return String(this.owner.className || "").split(/\s+/).filter(Boolean);
+  }
+
+  _save(tokens) {
+    this.owner.className = tokens.join(" ");
+  }
+
+  contains(cls) {
+    return this._tokens().includes(cls);
+  }
+
+  add(...classes) {
+    const set = new Set(this._tokens());
+    for (const c of classes) {
+      if (c) set.add(c);
+    }
+    this._save(Array.from(set));
+  }
+
+  remove(...classes) {
+    const drop = new Set(classes);
+    this._save(this._tokens().filter((c) => !drop.has(c)));
+  }
+
+  toggle(cls, force) {
+    const has = this.contains(cls);
+    const next = force === undefined ? !has : Boolean(force);
+    if (next) this.add(cls);
+    else this.remove(cls);
+    return next;
+  }
+}
+
+function toDataAttrName(prop) {
+  return `data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+}
+
+function fromDataAttrName(attr) {
+  return attr.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function matchesSingleSelector(el, rawSel) {
+  let sel = rawSel.trim();
+  if (!sel) return false;
+  let mustBeChecked = false;
+  let mustNotBeDisabled = false;
+  let forbiddenTabindex = null;
+
+  if (sel.includes(":checked")) {
+    mustBeChecked = true;
+    sel = sel.replaceAll(":checked", "");
+  }
+  if (sel.includes(":not([disabled])")) {
+    mustNotBeDisabled = true;
+    sel = sel.replaceAll(":not([disabled])", "");
+  }
+  const notTab = sel.match(/:not\(\[tabindex="([^"]+)"\]\)/);
+  if (notTab) {
+    forbiddenTabindex = notTab[1];
+    sel = sel.replace(notTab[0], "");
+  }
+
+  const attrMatches = [];
+  sel = sel.replace(/\[([^\]=]+)(?:="([^"]*)")?\]/g, (_, name, val) => {
+    attrMatches.push([name.trim(), val]);
+    return "";
+  });
+
+  const idMatch = sel.match(/#([A-Za-z0-9_-]+)/);
+  if (idMatch) sel = sel.replace(idMatch[0], "");
+  const classMatches = [];
+  sel = sel.replace(/\.([A-Za-z0-9_-]+)/g, (_, cls) => {
+    classMatches.push(cls);
+    return "";
+  });
+  const tag = sel.trim().toUpperCase();
+
+  if (tag && tag !== "*" && el.tagName !== tag) return false;
+  if (idMatch && el.id !== idMatch[1]) return false;
+  for (const cls of classMatches) {
+    if (!el.classList.contains(cls)) return false;
+  }
+  for (const [name, val] of attrMatches) {
+    const present =
+      el.attributes.has(name) ||
+      (name === "hidden" && el.hidden) ||
+      (name === "disabled" && el.disabled) ||
+      (name === "href" && Boolean(el.href)) ||
+      (name === "type" && Boolean(el.type)) ||
+      (name === "tabindex" && el.tabIndex !== undefined && el.tabIndex !== null && el._tabIndexSet);
+    if (!present) return false;
+    if (val !== undefined) {
+      const actual =
+        name === "tabindex" && el._tabIndexSet
+          ? String(el.tabIndex)
+          : el.attributes.get(name) ?? (name === "name" ? el.name : name === "type" ? el.type : "");
+      if (String(actual) !== val) return false;
+    }
+  }
+  if (mustBeChecked && !el.checked) return false;
+  if (mustNotBeDisabled && el.disabled) return false;
+  if (forbiddenTabindex !== null) {
+    const cur = el.attributes.get("tabindex") ?? (el._tabIndexSet ? String(el.tabIndex) : null);
+    if (cur === forbiddenTabindex) return false;
+  }
+  return true;
+}
+
+function matchesSelector(el, selectorList) {
+  return String(selectorList || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .some((part) => {
+      if (part.includes(">")) {
+        const segs = part.split(">").map((s) => s.trim());
+        const last = segs[segs.length - 1];
+        const prev = segs[segs.length - 2];
+        if (!matchesSingleSelector(el, last)) return false;
+        if (prev === ":scope") return true;
+        return Boolean(el.parentNode && matchesSingleSelector(el.parentNode, prev));
+      }
+      return matchesSingleSelector(el, part);
+    });
 }
 
 class MockElement {
-  constructor(tagName) {
+  constructor(tagName, ownerDocument = null) {
     this.nodeType = 1;
     this.tagName = String(tagName || "div").toUpperCase();
+    this.ownerDocument = ownerDocument;
     this.childNodes = [];
     this.attributes = new Map();
+    this.parentNode = null;
+    this._connectedRoot = false;
     this.className = "";
+    this.classList = new MockClassList(this);
+    this.id = "";
+    this.name = "";
     this.type = "";
     this.href = "";
     this.target = "";
     this.rel = "";
+    this.title = "";
+    this.placeholder = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.open = false;
+    this.inert = false;
+    this.isContentEditable = false;
+    this._tabIndex = 0;
+    this._tabIndexSet = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
+    this.style = {};
+    this.listeners = new Map();
+    this._customValidityOk = null;
+    this.files = [];
+
+    const self = this;
+    this.dataset = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (typeof prop !== "string") return undefined;
+          return self.attributes.get(toDataAttrName(prop));
+        },
+        set(_target, prop, value) {
+          self.attributes.set(toDataAttrName(prop), String(value));
+          return true;
+        },
+        ownKeys() {
+          return Array.from(self.attributes.keys())
+            .filter((k) => k.startsWith("data-"))
+            .map(fromDataAttrName);
+        },
+      }
+    );
+  }
+
+  get tabIndex() {
+    return this._tabIndex;
+  }
+
+  set tabIndex(v) {
+    this._tabIndex = Number(v);
+    this._tabIndexSet = true;
+    this.attributes.set("tabindex", String(v));
   }
 
   get children() {
     return this.childNodes.filter((n) => n.nodeType === 1);
   }
 
+  get childElementCount() {
+    return this.children.length;
+  }
+
+  get firstElementChild() {
+    const kids = this.children;
+    return kids.length > 0 ? kids[0] : null;
+  }
+
+  get lastElementChild() {
+    const kids = this.children;
+    return kids.length > 0 ? kids[kids.length - 1] : null;
+  }
+
   get lastChild() {
     return this.childNodes.length > 0 ? this.childNodes[this.childNodes.length - 1] : null;
+  }
+
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur._connectedRoot) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   get textContent() {
@@ -38,72 +256,418 @@ class MockElement {
   }
 
   set textContent(val) {
-    this.childNodes =
-      val === "" || val === null || val === undefined ? [] : [new MockTextNode(String(val))];
+    for (const child of this.childNodes) child.parentNode = null;
+    if (val === "" || val === null || val === undefined) {
+      this.childNodes = [];
+    } else {
+      const tn = new MockTextNode(String(val));
+      tn.parentNode = this;
+      this.childNodes = [tn];
+    }
+  }
+
+  _adopt(node) {
+    const n = typeof node === "string" ? new MockTextNode(node) : node;
+    if (n.nodeType === 11) {
+      const items = [...n.childNodes];
+      n.childNodes = [];
+      return items.flatMap((child) => this._adopt(child));
+    }
+    if (n.parentNode) {
+      const idx = n.parentNode.childNodes.indexOf(n);
+      if (idx !== -1) n.parentNode.childNodes.splice(idx, 1);
+    }
+    n.parentNode = this;
+    return [n];
   }
 
   appendChild(node) {
-    this.childNodes.push(node);
+    const items = this._adopt(node);
+    this.childNodes.push(...items);
     return node;
   }
 
   append(...nodes) {
     for (const node of nodes) {
-      this.childNodes.push(typeof node === "string" ? new MockTextNode(node) : node);
+      this.childNodes.push(...this._adopt(node));
     }
   }
 
+  insertBefore(node, refNode) {
+    const items = this._adopt(node);
+    if (!refNode) {
+      this.childNodes.push(...items);
+      return node;
+    }
+    const idx = this.childNodes.indexOf(refNode);
+    if (idx === -1) {
+      this.childNodes.push(...items);
+    } else {
+      this.childNodes.splice(idx, 0, ...items);
+    }
+    return node;
+  }
+
   replaceChildren(...nodes) {
+    for (const child of this.childNodes) child.parentNode = null;
     this.childNodes = [];
     this.append(...nodes);
   }
 
+  replaceWith(...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const idx = parent.childNodes.indexOf(this);
+    if (idx === -1) return;
+    this.parentNode = null;
+    const adopted = nodes.flatMap((n) => parent._adopt(n));
+    parent.childNodes.splice(idx, 1, ...adopted);
+  }
+
+  remove() {
+    if (this.parentNode) {
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx !== -1) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+  }
+
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (matchesSelector(cur, selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
   setAttribute(name, value) {
-    this.attributes.set(name, String(value));
+    const s = String(value);
+    this.attributes.set(name, s);
+    if (name === "id") this.id = s;
+    if (name === "name") this.name = s;
+    if (name === "href") this.href = s;
+    if (name === "tabindex") {
+      this._tabIndex = Number(s);
+      this._tabIndexSet = true;
+    }
   }
 
   getAttribute(name) {
+    if (name === "id" && this.id) return this.id;
+    if (name === "name" && this.name) return this.name;
     return this.attributes.has(name) ? this.attributes.get(name) : null;
   }
 
-  addEventListener() {}
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+
+  dispatchEvent(ev) {
+    const eventObj =
+      ev && typeof ev === "object"
+        ? ev
+        : { type: String(ev), cancelable: true };
+    const wrapped = {
+      type: eventObj.type,
+      target: eventObj.target || this,
+      currentTarget: this,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      ...eventObj,
+    };
+    wrapped.currentTarget = this;
+    if (!wrapped.target) wrapped.target = this;
+    if (typeof wrapped.preventDefault !== "function") {
+      wrapped.preventDefault = () => {
+        wrapped.defaultPrevented = true;
+      };
+    }
+    for (const fn of this.listeners.get(wrapped.type) || []) {
+      fn.call(this, wrapped);
+    }
+    return !wrapped.defaultPrevented;
+  }
+
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({ type: "click" });
+  }
+
+  focus() {
+    if (this.ownerDocument) {
+      this.ownerDocument.activeElement = this;
+    }
+  }
+
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body || null;
+    }
+  }
+
+  reset() {
+    for (const ctrl of this.querySelectorAll("input, textarea, select")) {
+      if (ctrl.type === "checkbox") ctrl.checked = false;
+      else ctrl.value = "";
+    }
+  }
+
+  checkValidity() {
+    if (typeof this._customValidityOk === "boolean") return this._customValidityOk;
+    if (this.tagName === "INPUT" && this.type === "url" && this.value) {
+      try {
+        const u = new URL(this.value);
+        return u.protocol === "http:" || u.protocol === "https:";
+      } catch {
+        return false;
+      }
+    }
+    if (this.tagName === "FORM") {
+      return this.querySelectorAll("input, textarea, select").every((c) => c.checkValidity());
+    }
+    return true;
+  }
+
+  reportValidity() {
+    return this.checkValidity();
+  }
+
+  requestSubmit() {
+    if (!this.checkValidity()) return;
+    this.dispatchEvent({ type: "submit", cancelable: true });
+  }
 
   querySelectorAll(selector) {
-    const targetTag = String(selector || "").toUpperCase();
     const matches = [];
-    const walk = (root) => {
+    const directScope = String(selector).trim().startsWith(":scope >");
+    const walk = (root, depth = 0) => {
       for (const child of root.children || []) {
-        if (child.tagName === targetTag) {
+        if (directScope && depth > 0) continue;
+        if (matchesSelector(child, selector)) {
           matches.push(child);
         }
-        walk(child);
+        if (!directScope) walk(child, depth + 1);
       }
     };
-    walk(this);
+    walk(this, 0);
     return matches;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
   }
 }
 
-function installMockDocument() {
-  const prevDocument = globalThis.document;
-  globalThis.document = {
-    createElement: (tag) => new MockElement(tag),
-    createTextNode: (text) => new MockTextNode(text),
-    getElementById: () => null,
-    documentElement: {
-      setAttribute() {},
-      getAttribute: () => "dark",
-    },
-  };
-  return () => {
-    if (prevDocument === undefined) {
-      delete globalThis.document;
-    } else {
-      globalThis.document = prevDocument;
-    }
+class MockDocumentFragment {
+  constructor() {
+    this.nodeType = 11;
+    this.childNodes = [];
+  }
+  appendChild(node) {
+    this.childNodes.push(node);
+    return node;
+  }
+}
+
+function createStorageMock() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    clear: () => map.clear(),
+    _map: map,
   };
 }
 
+function installMockDom({
+  elementSpecs = [],
+  search = "",
+  cookieEnabled = true,
+  confirmFn = () => true,
+  promptFn = () => null,
+} = {}) {
+  const prevDescriptors = {
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    window: Object.getOwnPropertyDescriptor(globalThis, "window"),
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    localStorage: Object.getOwnPropertyDescriptor(globalThis, "localStorage"),
+    sessionStorage: Object.getOwnPropertyDescriptor(globalThis, "sessionStorage"),
+    Option: Object.getOwnPropertyDescriptor(globalThis, "Option"),
+    EventSource: Object.getOwnPropertyDescriptor(globalThis, "EventSource"),
+    fetch: Object.getOwnPropertyDescriptor(globalThis, "fetch"),
+  };
+
+  const byId = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    documentElement: null,
+    body: null,
+    createElement(tag) {
+      return new MockElement(tag, doc);
+    },
+    createTextNode(text) {
+      return new MockTextNode(text);
+    },
+    createDocumentFragment() {
+      return new MockDocumentFragment();
+    },
+    getElementById(id) {
+      return byId.get(id) || null;
+    },
+    querySelector(sel) {
+      return doc.body.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      return doc.body.querySelectorAll(sel);
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of docListeners.get(ev.type) || []) fn(ev);
+    },
+  };
+
+  doc.documentElement = new MockElement("html", doc);
+  doc.documentElement._connectedRoot = true;
+  doc.body = new MockElement("body", doc);
+  doc.documentElement.appendChild(doc.body);
+  doc.activeElement = doc.body;
+
+  const registerEl = (id, tag = "div", parent = doc.body, opts = {}) => {
+    const el = new MockElement(tag, doc);
+    el.id = id;
+    if (opts.type) el.type = opts.type;
+    if (opts.name) el.name = opts.name;
+    if (opts.value !== undefined) el.value = opts.value;
+    if (opts.checked !== undefined) el.checked = opts.checked;
+    if (opts.hidden !== undefined) el.hidden = opts.hidden;
+    if (opts.disabled !== undefined) el.disabled = opts.disabled;
+    if (opts.className) el.className = opts.className;
+    if (opts.dataset) {
+      for (const [k, v] of Object.entries(opts.dataset)) el.dataset[k] = v;
+    }
+    if (opts.attrs) {
+      for (const [k, v] of Object.entries(opts.attrs)) el.setAttribute(k, v);
+    }
+    parent.appendChild(el);
+    byId.set(id, el);
+    return el;
+  };
+
+  for (const spec of elementSpecs) {
+    if (Array.isArray(spec)) {
+      const [id, tag, parentId, opts] = spec;
+      const parent = parentId ? byId.get(parentId) || doc.body : doc.body;
+      registerEl(id, tag, parent, opts);
+    }
+  }
+
+  const localStore = createStorageMock();
+  const sessionStore = createStorageMock();
+  const historyCalls = [];
+  const win = {
+    location: { pathname: "/", search, hash: "" },
+    history: {
+      replaceState(state, title, url) {
+        historyCalls.push({ state, title, url });
+      },
+    },
+    confirm: confirmFn,
+    prompt: promptFn,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of winListeners.get(ev.type) || []) fn(ev);
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    getComputedStyle: (el) => ({
+      display: el.hidden ? "none" : "block",
+      visibility: "visible",
+    }),
+  };
+
+  globalThis.document = doc;
+  globalThis.window = win;
+  Object.defineProperty(globalThis, "navigator", {
+    value: { cookieEnabled, clipboard: null },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    value: localStore,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "sessionStorage", {
+    value: sessionStore,
+    configurable: true,
+    writable: true,
+  });
+  globalThis.Option = function MockOption(text, value) {
+    const opt = doc.createElement("option");
+    opt.textContent = text;
+    opt.value = value ?? text;
+    return opt;
+  };
+  globalThis.EventSource = class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      this.onerror = null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    close() {}
+  };
+
+  return {
+    doc,
+    win,
+    byId,
+    registerEl,
+    localStore,
+    sessionStore,
+    historyCalls,
+    restore() {
+      for (const [k, desc] of Object.entries(prevDescriptors)) {
+        if (!desc) delete globalThis[k];
+        else Object.defineProperty(globalThis, k, desc);
+      }
+    },
+  };
+}
+
+import { refreshEls, els } from "../web/modules/dom.js";
 import {
   createCodeBlockElement,
   renderInlineMarkdown,
@@ -112,6 +676,7 @@ import {
 import {
   applyIncrementalEvent,
   applyState,
+  resetStateCallbacksForTest,
   resetStateStoreForTest,
   store,
 } from "../web/modules/state.js";
@@ -121,13 +686,360 @@ import {
   getLlmKeyMeta,
 } from "../web/modules/flags.js";
 import { getApparmorBannerState, getSecurityHint } from "../web/modules/security_hints.js";
-import { createSseFrameParser } from "../web/modules/transport.js";
+import {
+  apiGet,
+  apiPost,
+  buildApiError,
+  buildApiHeaders,
+  connectSSE,
+  createSseFrameParser,
+  getAuthToken,
+  getCsrfToken,
+  initAuthToken,
+  readJsonResponse,
+  resetTransportStateForTest,
+  submitReauthToken,
+} from "../web/modules/transport.js";
+import {
+  flushStreamingUpdates,
+  handleAssistantDelta,
+  renderMessages,
+} from "../web/modules/messages.js";
+import {
+  appendLogToCaidoModal,
+  appendLogToLogsModal,
+  closeModal,
+  isScopeModalDirty,
+  openModal,
+  openScopeModal,
+  renderCaidoLoginLogs,
+  renderCaidoLoginModal,
+  renderLogsModal,
+  resetModalStateForTest,
+  syncScopeOriginalContent,
+} from "../web/modules/modals.js";
+import { initTheme, toggleTheme } from "../web/modules/utils.js";
+import {
+  renderApprovalDock,
+  renderComposer,
+  renderFlags,
+  renderHeader,
+  renderHealth,
+  renderMcpTools,
+  renderSessionAndBudget,
+} from "../web/modules/views.js";
+import {
+  collectFlagsPayload,
+  handleBuildImage,
+  handleComposerSubmit,
+  handleGlobalKeydown,
+  handleRefreshModels,
+  handleSessionStart,
+  switchDraftProvider,
+} from "../web/modules/actions.js";
 import {
   MAX_ARTIFACT_BYTES,
   run as runAssessmentChecks,
   utf8ByteLength,
 } from "../web/assessment_checks.js";
 import { toHtml, toSarif } from "../web/assessment_exports.js";
+import {
+  buildActivePayload,
+  checkedReport,
+  getRetestScenario,
+  initAssessmentPage,
+  parseQueueDelayMs,
+  prepareRetestForm,
+  sarifFindings,
+  sendAssessment,
+} from "../web/assessment.js";
+import { readJsonFile } from "../web/modules/assessment_helpers.js";
+import { MAX_LOGS, THEME_STORAGE_KEY, TOKEN_STORAGE_KEY } from "../web/modules/constants.js";
+
+function installWorkbenchElements(env) {
+  const specs = [
+    ["app-shell", "div"],
+    ["topbar", "header", "app-shell"],
+    ["main-pane", "main", "app-shell"],
+    ["sidebar", "aside", "app-shell"],
+    ["sidebar-toggle-btn", "button", "topbar"],
+    ["sidebar-close-btn", "button", "sidebar"],
+    ["sidebar-backdrop", "div", "app-shell", { hidden: true }],
+    ["header-phase-pill", "div", "topbar", { hidden: true }],
+    ["header-phase-label", "span", "header-phase-pill"],
+    ["header-phase-timer", "span", "header-phase-pill"],
+    ["session-status-pill", "div", "topbar"],
+    ["session-status-text", "span", "session-status-pill"],
+    ["sse-indicator", "button", "topbar"],
+    ["logs-badge", "span", "topbar", { hidden: true }],
+    ["theme-toggle-btn", "button", "topbar"],
+
+    ["health-ollama", "article", "sidebar"],
+    ["health-llm-title", "span", "health-ollama"],
+    ["health-ollama-badge", "span", "health-ollama"],
+    ["health-ollama-model", "div", "health-ollama"],
+    ["health-llm-pills", "div", "health-ollama", { hidden: true }],
+    ["health-llm-key", "span", "health-llm-pills"],
+    ["health-ollama-detail", "div", "health-ollama"],
+
+    ["health-caido", "article", "sidebar"],
+    ["health-caido-badge", "span", "health-caido"],
+    ["health-caido-token", "span", "health-caido"],
+    ["health-caido-cert", "span", "health-caido"],
+    ["health-caido-detail", "div", "health-caido"],
+
+    ["health-docker", "article", "sidebar"],
+    ["health-docker-badge", "span", "health-docker"],
+    ["health-docker-image", "span", "health-docker"],
+    ["health-docker-apparmor", "span", "health-docker"],
+    ["health-docker-detail", "div", "health-docker"],
+    ["build-image-btn", "button", "health-docker"],
+    ["build-image-btn-text", "span", "build-image-btn"],
+    ["build-no-cache", "input", "health-docker", { type: "checkbox" }],
+
+    ["flag-provider", "select", "sidebar", { value: "ollama" }],
+    ["flag-model", "input", "sidebar", { type: "text" }],
+    ["flag-model-clear-btn", "button", "sidebar", { hidden: true }],
+    ["llm-model-list", "datalist", "sidebar"],
+    ["refresh-models-btn", "button", "sidebar"],
+    ["llm-model-hint", "span", "sidebar"],
+    ["llm-base-url-group", "div", "sidebar", { hidden: true }],
+    ["flag-base-url", "input", "llm-base-url-group", { type: "url" }],
+    ["llm-key-section", "div", "sidebar", { hidden: true }],
+    ["llm-key-form", "form", "llm-key-section"],
+    ["llm-key-status", "span", "llm-key-section"],
+    ["llm-api-key-input", "input", "llm-key-form", { type: "password" }],
+    ["llm-key-save-btn", "button", "llm-key-form"],
+    ["llm-key-clear-btn", "button", "llm-key-form"],
+    ["llm-restart-hint", "div", "sidebar", { hidden: true }],
+
+    ["flags-dirty-badge", "span", "sidebar", { hidden: true }],
+    ["flag-caido", "input", "sidebar", { type: "checkbox" }],
+    ["flag-caido-token-warn", "div", "sidebar", { hidden: true }],
+    ["flag-network", "input", "sidebar", { type: "checkbox" }],
+    ["flag-network-warning", "span", "sidebar", { hidden: true }],
+    ["flag-proxy", "input", "sidebar", { type: "checkbox" }],
+    ["flag-login", "input", "sidebar", { type: "checkbox" }],
+    ["flag-bypass", "input", "sidebar", { type: "checkbox" }],
+    ["flag-bypass-warning", "div", "sidebar", { hidden: true }],
+    ["flag-security", "select", "sidebar", { value: "auto" }],
+    ["security-effective-hint", "span", "sidebar"],
+    ["caido-login-active-dot", "span", "sidebar", { hidden: true }],
+
+    ["session-start-btn", "button", "sidebar"],
+    ["session-start-label", "span", "session-start-btn"],
+    ["session-stop-btn", "button", "sidebar"],
+    ["chat-new-btn", "button", "sidebar"],
+    ["session-last-error", "div", "sidebar", { hidden: true }],
+    ["context-budget-pct", "span", "sidebar"],
+    ["context-budget-bar", "div", "sidebar"],
+    ["context-budget-fill", "div", "context-budget-bar"],
+    ["context-budget-text", "div", "sidebar"],
+
+    ["tools-total-badge", "span", "sidebar"],
+    ["mcp-tools-container", "div", "sidebar"],
+
+    ["scope-dirty-badge", "span", "sidebar", { hidden: true }],
+    ["scope-preview", "pre", "sidebar"],
+    ["edit-scope-btn", "button", "sidebar"],
+    ["scope-apply-new-btn", "button", "sidebar", { hidden: true }],
+
+    ["auth-error-banner", "div", "main-pane", { hidden: true }],
+    ["auth-error-detail", "span", "auth-error-banner"],
+    ["reauth-form", "form", "auth-error-banner"],
+    ["reauth-token-input", "input", "reauth-form", { type: "password" }],
+    ["reauth-submit-btn", "button", "reauth-form"],
+
+    ["phase-banner", "div", "main-pane", { hidden: true }],
+    ["phase-banner-title", "strong", "phase-banner"],
+    ["phase-banner-sub", "span", "phase-banner"],
+    ["phase-banner-timer", "span", "phase-banner"],
+    ["cancel-turn-btn", "button", "phase-banner", { hidden: true }],
+
+    ["apparmor-banner", "div", "main-pane", { hidden: true }],
+    ["apparmor-icon-info", "svg", "apparmor-banner"],
+    ["apparmor-icon-warn", "svg", "apparmor-banner", { hidden: true }],
+    ["apparmor-banner-title", "strong", "apparmor-banner"],
+    ["apparmor-banner-cmd-row", "div", "apparmor-banner"],
+    ["apparmor-cmd", "code", "apparmor-banner-cmd-row"],
+    ["copy-apparmor-cmd-btn", "button", "apparmor-banner-cmd-row"],
+    ["switch-unconfined-btn", "button", "apparmor-banner", { hidden: true }],
+    ["recheck-apparmor-btn", "button", "apparmor-banner"],
+    ["dismiss-apparmor-btn", "button", "apparmor-banner"],
+
+    ["chat-scroll", "div", "main-pane"],
+    ["empty-error-banner", "div", "main-pane", { hidden: true }],
+    ["empty-error-text", "span", "empty-error-banner"],
+    ["empty-error-dismiss", "button", "empty-error-banner"],
+    ["empty-state", "section", "chat-scroll"],
+    ["empty-status-hint", "p", "empty-state"],
+    ["empty-start-btn", "button", "empty-state"],
+    ["empty-build-btn", "button", "empty-state", { hidden: true }],
+    ["empty-scope-btn", "button", "empty-state"],
+    ["empty-prompts", "div", "empty-state", { hidden: true }],
+    ["messages-list", "div", "chat-scroll", { hidden: true }],
+    ["jump-to-bottom-btn", "button", "main-pane", { hidden: true }],
+
+    ["approval-dock", "section", "main-pane", { hidden: true }],
+    ["approval-category-badge", "span", "approval-dock"],
+    ["approval-tool-name", "code", "approval-dock"],
+    ["approval-network-warn", "span", "approval-dock", { hidden: true }],
+    ["approval-highlights", "div", "approval-dock"],
+    ["approval-json-details", "details", "approval-dock"],
+    ["approval-args-json", "pre", "approval-json-details"],
+    ["approve-no-btn", "button", "approval-dock"],
+    ["approve-yes-btn", "button", "approval-dock"],
+
+    ["composer-form", "form", "main-pane"],
+    ["composer-input", "textarea", "composer-form"],
+    ["composer-bypass-btn", "button", "composer-form"],
+    ["composer-bypass-text", "span", "composer-bypass-btn"],
+    ["composer-new-btn", "button", "composer-form"],
+    ["composer-send-btn", "button", "composer-form"],
+
+    ["scope-modal", "div", null, { hidden: true }],
+    ["scope-editor-textarea", "textarea", "scope-modal"],
+    ["scope-editor-stats", "span", "scope-modal"],
+    ["scope-save-btn", "button", "scope-modal"],
+
+    ["caido-login-modal", "div", null, { hidden: true }],
+    ["caido-modal-token-badge", "span", "caido-login-modal"],
+    ["caido-modal-running-badge", "span", "caido-login-modal"],
+    ["caido-auth-box", "div", "caido-login-modal", { hidden: true }],
+    ["caido-url-row", "div", "caido-auth-box", { hidden: true }],
+    ["caido-auth-url", "a", "caido-url-row"],
+    ["caido-auth-url-text", "span", "caido-url-row", { hidden: true }],
+    ["caido-copy-url-btn", "button", "caido-url-row"],
+    ["caido-code-row", "div", "caido-auth-box", { hidden: true }],
+    ["caido-auth-code", "code", "caido-code-row"],
+    ["caido-copy-code-btn", "button", "caido-code-row"],
+    ["caido-login-start-btn", "button", "caido-login-modal"],
+    ["caido-login-stop-btn", "button", "caido-login-modal", { hidden: true }],
+    ["caido-login-refresh-btn", "button", "caido-login-modal"],
+    ["caido-login-logs", "div", "caido-login-modal"],
+
+    ["logs-modal", "div", null, { hidden: true }],
+    ["logs-build-status", "p", "logs-modal"],
+    ["logs-filter-bar", "div", "logs-modal"],
+    ["logs-autoscroll", "input", "logs-modal", { type: "checkbox", checked: true }],
+    ["logs-copy-btn", "button", "logs-modal"],
+    ["logs-stream", "div", "logs-modal"],
+  ];
+  for (const [id, tag, parentId, opts = {}] of specs) {
+    const parent = parentId ? env.byId.get(parentId) || env.doc.body : env.doc.body;
+    env.registerEl(id, tag, parent, opts);
+  }
+  const emptySpan = env.doc.createElement("span");
+  emptySpan.textContent = "Запустить сессию";
+  env.byId.get("empty-start-btn").appendChild(emptySpan);
+  const sseSpan = env.doc.createElement("span");
+  sseSpan.className = "sse-text";
+  env.byId.get("sse-indicator").appendChild(sseSpan);
+  refreshEls();
+}
+
+function installAssessmentDom(env) {
+  const ids = [
+    ["assessment-theme-toggle", "button"],
+    ["assessment-open-report", "button"],
+    ["assessment-report-file", "input", { type: "file" }],
+    ["assessment-export", "button"],
+    ["assessment-export-sarif", "button"],
+    ["assessment-export-html", "button"],
+    ["assessment-reset-draft", "button"],
+    ["assessment-report-message", "p"],
+    ["assessment-asset-form", "form"],
+    ["assessment-asset-name", "input", { type: "text" }, "assessment-asset-form"],
+    ["assessment-asset-scope", "textarea", {}, "assessment-asset-form"],
+    ["assessment-asset", "select"],
+    ["assessment-rename-asset", "button"],
+    ["assessment-delete-asset", "button"],
+    ["assessment-scope-note", "p"],
+    ["assessment-scope-message", "p"],
+    ["assessment-check-form", "form"],
+    ["assessment-check-fields", "fieldset", {}, "assessment-check-form"],
+    ["assessment-kind", "select", { value: "http" }, "assessment-check-fields"],
+    ["assessment-format", "p", {}, "assessment-check-fields"],
+    ["assessment-artifact", "textarea", {}, "assessment-check-fields"],
+    ["assessment-artifact-file", "input", { type: "file" }, "assessment-check-fields"],
+    ["assessment-check-message", "p"],
+    ["assessment-active-form", "form"],
+    ["assessment-active-fields", "fieldset", {}, "assessment-active-form"],
+    ["assessment-active-url", "input", { type: "url" }, "assessment-active-fields"],
+    ["assessment-active-parameter", "input", { type: "text" }, "assessment-active-fields"],
+    ["assessment-active-method", "select", { value: "GET:query" }, "assessment-active-fields"],
+    ["assessment-active-body", "textarea", {}, "assessment-active-fields"],
+    ["assessment-active-raw", "textarea", {}, "assessment-active-fields"],
+    ["assessment-active-authorization", "input", { type: "password" }, "assessment-active-fields"],
+    ["assessment-active-cookie", "input", { type: "password" }, "assessment-active-fields"],
+    ["assessment-active-delay", "input", { type: "number", value: "250" }, "assessment-active-fields"],
+    ["assessment-active-queue", "textarea", {}, "assessment-active-fields"],
+    ["assessment-active-start-queue", "button", {}, "assessment-active-fields"],
+    ["assessment-active-pause-queue", "button", {}, "assessment-active-fields"],
+    ["assessment-active-resume-queue", "button", {}, "assessment-active-fields"],
+    ["assessment-active-cancel-queue", "button", { disabled: true }, "assessment-active-fields"],
+    ["assessment-active-message", "p"],
+    ["assessment-active-results", "ol"],
+    ["assessment-access-form", "form"],
+    ["assessment-access-fields", "fieldset", {}, "assessment-access-form"],
+    ["assessment-access-url", "input", { type: "url" }, "assessment-access-fields"],
+    ["assessment-access-owner-auth", "input", { type: "password" }, "assessment-access-fields"],
+    ["assessment-access-owner-cookie", "input", { type: "password" }, "assessment-access-fields"],
+    ["assessment-access-other-auth", "input", { type: "password" }, "assessment-access-fields"],
+    ["assessment-access-other-cookie", "input", { type: "password" }, "assessment-access-fields"],
+    ["assessment-access-message", "p"],
+    ["assessment-access-results", "ol"],
+    ["assessment-import", "button"],
+    ["assessment-sarif-file", "input", { type: "file" }],
+    ["assessment-import-message", "p"],
+    ["assessment-manual", "details"],
+    ["assessment-finding-form", "form", {}, "assessment-manual"],
+    ["assessment-finding-title", "input", {}, "assessment-finding-form"],
+    ["assessment-finding-severity", "select", { value: "medium" }, "assessment-finding-form"],
+    ["assessment-finding-evidence", "textarea", {}, "assessment-finding-form"],
+    ["assessment-finding-recommendation", "textarea", {}, "assessment-finding-form"],
+    ["assessment-manual-message", "p"],
+    ["assessment-severity-bar", "div"],
+    ["assessment-severity-summary", "div"],
+    ["assessment-severity-filter", "select", { value: "all" }],
+    ["assessment-findings-empty", "p"],
+    ["assessment-findings", "ol"],
+    ["assessment-history-empty", "p"],
+    ["assessment-history", "ol"],
+  ];
+  for (const [id, tag, opts = {}, parentId = null] of ids) {
+    const parent = parentId ? env.byId.get(parentId) || env.doc.body : env.doc.body;
+    env.registerEl(id, tag, parent, opts);
+  }
+
+  const activeFields = env.byId.get("assessment-active-fields");
+  const activeSubmit = env.doc.createElement("button");
+  activeSubmit.type = "submit";
+  activeFields.appendChild(activeSubmit);
+
+  for (const scenario of [
+    "headers",
+    "cors",
+    "reflection",
+    "redirect",
+    "sql_error",
+    "header_injection",
+    "template",
+    "trace",
+  ]) {
+    const cb = env.doc.createElement("input");
+    cb.type = "checkbox";
+    cb.name = "scenario";
+    cb.setAttribute("name", "scenario");
+    cb.value = scenario;
+    cb.checked = scenario === "headers";
+    activeFields.appendChild(cb);
+  }
+
+  const accessSubmit = env.doc.createElement("button");
+  accessSubmit.type = "submit";
+  env.byId.get("assessment-access-fields").appendChild(accessSubmit);
+}
 
 describe("assessment_exports.js", () => {
   it("exports SARIF 2.1.0 and escapes untrusted HTML evidence", () => {
@@ -150,14 +1062,14 @@ describe("assessment_exports.js", () => {
 });
 
 describe("markdown.js", () => {
-  let restoreDoc;
+  let domEnv;
 
   beforeEach(() => {
-    restoreDoc = installMockDocument();
+    domEnv = installMockDom();
   });
 
   afterEach(() => {
-    restoreDoc();
+    domEnv.restore();
   });
 
   it("renders valid code span before trailing unmatched backtick (#54 bugfix)", () => {
@@ -213,7 +1125,13 @@ describe("markdown.js", () => {
 
 describe("state.js, flags.js & security_hints.js", () => {
   beforeEach(() => {
+    resetStateCallbacksForTest();
     resetStateStoreForTest();
+  });
+
+  afterEach(() => {
+    resetStateStoreForTest();
+    resetStateCallbacksForTest();
   });
 
   it("applyState enforces monotonic state_seq and initializes flags safely", () => {
@@ -243,7 +1161,7 @@ describe("state.js, flags.js & security_hints.js", () => {
     applyState({
       state_seq: 10,
       session: { status: "running", phase: "streaming" },
-      messages: [{ id: "__stream_active__", role: "assistant", text: "par", streaming: true }],
+      messages: [{ id: "__stream_active__", role: "assistant", content: "par", streaming: true }],
     });
 
     assert.equal(
@@ -255,15 +1173,32 @@ describe("state.js, flags.js & security_hints.js", () => {
     assert.equal(
       applyIncrementalEvent("message", {
         state_seq: 12,
-        message: { id: "m-1", role: "assistant", text: "partial final", streaming: false },
+        message: { id: "m-1", role: "assistant", content: "partial final", streaming: false },
         session: { status: "running", phase: "idle" },
       }),
       true
     );
     assert.equal(store.state.messages.length, 1);
     assert.equal(store.state.messages[0].id, "m-1");
-    assert.equal(store.state.messages[0].text, "partial final");
+    assert.equal(store.state.messages[0].content, "partial final");
     assert.equal(store.state.session.phase, "idle");
+  });
+
+  it("preserveActiveStreamDeltas keeps longer active streamed content across stale snapshot polls", () => {
+    applyState({
+      state_seq: 1,
+      session: { status: "running", phase: "streaming" },
+      messages: [{ id: "m-stream", role: "assistant", content: "Hello world longer delta", streaming: true }],
+    });
+
+    const applied = applyState({
+      state_seq: 2,
+      session: { status: "running", phase: "streaming" },
+      messages: [{ id: "m-stream", role: "assistant", content: "Hello", streaming: true }],
+    });
+    assert.equal(applied, true);
+    assert.equal(store.state.messages[0].content, "Hello world longer delta");
+    assert.ok(store.pendingStreamMessageIds.has("m-stream"));
   });
 
   it("getBaseUrlConfirmationState distinguishes default, server, and custom URLs", () => {
@@ -324,6 +1259,22 @@ describe("state.js, flags.js & security_hints.js", () => {
 });
 
 describe("transport.js", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+  });
+
+  afterEach(() => {
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
   it("createSseFrameParser handles chunk splits, CRLF, comments, and multi-line data", () => {
     const events = [];
     const comments = [];
@@ -343,6 +1294,604 @@ describe("transport.js", () => {
       { event: "health", data: "{\"ok\":true}" },
       { event: "assistant_delta", data: "line1\nline2" },
     ]);
+  });
+
+  it("initAuthToken strips ?token and ?code via replaceState and persists only in cookieless mode", () => {
+    domEnv.restore();
+    domEnv = installMockDom({ search: "?token=tok-123&code=boot-1&keep=1", cookieEnabled: false });
+    installWorkbenchElements(domEnv);
+
+    initAuthToken();
+    assert.equal(getAuthToken(), "tok-123");
+    assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), "tok-123");
+    assert.equal(domEnv.historyCalls[0].url, "/?keep=1");
+
+    const hdrs = buildApiHeaders({ "Content-Type": "application/json" }, { includeAuth: true });
+    assert.equal(hdrs["X-Qwen-Token"], "tok-123");
+
+    resetTransportStateForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "?token=tok-cookie", cookieEnabled: true });
+    domEnv.sessionStore.setItem(TOKEN_STORAGE_KEY, "stale");
+    installWorkbenchElements(domEnv);
+
+    initAuthToken();
+    assert.equal(getAuthToken(), "tok-cookie");
+    assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), null);
+  });
+
+  it("readJsonResponse, buildApiError, apiGet, and apiPost handle CSRF and 403 recovery", async () => {
+    const requests = [];
+    globalThis.fetch = async (url, init = {}) => {
+      requests.push({ url, init });
+      if (url === "/api/state") {
+        return new Response(
+          JSON.stringify({ state_seq: 1, csrf_token: "csrf-xyz", session: {}, health: {} }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/scope") {
+        return new Response("<html>502 Bad Gateway</html>", { status: 502 });
+      }
+      return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+    };
+
+    const st = await apiGet("/api/state");
+    assert.equal(st.csrf_token, "csrf-xyz");
+    assert.equal(getCsrfToken(), "csrf-xyz");
+
+    await assert.rejects(() => apiPost("/api/scope", { content: "x" }), (err) => {
+      assert.equal(err.status, 502);
+      assert.equal(err.message, "HTTP 502");
+      return true;
+    });
+
+    await assert.rejects(() => apiPost("/api/chat/new", {}), (err) => {
+      assert.equal(err.status, 403);
+      return true;
+    });
+    assert.equal(store.authFailed, true);
+    assert.equal(requests[1].init.headers["X-Qwen-CSRF"], "csrf-xyz");
+
+    submitReauthToken("new-tok");
+    assert.equal(store.authFailed, false);
+    assert.equal(getAuthToken(), "new-tok");
+
+    const parsedEmpty = await readJsonResponse(new Response(null, { status: 204 }));
+    assert.deepEqual(parsedEmpty, { data: null, text: "" });
+    const builtErr = buildApiError({ status: 500 }, null, "plain failure");
+    assert.equal(builtErr.message, "plain failure");
+  });
+
+  it("apiGet triggers auth failure on 403 unless skipAuthHeader, apiPost bails on authInvalidated, and live SSE disconnect shows connecting", async () => {
+    const fetchCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      fetchCalls.push({ url, method: init.method || "GET" });
+      return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+    };
+
+    await assert.rejects(() => apiGet("/api/state", { skipAuthHeader: true }), { status: 403 });
+    assert.equal(store.authFailed, false);
+
+    await assert.rejects(() => apiGet("/api/llm/models"), { status: 403 });
+    assert.equal(store.authFailed, true);
+
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    fetchCalls.length = 0;
+    await assert.rejects(() => apiPost("/api/chat/new", {}), { status: 403 });
+    assert.equal(store.authFailed, true);
+    assert.deepEqual(
+      fetchCalls.map((c) => `${c.method} ${c.url}`),
+      ["GET /api/state"]
+    );
+
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    let createdSource = null;
+    const OrigEventSource = globalThis.EventSource;
+    globalThis.EventSource = class CapturingEventSource extends OrigEventSource {
+      constructor(url) {
+        super(url);
+        createdSource = this;
+      }
+    };
+    connectSSE({ silent: true });
+    assert.ok(createdSource);
+    assert.equal(els.sseIndicator.classList.contains("sse-connecting"), false);
+    for (const fn of createdSource.listeners.get("open") || []) fn();
+    assert.equal(els.sseIndicator.classList.contains("sse-connected"), true);
+    await createdSource.onerror();
+    assert.equal(els.sseIndicator.classList.contains("sse-connecting"), true);
+  });
+});
+
+describe("messages.js", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateCallbacksForTest();
+    resetStateStoreForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+  });
+
+  afterEach(() => {
+    resetStateStoreForTest();
+    resetStateCallbacksForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
+  it("handleAssistantDelta and flushStreamingUpdates stream incrementally and deduplicate state_seq", () => {
+    store.state.session.status = "running";
+    store.state.session.phase = "thinking";
+
+    handleAssistantDelta({ id: "m-1", delta: "Hello", state_seq: 10 });
+    handleAssistantDelta({ id: "m-1", delta: "stale", state_seq: 9 });
+    handleAssistantDelta({ id: "m-1", delta: " world", state_seq: 11 });
+
+    assert.equal(store.state.session.phase, "streaming");
+    assert.equal(els.messagesList.getAttribute("aria-busy"), "true");
+    assert.equal(els.emptyState.hidden, true);
+    assert.equal(els.messagesList.hidden, false);
+
+    flushStreamingUpdates();
+    assert.equal(els.messagesList.children.length, 1);
+    const bodyText = els.messagesList.children[0].querySelector(".md-body").textContent;
+    assert.equal(bodyText, "Hello world");
+
+    handleAssistantDelta({ id: "m-1", delta: "!\n\n```js\nconst x = 1;", state_seq: 12 });
+    flushStreamingUpdates();
+    handleAssistantDelta({ id: "m-1", delta: "\n```", state_seq: 13 });
+    flushStreamingUpdates();
+    assert.ok(els.messagesList.children[0].querySelector(".md-code-block"));
+  });
+
+  it("renderMessages renders user, tool, error, and assistant cards and preserves toolOpenState", () => {
+    store.state.messages = [
+      { id: "u1", role: "user", content: "Check host", ts: "12:00:00" },
+      {
+        id: "t1",
+        role: "tool",
+        name: "bash",
+        arguments: { command: "id" },
+        content: "exit=0\nuid=10001",
+        approved: true,
+        auto_approved: false,
+      },
+      { id: "e1", role: "error", content: "Upstream timeout" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "Done",
+        streaming: false,
+        usage: { total_tokens: 42 },
+      },
+    ];
+    renderMessages();
+    assert.equal(els.messagesList.children.length, 4);
+    assert.equal(els.messagesList.children[0].querySelector(".msg-user-text").textContent, "Check host");
+    assert.ok(els.messagesList.children[1].querySelector("details").open);
+    assert.equal(els.messagesList.children[2].querySelector(".error-card-body").textContent, "Upstream timeout");
+    assert.ok(els.messagesList.children[3].textContent.includes("42 tok"));
+
+    // Toggle tool details closed and verify state survives re-render
+    const detailsEl = els.messagesList.children[1].querySelector("details");
+    detailsEl.open = false;
+    detailsEl.dispatchEvent({ type: "toggle" });
+    store.state.messages[3] = { ...store.state.messages[3], content: "Done!" };
+    renderMessages();
+    assert.equal(els.messagesList.children[1].querySelector("details").open, false);
+
+    store.state.messages = [];
+    store.state.session.status = "stopped";
+    store.state.health.docker = { image: "custom/qwen:9", image_exists: false };
+    renderMessages();
+    assert.equal(els.messagesList.children.length, 0);
+    assert.equal(store.renderedMessageCache.size, 0);
+    assert.equal(store.toolOpenState.size, 0);
+    assert.match(els.emptyStatusHint.textContent, /Docker-образ custom\/qwen:9 ещё не собран/);
+
+    store.state.health.docker = { image: "", image_exists: false };
+    renderMessages();
+    assert.equal(els.emptyStatusHint.textContent.includes("qwen-caido:1"), false);
+  });
+});
+
+describe("modals.js", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetModalStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+  });
+
+  afterEach(() => {
+    resetModalStateForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
+  it("openModal/closeModal toggle background inertness and guard dirty SCOPE.md edits", () => {
+    store.initialStateLoaded = true;
+    store.state.scope.content = "original scope";
+    els.editScopeBtn.focus();
+
+    openScopeModal();
+    assert.equal(els.scopeModal.hidden, false);
+    assert.equal(els.appShell.inert, true);
+    assert.equal(domEnv.doc.activeElement, els.scopeEditorTextarea);
+
+    els.scopeEditorTextarea.value = "edited scope";
+    assert.equal(isScopeModalDirty(), true);
+
+    domEnv.win.confirm = () => false;
+    assert.equal(closeModal(els.scopeModal), false);
+    assert.equal(els.scopeModal.hidden, false);
+
+    syncScopeOriginalContent("edited scope");
+    assert.equal(isScopeModalDirty(), false);
+    assert.equal(closeModal(els.scopeModal), true);
+    assert.equal(els.scopeModal.hidden, true);
+    assert.equal(els.appShell.inert, false);
+    assert.equal(domEnv.doc.activeElement, els.editScopeBtn);
+  });
+
+  it("renderLogsModal renders ARIA filter tabs and renderCaidoLoginModal sanitizes non-http URLs", () => {
+    store.state.logs = [
+      { seq: 1, ts: "12:00:00", source: "server", text: "booted" },
+      { seq: 2, ts: "12:00:01", source: "caido", text: "login required" },
+    ];
+    store.logSources = new Set(["all", "server", "caido"]);
+    openModal(els.logsModal);
+    const tabs = els.logsFilterBar.querySelectorAll('[role="tab"]');
+    assert.equal(tabs.length, 3);
+    assert.ok(tabs[0].id);
+    assert.equal(tabs[0].getAttribute("aria-selected"), "true");
+    assert.equal(tabs[0].getAttribute("aria-controls"), "logs-stream");
+    assert.equal(els.logsStream.getAttribute("aria-labelledby"), tabs[0].id);
+
+    tabs[2].click();
+    assert.equal(store.activeLogFilter, "caido");
+    assert.equal(els.logsStream.getAttribute("aria-labelledby"), tabs[2].id);
+    assert.equal(els.logsStream.children.length, 1);
+
+    appendLogToLogsModal({ seq: 3, ts: "12:00:02", source: "caido", text: "token ok" });
+    assert.equal(els.logsStream.children.length, 2);
+    store.state.health.docker = { building: true, image: "custom/qwen:2.1" };
+    renderLogsModal({ forceFull: true });
+    assert.match(els.logsBuildStatus.textContent, /custom\/qwen:2\.1/);
+    assert.equal(els.logsBuildStatus.textContent.includes("qwen-caido:1"), false);
+    closeModal(els.logsModal);
+
+    store.state.caido_login = {
+      running: true,
+      url: "javascript:alert(1)",
+      code: "ABCD-1234",
+    };
+    renderCaidoLoginModal({ forceFull: true });
+    assert.equal(els.caidoAuthUrl.hidden, true);
+    assert.equal(els.caidoAuthUrlText.hidden, false);
+    assert.equal(els.caidoAuthCode.textContent, "ABCD-1234");
+  });
+
+  it("unifies incremental tail-diffing and MAX_LOGS DOM cap across logs and Caido modals", () => {
+    store.logEpoch = 1;
+    store.state.logs = [
+      { seq: 1, ts: "12:00:00", source: "caido", text: "starting caido" },
+      { seq: 2, ts: "12:00:01", source: "caido", text: "ready" },
+    ];
+    openModal(els.caidoLoginModal);
+    assert.equal(els.caidoLoginLogs.children.length, 2);
+
+    // Incremental snapshot update appends only the new tail entry without full DOM clear
+    const firstNode = els.caidoLoginLogs.children[0];
+    store.state.logs = [
+      ...store.state.logs,
+      { seq: 3, ts: "12:00:02", source: "caido", text: "visit url" },
+    ];
+    renderCaidoLoginLogs({ forceFull: false });
+    assert.equal(els.caidoLoginLogs.children.length, 3);
+    assert.equal(els.caidoLoginLogs.children[0], firstNode);
+
+    // Live appendLogToCaidoModal enforces MAX_LOGS DOM cap cleanly
+    for (let i = 4; i <= MAX_LOGS + 5; i += 1) {
+      appendLogToCaidoModal({ seq: i, ts: "12:00:03", source: "caido", text: `line-${i}` });
+    }
+    assert.equal(els.caidoLoginLogs.children.length, MAX_LOGS);
+    assert.match(els.caidoLoginLogs.lastElementChild.textContent, new RegExp(`line-${MAX_LOGS + 5}`));
+  });
+});
+
+describe("views.js", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+  });
+
+  afterEach(() => {
+    resetStateStoreForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
+  it("renders header, health, flags, budget, MCP tools, approval dock, and composer", () => {
+    store.initialStateLoaded = true;
+    store.state.session = {
+      status: "running",
+      phase: "waiting_approval",
+      flags: {
+        provider: "aimlapi",
+        model: "aimlapi/qwen4-35b-a3b-uncensored",
+        base_url: "",
+        caido: true,
+        network: true,
+        proxy: false,
+        login: false,
+        security: "auto",
+        bypass_permissions: false,
+      },
+      tools: ["bash", "caido_list_requests"],
+      mcp_servers: { Shell: ["bash"], Caido: ["caido_list_requests"] },
+      history_bytes: 9500,
+      history_limit: 10000,
+      last_error: null,
+    };
+    store.draftFlags = { ...store.state.session.flags };
+    store.state.health = {
+      ollama: { ok: false, model: "m" },
+      llm: {
+        ok: true,
+        provider: "aimlapi",
+        model: "aimlapi/qwen4-35b-a3b-uncensored",
+        api_key_set: true,
+        key_source: "session",
+        api_keys_set: { aimlapi: true },
+        key_sources: { aimlapi: "session" },
+        detail: "OK",
+      },
+      caido: { ok: true, token_exists: true, cert_exists: true, detail: "Connected" },
+      docker: { ok: true, image: "qwen-caido-client:1", image_exists: true, apparmor_loaded: true },
+    };
+    store.state.pending_approval = {
+      id: "apr-1",
+      name: "bash",
+      arguments: JSON.stringify({ command: "ls -la" }),
+    };
+
+    renderHeader();
+    assert.equal(els.sessionStatusText.textContent, "Активна");
+    assert.equal(els.headerPhasePill.hidden, false);
+
+    renderHealth();
+    assert.equal(els.healthLlmTitle.textContent, "AI/ML API");
+    assert.equal(els.healthOllamaBadge.textContent, "Готов");
+    assert.equal(els.healthDockerImage.textContent, "qwen-caido-client:1");
+    store.state.health.docker.image = "";
+    renderHealth();
+    assert.equal(els.healthDockerImage.textContent, "—");
+    store.state.health.docker.image = "qwen-caido-client:1";
+
+    renderFlags();
+    assert.equal(els.llmKeySection.hidden, false);
+    assert.equal(els.llmKeyStatus.textContent, "Ключ: в памяти");
+
+    renderSessionAndBudget();
+    assert.equal(els.contextBudgetPct.textContent, "95%");
+    assert.equal(els.contextBudgetBar.getAttribute("aria-valuenow"), "95");
+    assert.ok(els.contextBudgetFill.classList.contains("level-danger"));
+
+    renderMcpTools();
+    assert.equal(els.toolsTotalBadge.textContent, "2");
+
+    renderApprovalDock();
+    assert.equal(els.approvalDock.hidden, false);
+    assert.equal(els.approvalToolName.textContent, "bash");
+    assert.equal(els.approvalNetworkWarn.hidden, false);
+    assert.equal(els.approvalHighlights.hidden, false);
+
+    els.composerInput.value = "/new";
+    store.state.pending_approval = null;
+    store.state.session.phase = "idle";
+    renderComposer();
+    assert.equal(els.composerSendBtn.disabled, false);
+  });
+});
+
+describe("actions.js", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+  });
+
+  afterEach(() => {
+    resetTransportStateForTest();
+    resetModalStateForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
+  it("collectFlagsPayload strips ollama base_url and switchDraftProvider preserves per-provider drafts", () => {
+    const payload = collectFlagsPayload({
+      provider: "ollama",
+      model: " qwen3 ",
+      base_url: "https://ignored.invalid",
+      caido: true,
+      security: "invalid-mode",
+    });
+    assert.equal(payload.provider, "ollama");
+    assert.equal(payload.model, "qwen3");
+    assert.equal(payload.base_url, "");
+    assert.equal(payload.security, "auto");
+
+    store.draftFlags = { provider: "openai", model: "gpt-4o", base_url: "https://custom.local/v1" };
+    switchDraftProvider("aimlapi");
+    assert.equal(store.draftFlags.provider, "aimlapi");
+    assert.equal(store.draftFlags.model, "");
+    switchDraftProvider("openai");
+    assert.equal(store.draftFlags.model, "gpt-4o");
+    assert.equal(store.draftFlags.base_url, "https://custom.local/v1");
+  });
+
+  it("handleGlobalKeydown respects debounce, interactive targets, modals, and Russian Y/N shortcuts", async () => {
+    const approvedCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-1" }), { status: 200 });
+      }
+      approvedCalls.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    store.state.pending_approval = { id: "apr-1", name: "bash", arguments: "{}" };
+    store.approvalAppearedAt = Date.now();
+    // Inside 350ms debounce window -> ignored
+    handleGlobalKeydown({
+      key: "y",
+      target: domEnv.doc.body,
+      preventDefault() {},
+    });
+    assert.equal(approvedCalls.length, 0);
+
+    // After debounce, interactive target (composerInput) -> ignored for Y/N
+    store.approvalAppearedAt = Date.now() - 1000;
+    handleGlobalKeydown({
+      key: "y",
+      target: els.composerInput,
+      preventDefault() {},
+    });
+    assert.equal(approvedCalls.length, 0);
+
+    // Non-interactive target with Russian layout 'н' -> approves
+    handleGlobalKeydown({
+      key: "н",
+      target: domEnv.doc.body,
+      preventDefault() {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(approvedCalls.length, 1);
+    assert.deepEqual(approvedCalls[0].body, { id: "apr-1", allow: true });
+  });
+
+  it("handleSessionStart, handleRefreshModels, and handleComposerSubmit guard base_url and session state", async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      calls.push({ url, method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null });
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-2" }), { status: 200 });
+      }
+      if (url === "/api/llm/models") {
+        return new Response(JSON.stringify({ ok: true, models: ["gpt-4o-mini"] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    // Initialize session flags first so syncDraftFlagsFromState doesn't overwrite user draft changes
+    applyState({ state_seq: 1, session: { status: "stopped", flags: { provider: "ollama" } } });
+
+    // Unconfirmed custom URL skipped on quiet refresh
+    store.draftFlags = {
+      provider: "openai",
+      model: "gpt-4o-mini",
+      base_url: "https://custom.example/v1",
+      security: "auto",
+    };
+    await handleRefreshModels({ quiet: true });
+    assert.equal(calls.length, 0);
+
+    // Explicit refresh sends confirm_base_url: true and caches confirmation
+    await handleRefreshModels({ quiet: false });
+    assert.ok(calls.some((c) => c.url === "/api/llm/models" && c.body?.confirm_base_url === true));
+    assert.ok(store.confirmedBaseUrls.has("openai|https://custom.example/v1"));
+
+    // Session start with unconfirmed URL cancels when window.confirm returns false
+    store.confirmedBaseUrls.clear();
+    domEnv.win.confirm = () => false;
+    await handleSessionStart();
+    assert.equal(calls.some((c) => c.url === "/api/session/start"), false);
+
+    // Confirmed session start posts confirm_base_url: true
+    domEnv.win.confirm = () => true;
+    await handleSessionStart();
+    assert.ok(calls.some((c) => c.url === "/api/session/start" && c.body?.confirm_base_url === true));
+
+    // Composer /new invokes /api/chat/new even when stopped if messages exist
+    store.state.session.status = "stopped";
+    store.state.messages = [{ id: "u1", role: "user", content: "hi" }];
+    els.composerInput.value = "/new";
+    await handleComposerSubmit();
+    assert.ok(calls.some((c) => c.url === "/api/chat/new"));
+    assert.equal(els.composerInput.value, "");
+  });
+
+  it("handleGlobalKeydown blurs editable targets on first Escape without rejecting, then rejects on second Escape", async () => {
+    const submitted = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-esc" }), { status: 200 });
+      }
+      submitted.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    store.state.pending_approval = { id: "apr-esc", name: "bash", arguments: "{}" };
+    store.approvalAppearedAt = Date.now() - 1000;
+    els.flagModel.focus();
+    assert.equal(domEnv.doc.activeElement, els.flagModel);
+
+    handleGlobalKeydown({
+      key: "Escape",
+      target: els.flagModel,
+      preventDefault() {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(domEnv.doc.activeElement, domEnv.doc.body);
+    assert.equal(submitted.length, 0);
+
+    handleGlobalKeydown({
+      key: "Escape",
+      target: domEnv.doc.body,
+      preventDefault() {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(submitted.length, 1);
+    assert.deepEqual(submitted[0].body, { id: "apr-esc", allow: false });
+  });
+
+  it("handleBuildImage formats toast dynamically from health.docker.image", async () => {
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-bld" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    els.toastPolite = domEnv.doc.createElement("div");
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay >= 1000) return 0;
+      return origSetTimeout(fn, delay, ...args);
+    };
+    try {
+      store.state.health.docker = { building: false, image: "custom/qwen:3.0" };
+      await handleBuildImage();
+      assert.match(els.toastPolite.textContent, /custom\/qwen:3\.0/);
+      assert.equal(els.toastPolite.textContent.includes("qwen-caido:1"), false);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
   });
 });
 
@@ -428,5 +1977,409 @@ describe("assessment_checks.js", () => {
 
     const asciiUnderLimit = `# ${"A".repeat(300 * 1024)}`;
     assert.deepEqual(runAssessmentChecks("source", asciiUnderLimit), []);
+  });
+});
+
+describe("assessment.js", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetTransportStateForTest();
+    domEnv = installMockDom({ search: "?token=cookieless-tok", cookieEnabled: false });
+    installAssessmentDom(domEnv);
+  });
+
+  afterEach(() => {
+    resetTransportStateForTest();
+    domEnv.restore();
+  });
+
+  it("validates reports, SARIF imports, active payloads, and retest rule mappings", () => {
+    const valid = checkedReport({
+      version: 1,
+      assets: [{ id: "a1", name: "staging.example.org", scope: "" }],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "active.csp",
+          severity: "medium",
+          title: "Missing CSP",
+          evidence: "GET /",
+          recommendation: "Add CSP",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:00:00.000Z",
+          count: 1,
+          summary: "ok",
+          outcomes: [{ scenario: "headers", status: "finding", detail: "Находок: 1" }],
+        },
+      ],
+    });
+    assert.equal(valid.findings.length, 1);
+    assert.throws(() => checkedReport({ version: 2 }), /версии 1/);
+
+    const imported = sarifFindings({
+      version: "2.1.0",
+      runs: [
+        {
+          results: [
+            { kind: "pass", message: { text: "ignored" } },
+            {
+              ruleId: "xss",
+              level: "error",
+              message: { text: "Reflected XSS\ndetails" },
+              locations: [{ physicalLocation: { region: { startLine: 14 } } }],
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(imported.length, 1);
+    assert.equal(imported[0].severity, "high");
+    assert.ok(imported[0].evidence.startsWith("Строка 14."));
+
+    const payload = buildActivePayload({
+      url: "https://staging.example.org/search",
+      methodValue: "POST:json",
+      parameter: " filter.q ",
+      body: '{"filter":{"q":"1"}}',
+      scenarios: ["reflection"],
+      delayMs: "300",
+    });
+    assert.equal(payload.request_method, "POST");
+    assert.equal(payload.parameter_location, "json");
+    assert.equal(payload.parameter, "filter.q");
+    assert.equal(payload.delay_ms, 300);
+
+    assert.equal(getRetestScenario("active.csp"), "headers");
+    assert.equal(getRetestScenario("active.access-comparison"), "");
+
+    assert.equal(parseQueueDelayMs(""), 0);
+    assert.equal(parseQueueDelayMs("0"), 0);
+    assert.equal(parseQueueDelayMs("250"), 250);
+    assert.equal(parseQueueDelayMs("2000"), 2000);
+    for (const bad of ["-1", "2001", "12.5", "abc"]) {
+      assert.throws(() => parseQueueDelayMs(bad), /0 до 2000/);
+    }
+  });
+
+  it("sendAssessment supports cookieless X-Qwen-Token + CSRF and non-JSON error responses", async () => {
+    initAuthToken();
+    const seen = [];
+    const res = await sendAssessment(
+      { url: "https://staging.example.org/", scenarios: ["headers"] },
+      {
+        fetchImpl: async (url, init = {}) => {
+          seen.push({ url, headers: init.headers });
+          if (url === "/api/state") {
+            return new Response(JSON.stringify({ csrf_token: "csrf-a1" }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ results: [], findings: [], requests: 1 }), { status: 200 });
+        },
+      }
+    );
+    assert.equal(res.requests, 1);
+    assert.equal(seen[0].headers["X-Qwen-Token"], "cookieless-tok");
+    assert.equal(seen[1].headers["X-Qwen-Token"], "cookieless-tok");
+    assert.equal(seen[1].headers["X-Qwen-CSRF"], "csrf-a1");
+
+    // Non-JSON 502 HTML error response must not throw SyntaxError
+    await assert.rejects(
+      () =>
+        sendAssessment(
+          { url: "https://staging.example.org/", scenarios: ["headers"] },
+          {
+            fetchImpl: async (url) => {
+              if (url === "/api/state") {
+                return new Response(JSON.stringify({ csrf_token: "csrf-a1" }), { status: 200 });
+              }
+              return new Response("<html><body>502 Bad Gateway</body></html>", { status: 502 });
+            },
+          }
+        ),
+      (err) => {
+        assert.equal(err.message, "Ошибка HTTP 502");
+        assert.equal(err.status, 502);
+        return true;
+      }
+    );
+
+    // 403 on /api/state produces explicit session-token message
+    await assert.rejects(
+      () =>
+        sendAssessment(
+          { url: "https://staging.example.org/", scenarios: ["headers"] },
+          {
+            fetchImpl: async () => new Response("Forbidden", { status: 403 }),
+          }
+        ),
+      /Не удалось получить токен сессии/
+    );
+  });
+
+  it("assessment UI retest switches POST to GET for GET-only rules and never leaks retestFindingId", async () => {
+    const sentPayloads = [];
+    let activeResolvers = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-dom" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      sentPayloads.push(body);
+      if (sentPayloads.length === 1) {
+        return new Response(
+          JSON.stringify({
+            requests: 1,
+            results: [{ scenario: "headers", status: "finding", detail: "Находок: 1" }],
+            findings: [
+              {
+                rule: "active.csp",
+                severity: "medium",
+                title: "HTML без CSP",
+                evidence: "GET /",
+                recommendation: "Add CSP",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Promise((resolve) => activeResolvers.push(resolve));
+    };
+
+    initAssessmentPage({ initAuth: true });
+
+    // Create an asset
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/app";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // Submit initial active check that records active.csp finding
+    domEnv.byId.get("assessment-active-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedBefore = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(savedBefore.report.findings.length, 1);
+    assert.equal(savedBefore.report.findings[0].status, "open");
+
+    // 1. Failing HTML5 URL validation during retest must NOT leak retestFindingId
+    const urlInput = domEnv.byId.get("assessment-active-url");
+    urlInput.value = "not-a-valid-url";
+    const retestBtn = domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn");
+    assert.ok(retestBtn);
+    retestBtn.click();
+    assert.match(domEnv.byId.get("assessment-active-message").textContent, /корректный HTTP\(S\) URL/);
+
+    // Fix URL, run an unrelated reflection check -> active.csp finding MUST remain 'open'
+    urlInput.value = "https://staging.example.org/app";
+    domEnv.byId.get("assessment-active-parameter").value = "q";
+    for (const cb of domEnv.byId.get("assessment-active-form").querySelectorAll('input[name="scenario"]')) {
+      cb.checked = cb.value === "reflection";
+    }
+    domEnv.byId.get("assessment-active-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 0));
+    // While in flight, retest button must be disabled!
+    assert.equal(
+      domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").disabled,
+      true
+    );
+    activeResolvers.shift()(
+      new Response(
+        JSON.stringify({
+          requests: 2,
+          results: [{ scenario: "reflection", status: "clear", detail: "Находок: 0" }],
+          findings: [],
+        }),
+        { status: 200 }
+      )
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedMid = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(savedMid.report.findings[0].status, "open");
+    assert.equal(
+      domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").disabled,
+      false
+    );
+
+    // 2. Switch method to POST:json, then click retest on GET-only active.csp -> auto-switches to GET:query
+    const methodEl = domEnv.byId.get("assessment-active-method");
+    methodEl.value = "POST:json";
+    methodEl.dispatchEvent(new Event("change"));
+    const headersCb = domEnv.byId
+      .get("assessment-active-form")
+      .querySelectorAll('input[name="scenario"]')
+      .find((c) => c.value === "headers");
+    assert.equal(headersCb.disabled, true);
+
+    domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").click();
+    assert.equal(methodEl.value, "GET:query");
+    assert.equal(headersCb.disabled, false);
+    assert.equal(headersCb.checked, true);
+    await new Promise((r) => setTimeout(r, 0));
+
+    activeResolvers.shift()(
+      new Response(
+        JSON.stringify({
+          requests: 1,
+          results: [{ scenario: "headers", status: "clear", detail: "Находок: 0" }],
+          findings: [],
+        }),
+        { status: 200 }
+      )
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedAfter = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(savedAfter.report.findings[0].status, "verified");
+    assert.equal(sentPayloads[2].request_method, "GET");
+    assert.deepEqual(sentPayloads[2].scenarios, ["headers"]);
+  });
+
+  it("assessment queue validates delay 0..2000, supports pause + cancel unlock, and resets method on asset switch", async () => {
+    let runCalls = 0;
+    let resolveFirst = null;
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-q" }), { status: 200 });
+      }
+      runCalls += 1;
+      return new Promise((resolve) => {
+        resolveFirst = resolve;
+      });
+    };
+
+    initAssessmentPage({ initAuth: true });
+
+    const assetNameEl = domEnv.byId.get("assessment-asset-name");
+    assetNameEl.value = "https://staging.example.org/a1";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+    assetNameEl.value = "https://staging.example.org/a2";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    const methodEl = domEnv.byId.get("assessment-active-method");
+    methodEl.value = "POST:json";
+    methodEl.dispatchEvent(new Event("change"));
+    const headersCb = domEnv.byId
+      .get("assessment-active-form")
+      .querySelectorAll('input[name="scenario"]')
+      .find((c) => c.value === "headers");
+    assert.equal(headersCb.disabled, true);
+
+    const assetSelect = domEnv.byId.get("assessment-asset");
+    assetSelect.value = assetSelect.children[0].value;
+    assetSelect.dispatchEvent(new Event("change"));
+    assert.equal(methodEl.value, "GET:query");
+    assert.equal(headersCb.disabled, false);
+
+    headersCb.checked = true;
+    domEnv.byId.get("assessment-active-queue").value =
+      "https://staging.example.org/a1/1\nhttps://staging.example.org/a1/2";
+    domEnv.byId.get("assessment-active-delay").value = "3000";
+    const startBtn = domEnv.byId.get("assessment-active-start-queue");
+    startBtn.click();
+    assert.match(domEnv.byId.get("assessment-active-message").textContent, /0 до 2000 мс/);
+    assert.equal(runCalls, 0);
+    assert.equal(startBtn.disabled, false);
+
+    domEnv.byId.get("assessment-active-delay").value = "0";
+    const pauseBtn = domEnv.byId.get("assessment-active-pause-queue");
+    const resumeBtn = domEnv.byId.get("assessment-active-resume-queue");
+    const cancelBtn = domEnv.byId.get("assessment-active-cancel-queue");
+    const activeSubmitBtn = domEnv.byId.get("assessment-active-form").querySelector('button[type="submit"]');
+    const accessSubmitBtn = domEnv.byId.get("assessment-access-form").querySelector('button[type="submit"]');
+
+    startBtn.click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(runCalls, 1);
+    assert.equal(startBtn.disabled, true);
+    assert.equal(pauseBtn.disabled, false);
+    assert.equal(cancelBtn.disabled, false);
+    assert.equal(activeSubmitBtn.disabled, true);
+    assert.equal(accessSubmitBtn.disabled, true);
+
+    pauseBtn.click();
+    assert.equal(pauseBtn.disabled, true);
+    assert.equal(resumeBtn.disabled, false);
+    assert.equal(cancelBtn.disabled, false);
+
+    resolveFirst(
+      new Response(
+        JSON.stringify({
+          requests: 1,
+          results: [{ scenario: "headers", status: "clear", detail: "Находок: 0" }],
+          findings: [],
+        }),
+        { status: 200 }
+      )
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(runCalls, 1);
+
+    cancelBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(domEnv.byId.get("assessment-active-message").textContent, /Серия отменена после 1 проверок/);
+    assert.equal(startBtn.disabled, false);
+    assert.equal(pauseBtn.disabled, true);
+    assert.equal(resumeBtn.disabled, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(activeSubmitBtn.disabled, false);
+    assert.equal(accessSubmitBtn.disabled, false);
+  });
+
+  it("syncs theme across tabs via utils.js storage listener and parses BOM/bounded JSON via readJsonFile", async () => {
+    initAssessmentPage({ initAuth: false });
+    const toggleBtn = domEnv.byId.get("assessment-theme-toggle");
+    assert.equal(domEnv.doc.documentElement.getAttribute("data-theme"), "dark");
+    assert.equal(toggleBtn.getAttribute("aria-label"), "Включить светлую тему");
+
+    // Cross-tab localStorage update via storage event syncs DOM and toggle button label
+    domEnv.win.dispatchEvent({
+      type: "storage",
+      key: THEME_STORAGE_KEY,
+      newValue: "light",
+    });
+    assert.equal(domEnv.doc.documentElement.getAttribute("data-theme"), "light");
+    assert.equal(domEnv.doc.documentElement.dataset.theme, "light");
+    assert.equal(toggleBtn.getAttribute("aria-label"), "Включить тёмную тему");
+
+    // toggleTheme updates back to dark and persists to localStorage
+    toggleTheme({ toggleBtn });
+    assert.equal(domEnv.doc.documentElement.getAttribute("data-theme"), "dark");
+    assert.equal(domEnv.localStore.getItem(THEME_STORAGE_KEY), "dark");
+
+    // Standalone utils.js initTheme also binds clean listener
+    initTheme({ toggleBtn });
+    domEnv.win.dispatchEvent({ type: "storage", key: THEME_STORAGE_KEY, newValue: "light" });
+    assert.equal(domEnv.doc.documentElement.getAttribute("data-theme"), "light");
+
+    // readJsonFile strips UTF-8 BOM and enforces size limit
+    const parsed = await readJsonFile({
+      size: 16,
+      async text() {
+        return '\uFEFF{"version":1,"ok":true}';
+      },
+    });
+    assert.deepEqual(parsed, { version: 1, ok: true });
+    await assert.rejects(
+      () =>
+        readJsonFile(
+          {
+            size: 2049,
+            async text() {
+              return "{}";
+            },
+          },
+          1024
+        ),
+      /1 КиБ/
+    );
   });
 });

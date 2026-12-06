@@ -1,7 +1,23 @@
 import { THEME_STORAGE_KEY } from "./constants.js";
 import { els } from "./dom.js";
 
-export function initTheme() {
+let boundThemeWindow = null;
+let boundThemeToggleBtn = null;
+
+function handleThemeStorageSync(event) {
+  if (
+    event?.key === THEME_STORAGE_KEY &&
+    (event.newValue === "light" || event.newValue === "dark")
+  ) {
+    applyTheme(event.newValue, boundThemeToggleBtn ?? els.themeToggleBtn, { persist: false });
+  }
+}
+
+/**
+ * Initialize document theme from localStorage and keep tabs synced via storage events.
+ * @param {object} [opts]
+ */
+export function initTheme({ toggleBtn = els.themeToggleBtn } = {}) {
   let saved = "dark";
   try {
     const val = localStorage.getItem(THEME_STORAGE_KEY);
@@ -9,26 +25,48 @@ export function initTheme() {
   } catch (_) {
     /* ignore storage errors */
   }
-  applyTheme(saved);
+  applyTheme(saved, toggleBtn);
+  boundThemeToggleBtn = toggleBtn;
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    if (boundThemeWindow !== window) {
+      window.addEventListener("storage", handleThemeStorageSync);
+      boundThemeWindow = window;
+    }
+  }
 }
 
-export function applyTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
-  const nextLabel = theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
-  if (els.themeToggleBtn) {
-    els.themeToggleBtn.setAttribute("aria-label", nextLabel);
-    els.themeToggleBtn.title = nextLabel;
+/**
+ * Apply and optionally persist light/dark theme along with toggle button accessibility labels.
+ * @param {string} theme
+ * @param {Element|null} [toggleBtn]
+ * @param {object} [opts]
+ * @returns {string}
+ */
+export function applyTheme(theme, toggleBtn = els.themeToggleBtn, { persist = true } = {}) {
+  const normalized = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", normalized);
+  const nextLabel = normalized === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-label", nextLabel);
+    toggleBtn.title = nextLabel;
   }
+  if (!persist) return normalized;
   try {
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
+    localStorage.setItem(THEME_STORAGE_KEY, normalized);
   } catch (_) {
     /* ignore */
   }
+  return normalized;
 }
 
-export function toggleTheme() {
+/**
+ * Toggle between light and dark theme.
+ * @param {object} [opts]
+ * @returns {string}
+ */
+export function toggleTheme({ toggleBtn = els.themeToggleBtn } = {}) {
   const cur = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-  applyTheme(cur === "dark" ? "light" : "dark");
+  return applyTheme(cur === "dark" ? "light" : "dark", toggleBtn);
 }
 
 export function isSafeHttpUrl(raw) {

@@ -398,9 +398,10 @@ function updateLogsFilterTabs(sources) {
         els.logsFilterBar.contains(document.activeElement)
     );
     let activeTabBtn = null;
-    const buttons = sourceList.map((src) => {
+    const buttons = sourceList.map((src, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.id = `logs-filter-tab-${idx}`;
       btn.dataset.logSource = src;
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-controls", "logs-stream");
@@ -437,18 +438,33 @@ function updateLogsFilterTabs(sources) {
       return btn;
     });
     els.logsFilterBar.replaceChildren(...buttons);
+    if (activeTabBtn?.id && els.logsStream) {
+      els.logsStream.setAttribute("aria-labelledby", activeTabBtn.id);
+    }
     if (hadFocusInTabs && activeTabBtn && typeof activeTabBtn.focus === "function") {
       activeTabBtn.focus();
     }
     return;
   }
 
+  let activeTabBtn = null;
   for (const btn of els.logsFilterBar.querySelectorAll('[role="tab"]')) {
     const active = btn.dataset.logSource === store.activeLogFilter;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
     btn.tabIndex = active ? 0 : -1;
+    if (active) activeTabBtn = btn;
   }
+  if (activeTabBtn?.id && els.logsStream) {
+    els.logsStream.setAttribute("aria-labelledby", activeTabBtn.id);
+  }
+}
+
+function recordAppendedLogState(renderState, entry) {
+  const seq = Number(entry?.seq);
+  if (Number.isFinite(seq) && seq > 0) renderState.lastSeq = seq;
+  renderState.lastTailKey = buildLogTailKey(entry);
+  renderState.count = Math.min(MAX_LOGS, renderState.count + 1);
 }
 
 export function appendLogToLogsModal(entry) {
@@ -470,10 +486,7 @@ export function appendLogToLogsModal(entry) {
 
   if (store.activeLogFilter === "all" || src === store.activeLogFilter) {
     appendSingleLogLine(els.logsStream, entry, Boolean(els.logsAutoscroll?.checked));
-    const seq = Number(entry.seq);
-    if (Number.isFinite(seq) && seq > 0) logsRenderState.lastSeq = seq;
-    logsRenderState.lastTailKey = buildLogTailKey(entry);
-    logsRenderState.count = Math.min(MAX_LOGS, logsRenderState.count + 1);
+    recordAppendedLogState(logsRenderState, entry);
   }
 }
 
@@ -514,11 +527,85 @@ function findIncrementalTailItems(items, lastSeq, lastTailKey) {
   return null;
 }
 
+/**
+ * Incrementally append new tail entries or perform a full re-render on filter/epoch changes.
+ * @param {Element|null} targetEl
+ * @param {Array} items
+ * @param {object} renderState
+ * @param {object} [opts]
+ */
+function renderLogStreamIncremental(
+  targetEl,
+  items,
+  renderState,
+  {
+    forceFull = false,
+    autoScroll = true,
+    filter = null,
+    skipIfTailUnchanged = false,
+    preserveSeqOnIncremental = false,
+  } = {}
+) {
+  if (!targetEl) return;
+  const last = items[items.length - 1];
+  const lastTailKey = buildLogTailKey(last);
+
+  if (
+    skipIfTailUnchanged &&
+    !forceFull &&
+    renderState.epoch === store.logEpoch &&
+    lastTailKey &&
+    lastTailKey === renderState.lastTailKey &&
+    items.length === renderState.count
+  ) {
+    return;
+  }
+
+  const shouldScroll = typeof autoScroll === "function" ? Boolean(autoScroll()) : Boolean(autoScroll);
+  const filterMatches = filter === null || renderState.filter === filter;
+  const canIncremental =
+    !forceFull &&
+    filterMatches &&
+    renderState.epoch === store.logEpoch &&
+    renderState.count > 0 &&
+    items.length >= renderState.count;
+
+  let incrementalApplied = false;
+  if (canIncremental) {
+    const newItems = findIncrementalTailItems(items, renderState.lastSeq, renderState.lastTailKey);
+    if (newItems !== null) {
+      for (const item of newItems) {
+        appendSingleLogLine(targetEl, item, shouldScroll);
+      }
+      incrementalApplied = true;
+    }
+  }
+
+  if (!incrementalApplied) {
+    renderLogEntriesFull(targetEl, items, shouldScroll);
+  }
+
+  const lastSeq = Number(last?.seq);
+  if (filter !== null) {
+    renderState.filter = filter;
+  }
+  renderState.epoch = store.logEpoch;
+  if (Number.isFinite(lastSeq) && lastSeq > 0) {
+    renderState.lastSeq = lastSeq;
+  } else if (!(incrementalApplied && preserveSeqOnIncremental)) {
+    renderState.lastSeq = 0;
+  }
+  renderState.lastTailKey = lastTailKey;
+  renderState.count = items.length;
+}
+
 export function renderLogsModal({ forceFull = false } = {}) {
   if (!els.logsStream || !els.logsBuildStatus) return;
   const building = Boolean(store.state.health.docker.building);
+  const imageLabel = String(store.state.health.docker?.image || "").trim();
+  const imageSuffix = imageLabel ? ` ${imageLabel}` : "";
   els.logsBuildStatus.textContent = building
-    ? "Идёт сборка Docker-образа qwen-caido:1..."
+    ? `Идёт сборка Docker-образа${imageSuffix}...`
     : "Поток событий контейнеров, сборки Docker и сервера";
 
   if (!(store.logSources instanceof Set) || store.logSources.size === 0 || forceFull) {
@@ -539,39 +626,11 @@ export function renderLogsModal({ forceFull = false } = {}) {
       ? store.state.logs
       : store.state.logs.filter((l) => (l.source || "server") === store.activeLogFilter);
 
-  const canIncremental =
-    !forceFull &&
-    logsRenderState.filter === store.activeLogFilter &&
-    logsRenderState.epoch === store.logEpoch &&
-    filtered.length >= logsRenderState.count &&
-    logsRenderState.count > 0;
-
-  let incrementalApplied = false;
-  if (canIncremental) {
-    const newItems = findIncrementalTailItems(
-      filtered,
-      logsRenderState.lastSeq,
-      logsRenderState.lastTailKey
-    );
-    if (newItems !== null) {
-      for (const item of newItems) {
-        appendSingleLogLine(els.logsStream, item, Boolean(els.logsAutoscroll?.checked));
-      }
-      incrementalApplied = true;
-    }
-  }
-
-  if (!incrementalApplied) {
-    renderLogEntriesFull(els.logsStream, filtered, Boolean(els.logsAutoscroll?.checked));
-  }
-
-  const last = filtered[filtered.length - 1];
-  const lastSeq = Number(last?.seq);
-  logsRenderState.filter = store.activeLogFilter;
-  logsRenderState.epoch = store.logEpoch;
-  logsRenderState.lastSeq = Number.isFinite(lastSeq) && lastSeq > 0 ? lastSeq : 0;
-  logsRenderState.lastTailKey = buildLogTailKey(last);
-  logsRenderState.count = filtered.length;
+  renderLogStreamIncremental(els.logsStream, filtered, logsRenderState, {
+    forceFull,
+    autoScroll: Boolean(els.logsAutoscroll?.checked),
+    filter: store.activeLogFilter,
+  });
 }
 
 export function getCaidoLogItems() {
@@ -586,58 +645,18 @@ export function appendLogToCaidoModal(entry) {
   if (!els.caidoLoginLogs || !els.caidoLoginModal || els.caidoLoginModal.hidden) return;
   const wasNearBottom = isScrolledNearBottom(els.caidoLoginLogs);
   appendSingleLogLine(els.caidoLoginLogs, entry, wasNearBottom);
-  const seq = Number(entry?.seq);
-  if (Number.isFinite(seq) && seq > 0) caidoRenderState.lastSeq = seq;
-  caidoRenderState.lastTailKey = buildLogTailKey(entry);
-  caidoRenderState.count = Math.min(MAX_LOGS, caidoRenderState.count + 1);
+  recordAppendedLogState(caidoRenderState, entry);
 }
 
 export function renderCaidoLoginLogs({ forceFull = false } = {}) {
   if (!els.caidoLoginLogs) return;
   const toShow = getCaidoLogItems();
-  const last = toShow[toShow.length - 1];
-  const lastTailKey = buildLogTailKey(last);
-
-  if (
-    !forceFull &&
-    caidoRenderState.epoch === store.logEpoch &&
-    lastTailKey &&
-    lastTailKey === caidoRenderState.lastTailKey &&
-    toShow.length === caidoRenderState.count
-  ) {
-    return;
-  }
-
-  const wasNearBottom = forceFull || isScrolledNearBottom(els.caidoLoginLogs);
-  if (
-    !forceFull &&
-    caidoRenderState.epoch === store.logEpoch &&
-    caidoRenderState.count > 0 &&
-    toShow.length >= caidoRenderState.count
-  ) {
-    const newItems = findIncrementalTailItems(
-      toShow,
-      caidoRenderState.lastSeq,
-      caidoRenderState.lastTailKey
-    );
-    if (newItems !== null) {
-      for (const item of newItems) {
-        appendSingleLogLine(els.caidoLoginLogs, item, wasNearBottom);
-      }
-      const seq = Number(last?.seq);
-      caidoRenderState.lastSeq = Number.isFinite(seq) && seq > 0 ? seq : caidoRenderState.lastSeq;
-      caidoRenderState.lastTailKey = lastTailKey;
-      caidoRenderState.count = toShow.length;
-      return;
-    }
-  }
-
-  renderLogEntriesFull(els.caidoLoginLogs, toShow, wasNearBottom);
-  const seq = Number(last?.seq);
-  caidoRenderState.epoch = store.logEpoch;
-  caidoRenderState.lastSeq = Number.isFinite(seq) && seq > 0 ? seq : 0;
-  caidoRenderState.lastTailKey = lastTailKey;
-  caidoRenderState.count = toShow.length;
+  renderLogStreamIncremental(els.caidoLoginLogs, toShow, caidoRenderState, {
+    forceFull,
+    autoScroll: () => forceFull || isScrolledNearBottom(els.caidoLoginLogs),
+    skipIfTailUnchanged: true,
+    preserveSeqOnIncremental: true,
+  });
 }
 
 export function renderCaidoLoginModal({ forceFull = false } = {}) {
@@ -689,4 +708,22 @@ export function renderCaidoLoginModal({ forceFull = false } = {}) {
   }
 
   renderCaidoLoginLogs({ forceFull });
+}
+
+export function resetModalStateForTest() {
+  modalPrevFocus.clear();
+  sidebarPrevFocus = null;
+  scopeOriginalContent = "";
+  backdropPointerDownModal = null;
+  renderedFilterKey = "";
+  logsRenderState.filter = "all";
+  logsRenderState.epoch = -1;
+  logsRenderState.lastSeq = 0;
+  logsRenderState.lastTailKey = "";
+  logsRenderState.count = 0;
+  caidoRenderState.epoch = -1;
+  caidoRenderState.lastSeq = 0;
+  caidoRenderState.lastTailKey = "";
+  caidoRenderState.count = 0;
+  mobileMediaQuery = null;
 }

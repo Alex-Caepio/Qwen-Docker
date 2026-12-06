@@ -299,7 +299,7 @@ export function renderHealth() {
     els.healthDockerBadge.className = `badge ${dockerBadgeCls}`;
     els.healthDockerBadge.textContent = dockerBadgeText;
   }
-  if (els.healthDockerImage) els.healthDockerImage.textContent = docker.image || "qwen-caido:1";
+  if (els.healthDockerImage) els.healthDockerImage.textContent = docker.image || "—";
   const apparmorEnabled = docker.apparmor_enabled !== false;
   const apparmorLoaded = apparmorEnabled && Boolean(docker.apparmor_loaded);
   const restrictUserns = Boolean(docker.apparmor_restrict_userns);

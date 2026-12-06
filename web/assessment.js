@@ -1,4 +1,29 @@
-import { THEME_STORAGE_KEY } from "./modules/constants.js";
+import {
+  ACTIVE_SCENARIOS,
+  CHECKS,
+  GET_ONLY_SCENARIOS,
+  MAX_ASSETS,
+  MAX_CHECKS,
+  MAX_FINDINGS,
+  MAX_REPORT_BYTES,
+  RETEST_SCENARIOS,
+  SEVERITIES,
+  SEVERITY_BADGES,
+  SOURCES,
+  STATUSES,
+  STORAGE_KEY,
+  buildActivePayload,
+  checkedReport,
+  getRetestScenario,
+  parseQueueDelayMs,
+  prepareRetestForm,
+  readFileText,
+  readJsonFile,
+  sarifFindings,
+  sendAssessment,
+} from "./modules/assessment_helpers.js";
+import { initAuthToken } from "./modules/transport.js";
+import { initTheme, toggleTheme } from "./modules/utils.js";
 import {
   MAX_ARTIFACT_BYTES,
   run as runAssessmentChecks,
@@ -6,47 +31,33 @@ import {
 } from "./assessment_checks.js";
 import { toHtml, toSarif } from "./assessment_exports.js";
 
-function initAssessmentPage() {
-  const STORAGE_KEY = "qwen-ui-assessment-v1";
-  const MAX_REPORT_BYTES = 4 * 1024 * 1024;
-  const MAX_ASSETS = 40;
-  const MAX_FINDINGS = 400;
-  const MAX_CHECKS = 300;
-  const SEVERITIES = {
-    critical: "Критический",
-    high: "Высокий",
-    medium: "Средний",
-    low: "Низкий",
-    info: "Информация",
-  };
-  const SEVERITY_BADGES = {
-    critical: "badge badge-red",
-    high: "badge badge-red",
-    medium: "badge badge-amber",
-    low: "badge badge-cyan",
-    info: "badge badge-neutral",
-  };
-  const STATUSES = {
-    open: "Открыта",
-    fixed: "Исправлена, ждёт проверки",
-    verified: "Исправление подтверждено",
-    reopened: "Открыта повторно",
-  };
-  const CHECKS = {
-    http: ["Сохранённый HTTP-ответ", "Вставьте ответ, начиная со строки HTTP со статусом. Проверка читает блок заголовков."],
-    docker: ["Конфигурация контейнера", "Вставьте JSON с информацией о контейнере из docker inspect."],
-    dependencies: ["Зависимости Node.js", "Вставьте package.json. Проверка оценивает настройки зависимостей без сверки с базой CVE."],
-    source: ["Исходный код Python", "Вставьте содержимое .py. Совпадения по шаблонам требуют ручной проверки."],
-    active: ["Целевая HTTP-проверка", ""],
-  };
-  const SOURCES = { ...Object.fromEntries(Object.entries(CHECKS).map(([kind, [label]]) => [kind, label])),
-    sarif: "SARIF", manual: "Ручная проверка" };
-  const ACTIVE_SCENARIOS = {
-    headers: "Заголовки защиты", cors: "CORS", reflection: "Отражение HTML",
-    redirect: "Открытый редирект", sql_error: "Ошибка SQL",
-    header_injection: "Инъекция заголовка", template: "Шаблонное выражение", trace: "TRACE",
-    access: "Сравнение доступа",
-  };
+export {
+  ACTIVE_SCENARIOS,
+  CHECKS,
+  GET_ONLY_SCENARIOS,
+  MAX_ASSETS,
+  MAX_CHECKS,
+  MAX_FINDINGS,
+  MAX_REPORT_BYTES,
+  RETEST_SCENARIOS,
+  SEVERITIES,
+  SEVERITY_BADGES,
+  SOURCES,
+  STATUSES,
+  STORAGE_KEY,
+  buildActivePayload,
+  checkedReport,
+  getRetestScenario,
+  parseQueueDelayMs,
+  prepareRetestForm,
+  sarifFindings,
+  sendAssessment,
+};
+
+export function initAssessmentPage({ initAuth = true } = {}) {
+  if (initAuth) {
+    initAuthToken();
+  }
   const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 
   const el = (name) => document.getElementById(`assessment-${name}`);
@@ -67,30 +78,24 @@ function initAssessmentPage() {
   let assessmentBusy = false;
   let retestFindingId = "";
 
-  const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
-  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-  const validText = (value, limit, required = false) =>
-    typeof value === "string" && value.length <= limit && (!required || Boolean(value.trim()));
-  const validDate = (value) => typeof value === "string" && value.length === 24 &&
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
-
   function hasReportData() {
     return report.assets.length > 0 || report.findings.length > 0 || report.checks.length > 0;
   }
 
-  function applyTheme(theme) {
-    const normalized = theme === "light" ? "light" : "dark";
-    document.documentElement.dataset.theme = normalized;
-    const toggleBtn = el("theme-toggle");
-    if (toggleBtn) {
-      const nextLabel = normalized === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
-      toggleBtn.setAttribute("aria-label", nextLabel);
-      toggleBtn.title = nextLabel;
+  function setBusyState(busy, submitButton = null) {
+    assessmentBusy = Boolean(busy);
+    if (submitButton) submitButton.disabled = assessmentBusy;
+    for (const formName of ["active-form", "access-form"]) {
+      const btn = el(formName)?.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = assessmentBusy;
     }
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, normalized);
-    } catch {
-      // The audit still works when browser storage is disabled.
+    const startQueueBtn = el("active-start-queue");
+    if (startQueueBtn) startQueueBtn.disabled = assessmentBusy;
+    const findingsList = el("findings");
+    if (findingsList) {
+      for (const btn of findingsList.querySelectorAll(".assessment-retest-btn")) {
+        btn.disabled = assessmentBusy;
+      }
     }
   }
 
@@ -100,48 +105,6 @@ function initAssessmentPage() {
     node.textContent = text;
     node.dataset.error = String(error);
     node.setAttribute("role", error ? "alert" : "status");
-  }
-
-  function checkedReport(data) {
-    const invalid = () => { throw new Error("Повреждённый или неподдерживаемый отчёт аудита версии 1."); };
-    if (!object(data) || data.version !== 1 || !Array.isArray(data.assets) ||
-      !Array.isArray(data.findings) || !Array.isArray(data.checks) ||
-      data.assets.length > MAX_ASSETS || data.findings.length > MAX_FINDINGS || data.checks.length > MAX_CHECKS) invalid();
-
-    const assetIds = new Set();
-    const assets = data.assets.map((item) => {
-      if (!object(item)) invalid();
-      const { id, name, scope } = item;
-      if (!validText(id, 64, true) || assetIds.has(id) || !validText(name, 160, true) || !validText(scope, 600)) invalid();
-      assetIds.add(id);
-      return { id, name, scope };
-    });
-    const findingIds = new Set();
-    const findings = data.findings.map((item) => {
-      if (!object(item)) invalid();
-      const { id, assetId, source, rule, severity, title, evidence, recommendation, status, updatedAt } = item;
-      if (!validText(id, 64, true) || findingIds.has(id) || !assetIds.has(assetId) ||
-        !has(SOURCES, source) || !validText(rule, 160, true) || !has(SEVERITIES, severity) ||
-        !validText(title, 180, true) || !validText(evidence, 1400, true) ||
-        !validText(recommendation, 800) || !has(STATUSES, status) || !validDate(updatedAt)) invalid();
-      findingIds.add(id);
-      return { id, assetId, source, rule, severity, title, evidence, recommendation, status, updatedAt };
-    });
-    const checks = data.checks.map((item) => {
-      if (!object(item)) invalid();
-      const { assetId, kind, at, count, summary = "", outcomes = [] } = item;
-      if (!assetIds.has(assetId) || !has(CHECKS, kind) || !validDate(at) ||
-        !Number.isInteger(count) || count < 0 || count > MAX_FINDINGS ||
-        !validText(summary, 300) || !Array.isArray(outcomes) || outcomes.length > 8 ||
-        (kind !== "active" && outcomes.length > 0)) invalid();
-      const safeOutcomes = outcomes.map((result) => {
-        if (!object(result) || !has(ACTIVE_SCENARIOS, result.scenario) ||
-          !["finding", "clear", "error"].includes(result.status) || !validText(result.detail, 240)) invalid();
-        return { scenario: result.scenario, status: result.status, detail: result.detail };
-      });
-      return { assetId, kind, at, count, summary, outcomes: safeOutcomes };
-    });
-    return { version: 1, assets, findings, checks };
   }
 
   function save({ markUnexported = true } = {}) {
@@ -170,6 +133,8 @@ function initAssessmentPage() {
     el("active-cookie").value = "";
     el("active-raw").value = "";
     el("active-body").value = "";
+    el("active-method").value = "GET:query";
+    el("active-method").dispatchEvent(new Event("change"));
     el("access-url").value = el("active-url").value;
     for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
     el("finding-form").reset();
@@ -299,26 +264,46 @@ function initAssessmentPage() {
       render();
     });
 
-    if (finding.source === "active" && finding.rule !== "active.access-comparison") {
-      const scenario = {
-        "active.csp": "headers", "active.frame": "headers", "active.nosniff": "headers",
-        "active.cors": "cors", "active.reflection": "reflection", "active.redirect": "redirect",
-        "active.sql-error": "sql_error", "active.header-injection": "header_injection",
-        "active.template": "template", "active.trace": "trace",
-      }[finding.rule];
-      if (scenario) {
-        const retest = document.createElement("button");
-        retest.type = "button";
-        retest.className = "btn btn-secondary btn-xs";
-        retest.textContent = "Повторить на текущем URL";
-        retest.addEventListener("click", () => {
-          if (!el("active-url").value) return message("active", "Укажите URL для повторной проверки.", true);
-          for (const input of el("active-form").querySelectorAll('input[name="scenario"]')) input.checked = input.value === scenario;
-          retestFindingId = finding.id;
-          el("active-form").requestSubmit();
+    if (finding.source === "active" && getRetestScenario(finding.rule)) {
+      const retest = document.createElement("button");
+      retest.type = "button";
+      retest.className = "btn btn-secondary btn-xs assessment-retest-btn";
+      retest.textContent = "Повторить на текущем URL";
+      retest.disabled = assessmentBusy;
+      retest.addEventListener("click", () => {
+        const formEl = el("active-form");
+        const urlEl = el("active-url");
+        const prep = prepareRetestForm({
+          finding,
+          urlEl,
+          methodEl: el("active-method"),
+          formEl,
+          busy: assessmentBusy,
         });
-        controls.append(retest);
-      }
+        if (!prep.ok) {
+          if (prep.error) message("active", prep.error, true);
+          if (prep.reason === "invalid-url" && typeof urlEl?.reportValidity === "function") {
+            urlEl.reportValidity();
+          }
+          urlEl?.focus?.();
+          return;
+        }
+        if (typeof formEl.checkValidity === "function" && !formEl.checkValidity()) {
+          formEl.reportValidity?.();
+          return;
+        }
+        retestFindingId = finding.id;
+        try {
+          if (typeof formEl.requestSubmit === "function") {
+            formEl.requestSubmit();
+          } else if (typeof formEl.dispatchEvent === "function" && typeof Event === "function") {
+            formEl.dispatchEvent(new Event("submit", { cancelable: true }));
+          }
+        } finally {
+          retestFindingId = "";
+        }
+      });
+      controls.append(retest);
     }
     controls.append(label, deleteBtn);
     row.append(title, metadata, evidence, recommendation, controls);
@@ -343,68 +328,10 @@ function initAssessmentPage() {
     return additions.length;
   }
 
-  function sarifFindings(data) {
-    if (!object(data) || data.version !== "2.1.0" || !Array.isArray(data.runs)) {
-      throw new Error("Ожидается отчёт SARIF версии 2.1.0.");
-    }
-    const levels = { error: "high", warning: "medium", note: "low", none: "info" };
-    const findings = [];
-    for (const run of data.runs) {
-      if (!object(run) || (run.results !== undefined && !Array.isArray(run.results))) {
-        throw new Error("Некорректный список результатов SARIF.");
-      }
-      for (const result of run.results || []) {
-        if (["pass", "notApplicable"].includes(result?.kind)) continue;
-        const description = result?.message?.text || result?.message?.markdown;
-        if (typeof description !== "string" || !description.trim()) {
-          throw new Error("В результате SARIF отсутствует текст находки.");
-        }
-        const rule = typeof result.ruleId === "string" ? result.ruleId.trim().slice(0, 160) || "SARIF" : "SARIF";
-        const region = result.locations?.[0]?.physicalLocation?.region;
-        const line = Number.isSafeInteger(region?.startLine) && region.startLine > 0 ? `Строка ${region.startLine}. ` : "";
-        findings.push({
-          rule,
-          title: description.trim().split(/\r?\n/, 1)[0].slice(0, 180),
-          severity: has(levels, result.level) ? levels[result.level] : "medium",
-          evidence: (line + description.trim()).slice(0, 1400),
-          recommendation: "",
-        });
-        if (findings.length > MAX_FINDINGS) throw new Error(`Импорт ограничен ${MAX_FINDINGS} находками.`);
-      }
-    }
-    return findings;
-  }
-
-  async function readFile(file, limit) {
-    if (file.size > limit) throw new Error(`Выберите файл размером до ${limit / 1024} КиБ.`);
-    return file.text();
-  }
-
-  async function readJSON(file) {
-    const content = await readFile(file, MAX_REPORT_BYTES);
-    try {
-      return JSON.parse(content.replace(/^\uFEFF/, ""));
-    } catch {
-      throw new Error("Файл должен содержать корректный JSON.");
-    }
-  }
-
-  let initialTheme = "dark";
-  try {
-    initialTheme = localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
-  } catch {
-    // The audit still works when browser storage is disabled.
-  }
-  applyTheme(initialTheme);
-
-  el("theme-toggle")?.addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
-    applyTheme(next);
-  });
-  window.addEventListener("storage", (event) => {
-    if (event.key === THEME_STORAGE_KEY && (event.newValue === "light" || event.newValue === "dark")) {
-      applyTheme(event.newValue);
-    }
+  const themeToggleBtn = el("theme-toggle");
+  initTheme({ toggleBtn: themeToggleBtn });
+  themeToggleBtn?.addEventListener("click", () => {
+    toggleTheme({ toggleBtn: themeToggleBtn });
   });
   window.addEventListener("beforeunload", (event) => {
     if (!hasUnexportedChanges) return;
@@ -422,6 +349,14 @@ function initAssessmentPage() {
   } catch {
     message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
   }
+  el("active-method").addEventListener("change", () => {
+    const post = el("active-method").value.startsWith("POST:");
+    if (!post) el("active-body").value = "";
+    for (const input of el("active-form").querySelectorAll('input[name="scenario"]')) {
+      input.disabled = post && ["headers", "cors", "trace"].includes(input.value);
+      if (input.disabled) input.checked = false;
+    }
+  });
   selectAsset(assetId);
   render();
 
@@ -495,14 +430,6 @@ function initAssessmentPage() {
     el("active-authorization").value = "";
     el("active-cookie").value = "";
   });
-  el("active-method").addEventListener("change", () => {
-    const post = el("active-method").value.startsWith("POST:");
-    if (!post) el("active-body").value = "";
-    for (const input of el("active-form").querySelectorAll('input[name="scenario"]')) {
-      input.disabled = post && ["headers", "cors", "trace"].includes(input.value);
-      if (input.disabled) input.checked = false;
-    }
-  });
   el("active-raw").addEventListener("change", () => {
     const raw = el("active-raw").value;
     if (!raw) return;
@@ -512,19 +439,6 @@ function initAssessmentPage() {
       /^content-type:\s*application\/json\b/im.test(raw) ? "POST:json" : "POST:form";
     el("active-method").dispatchEvent(new Event("change"));
   });
-  async function sendAssessment(payload) {
-    const stateResponse = await fetch("/api/state", { credentials: "same-origin" });
-    if (!stateResponse.ok) throw new Error("Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска.");
-    const state = await stateResponse.json();
-    const response = await fetch("/api/assessment/run", {
-      method: "POST", credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Qwen-CSRF": state.csrf_token },
-      body: JSON.stringify(payload),
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `Ошибка HTTP ${response.status}`);
-    return result;
-  }
 
   function recordActive(payload, result, targetAssetId, targetReport, retestId = "") {
     if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) return;
@@ -560,14 +474,17 @@ function initAssessmentPage() {
   }
 
   function activePayload(url) {
-    const [request_method, parameter_location] = el("active-method").value.split(":");
-    return {
-      url, request_method, parameter_location, parameter: el("active-parameter").value.trim(),
-      body: el("active-body").value, raw_request: el("active-raw").value,
+    return buildActivePayload({
+      url,
+      methodValue: el("active-method").value,
+      parameter: el("active-parameter").value,
+      body: el("active-body").value,
+      rawRequest: el("active-raw").value,
       scenarios: [...el("active-form").querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value),
-      authorization: el("active-authorization").value, cookie: el("active-cookie").value,
-      delay_ms: Number(el("active-delay").value),
-    };
+      authorization: el("active-authorization").value,
+      cookie: el("active-cookie").value,
+      delayMs: el("active-delay").value,
+    });
   }
 
   function clearActiveSecrets() {
@@ -579,17 +496,21 @@ function initAssessmentPage() {
 
   el("active-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const retestId = retestFindingId;
+    retestFindingId = "";
     if (!assetId || assessmentBusy) return;
     const targetAssetId = assetId;
     const targetReport = report;
-    const payload = activePayload(el("active-url").value.trim());
-    const retestId = retestFindingId;
-    retestFindingId = "";
+    let payload;
+    try {
+      payload = activePayload(el("active-url").value.trim());
+    } catch (error) {
+      return message("active", error.message, true);
+    }
     if (!payload.scenarios.length) return message("active", "Выберите хотя бы один сценарий.", true);
     if (report.checks.length >= MAX_CHECKS) return message("active", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
     const button = event.currentTarget.querySelector('button[type="submit"]');
-    assessmentBusy = true;
-    button.disabled = true;
+    setBusyState(true, button);
     message("active", "Проверка выполняется…");
     try {
       const result = await sendAssessment(payload);
@@ -598,82 +519,182 @@ function initAssessmentPage() {
       if (targetReport === report) message("active", error.message, true);
     } finally {
       clearActiveSecrets();
-      assessmentBusy = false;
-      button.disabled = false;
+      setBusyState(false, button);
     }
   });
+
+  function createAbortError(messageText = "Серия отменена пользователем.") {
+    const err = new Error(messageText);
+    err.name = "AbortError";
+    return err;
+  }
+
+  function waitQueueStep(ms, queue) {
+    if (queue.cancelled || queue.controller.signal.aborted) {
+      return Promise.reject(createAbortError());
+    }
+    if (!ms || ms <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const signal = queue.controller.signal;
+      const onAbort = () => {
+        clearTimeout(timerId);
+        reject(createAbortError());
+      };
+      const timerId = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  async function waitWhilePausedOrDelay(delayMs, queue) {
+    const waitPaused = async () => {
+      while (queue.paused) {
+        if (queue.cancelled || queue.controller.signal.aborted) {
+          throw createAbortError();
+        }
+        await new Promise((resolve, reject) => {
+          const signal = queue.controller.signal;
+          const cleanup = () => {
+            clearTimeout(timerId);
+            signal.removeEventListener("abort", onAbort);
+            queue.resumeWaiter = null;
+          };
+          const onAbort = () => {
+            cleanup();
+            reject(createAbortError());
+          };
+          const timerId = setTimeout(() => {
+            cleanup();
+            resolve();
+          }, 50);
+          queue.resumeWaiter = () => {
+            cleanup();
+            resolve();
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    };
+
+    await waitPaused();
+    if (delayMs > 0) {
+      await waitQueueStep(delayMs, queue);
+      await waitPaused();
+    }
+  }
 
   el("active-start-queue").addEventListener("click", async () => {
     if (!assetId || assessmentBusy) return;
     const urls = el("active-queue").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    if (!urls.length || urls.length > 10 || new Set(urls).size !== urls.length) return message("active", "Укажите от 1 до 10 разных URL.", true);
-    if (el("active-raw").value) return message("active", "Скопированный запрос запускается отдельно для одного URL.", true);
-    if (report.checks.length + urls.length > MAX_CHECKS) return message("active", "Не хватит места в истории проверок.", true);
-    const payloads = urls.map(activePayload);
-    if (payloads.some((payload) => !payload.scenarios.length)) return message("active", "Выберите сценарии.", true);
+    if (!urls.length || urls.length > 10 || new Set(urls).size !== urls.length) {
+      return message("active", "Укажите от 1 до 10 разных URL.", true);
+    }
+    if (el("active-raw").value) {
+      return message("active", "Скопированный запрос запускается отдельно для одного URL.", true);
+    }
+    if (report.checks.length + urls.length > MAX_CHECKS) {
+      return message("active", "Не хватит места в истории проверок.", true);
+    }
+    let payloads;
+    try {
+      payloads = urls.map(activePayload);
+    } catch (error) {
+      return message("active", error.message, true);
+    }
+    if (payloads.some((payload) => !payload.scenarios.length)) {
+      return message("active", "Выберите сценарии.", true);
+    }
     const targetAssetId = assetId;
     const targetReport = report;
-    activeQueue = { paused: false };
-    assessmentBusy = true;
-    const queue = activeQueue;
-    el("active-start-queue").disabled = true;
+    const queue = {
+      paused: false,
+      cancelled: false,
+      controller: new AbortController(),
+      resumeWaiter: null,
+    };
+    activeQueue = queue;
+    setBusyState(true, el("active-start-queue"));
     el("active-pause-queue").disabled = false;
+    el("active-resume-queue").disabled = true;
+    if (el("active-cancel-queue")) el("active-cancel-queue").disabled = false;
     let completed = 0;
     try {
       for (const payload of payloads) {
         if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) {
           throw new Error("Черновик или актив изменился во время серии.");
         }
-        while (queue.paused) await new Promise((resolve) => setTimeout(resolve, 100));
-        if (completed) await new Promise((resolve) => setTimeout(resolve, payload.delay_ms));
-        while (queue.paused) await new Promise((resolve) => setTimeout(resolve, 100));
+        await waitWhilePausedOrDelay(completed > 0 ? payload.delay_ms : 0, queue);
         if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) {
           throw new Error("Черновик или актив изменился во время серии.");
         }
         message("active", `Серия: ${completed + 1} из ${payloads.length}…`);
-        const result = await sendAssessment(payload);
+        const result = await sendAssessment(payload, { signal: queue.controller.signal });
+        if (queue.cancelled) throw createAbortError();
         recordActive(payload, result, targetAssetId, targetReport);
         completed += 1;
       }
       message("active", `Серия завершена: ${completed} из ${payloads.length}.`);
     } catch (error) {
-      message("active", `Серия остановлена после ${completed} проверок: ${error.message}`, true);
+      if (queue.cancelled || error?.name === "AbortError") {
+        message("active", `Серия отменена после ${completed} проверок.`, false);
+      } else {
+        message("active", `Серия остановлена после ${completed} проверок: ${error.message}`, true);
+      }
     } finally {
       activeQueue = null;
-      assessmentBusy = false;
       clearActiveSecrets();
-      el("active-start-queue").disabled = false;
+      setBusyState(false, el("active-start-queue"));
       el("active-pause-queue").disabled = true;
       el("active-resume-queue").disabled = true;
+      if (el("active-cancel-queue")) el("active-cancel-queue").disabled = true;
     }
   });
   el("active-pause-queue").addEventListener("click", () => {
-    if (!activeQueue) return;
+    if (!activeQueue || activeQueue.cancelled) return;
     activeQueue.paused = true;
     el("active-pause-queue").disabled = true;
     el("active-resume-queue").disabled = false;
-    message("active", "Серия будет остановлена перед следующим URL.");
+    message("active", "Серия на паузе перед следующим URL.");
   });
   el("active-resume-queue").addEventListener("click", () => {
-    if (!activeQueue) return;
+    if (!activeQueue || activeQueue.cancelled) return;
     activeQueue.paused = false;
     el("active-pause-queue").disabled = false;
     el("active-resume-queue").disabled = true;
+    activeQueue.resumeWaiter?.();
+  });
+  el("active-cancel-queue")?.addEventListener("click", () => {
+    if (!activeQueue) return;
+    activeQueue.cancelled = true;
+    activeQueue.paused = false;
+    activeQueue.resumeWaiter = null;
+    activeQueue.controller.abort();
+    el("active-pause-queue").disabled = true;
+    el("active-resume-queue").disabled = true;
+    el("active-cancel-queue").disabled = true;
+    message("active", "Остановка серии…");
   });
 
   el("access-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!assetId || assessmentBusy || report.checks.length >= MAX_CHECKS) return;
+    let delayMs;
+    try {
+      delayMs = parseQueueDelayMs(el("active-delay").value);
+    } catch (error) {
+      return message("access", error.message, true);
+    }
     const targetAssetId = assetId;
     const targetReport = report;
     const payload = {
-      mode: "access", url: el("access-url").value.trim(), delay_ms: Number(el("active-delay").value),
+      mode: "access", url: el("access-url").value.trim(), delay_ms: delayMs,
       owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
       other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
     };
     const button = event.currentTarget.querySelector('button[type="submit"]');
-    assessmentBusy = true;
-    button.disabled = true;
+    setBusyState(true, button);
     message("access", "Сравнение выполняется…");
     try {
       const result = await sendAssessment(payload);
@@ -682,8 +703,7 @@ function initAssessmentPage() {
       if (targetReport === report) message("access", error.message, true);
     } finally {
       for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
-      assessmentBusy = false;
-      button.disabled = false;
+      setBusyState(false, button);
     }
   });
   kindSelect.addEventListener("change", () => {
@@ -700,7 +720,7 @@ function initAssessmentPage() {
     if (!file) return;
     const revision = ++artifactRevision;
     try {
-      const content = await readFile(file, MAX_ARTIFACT_BYTES);
+      const content = await readFileText(file, MAX_ARTIFACT_BYTES);
       if (revision !== artifactRevision) return;
       artifact.value = content;
       message("check", "Файл загружен. Нажмите «Проверить».");
@@ -758,7 +778,7 @@ function initAssessmentPage() {
     const targetAssetId = assetId;
     const targetReport = report;
     try {
-      const data = await readJSON(file);
+      const data = await readJsonFile(file);
       if (targetReport !== report) return;
       const findings = sarifFindings(data);
       const added = addFindings(findings, targetAssetId, "sarif");
@@ -778,7 +798,7 @@ function initAssessmentPage() {
     if (!file) return;
     const revision = reportRevision;
     try {
-      const imported = checkedReport(await readJSON(file));
+      const imported = checkedReport(await readJsonFile(file));
       if (revision !== reportRevision) throw new Error("Черновик изменился во время загрузки. Откройте файл ещё раз.");
       if (report.assets.length && !window.confirm("Заменить текущий черновик? Чтобы сохранить его, сначала скачайте отчёт.")) return;
       report = imported;

@@ -37,10 +37,10 @@
       </div>
 
       <div class="topbar-right">
-        <div id="header-phase-pill" class="phase-pill" hidden aria-live="polite">
+        <div id="header-phase-pill" class="phase-pill" hidden>
           <span class="spinner-dot" aria-hidden="true"></span>
           <span id="header-phase-label">Думает...</span>
-          <span id="header-phase-timer" class="mono timer-text">0:00</span>
+          <span id="header-phase-timer" class="mono timer-text" aria-live="off">0:00</span>
         </div>
 
         <div id="session-status-pill" class="status-pill status-stopped" title="Состояние Docker-сессии">
@@ -138,7 +138,7 @@
                   <span id="health-docker-badge" class="badge badge-neutral">Проверка...</span>
                 </div>
                 <div class="health-pills">
-                  <span id="health-docker-image" class="mini-pill mono">qwen-caido:1</span>
+                  <span id="health-docker-image" class="mini-pill mono">—</span>
                   <span id="health-docker-apparmor" class="mini-pill">Изоляция: —</span>
                 </div>
                 <div id="health-docker-detail" class="health-detail">Ожидание данных</div>
@@ -423,11 +423,11 @@
         </div>
 
         <!-- Live Thinking / Tool Execution Banner -->
-        <div id="phase-banner" class="phase-banner" hidden aria-live="polite">
+        <div id="phase-banner" class="phase-banner" hidden>
           <div class="phase-banner-left">
             <span class="spinner-ring" aria-hidden="true"></span>
             <div class="phase-banner-copy">
-              <strong id="phase-banner-title">Думает...</strong>
+              <strong id="phase-banner-title" aria-live="polite">Думает...</strong>
               <span id="phase-banner-sub" class="phase-banner-sub">Локальная модель Qwen обрабатывает запрос</span>
             </div>
           </div>
@@ -435,7 +435,7 @@
             <button type="button" id="cancel-turn-btn" class="btn btn-danger-outline btn-xs" hidden title="Остановить текущий ход">
               <span>Остановить</span>
             </button>
-            <span id="phase-banner-timer" class="mono phase-banner-timer">0:00</span>
+            <span id="phase-banner-timer" class="mono phase-banner-timer" aria-live="off">0:00</span>
           </div>
         </div>
 
@@ -467,6 +467,12 @@
           </div>
         </div>
 
+        <!-- Mobile Session Error Banner (visible on <= 960px even after chat starts) -->
+        <div id="empty-error-banner" class="inline-alert inline-alert-red empty-error-mobile" hidden role="alert">
+          <span id="empty-error-text" class="empty-error-text"></span>
+          <button type="button" id="empty-error-dismiss" class="icon-btn empty-error-dismiss" aria-label="Скрыть сообщение об ошибке">×</button>
+        </div>
+
         <!-- Scrollable Message Area -->
         <div class="chat-scroll-wrap">
           <div id="chat-scroll" class="chat-scroll">
@@ -481,11 +487,6 @@
                 </div>
                 <h2 class="empty-hero-title">Рабочее пространство Qwen + Caido</h2>
                 <p>Автономный локальный и облачный AppSec-ассистент в изолированных Docker-контейнерах с поддержкой ручного подтверждения инструментов или режима Bypass.</p>
-              </div>
-
-              <div id="empty-error-banner" class="inline-alert inline-alert-red empty-error-mobile" hidden role="alert">
-                <span id="empty-error-text" class="empty-error-text"></span>
-                <button type="button" id="empty-error-dismiss" class="icon-btn empty-error-dismiss" aria-label="Скрыть сообщение об ошибке">×</button>
               </div>
 
               <div class="cap-grid">

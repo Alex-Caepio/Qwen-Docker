@@ -1,0 +1,409 @@
+import {
+  buildApiError,
+  buildApiHeaders,
+  captureCsrfToken,
+  getAuthToken,
+  getCsrfToken,
+  readJsonResponse,
+} from "./transport.js";
+
+export const STORAGE_KEY = "qwen-ui-assessment-v1";
+export const MAX_REPORT_BYTES = 4 * 1024 * 1024;
+export const MAX_ASSETS = 40;
+export const MAX_FINDINGS = 400;
+export const MAX_CHECKS = 300;
+export const SEVERITIES = {
+  critical: "Критический",
+  high: "Высокий",
+  medium: "Средний",
+  low: "Низкий",
+  info: "Информация",
+};
+export const SEVERITY_BADGES = {
+  critical: "badge badge-red",
+  high: "badge badge-red",
+  medium: "badge badge-amber",
+  low: "badge badge-cyan",
+  info: "badge badge-neutral",
+};
+export const STATUSES = {
+  open: "Открыта",
+  fixed: "Исправлена, ждёт проверки",
+  verified: "Исправление подтверждено",
+  reopened: "Открыта повторно",
+};
+export const CHECKS = {
+  http: ["Сохранённый HTTP-ответ", "Вставьте ответ, начиная со строки HTTP со статусом. Проверка читает блок заголовков."],
+  docker: ["Конфигурация контейнера", "Вставьте JSON с информацией о контейнере из docker inspect."],
+  dependencies: ["Зависимости Node.js", "Вставьте package.json. Проверка оценивает настройки зависимостей без сверки с базой CVE."],
+  source: ["Исходный код Python", "Вставьте содержимое .py. Совпадения по шаблонам требуют ручной проверки."],
+  active: ["Целевая HTTP-проверка", ""],
+};
+export const SOURCES = {
+  ...Object.fromEntries(Object.entries(CHECKS).map(([kind, [label]]) => [kind, label])),
+  sarif: "SARIF",
+  manual: "Ручная проверка",
+};
+export const ACTIVE_SCENARIOS = {
+  headers: "Заголовки защиты",
+  cors: "CORS",
+  reflection: "Отражение HTML",
+  redirect: "Открытый редирект",
+  sql_error: "Ошибка SQL",
+  header_injection: "Инъекция заголовка",
+  template: "Шаблонное выражение",
+  trace: "TRACE",
+  access: "Сравнение доступа",
+};
+export const RETEST_SCENARIOS = {
+  "active.csp": "headers",
+  "active.frame": "headers",
+  "active.nosniff": "headers",
+  "active.cors": "cors",
+  "active.reflection": "reflection",
+  "active.redirect": "redirect",
+  "active.sql-error": "sql_error",
+  "active.header-injection": "header_injection",
+  "active.template": "template",
+  "active.trace": "trace",
+};
+export const GET_ONLY_SCENARIOS = new Set(["headers", "cors", "trace"]);
+
+const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
+const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const validText = (value, limit, required = false) =>
+  typeof value === "string" && value.length <= limit && (!required || Boolean(value.trim()));
+const validDate = (value) =>
+  typeof value === "string" &&
+  value.length === 24 &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
+  Number.isFinite(Date.parse(value));
+
+/**
+ * Map a recorded active finding rule ID to its re-test scenario name.
+ * @param {string} rule
+ * @returns {string}
+ */
+export function getRetestScenario(rule) {
+  return has(RETEST_SCENARIOS, rule) ? RETEST_SCENARIOS[rule] : "";
+}
+
+/**
+ * Validate and normalize an exported/persisted v1 assessment report object.
+ * @param {unknown} data
+ * @returns {{version: number, assets: Array, findings: Array, checks: Array}}
+ */
+export function checkedReport(data) {
+  const invalid = () => {
+    throw new Error("Повреждённый или неподдерживаемый отчёт аудита версии 1.");
+  };
+  if (
+    !object(data) ||
+    data.version !== 1 ||
+    !Array.isArray(data.assets) ||
+    !Array.isArray(data.findings) ||
+    !Array.isArray(data.checks) ||
+    data.assets.length > MAX_ASSETS ||
+    data.findings.length > MAX_FINDINGS ||
+    data.checks.length > MAX_CHECKS
+  ) {
+    invalid();
+  }
+
+  const assetIds = new Set();
+  const assets = data.assets.map((item) => {
+    if (!object(item)) invalid();
+    const { id, name, scope } = item;
+    if (!validText(id, 64, true) || assetIds.has(id) || !validText(name, 160, true) || !validText(scope, 600)) {
+      invalid();
+    }
+    assetIds.add(id);
+    return { id, name, scope };
+  });
+  const findingIds = new Set();
+  const findings = data.findings.map((item) => {
+    if (!object(item)) invalid();
+    const { id, assetId, source, rule, severity, title, evidence, recommendation, status, updatedAt } = item;
+    if (
+      !validText(id, 64, true) ||
+      findingIds.has(id) ||
+      !assetIds.has(assetId) ||
+      !has(SOURCES, source) ||
+      !validText(rule, 160, true) ||
+      !has(SEVERITIES, severity) ||
+      !validText(title, 180, true) ||
+      !validText(evidence, 1400, true) ||
+      !validText(recommendation, 800) ||
+      !has(STATUSES, status) ||
+      !validDate(updatedAt)
+    ) {
+      invalid();
+    }
+    findingIds.add(id);
+    return { id, assetId, source, rule, severity, title, evidence, recommendation, status, updatedAt };
+  });
+  const checks = data.checks.map((item) => {
+    if (!object(item)) invalid();
+    const { assetId, kind, at, count, summary = "", outcomes = [] } = item;
+    if (
+      !assetIds.has(assetId) ||
+      !has(CHECKS, kind) ||
+      !validDate(at) ||
+      !Number.isInteger(count) ||
+      count < 0 ||
+      count > MAX_FINDINGS ||
+      !validText(summary, 300) ||
+      !Array.isArray(outcomes) ||
+      outcomes.length > 8 ||
+      (kind !== "active" && outcomes.length > 0)
+    ) {
+      invalid();
+    }
+    const safeOutcomes = outcomes.map((result) => {
+      if (
+        !object(result) ||
+        !has(ACTIVE_SCENARIOS, result.scenario) ||
+        !["finding", "clear", "error"].includes(result.status) ||
+        !validText(result.detail, 240)
+      ) {
+        invalid();
+      }
+      return { scenario: result.scenario, status: result.status, detail: result.detail };
+    });
+    return { assetId, kind, at, count, summary, outcomes: safeOutcomes };
+  });
+  return { version: 1, assets, findings, checks };
+}
+
+/**
+ * Parse SARIF 2.1.0 JSON into normalized assessment finding entries.
+ * @param {unknown} data
+ * @returns {Array}
+ */
+export function sarifFindings(data) {
+  if (!object(data) || data.version !== "2.1.0" || !Array.isArray(data.runs)) {
+    throw new Error("Ожидается отчёт SARIF версии 2.1.0.");
+  }
+  const levels = { error: "high", warning: "medium", note: "low", none: "info" };
+  const findings = [];
+  for (const run of data.runs) {
+    if (!object(run) || (run.results !== undefined && !Array.isArray(run.results))) {
+      throw new Error("Некорректный список результатов SARIF.");
+    }
+    for (const result of run.results || []) {
+      if (["pass", "notApplicable"].includes(result?.kind)) continue;
+      const description = result?.message?.text || result?.message?.markdown;
+      if (typeof description !== "string" || !description.trim()) {
+        throw new Error("В результате SARIF отсутствует текст находки.");
+      }
+      const rule = typeof result.ruleId === "string" ? result.ruleId.trim().slice(0, 160) || "SARIF" : "SARIF";
+      const region = result.locations?.[0]?.physicalLocation?.region;
+      const line = Number.isSafeInteger(region?.startLine) && region.startLine > 0 ? `Строка ${region.startLine}. ` : "";
+      findings.push({
+        rule,
+        title: description.trim().split(/\r?\n/, 1)[0].slice(0, 180),
+        severity: has(levels, result.level) ? levels[result.level] : "medium",
+        evidence: (line + description.trim()).slice(0, 1400),
+        recommendation: "",
+      });
+      if (findings.length > MAX_FINDINGS) {
+        throw new Error(`Импорт ограничен ${MAX_FINDINGS} находками.`);
+      }
+    }
+  }
+  return findings;
+}
+
+/**
+ * Validate and normalize request delay (0..2000 ms integer) for active/access checks.
+ * @param {string|number} raw
+ * @returns {number}
+ */
+export function parseQueueDelayMs(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return 0;
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 0 || num > 2000) {
+    throw new Error("Пауза между запросами должна быть от 0 до 2000 мс.");
+  }
+  return num;
+}
+
+/**
+ * Build an active-assessment request payload from form fields.
+ * @param {object} opts
+ * @returns {object}
+ */
+export function buildActivePayload({
+  url,
+  methodValue = "GET:query",
+  parameter = "",
+  body = "",
+  rawRequest = "",
+  scenarios = [],
+  authorization = "",
+  cookie = "",
+  delayMs = 0,
+}) {
+  const [request_method = "GET", parameter_location = "query"] = String(methodValue || "GET:query").split(":");
+  return {
+    url: String(url || ""),
+    request_method,
+    parameter_location,
+    parameter: String(parameter || "").trim(),
+    body: String(body ?? ""),
+    raw_request: String(rawRequest ?? ""),
+    scenarios: Array.isArray(scenarios) ? [...scenarios] : [],
+    authorization: String(authorization ?? ""),
+    cookie: String(cookie ?? ""),
+    delay_ms: parseQueueDelayMs(delayMs),
+  };
+}
+
+/**
+ * Prepare the active check form to re-test an existing finding without leaking state on errors.
+ * @param {object} opts
+ * @returns {{ok: boolean, reason?: string, error?: string, scenario?: string}}
+ */
+export function prepareRetestForm({ finding, urlEl, methodEl, formEl, busy = false }) {
+  if (busy) return { ok: false, reason: "busy" };
+  const scenario = finding?.source === "active" ? getRetestScenario(finding.rule) : "";
+  if (!scenario) return { ok: false, reason: "unsupported" };
+
+  const urlValue = String(urlEl?.value || "").trim();
+  if (!urlValue) {
+    return { ok: false, reason: "missing-url", error: "Укажите URL для повторной проверки." };
+  }
+  if (typeof urlEl?.checkValidity === "function" && !urlEl.checkValidity()) {
+    return {
+      ok: false,
+      reason: "invalid-url",
+      error: "Укажите корректный HTTP(S) URL для повторной проверки.",
+    };
+  }
+
+  if (GET_ONLY_SCENARIOS.has(scenario) && String(methodEl?.value || "").startsWith("POST:")) {
+    methodEl.value = "GET:query";
+    if (typeof methodEl.dispatchEvent === "function" && typeof Event === "function") {
+      methodEl.dispatchEvent(new Event("change"));
+    }
+  }
+
+  for (const input of formEl?.querySelectorAll('input[name="scenario"]') || []) {
+    input.checked = !input.disabled && input.value === scenario;
+  }
+  return { ok: true, scenario };
+}
+
+/**
+ * Read a bounded text File object.
+ * @param {File} file
+ * @param {number} limit
+ * @returns {Promise<string>}
+ */
+export async function readFileText(file, limit) {
+  if (file.size > limit) throw new Error(`Выберите файл размером до ${limit / 1024} КиБ.`);
+  return file.text();
+}
+
+/**
+ * Read and JSON-parse a bounded File object (stripping optional UTF-8 BOM).
+ * @param {File} file
+ * @param {number} limit
+ * @returns {Promise<unknown>}
+ */
+export async function readJsonFile(file, limit = MAX_REPORT_BYTES) {
+  const content = await readFileText(file, limit);
+  try {
+    return JSON.parse(content.replace(/^\uFEFF/, ""));
+  } catch {
+    throw new Error("Файл должен содержать корректный JSON.");
+  }
+}
+
+function buildAssessmentHeaders(
+  baseHeaders,
+  { includeCsrf = false, csrfToken = "", getToken = getAuthToken, headersBuilder = buildApiHeaders } = {}
+) {
+  const headers = headersBuilder(baseHeaders, { includeAuth: true, includeCsrf });
+  if (!headers["X-Qwen-Token"]) {
+    const token = getToken();
+    if (token) headers["X-Qwen-Token"] = token;
+  }
+  if (includeCsrf && csrfToken && !headers["X-Qwen-CSRF"]) {
+    headers["X-Qwen-CSRF"] = csrfToken;
+  }
+  return headers;
+}
+
+/**
+ * Fetch fresh CSRF token if needed and submit an active/access assessment run to /api/assessment/run.
+ * @param {object} payload
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function sendAssessment(
+  payload,
+  {
+    fetchImpl = fetch,
+    getToken = getAuthToken,
+    getCsrf = getCsrfToken,
+    headersBuilder = buildApiHeaders,
+    signal = undefined,
+  } = {}
+) {
+  if (signal?.aborted) {
+    const err = new Error("Запрос отменён.");
+    err.name = "AbortError";
+    throw err;
+  }
+  let csrfToken = getCsrf();
+  const stateHeaders = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+  const stateResponse = await fetchImpl("/api/state", {
+    method: "GET",
+    credentials: "same-origin",
+    headers: stateHeaders,
+    ...(signal ? { signal } : {}),
+  });
+  const { data: stateData, text: stateText } = await readJsonResponse(stateResponse);
+  if (!stateResponse.ok) {
+    if (stateResponse.status === 401 || stateResponse.status === 403) {
+      throw new Error(
+        "Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска."
+      );
+    }
+    throw buildApiError(stateResponse, stateData, stateText);
+  }
+  if (stateData && typeof stateData.csrf_token === "string" && stateData.csrf_token) {
+    captureCsrfToken(stateData);
+    csrfToken = stateData.csrf_token;
+  }
+
+  const postHeaders = buildAssessmentHeaders(
+    { "Content-Type": "application/json" },
+    { includeCsrf: true, csrfToken, getToken, headersBuilder }
+  );
+  const response = await fetchImpl("/api/assessment/run", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: postHeaders,
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
+  });
+  const { data: result, text: rawText } = await readJsonResponse(response);
+  if (!response.ok) {
+    if (result?.error || result?.detail || result?.message) {
+      throw buildApiError(response, result, rawText);
+    }
+    const trimmed = typeof rawText === "string" ? rawText.trim() : "";
+    const messageText = trimmed && !trimmed.startsWith("<") ? trimmed : `Ошибка HTTP ${response.status}`;
+    const err = new Error(messageText);
+    err.status = response.status;
+    err.data = result;
+    throw err;
+  }
+  if (!result || typeof result !== "object") {
+    throw new Error(`Ошибка HTTP ${response.status}`);
+  }
+  return result;
+}

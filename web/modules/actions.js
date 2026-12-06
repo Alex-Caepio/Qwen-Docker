@@ -349,13 +349,15 @@ export async function handleRefreshHealth() {
 export async function handleBuildImage() {
   if (store.inFlight.build || store.state.health.docker.building) return;
   const noCache = Boolean(els.buildNoCache?.checked);
+  const imageLabel = String(store.state.health.docker?.image || "").trim();
+  const imageSuffix = imageLabel ? ` ${imageLabel}` : "";
   store.inFlight.build = true;
   renderHealth();
   try {
     await apiPost("/api/build", noCache ? { no_cache: true } : {});
     openModal(els.logsModal);
     showToast(
-      `Запущена сборка Docker-образа qwen-caido:1${noCache ? " (без кэша)" : ""}`,
+      `Запущена сборка Docker-образа${imageSuffix}${noCache ? " (без кэша)" : ""}`,
       "ok"
     );
   } catch (err) {
@@ -529,8 +531,11 @@ export function handleGlobalKeydown(ev) {
       if (Date.now() - store.approvalAppearedAt < APPROVAL_SHORTCUT_DEBOUNCE_MS) {
         return;
       }
-      if (isEditableTarget(ev.target) && typeof ev.target.blur === "function") {
-        ev.target.blur();
+      if (isEditableTarget(ev.target)) {
+        if (typeof ev.target.blur === "function") {
+          ev.target.blur();
+        }
+        return;
       }
       ev.preventDefault();
       submitApproval(false);

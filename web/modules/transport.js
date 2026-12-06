@@ -145,15 +145,28 @@ export function buildApiHeaders(extra = {}, { includeAuth = true, includeCsrf = 
   return headers;
 }
 
-function buildApiError(res, data, text) {
-  const detail = data?.error || data?.detail || data?.message || text || `HTTP ${res.status}`;
+export function buildApiError(res, data, text) {
+  const trimmedText = typeof text === "string" ? text.trim() : "";
+  const safeText = trimmedText && !trimmedText.startsWith("<") ? trimmedText : "";
+  const detail = data?.error || data?.detail || data?.message || safeText || `HTTP ${res.status}`;
   const err = new Error(detail);
   err.status = res.status;
   err.data = data;
   return err;
 }
 
-function captureCsrfToken(data) {
+export async function readJsonResponse(res) {
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch (_) {
+    data = null;
+  }
+  return { data, text };
+}
+
+export function captureCsrfToken(data) {
   if (data && typeof data === "object" && typeof data.csrf_token === "string" && data.csrf_token) {
     memoryCsrfToken = data.csrf_token;
   }
@@ -210,14 +223,11 @@ export async function apiGet(path, { skipAuthHeader = false } = {}) {
     credentials: "same-origin",
     headers: buildApiHeaders({}, { includeAuth: !skipAuthHeader, includeCsrf: false }),
   });
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch (_) {
-    data = null;
-  }
+  const { data, text } = await readJsonResponse(res);
   if (!res.ok) {
+    if (!skipAuthHeader && (res.status === 401 || res.status === 403)) {
+      handleAuthFailure();
+    }
     throw buildApiError(res, data, text);
   }
   captureCsrfToken(data);
@@ -227,6 +237,11 @@ export async function apiGet(path, { skipAuthHeader = false } = {}) {
 export async function apiPost(path, body = {}) {
   if (!getAuthToken() && !memoryCsrfToken && !authInvalidated) {
     await fetchState({ quiet: true });
+    if (authInvalidated) {
+      const err = new Error("Требуется авторизация (403)");
+      err.status = 403;
+      throw err;
+    }
   }
   const res = await fetch(path, {
     method: "POST",
@@ -237,13 +252,7 @@ export async function apiPost(path, body = {}) {
     ),
     body: JSON.stringify(body),
   });
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch (_) {
-    data = null;
-  }
+  const { data, text } = await readJsonResponse(res);
   if (!res.ok) {
     const err = buildApiError(res, data, text);
     if (res.status === 401 || res.status === 403) {
@@ -484,13 +493,14 @@ function markSseConnected(source) {
 
 function handleSseDisconnect({ forceHeaderAuth = false, silent = false } = {}) {
   if (isPageUnloading || authInvalidated) return;
+  const wasConnected = sseConnected;
   closeSSE();
   sseConnected = false;
 
   if (sseTransientRetries < SSE_TRANSIENT_BACKOFF_MS.length) {
     const delay = SSE_TRANSIENT_BACKOFF_MS[sseTransientRetries];
     sseTransientRetries += 1;
-    if (!silent) {
+    if (!silent || wasConnected) {
       setSseStatus("connecting");
     }
     clearSseRetryTimer();
@@ -936,4 +946,22 @@ export function getTransportDebugState() {
     authInvalidated,
     hasCsrfToken: Boolean(memoryCsrfToken),
   };
+}
+
+export function resetTransportStateForTest() {
+  clearInitialFetchBackup();
+  closeSSE();
+  stopPolling();
+  clearSseRetryTimer();
+  memoryAuthToken = "";
+  memoryCsrfToken = "";
+  cookielessMode = false;
+  authInvalidated = false;
+  sseStatus = "connecting";
+  sseConnected = false;
+  sseTransientRetries = 0;
+  stateFetchInFlight = false;
+  lastStateOk = null;
+  lastStateFetchAt = 0;
+  isPageUnloading = false;
 }

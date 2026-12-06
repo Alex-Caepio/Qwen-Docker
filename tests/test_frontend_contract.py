@@ -185,6 +185,7 @@ class TestEsModuleGraphAndJsContracts:
             )
         resolved = resolved_main | _collect_js_imports(WEB_DIR / "assessment.js")
         assert (WEB_DIR / "assessment_checks.js").resolve() in resolved
+        assert (modules_dir / "assessment_helpers.js").resolve() in resolved
 
         exports_by_file: dict[Path, set[str]] = {}
         for js_path in resolved:
@@ -286,7 +287,7 @@ class TestEsModuleGraphAndJsContracts:
 
         # 4. SCOPE.md initialStateLoaded guards & caidoRenderState MAX_LOGS cap
         assert "if (!store.initialStateLoaded) return;" in modals_js
-        assert "caidoRenderState.count = Math.min(MAX_LOGS, caidoRenderState.count + 1);" in modals_js
+        assert "Math.min(MAX_LOGS, renderState.count + 1)" in modals_js and "recordAppendedLogState(caidoRenderState" in modals_js
         assert "els.editScopeBtn.disabled = !loaded;" in views_js
         assert "els.emptyScopeBtn.disabled = !store.initialStateLoaded;" in messages_js
 
@@ -354,10 +355,13 @@ class TestEsModuleGraphAndJsContracts:
         # 3. Assessment ES module parity & unified 512 KiB UTF-8 byte limit
         assessment_js = (WEB_DIR / "assessment.js").read_text(encoding="utf-8")
         assessment_checks_js = (WEB_DIR / "assessment_checks.js").read_text(encoding="utf-8")
+        assessment_helpers_js = (WEB_DIR / "modules" / "assessment_helpers.js").read_text(encoding="utf-8")
         assert "export function run" in assessment_checks_js
+        assert "QwenAssessmentChecks" not in assessment_checks_js
         assert "utf8ByteLength" in assessment_checks_js and "utf8ByteLength" in assessment_js
         assert "MAX_ARTIFACT_BYTES" in assessment_checks_js and "MAX_ARTIFACT_BYTES" in assessment_js
-        assert "THEME_STORAGE_KEY" in assessment_js
+        assert "THEME_STORAGE_KEY" in utils_js and "initTheme" in assessment_js
+        assert "export async function sendAssessment" in assessment_helpers_js
         assert "beforeunload" in assessment_js
         assert 'role", error ? "alert" : "status"' in assessment_js
 
@@ -387,32 +391,30 @@ class TestEsModuleGraphAndJsContracts:
         assert unit_test_file.is_file(), "Missing tests/test_web_unit.mjs"
 
         node = shutil.which("node")
-        if os.environ.get("CI") == "true" and not node:
-            pytest.fail("node is required in CI to run JS syntax and unit tests")
+        if not node:
+            if os.environ.get("CI") == "true":
+                pytest.fail("node is required in CI to run JS syntax and unit tests")
+            pytest.skip("node not found in PATH; skipping JS syntax and unit tests")
 
-        for js_file in js_files:
+        for js_file in [*js_files, unit_test_file]:
             text = js_file.read_text(encoding="utf-8")
             assert text.strip(), f"Empty JS file: {js_file}"
-            if node:
-                proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
-                assert proc.returncode == 0, f"node --check failed on {js_file}: {proc.stderr}"
-            else:
-                assert "export " in text or "=>" in text or "function" in text
+            proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"node --check failed on {js_file}: {proc.stderr}"
 
         markdown_text = (WEB_DIR / "modules" / "markdown.js").read_text(encoding="utf-8")
         assert "export function renderMarkdown" in markdown_text
-        if node:
-            markdown_url = (WEB_DIR / "modules" / "markdown.js").as_uri()
-            script = (
-                f"import assert from 'node:assert/strict'; "
-                f"import {{ renderMarkdown }} from '{markdown_url}'; "
-                f"assert.equal(typeof renderMarkdown, 'function');"
-            )
-            probe = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
-            if probe.returncode != 0 and "document is not defined" not in probe.stderr:
-                pytest.fail(f"Unexpected error importing markdown.js in node: {probe.stderr}")
+        markdown_url = (WEB_DIR / "modules" / "markdown.js").as_uri()
+        script = (
+            f"import assert from 'node:assert/strict'; "
+            f"import {{ renderMarkdown }} from '{markdown_url}'; "
+            f"assert.equal(typeof renderMarkdown, 'function');"
+        )
+        probe = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        if probe.returncode != 0 and "document is not defined" not in probe.stderr:
+            pytest.fail(f"Unexpected error importing markdown.js in node: {probe.stderr}")
 
-            unit_proc = subprocess.run([node, "--test", str(unit_test_file)], capture_output=True, text=True, check=False)
-            assert unit_proc.returncode == 0, (
-                f"node --test {unit_test_file} failed:\n{unit_proc.stdout}\n{unit_proc.stderr}"
-            )
+        unit_proc = subprocess.run([node, "--test", str(unit_test_file)], capture_output=True, text=True, check=False)
+        assert unit_proc.returncode == 0, (
+            f"node --test {unit_test_file} failed:\n{unit_proc.stdout}\n{unit_proc.stderr}"
+        )
