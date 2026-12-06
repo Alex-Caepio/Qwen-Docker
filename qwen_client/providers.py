@@ -9,30 +9,27 @@ import math
 import os
 import re
 import threading
-import urllib.parse
 import httpx
 
 from qwen_common import (
     DEFAULT_AIMLAPI_MODEL,
     DEFAULT_AIMLAPI_URL,
     DEFAULT_CLOUD_MAX_TOKENS,
-    DEFAULT_OLLAMA_NUM_CTX,
-    DEFAULT_OLLAMA_NUM_PREDICT,
-    DEFAULT_OLLAMA_URL,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_OPENAI_URL,
+    VALID_PROVIDERS,
     openai_chat_url,
     parse_positive_int_env,
+    provider_env_key_name,
     resolve_llm_config,
     should_send_api_key,
     validate_base_url,
 )
 from qwen_client.config import (
-    OLLAMA_TIMEOUT,
     OPENAI_TIMEOUT,
     RuntimeConfig,
 )
-from qwen_client.history import _format_ollama_messages, _format_openai_messages
+from qwen_client.history import _format_openai_messages
 from qwen_client.http_transport import (
     _ORIG_HTTPX_ASYNC_CLIENT,
     _ORIG_HTTPX_CLIENT,
@@ -57,7 +54,6 @@ from qwen_client.redaction import (
 
 _ORIG_RETRY_DELAY_SECONDS = _retry_delay_seconds
 _get_timeout = RuntimeConfig.resolve_timeout
-_get_default_ollama_model = RuntimeConfig.resolve_default_ollama_model
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _OPENAI_REASONING_MODEL_RE = re.compile(
     r"^(?:[^/]+/)?(?:o1|o3|o4|gpt-5)(?:$|[.-])",
@@ -115,17 +111,6 @@ def _resolve_temperature(default: float = 0.0) -> float:
     if not math.isfinite(val) or val < 0.0 or val > 2.0:
         raise ValueError("LLM_TEMPERATURE must be a finite number between 0 and 2")
     return val
-
-
-def _resolve_think(default: bool = False) -> bool:
-    raw = (os.getenv("LLM_THINK") or "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise ValueError("LLM_THINK must be a boolean (true/false/1/0)")
 
 
 def _is_openai_reasoning_model(model_name: str | None) -> bool:
@@ -375,304 +360,6 @@ def _raise_stream_payload_error(r, err, *, label: str, api_key: str = ""):
         raise
 
 
-def os_getenv_nonempty(name: str) -> str:
-    return (os.getenv(name) or "").strip()
-
-
-def _is_official_openai_url(url: str) -> bool:
-    """Return True only when url points to https://api.openai.com."""
-    try:
-        parsed = urllib.parse.urlsplit((url or "").strip())
-    except ValueError:
-        return False
-    return (
-        parsed.scheme.lower() == "https"
-        and (parsed.hostname or "").strip().lower().rstrip(".") == "api.openai.com"
-    )
-
-
-def _prepare_ollama_request(
-    messages,
-    tools,
-    *,
-    model_name=None,
-    base_url=None,
-    num_ctx=None,
-    num_predict=None,
-) -> tuple[str, dict, httpx.Timeout]:
-    resolved_url = (
-        (base_url or os_getenv_nonempty("OLLAMA_URL") or DEFAULT_OLLAMA_URL)
-        .strip()
-        .rstrip("/")
-    )
-    if not validate_base_url(resolved_url):
-        raise ValueError(
-            "Некорректный base_url для Ollama (ожидается http:// или https:// без userinfo)"
-        )
-    chat_url = resolved_url + "/api/chat"
-    resolved_model = model_name or _get_default_ollama_model()
-    resolved_num_ctx = (
-        int(num_ctx)
-        if num_ctx is not None
-        else parse_positive_int_env("LLM_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX)
-    )
-    resolved_num_predict = (
-        int(num_predict)
-        if num_predict is not None
-        else parse_positive_int_env("LLM_NUM_PREDICT", DEFAULT_OLLAMA_NUM_PREDICT)
-    )
-    if resolved_num_ctx <= 0:
-        raise ValueError("LLM_NUM_CTX must be a positive integer")
-    if resolved_num_predict <= 0:
-        raise ValueError("LLM_NUM_PREDICT must be a positive integer")
-
-    payload = dict(
-        model=resolved_model,
-        messages=_format_ollama_messages(messages),
-        tools=tools,
-        think=_resolve_think(False),
-        stream=True,
-        options=dict(
-            num_ctx=resolved_num_ctx,
-            num_predict=resolved_num_predict,
-            temperature=_resolve_temperature(0.0),
-        ),
-    )
-    timeout = _resolve_provider_timeout("OLLAMA_TIMEOUT", OLLAMA_TIMEOUT)
-    return chat_url, payload, timeout
-
-
-def _init_ollama_state() -> dict:
-    return {
-        "role": "assistant",
-        "content_parts": [],
-        "tool_calls": [],
-        "indexed_tool_calls": {},
-        "streamed_any": False,
-        "done": False,
-        "done_reason": None,
-        "usage": None,
-    }
-
-
-def _consume_ollama_line(raw_line, r, *, state: dict, on_delta) -> None:
-    line = (
-        raw_line.strip()
-        if isinstance(raw_line, str)
-        else raw_line.decode("utf-8", errors="replace").strip()
-    )
-    if not line:
-        return
-    try:
-        data = json.loads(line)
-    except json.JSONDecodeError as exc:
-        raise httpx.HTTPError(
-            f"Ollama: некорректный JSON в потоке ответа ({exc.msg})"
-        ) from None
-    if not isinstance(data, dict):
-        return
-    if data.get("error"):
-        _raise_stream_payload_error(r, data["error"], label="Ollama")
-
-    if data.get("done"):
-        state["done"] = True
-        dr = data.get("done_reason")
-        if isinstance(dr, str) and dr.strip():
-            state["done_reason"] = dr.strip()
-        prompt_cnt = data.get("prompt_eval_count")
-        eval_cnt = data.get("eval_count")
-        if isinstance(prompt_cnt, int) or isinstance(eval_cnt, int):
-            p_tok = int(prompt_cnt) if isinstance(prompt_cnt, int) else 0
-            c_tok = int(eval_cnt) if isinstance(eval_cnt, int) else 0
-            state["usage"] = {
-                "prompt_tokens": p_tok,
-                "completion_tokens": c_tok,
-                "total_tokens": p_tok + c_tok,
-            }
-
-    msg = data.get("message") or {}
-    if not isinstance(msg, dict):
-        return
-    if msg.get("role"):
-        state["role"] = msg["role"]
-    delta = _extract_text_parts(msg.get("content"))
-    if delta:
-        state["streamed_any"] = True
-        state["content_parts"].append(delta)
-        if on_delta is not None:
-            on_delta(delta)
-    if msg.get("tool_calls"):
-        _collect_tool_calls(
-            state["tool_calls"], state["indexed_tool_calls"], msg.get("tool_calls")
-        )
-
-
-def _finalize_ollama_result(state: dict) -> dict:
-    content = "".join(state["content_parts"])
-    tool_calls = state["tool_calls"]
-    if not content and not tool_calls:
-        raise httpx.HTTPError("Ollama вернул пустой ответ")
-
-    result: dict = {"role": state["role"], "content": content}
-    finish_reason = state["done_reason"] or ("stop" if state["done"] else None)
-    if finish_reason:
-        result["finish_reason"] = finish_reason
-        if finish_reason == "length":
-            result["truncated"] = True
-    if state["usage"]:
-        result["usage"] = state["usage"]
-    if tool_calls:
-        _finalize_tool_calls(tool_calls)
-        result["tool_calls"] = tool_calls
-    return result
-
-
-def _post_chat_ollama_sync(
-    messages,
-    tools,
-    on_delta=None,
-    *,
-    model_name=None,
-    base_url=None,
-    num_ctx=None,
-    num_predict=None,
-    cancel_event: threading.Event | None = None,
-    on_retry=None,
-) -> dict:
-    chat_url, payload, timeout = _prepare_ollama_request(
-        messages,
-        tools,
-        model_name=model_name,
-        base_url=base_url,
-        num_ctx=num_ctx,
-        num_predict=num_predict,
-    )
-
-    def _handle_response(r, state: dict) -> None:
-        if r.is_error:
-            detail = _read_bounded_error_detail(r)
-            _raise_provider_error(r, detail, label="Ollama")
-        if hasattr(r, "raise_for_status"):
-            r.raise_for_status()
-        for raw_line in r.iter_lines():
-            if cancel_event is not None and cancel_event.is_set():
-                raise httpx.HTTPError("Запрос прерван")
-            _consume_ollama_line(raw_line, r, state=state, on_delta=on_delta)
-        if cancel_event is not None and cancel_event.is_set():
-            raise httpx.HTTPError("Запрос прерван")
-
-    final_state = run_sync_stream_with_retries(
-        "POST",
-        chat_url,
-        label="ollama",
-        timeout=timeout,
-        request_kwargs={"trust_env": False, "json": payload},
-        init_state=_init_ollama_state,
-        handle_response=_handle_response,
-        cancel_event=cancel_event,
-        on_retry=on_retry,
-        sleep_fn=_sync_sleep_proxy,
-        delay_fn=_resolve_retry_delay_fn(),
-    )
-    return _finalize_ollama_result(final_state)
-
-
-async def _apost_chat_ollama(
-    messages,
-    tools,
-    on_delta=None,
-    *,
-    model_name=None,
-    base_url=None,
-    num_ctx=None,
-    num_predict=None,
-    cancel_event: threading.Event | None = None,
-    on_retry=None,
-) -> dict:
-    """Async stream /api/chat from Ollama via httpx.AsyncClient."""
-    chat_url, payload, timeout = _prepare_ollama_request(
-        messages,
-        tools,
-        model_name=model_name,
-        base_url=base_url,
-        num_ctx=num_ctx,
-        num_predict=num_predict,
-    )
-
-    async def _handle_response(r, state: dict) -> None:
-        if r.is_error:
-            detail = await _aread_bounded_error_detail(r)
-            _raise_provider_error(r, detail, label="Ollama")
-        if hasattr(r, "raise_for_status"):
-            r.raise_for_status()
-        async for raw_line in r.aiter_lines():
-            if cancel_event is not None and cancel_event.is_set():
-                raise httpx.HTTPError("Запрос прерван")
-            _consume_ollama_line(raw_line, r, state=state, on_delta=on_delta)
-        if cancel_event is not None and cancel_event.is_set():
-            raise httpx.HTTPError("Запрос прерван")
-
-    final_state = await run_async_stream_with_retries(
-        "POST",
-        chat_url,
-        label="ollama",
-        timeout=timeout,
-        request_kwargs={"trust_env": False, "json": payload},
-        init_state=_init_ollama_state,
-        handle_response=_handle_response,
-        cancel_event=cancel_event,
-        on_retry=on_retry,
-        asleep_fn=_async_sleep_proxy,
-        delay_fn=_resolve_retry_delay_fn(),
-    )
-    return _finalize_ollama_result(final_state)
-
-
-def _post_chat_ollama(
-    messages,
-    tools,
-    on_delta=None,
-    *,
-    model_name=None,
-    base_url=None,
-    num_ctx=None,
-    num_predict=None,
-    cancel_event: threading.Event | None = None,
-    on_retry=None,
-):
-    """Stream /api/chat from Ollama, preserving sync httpx.Client mocks and using AsyncClient otherwise."""
-    if httpx.stream is not _ORIG_HTTPX_STREAM or httpx.Client is not _ORIG_HTTPX_CLIENT:
-        return _post_chat_ollama_sync(
-            messages,
-            tools,
-            on_delta=on_delta,
-            model_name=model_name,
-            base_url=base_url,
-            num_ctx=num_ctx,
-            num_predict=num_predict,
-            cancel_event=cancel_event,
-            on_retry=on_retry,
-        )
-
-    async def _run():
-        try:
-            return await _apost_chat_ollama(
-                messages,
-                tools,
-                on_delta=on_delta,
-                model_name=model_name,
-                base_url=base_url,
-                num_ctx=num_ctx,
-                num_predict=num_predict,
-                cancel_event=cancel_event,
-                on_retry=on_retry,
-            )
-        finally:
-            await aclose_http_clients()
-
-    return _run_coro_sync(_run)
-
-
 def _init_openai_state() -> dict:
     return {
         "role": "assistant",
@@ -756,17 +443,21 @@ def _prepare_openai_request(
     api_key: str = "",
     max_tokens=None,
 ) -> tuple[str, str, dict, dict, httpx.Timeout]:
-    default_url = DEFAULT_AIMLAPI_URL if provider == "aimlapi" else DEFAULT_OPENAI_URL
-    default_model = DEFAULT_AIMLAPI_MODEL if provider == "aimlapi" else DEFAULT_OPENAI_MODEL
+    prov = str(provider or "aimlapi").strip().lower()
+    if prov not in VALID_PROVIDERS:
+        raise ValueError(
+            f"Unsupported LLM provider: {prov!r} (expected one of {', '.join(VALID_PROVIDERS)})"
+        )
+    default_url = DEFAULT_AIMLAPI_URL if prov == "aimlapi" else DEFAULT_OPENAI_URL
+    default_model = DEFAULT_AIMLAPI_MODEL if prov == "aimlapi" else DEFAULT_OPENAI_MODEL
     resolved_base = (base_url or "").strip() or default_url
     if not validate_base_url(resolved_base):
         raise ValueError(
             "Некорректный base_url (ожидается http:// или https:// без userinfo)"
         )
-    if provider == "aimlapi" and not api_key:
-        raise httpx.HTTPError("Не задан API-ключ AIMLAPI_API_KEY")
-    if provider == "openai" and not api_key and _is_official_openai_url(resolved_base):
-        raise httpx.HTTPError("Не задан API-ключ OPENAI_API_KEY")
+    clean_api_key = str(api_key or "").strip()
+    if not clean_api_key:
+        raise httpx.HTTPError(f"Не задан API-ключ {provider_env_key_name(prov)}")
 
     if max_tokens is None:
         resolved_max_tokens = parse_positive_int_env(
@@ -777,24 +468,23 @@ def _prepare_openai_request(
         if resolved_max_tokens <= 0:
             raise ValueError("LLM_MAX_TOKENS must be a positive integer")
 
-    provider_label = "AI/ML API" if provider == "aimlapi" else "OpenAI API"
+    provider_label = "AI/ML API" if prov == "aimlapi" else "OpenAI API"
     chat_url = _openai_chat_url(resolved_base, default_base=default_url)
     if not validate_base_url(chat_url):
         raise ValueError(
             "Некорректный chat URL (ожидается http:// или https:// без userinfo)"
         )
     resolved_model = model_name or default_model
+    if not should_send_api_key(chat_url):
+        raise httpx.HTTPError(
+            f"{provider_label}: передача API-ключа по незащищённому HTTP запрещена "
+            "(используйте HTTPS или loopback-адрес)"
+        )
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json",
+        "Authorization": f"Bearer {clean_api_key}",
     }
-    if api_key:
-        if not should_send_api_key(chat_url):
-            raise httpx.HTTPError(
-                f"{provider_label}: передача API-ключа по незащищённому HTTP запрещена "
-                "(используйте HTTPS или loopback-адрес)"
-            )
-        headers["Authorization"] = f"Bearer {api_key}"
 
     payload: dict = {
         "model": resolved_model,
@@ -1091,6 +781,7 @@ def _post_chat_openai_sync(
     cancel_event: threading.Event | None = None,
     on_retry=None,
 ) -> dict:
+    api_key = str(api_key or "").strip()
     provider_label, chat_url, headers, payload, timeout = _prepare_openai_request(
         messages,
         tools,
@@ -1197,6 +888,7 @@ async def _apost_chat_openai(
     on_retry=None,
 ) -> dict:
     """Async stream or parse OpenAI-compatible /chat/completions via httpx.AsyncClient."""
+    api_key = str(api_key or "").strip()
     provider_label, chat_url, headers, payload, timeout = _prepare_openai_request(
         messages,
         tools,
@@ -1348,26 +1040,19 @@ async def _apost_chat(
 ):
     """Async dispatch for streaming chat completion via httpx.AsyncClient."""
     cfg = dict(config) if config is not None else resolve_llm_config()
-    if cfg["provider"] == "ollama":
-        return await _apost_chat_ollama(
-            messages,
-            tools,
-            on_delta=on_delta,
-            model_name=cfg["model"],
-            base_url=cfg["base_url"],
-            num_ctx=cfg.get("num_ctx"),
-            num_predict=cfg.get("num_predict"),
-            cancel_event=cancel_event,
-            on_retry=on_retry,
+    prov = str(cfg.get("provider") or "aimlapi").strip().lower()
+    if prov not in VALID_PROVIDERS:
+        raise ValueError(
+            f"Unsupported LLM provider: {prov!r} (expected one of {', '.join(VALID_PROVIDERS)})"
         )
     return await _apost_chat_openai(
         messages,
         tools,
         on_delta=on_delta,
-        provider=cfg["provider"],
-        model_name=cfg["model"],
-        base_url=cfg["base_url"],
-        api_key=cfg["api_key"],
+        provider=prov,
+        model_name=cfg.get("model"),
+        base_url=cfg.get("base_url"),
+        api_key=cfg.get("api_key", ""),
         max_tokens=cfg.get("max_tokens"),
         cancel_event=cancel_event,
         on_retry=on_retry,
@@ -1385,26 +1070,19 @@ def _post_chat(
 ):
     """Dispatch streaming chat completion to the active provider."""
     cfg = dict(config) if config is not None else resolve_llm_config()
-    if cfg["provider"] == "ollama":
-        return _post_chat_ollama(
-            messages,
-            tools,
-            on_delta=on_delta,
-            model_name=cfg["model"],
-            base_url=cfg["base_url"],
-            num_ctx=cfg.get("num_ctx"),
-            num_predict=cfg.get("num_predict"),
-            cancel_event=cancel_event,
-            on_retry=on_retry,
+    prov = str(cfg.get("provider") or "aimlapi").strip().lower()
+    if prov not in VALID_PROVIDERS:
+        raise ValueError(
+            f"Unsupported LLM provider: {prov!r} (expected one of {', '.join(VALID_PROVIDERS)})"
         )
     return _post_chat_openai(
         messages,
         tools,
         on_delta=on_delta,
-        provider=cfg["provider"],
-        model_name=cfg["model"],
-        base_url=cfg["base_url"],
-        api_key=cfg["api_key"],
+        provider=prov,
+        model_name=cfg.get("model"),
+        base_url=cfg.get("base_url"),
+        api_key=cfg.get("api_key", ""),
         max_tokens=cfg.get("max_tokens"),
         cancel_event=cancel_event,
         on_retry=on_retry,
@@ -1416,7 +1094,6 @@ __all__ = [
     "_ORIG_HTTPX_CLIENT",
     "_ORIG_HTTPX_STREAM",
     "_apost_chat",
-    "_apost_chat_ollama",
     "_apost_chat_openai",
     "_aread_bounded_error_detail",
     "_asleep_retry",
@@ -1427,7 +1104,6 @@ __all__ = [
     "_openai_chat_url",
     "_parse_tool_index",
     "_post_chat",
-    "_post_chat_ollama",
     "_post_chat_openai",
     "_read_bounded_error_detail",
     "_resolve_ssl_verify_key",

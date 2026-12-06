@@ -18,6 +18,7 @@ from .constants import (
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
     history_limit_for_provider,
+    provider_env_key_name,
     redact_secret,
     redact_url_credentials,
     resolve_base_url,
@@ -204,7 +205,9 @@ class SessionSupervisor:
                 return None, f"Неизвестный режим изоляции: {sec}"
             new_flags["security"] = sec.strip()
 
-        cur_prov = str(cur_flags.get("provider") or "ollama").strip().lower()
+        cur_prov = str(cur_flags.get("provider") or "aimlapi").strip().lower()
+        if cur_prov not in VALID_PROVIDERS:
+            cur_prov = "aimlapi"
         if "provider" in req_flags and req_flags["provider"] is not None:
             raw_prov = req_flags["provider"]
             if not isinstance(raw_prov, str):
@@ -214,8 +217,8 @@ class SessionSupervisor:
                 return None, f"Неизвестный провайдер: {prov}"
             new_flags["provider"] = prov
 
-        provider_changed = str(new_flags.get("provider") or "ollama") != cur_prov
-        new_prov = str(new_flags.get("provider") or "ollama")
+        provider_changed = str(new_flags.get("provider") or "aimlapi") != cur_prov
+        new_prov = str(new_flags.get("provider") or "aimlapi")
         if provider_changed:
             if "model" not in req_flags:
                 cur_model = str(cur_flags.get("model") or "").strip()
@@ -287,7 +290,7 @@ class SessionSupervisor:
                 if err is not None or new_flags is None:
                     return 400, err
 
-                prov = str(new_flags.get("provider") or "ollama")
+                prov = str(new_flags.get("provider") or "aimlapi")
                 new_url_raw = str(new_flags.get("base_url") or "").strip()
                 if new_url_raw:
                     resolved_new = resolve_base_url(prov, new_url_raw)
@@ -334,7 +337,7 @@ class SessionSupervisor:
                 ctrl._session["flags"] = dict(new_flags)
                 ctrl._session["effective_security"] = None
                 ctrl._session["history_limit"] = history_limit_for_provider(
-                    str(new_flags.get("provider") or "ollama")
+                    str(new_flags.get("provider") or "aimlapi")
                 )
                 ctrl._session["tools"] = []
                 ctrl._session["mcp_servers"] = {}
@@ -347,11 +350,7 @@ class SessionSupervisor:
                 ctrl._scope["dirty_since_session"] = False
                 ctrl._caido_token_cache = None
 
-                prov = str(new_flags.get("provider") or "ollama")
-                if prov in ("aimlapi", "openai") and ctrl._staged_api_key:
-                    if prov not in ctrl._api_key_overrides:
-                        ctrl._api_key_overrides[prov] = ctrl._staged_api_key
-                    ctrl._staged_api_key = None
+                prov = str(new_flags.get("provider") or "aimlapi")
                 eff_key, key_source = ctrl._effective_api_key_unlocked(prov)
                 resolved_url = resolve_base_url(prov, str(new_flags.get("base_url") or ""))
                 resolved_model = resolve_model(prov, str(new_flags.get("model") or ""))
@@ -375,9 +374,9 @@ class SessionSupervisor:
                 if changed_target:
                     prev_llm["ok"] = False
                     prev_llm["detail"] = "Проверка не выполнялась"
-                if prov == "aimlapi" and not eff_key:
+                if not eff_key:
                     prev_llm["ok"] = False
-                    prev_llm["detail"] = "Не задан API-ключ AIMLAPI_API_KEY"
+                    prev_llm["detail"] = f"Не задан API-ключ {provider_env_key_name(prov)}"
                 ctrl._health["llm"] = prev_llm
                 ctrl._state_seq += 1
 
@@ -454,18 +453,12 @@ class SessionSupervisor:
                 flags = dict(ctrl._session["flags"])
                 extra_secrets = ctrl._all_known_secrets_unlocked()
 
-            provider = str(flags.get("provider") or "ollama").strip().lower()
+            provider = str(flags.get("provider") or "aimlapi").strip().lower()
             if provider not in VALID_PROVIDERS:
                 ctrl._fail_session(gen, f"Неизвестный провайдер: {provider}")
                 return
 
-            eff_key, key_source = ctrl._effective_api_key(provider)
-            if provider == "aimlapi" and key_source == "none":
-                ctrl._fail_session(
-                    gen,
-                    "Не задан API-ключ AIMLAPI_API_KEY. Укажите ключ в панели «Провайдер и модель» или через переменную окружения AIMLAPI_API_KEY.",
-                )
-                return
+            eff_key, _key_source = ctrl._effective_api_key(provider)
 
             try:
                 with ctrl._scope_io_lock:

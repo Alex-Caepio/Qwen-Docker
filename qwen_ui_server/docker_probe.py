@@ -372,7 +372,7 @@ def probe_docker(
                 "профиль AppArmor qwen-browser не загружен (sudo apparmor_parser -r -W qwen-browser.apparmor)"
             )
     if host_caps["rootless"]:
-        notes.append("Rootless Docker: проверьте доступность OLLAMA_URL/CAIDO_URL")
+        notes.append("Rootless Docker: проверьте доступность CAIDO_URL")
     detail = f"{base_detail} ({'; '.join(notes)})" if notes else base_detail
 
     return (

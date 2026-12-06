@@ -83,6 +83,7 @@ function init() {
     onRenderMessages: renderMessages,
     onRenderScopeCard: renderScopeCard,
     onRenderCaidoLoginModal: renderCaidoLoginModal,
+    onRenderComposer: renderComposer,
     onCancelStreamingFlush: cancelScheduledStreamingFlush,
   });
 

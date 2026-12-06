@@ -16,7 +16,6 @@ from .constants import (
     CLIENT_RESOURCE_FLAGS,
     COMMON_DOCKER_FLAGS,
     DEFAULT_CAIDO_URL,
-    DEFAULT_OLLAMA_URL,
     IMAGE_NAME,
     LOGIN_RESOURCE_FLAGS,
     SHELL_RESOURCE_FLAGS,
@@ -417,7 +416,6 @@ def apply_bridge_network_urls(
     env: dict[str, str],
     *,
     client_network: str,
-    include_ollama: bool = True,
     include_caido: bool = True,
     include_llm_bases: bool = True,
     active_provider: str = "",
@@ -447,18 +445,6 @@ def apply_bridge_network_urls(
                         "убедитесь, что Caido доступен с Docker bridge, или используйте QWEN_CLIENT_NETWORK=host (--host-network)."
                     )
 
-    if include_ollama:
-        explicit_ollama = (env.get("OLLAMA_URL") or "").strip()
-        raw_ollama = explicit_ollama or DEFAULT_OLLAMA_URL
-        rewritten_ollama, changed_ollama = rewrite_loopback_url_for_bridge(raw_ollama)
-        if changed_ollama:
-            env["OLLAMA_URL"] = rewritten_ollama
-            if active_provider == "ollama" or explicit_ollama:
-                warnings.append(
-                    f"Внимание: в режиме bridge OLLAMA_URL ({raw_ollama}) перенаправлен на {rewritten_ollama}; "
-                    "если Ollama слушает только 127.0.0.1, настройте её на 0.0.0.0/bridge или используйте QWEN_CLIENT_NETWORK=host (--host-network)."
-                )
-
     if include_llm_bases:
         for var_name in ("LLM_BASE_URL", "AIMLAPI_BASE_URL", "OPENAI_BASE_URL"):
             raw_val = (env.get(var_name) or "").strip()
@@ -470,7 +456,7 @@ def apply_bridge_network_urls(
                 if (
                     var_name == "LLM_BASE_URL"
                     and raw_val.lower().startswith("http://")
-                    and active_provider in ("aimlapi", "openai")
+                    and active_provider in VALID_PROVIDERS
                 ):
                     warnings.append(
                         f"Внимание: {var_name} ({raw_val}) перенаправлен на {rewritten_val}; "
@@ -556,9 +542,10 @@ def build_client_container_cmd(
             f"Внимание: используется устаревший fallback-образ {IMAGE_NAME} вместо раздельных образов client/shell.",
         )
 
-    provider = str(flags.get("provider") or "ollama").strip().lower()
+    raw_prov = str(flags.get("provider") or "").strip().lower()
+    provider = raw_prov or "aimlapi"
     if provider not in VALID_PROVIDERS:
-        provider = "ollama"
+        raise ValueError(f"Неизвестный провайдер: {provider}")
 
     use_caido = bool(flags.get("caido"))
     use_login = bool(flags.get("login"))
@@ -594,8 +581,6 @@ def build_client_container_cmd(
         "-v",
         f"{scope_path}:/app/SCOPE.md:{ro_opt}",
         "-e",
-        "OLLAMA_URL",
-        "-e",
         "CAIDO_URL",
         "-e",
         "LLM_PROVIDER",
@@ -613,10 +598,6 @@ def build_client_container_cmd(
         "LLM_MAX_STEPS",
         "-e",
         "LLM_MAX_TOKENS",
-        "-e",
-        "LLM_NUM_CTX",
-        "-e",
-        "LLM_NUM_PREDICT",
         "-e",
         "PYTHONUNBUFFERED=1",
     ]
@@ -696,9 +677,12 @@ def build_child_env(
     warnings_out: list[str] | None = None,
 ) -> dict[str, str]:
     """Prepare child environment forwarding LLM config (and key only when explicitly enabled)."""
+    norm_provider = str(provider or "").strip().lower()
+    if norm_provider not in VALID_PROVIDERS:
+        raise ValueError(f"Неизвестный провайдер: {norm_provider}")
     eff_net = resolve_client_network(client_network)
     child_env = os.environ.copy()
-    child_env["LLM_PROVIDER"] = provider
+    child_env["LLM_PROVIDER"] = norm_provider
     child_env["LLM_MODEL"] = model.strip()
     cleaned_url = base_url.strip()
     child_env["LLM_BASE_URL"] = (
@@ -709,14 +693,17 @@ def build_child_env(
     if explicit_hist:
         child_env["LLM_HISTORY_LIMIT"] = explicit_hist
     else:
-        child_env["LLM_HISTORY_LIMIT"] = str(history_limit_for_provider(provider))
+        child_env["LLM_HISTORY_LIMIT"] = str(history_limit_for_provider(norm_provider))
 
-    # Strip provider keys and assessment capability env vars from host copy.
-    active_key_var = provider_env_key_name(provider)
+    # Strip provider keys, removed Ollama vars, and assessment capability env vars from host copy.
+    active_key_var = provider_env_key_name(norm_provider)
     for env_name in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY"):
         if not pass_api_key_via_env or env_name != active_key_var:
             child_env.pop(env_name, None)
     for env_name in (
+        "OLLAMA_URL",
+        "LLM_NUM_CTX",
+        "LLM_NUM_PREDICT",
         "QWEN_ASSESSMENT_TOKEN",
         "QWEN_ASSESSMENT_PORT",
         "QWEN_ASSESSMENT_RPC",
@@ -725,7 +712,7 @@ def build_child_env(
 
     if pass_api_key_via_env and active_key_var:
         eff_key, _ = resolve_api_key(
-            provider, session_override=api_key_override or "", env=os.environ
+            norm_provider, session_override=api_key_override or "", env=os.environ
         )
         if eff_key:
             child_env[active_key_var] = eff_key
@@ -733,10 +720,9 @@ def build_child_env(
     net_warnings = apply_bridge_network_urls(
         child_env,
         client_network=eff_net,
-        include_ollama=True,
         include_caido=True,
         include_llm_bases=True,
-        active_provider=provider,
+        active_provider=norm_provider,
         warn_caido=warn_caido,
     )
     if warnings_out is not None:

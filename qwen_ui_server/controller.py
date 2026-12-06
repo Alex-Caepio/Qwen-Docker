@@ -42,6 +42,7 @@ from .constants import (
     normalize_caido_url,
     now_iso,
     now_utc_iso,
+    provider_env_key_name,
     redact_secret,
     redact_url_credentials,
     resolve_api_key,
@@ -478,17 +479,20 @@ class AppController:
         self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
         self._api_key_overrides: dict[str, str] = {}
-        self._staged_api_key: str | None = None
         self._retired_secrets: set[str] = set()
         self._bootstrap_codes: dict[str, float] = {}
 
         env_warnings: list[str] = []
-        env_provider = (os.getenv("LLM_PROVIDER") or "ollama").strip().lower()
-        if env_provider not in VALID_PROVIDERS:
+        raw_env_provider = (os.getenv("LLM_PROVIDER") or "").strip().lower()
+        if not raw_env_provider:
+            env_provider = "aimlapi"
+        elif raw_env_provider not in VALID_PROVIDERS:
             env_warnings.append(
-                f"Неизвестный LLM_PROVIDER={env_provider!r} в окружении — используется ollama"
+                f"Неизвестный LLM_PROVIDER={raw_env_provider!r} в окружении — используется aimlapi"
             )
-            env_provider = "ollama"
+            env_provider = "aimlapi"
+        else:
+            env_provider = raw_env_provider
 
         raw_env_model = (os.getenv("LLM_MODEL") or "").strip()
         if raw_env_model and not validate_model_name(raw_env_model):
@@ -539,9 +543,14 @@ class AppController:
         if flags.get("security") not in VALID_SECURITY_MODES:
             flags["security"] = "auto"
 
-        provider = str(flags.get("provider") or "ollama").strip().lower()
+        raw_init_prov = flags.get("provider")
+        provider = str(raw_init_prov or "aimlapi").strip().lower()
         if provider not in VALID_PROVIDERS:
-            provider = "ollama"
+            if raw_init_prov is not None and str(raw_init_prov).strip():
+                env_warnings.append(
+                    f"Неизвестный провайдер {provider!r} проигнорирован — используется aimlapi"
+                )
+            provider = "aimlapi"
         flags["provider"] = provider
 
         init_model = str(flags.get("model") or "").strip()
@@ -556,12 +565,6 @@ class AppController:
             init_url = ""
         flags["base_url"] = init_url
 
-        ollama_url = resolve_base_url(
-            "ollama", flags["base_url"] if provider == "ollama" else ""
-        )
-        ollama_model = resolve_model(
-            "ollama", flags["model"] if provider == "ollama" else ""
-        )
         active_url = resolve_base_url(provider, flags["base_url"])
         active_model = resolve_model(provider, flags["model"])
         eff_key, key_source = resolve_api_key(provider, session_override="")
@@ -590,15 +593,16 @@ class AppController:
             "last_error": env_warnings[0] if env_warnings else None,
         }
         self._host_caps = detect_host_capabilities()
+        initial_llm_detail = (
+            env_warnings[0]
+            if env_warnings
+            else (
+                f"Не задан API-ключ {provider_env_key_name(provider)}"
+                if not eff_key
+                else "Проверка не выполнялась"
+            )
+        )
         self._health = {
-            "ollama": {
-                "ok": False,
-                "url": redact_url_credentials(ollama_url),
-                "model": ollama_model,
-                "model_installed": False,
-                "model_loaded": False,
-                "detail": "Проверка не выполнялась",
-            },
             "llm": {
                 "ok": False,
                 "provider": provider,
@@ -608,7 +612,7 @@ class AppController:
                 "key_source": key_source,
                 "api_keys_set": {},
                 "key_sources": {},
-                "detail": env_warnings[0] if env_warnings else "Проверка не выполнялась",
+                "detail": initial_llm_detail,
             },
             "caido": {
                 "ok": False,
@@ -740,8 +744,6 @@ class AppController:
         secrets_list: list[str] = [
             val for val in self._api_key_overrides.values() if val
         ]
-        if self._staged_api_key:
-            secrets_list.append(self._staged_api_key)
         for val in self._retired_secrets:
             if val:
                 secrets_list.append(val)
@@ -1221,17 +1223,11 @@ class AppController:
     # ------------------------------------------------------------------
     def _effective_api_key_unlocked(self, provider: str | None = None) -> tuple[str, str]:
         prov = str(
-            provider or self._session["flags"].get("provider") or "ollama"
+            provider or self._session["flags"].get("provider") or "aimlapi"
         ).strip().lower()
-        if prov == "ollama":
+        if prov not in VALID_PROVIDERS:
             return "", "none"
         override = self._api_key_overrides.get(prov, "")
-        if (
-            not override
-            and self._staged_api_key
-            and self._session["flags"].get("provider") == "ollama"
-        ):
-            override = self._staged_api_key
         return resolve_api_key(
             prov,
             session_override=override,
@@ -1245,7 +1241,7 @@ class AppController:
     def _llm_key_maps_unlocked(self) -> tuple[dict[str, bool], dict[str, str]]:
         keys_set: dict[str, bool] = {}
         key_sources: dict[str, str] = {}
-        for prov in ("aimlapi", "openai"):
+        for prov in VALID_PROVIDERS:
             eff_key, src = self._effective_api_key_unlocked(prov)
             keys_set[prov] = bool(eff_key)
             key_sources[prov] = src
@@ -1266,8 +1262,6 @@ class AppController:
                 "error": "API-ключ должен содержать только печатные ASCII-символы без пробелов и управляющих символов"
             }
         key = raw_key.strip()
-        if req_prov == "ollama" and key:
-            return 400, {"error": "Провайдер ollama не использует API-ключ"}
 
         sync_rpc_provider: str | None = None
         sync_rpc_key: str | None = None
@@ -1276,41 +1270,25 @@ class AppController:
 
         with self._lock:
             active_prov = str(
-                self._session["flags"].get("provider") or "ollama"
+                self._session["flags"].get("provider") or "aimlapi"
             ).strip().lower()
+            if active_prov not in VALID_PROVIDERS:
+                active_prov = "aimlapi"
             target_prov = req_prov or active_prov
             for prev_val in self._api_key_overrides.values():
                 if prev_val:
                     self._retired_secrets.add(prev_val)
-            if self._staged_api_key:
-                self._retired_secrets.add(self._staged_api_key)
             if not key:
-                if req_prov:
-                    self._api_key_overrides.pop(req_prov, None)
-                    if req_prov == "ollama":
-                        self._staged_api_key = None
-                    log_msg = f"API-ключ сессии ({req_prov}) сброшен."
-                elif active_prov in ("aimlapi", "openai"):
-                    self._api_key_overrides.pop(active_prov, None)
-                    self._staged_api_key = None
-                    log_msg = f"API-ключ сессии ({active_prov}) сброшен."
-                else:
-                    self._staged_api_key = None
-                    self._api_key_overrides.clear()
-                    log_msg = "API-ключ сессии сброшен."
-            elif target_prov in ("aimlapi", "openai"):
-                self._api_key_overrides[target_prov] = key
-                self._staged_api_key = None
-                log_msg = f"API-ключ ({target_prov}) задан в памяти сессии."
+                self._api_key_overrides.pop(target_prov, None)
+                log_msg = f"API-ключ сессии ({target_prov}) сброшен."
             else:
-                self._staged_api_key = key
-                log_msg = "API-ключ задан в памяти сессии."
+                self._api_key_overrides[target_prov] = key
+                log_msg = f"API-ключ ({target_prov}) задан в памяти сессии."
 
             if (
                 self._session["status"] == "running"
                 and self._client_proc is not None
                 and target_prov == active_prov
-                and active_prov in ("aimlapi", "openai")
             ):
                 active_eff_key, _ = self._effective_api_key_unlocked(active_prov)
                 sync_rpc_provider = active_prov
@@ -1322,29 +1300,27 @@ class AppController:
             health_prov = str(
                 llm_health.get("provider")
                 or self._session["flags"].get("provider")
-                or "ollama"
+                or "aimlapi"
             ).strip().lower()
+            if health_prov not in VALID_PROVIDERS:
+                health_prov = "aimlapi"
             eff_key, key_source = self._effective_api_key_unlocked(health_prov)
-            if health_prov == "ollama" and self._staged_api_key:
-                # Preserve visibility in UI when user enters a key while switching from ollama.
-                llm_health["api_key_set"] = True
-                llm_health["key_source"] = "session"
-            else:
-                llm_health["api_key_set"] = bool(eff_key)
-                llm_health["key_source"] = key_source
+            llm_health["api_key_set"] = bool(eff_key)
+            llm_health["key_source"] = key_source
             keys_set, key_sources = self._llm_key_maps_unlocked()
             llm_health["api_keys_set"] = keys_set
             llm_health["key_sources"] = key_sources
-            if health_prov == "aimlapi" and not eff_key:
+            if not eff_key:
                 llm_health["ok"] = False
-                llm_health["detail"] = "Не задан API-ключ AIMLAPI_API_KEY"
-            elif health_prov in ("aimlapi", "openai") and eff_key:
-                if not llm_health.get("ok") and (
-                    "ключ" in str(llm_health.get("detail") or "").lower()
-                ):
-                    llm_health["detail"] = (
-                        "API-ключ задан; обновите статус или запустите сессию"
-                    )
+                llm_health["detail"] = (
+                    f"Не задан API-ключ {provider_env_key_name(health_prov)}"
+                )
+            elif not llm_health.get("ok") and (
+                "ключ" in str(llm_health.get("detail") or "").lower()
+            ):
+                llm_health["detail"] = (
+                    "API-ключ задан; обновите статус или запустите сессию"
+                )
             self._health["llm"] = llm_health
             self._state_seq += 1
             self._append_log_unlocked("session", log_msg)
@@ -1388,14 +1364,14 @@ class AppController:
         if provider is not None and not isinstance(provider, str):
             return 400, {
                 "ok": False,
-                "provider": "ollama",
+                "provider": "aimlapi",
                 "error": "Поле provider должно быть строкой",
                 "models": [],
             }
         if base_url is not None and not isinstance(base_url, str):
             return 400, {
                 "ok": False,
-                "provider": str(provider or "ollama"),
+                "provider": str(provider or "aimlapi"),
                 "error": "Поле base_url должно быть строкой",
                 "models": [],
             }
@@ -1407,7 +1383,7 @@ class AppController:
         prov = (
             provider.strip().lower()
             if provider is not None and provider.strip()
-            else str(cur_flags.get("provider") or "ollama").strip().lower()
+            else str(cur_flags.get("provider") or "aimlapi").strip().lower()
         )
         if prov not in VALID_PROVIDERS:
             return 400, {
@@ -1466,24 +1442,17 @@ class AppController:
     # ------------------------------------------------------------------
     # Health checks
     # ------------------------------------------------------------------
-    def _probe_ollama(
-        self, url: str | None = None, model: str | None = None
-    ) -> dict:
-        return self._health_coordinator.probe_ollama(url=url, model=model)
-
     def _probe_llm(
         self,
         *,
         provider: str | None = None,
         model: str | None = None,
         base_url: str | None = None,
-        ollama_info: dict | None = None,
     ) -> dict:
         return self._health_coordinator.probe_llm(
             provider=provider,
             model=model,
             base_url=base_url,
-            ollama_info=ollama_info,
         )
 
     def _probe_docker(self) -> dict:
@@ -1785,6 +1754,20 @@ class AppController:
             return self.new_chat()
 
         with self._lock:
+            active_prov = str(
+                self._session["flags"].get("provider") or "aimlapi"
+            ).strip().lower()
+            if active_prov not in VALID_PROVIDERS:
+                active_prov = "aimlapi"
+            eff_key, _ = self._effective_api_key_unlocked(active_prov)
+            if not eff_key:
+                env_name = provider_env_key_name(active_prov)
+                return 400, {
+                    "error": (
+                        f"Не задан API-ключ {env_name}. "
+                        "Укажите ключ в панели «Провайдер и модель» перед отправкой сообщения."
+                    )
+                }
             if self._session["status"] != "running":
                 return 409, {"error": "Сессия не запущена"}
             if self._session["phase"] != "idle" or self._pending_approval is not None:

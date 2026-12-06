@@ -1,4 +1,4 @@
-"""LLM model discovery and Ollama/cloud health probes with redirect/SSRF guards."""
+"""LLM model discovery and cloud health probes with redirect/SSRF guards."""
 
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ from .constants import (
     DEFAULT_AIMLAPI_URL,
     DEFAULT_OPENAI_URL,
     MAX_HTTP_RESPONSE_BYTES,
-    MODEL,
+    VALID_PROVIDERS,
     openai_models_url,
+    provider_env_key_name,
     redact_secret,
     redact_url_credentials,
-    resolve_base_url,
-    resolve_model,
     validate_base_url,
 )
 from .http_client import (  # noqa: F401
@@ -55,8 +54,6 @@ def http_get_json(
 
 def fallback_models_for(provider: str, resolved_url: str) -> list[str]:
     """Return curated/default fallback models for provider and URL."""
-    if provider == "ollama":
-        return [MODEL]
     if provider == "aimlapi" or "aimlapi.com" in resolved_url.lower():
         return list(CURATED_AIMLAPI_MODELS)
     return []
@@ -71,6 +68,14 @@ def fetch_llm_models(
     extra_secrets: tuple[str, ...] = (),
 ) -> tuple[int, dict]:
     """Fetch available models for provider from resolved_url (HTTP 200 on upstream errors)."""
+    if provider not in VALID_PROVIDERS:
+        return 400, {
+            "ok": False,
+            "provider": provider,
+            "error": f"Неизвестный провайдер: {provider}",
+            "models": [],
+        }
+
     fallback = fallback_models_for(provider, resolved_url)
 
     if not validate_base_url(resolved_url):
@@ -81,54 +86,31 @@ def fetch_llm_models(
             "models": fallback,
         }
 
-    if provider == "ollama":
-        try:
-            data = http_get_json(
-                opener,
-                f"{resolved_url}/api/tags",
-                headers={
-                    "Accept": "application/json",
-                    "User-Agent": "Qwen-Docker/1.0",
-                },
-                timeout=5.0,
-            )
-            models: list[str] = []
-            seen: set[str] = set()
-            items = data.get("models") if isinstance(data, dict) else []
-            for item in items or []:
-                if not isinstance(item, dict):
-                    continue
-                mid = str(item.get("name") or item.get("model") or "").strip()
-                if mid and mid not in seen:
-                    seen.add(mid)
-                    models.append(mid)
-            return 200, {"ok": True, "provider": provider, "models": models}
-        except Exception as exc:
-            safe_err = redact_secret(str(exc), api_key, extra_secrets=extra_secrets)
-            return 200, {
-                "ok": False,
-                "provider": provider,
-                "error": f"Не удалось получить модели Ollama: {safe_err}",
-                "models": fallback,
-            }
+    cleaned_key = str(api_key or "").strip()
+    if not cleaned_key:
+        return 200, {
+            "ok": False,
+            "provider": provider,
+            "error": f"Не задан API-ключ {provider_env_key_name(provider)}",
+            "models": fallback,
+        }
 
     default_base = (
         DEFAULT_AIMLAPI_URL if provider == "aimlapi" else DEFAULT_OPENAI_URL
     )
     models_url = openai_models_url(resolved_url, default_base=default_base)
+    if not should_send_api_key(models_url):
+        return 400, {
+            "ok": False,
+            "provider": provider,
+            "error": "Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS или localhost)",
+            "models": fallback,
+        }
     headers = {
         "Accept": "application/json",
         "User-Agent": "Qwen-Docker/1.0",
+        "Authorization": f"Bearer {cleaned_key}",
     }
-    if api_key:
-        if not should_send_api_key(models_url):
-            return 400, {
-                "ok": False,
-                "provider": provider,
-                "error": "Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS или localhost)",
-                "models": fallback,
-            }
-        headers["Authorization"] = f"Bearer {api_key}"
 
     try:
         raw_data = http_get_json(opener, models_url, headers=headers, timeout=5.0)
@@ -206,101 +188,6 @@ def fetch_llm_models(
     }
 
 
-def probe_ollama(
-    opener: urllib.request.OpenerDirector,
-    *,
-    cur_flags: dict,
-    url: str | None = None,
-    model: str | None = None,
-) -> dict:
-    """Check Ollama server reachability, installed model, and loaded status."""
-    if url is not None:
-        ollama_url = url.strip().rstrip("/")
-    elif cur_flags.get("provider") == "ollama" and cur_flags.get("base_url"):
-        ollama_url = resolve_base_url("ollama", str(cur_flags["base_url"]))
-    else:
-        ollama_url = resolve_base_url("ollama", "")
-
-    if model is not None:
-        target_model = model.strip() or MODEL
-    elif cur_flags.get("provider") == "ollama" and cur_flags.get("model"):
-        target_model = resolve_model("ollama", str(cur_flags["model"]))
-    else:
-        target_model = resolve_model("ollama", "")
-
-    safe_url = redact_url_credentials(ollama_url)
-    if not validate_base_url(ollama_url):
-        return {
-            "ok": False,
-            "url": safe_url,
-            "model": target_model,
-            "model_installed": False,
-            "model_loaded": False,
-            "detail": "Некорректный URL Ollama",
-        }
-
-    target_candidates = {target_model}
-    if ":" not in target_model:
-        target_candidates.add(f"{target_model}:latest")
-
-    model_installed = False
-    model_loaded = False
-    try:
-        tags_data = http_get_json(opener, f"{ollama_url}/api/tags", timeout=2.5)
-        items = tags_data.get("models") if isinstance(tags_data, dict) else []
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            if (
-                item.get("name") in target_candidates
-                or item.get("model") in target_candidates
-            ):
-                model_installed = True
-                break
-    except Exception as exc:
-        return {
-            "ok": False,
-            "url": safe_url,
-            "model": target_model,
-            "model_installed": False,
-            "model_loaded": False,
-            "detail": f"Недоступен ({redact_secret(str(exc))})",
-        }
-
-    try:
-        ps_data = http_get_json(opener, f"{ollama_url}/api/ps", timeout=2.5)
-        items = ps_data.get("models") if isinstance(ps_data, dict) else []
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            if (
-                item.get("name") in target_candidates
-                or item.get("model") in target_candidates
-            ):
-                model_loaded = True
-                break
-    except Exception:
-        model_loaded = False
-
-    if model_installed:
-        detail = (
-            "Доступен, модель загружена в память"
-            if model_loaded
-            else "Доступен, модель установлена (ожидает загрузки)"
-        )
-    else:
-        detail = f"Доступен, но модель {target_model} не установлена"
-
-    return {
-        "ok": True,
-        "url": safe_url,
-        "model": target_model,
-        "model_installed": model_installed,
-        "model_loaded": model_loaded,
-        "detail": detail,
-    }
-
-
 def probe_llm(
     opener: urllib.request.OpenerDirector,
     *,
@@ -309,29 +196,12 @@ def probe_llm(
     active_model: str,
     api_key: str,
     key_source: str,
-    cur_flags: dict,
-    ollama_info: dict | None = None,
+    cur_flags: dict | None = None,
     extra_secrets: tuple[str, ...] = (),
 ) -> dict:
     """Check health/auth status for the configured LLM provider."""
-    if provider == "ollama":
-        info = (
-            ollama_info
-            if ollama_info is not None
-            else probe_ollama(
-                opener, cur_flags=cur_flags, url=active_url, model=active_model
-            )
-        )
-        return {
-            "ok": bool(info.get("ok")),
-            "provider": "ollama",
-            "url": str(info.get("url") or redact_url_credentials(active_url)),
-            "model": str(info.get("model") or active_model),
-            "api_key_set": bool(api_key),
-            "key_source": key_source,
-            "detail": str(info.get("detail") or ""),
-        }
-
+    _ = cur_flags
+    cleaned_key = str(api_key or "").strip()
     safe_active_url = redact_url_credentials(active_url)
 
     def _cloud_result(*, ok: bool, detail: str) -> dict:
@@ -340,31 +210,41 @@ def probe_llm(
             "provider": provider,
             "url": safe_active_url,
             "model": active_model,
-            "api_key_set": bool(api_key),
-            "key_source": key_source,
-            "detail": redact_secret(detail, api_key, extra_secrets=extra_secrets),
+            "api_key_set": bool(cleaned_key),
+            "key_source": key_source if cleaned_key else "none",
+            "detail": redact_secret(detail, cleaned_key, extra_secrets=extra_secrets),
         }
+
+    if provider not in VALID_PROVIDERS:
+        return _cloud_result(
+            ok=False, detail=f"Неизвестный провайдер: {provider}"
+        )
 
     if not validate_base_url(active_url):
         return _cloud_result(
             ok=False, detail="Некорректный Base URL провайдера"
         )
 
+    if not cleaned_key:
+        return _cloud_result(
+            ok=False,
+            detail=f"Не задан API-ключ {provider_env_key_name(provider)}",
+        )
+
     default_base = (
         DEFAULT_AIMLAPI_URL if provider == "aimlapi" else DEFAULT_OPENAI_URL
     )
     models_url = openai_models_url(active_url, default_base=default_base)
+    if not should_send_api_key(models_url):
+        return _cloud_result(
+            ok=False,
+            detail="Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS)",
+        )
     headers = {
         "Accept": "application/json",
         "User-Agent": "Qwen-Docker/1.0",
+        "Authorization": f"Bearer {cleaned_key}",
     }
-    if api_key:
-        if not should_send_api_key(models_url):
-            return _cloud_result(
-                ok=False,
-                detail="Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS)",
-            )
-        headers["Authorization"] = f"Bearer {api_key}"
 
     try:
         req = urllib.request.Request(models_url, headers=headers, method="GET")
@@ -376,19 +256,11 @@ def probe_llm(
         except Exception:
             pass
         if exc.code in (401, 403):
-            if api_key:
-                detail = f"API-ключ отклонён (HTTP {exc.code})"
-            elif provider == "aimlapi":
-                detail = f"Не задан API-ключ AIMLAPI_API_KEY (HTTP {exc.code})"
-            else:
-                detail = f"Не задан или отклонён API-ключ OPENAI_API_KEY (HTTP {exc.code})"
-            return _cloud_result(ok=False, detail=detail)
+            return _cloud_result(
+                ok=False,
+                detail=f"API-ключ отклонён (HTTP {exc.code})",
+            )
         if exc.code == 429:
-            if provider == "aimlapi" and not api_key:
-                return _cloud_result(
-                    ok=False,
-                    detail="API доступен (HTTP 429), но не задан API-ключ AIMLAPI_API_KEY",
-                )
             return _cloud_result(
                 ok=True,
                 detail="API доступен, превышен лимит запросов (HTTP 429)",
@@ -404,25 +276,11 @@ def probe_llm(
             detail = f"HTTP {exc.code} при проверке {models_url}"
         return _cloud_result(ok=False, detail=detail)
     except Exception as exc:
-        safe_err = redact_secret(str(exc), api_key, extra_secrets=extra_secrets)
-        if provider == "aimlapi" and not api_key:
-            detail = f"Не задан API-ключ AIMLAPI_API_KEY; API недоступен ({safe_err})"
-        else:
-            detail = f"Недоступен ({safe_err})"
-        return _cloud_result(ok=False, detail=detail)
+        safe_err = redact_secret(str(exc), cleaned_key, extra_secrets=extra_secrets)
+        return _cloud_result(ok=False, detail=f"Недоступен ({safe_err})")
 
-    if provider == "aimlapi" and not api_key:
-        return _cloud_result(
-            ok=False, detail="API доступен, но не задан API-ключ AIMLAPI_API_KEY"
-        )
-
-    if api_key:
-        src_label = "в памяти сессии" if key_source == "session" else "из env"
-        detail = f"Доступен (ключ {src_label})"
-    else:
-        detail = "Доступен (без API-ключа)"
-
-    return _cloud_result(ok=True, detail=detail)
+    src_label = "в памяти сессии" if key_source == "session" else "из env"
+    return _cloud_result(ok=True, detail=f"Доступен (ключ {src_label})")
 
 
 # Backwards-compatible re-exports moved to qwen_ui_server.docker_probe.

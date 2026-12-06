@@ -14,7 +14,7 @@ from .docker_probe import (
     probe_caido,
     probe_docker,
 )
-from .llm_probe import probe_llm, probe_ollama
+from .llm_probe import probe_llm
 
 if TYPE_CHECKING:
     from .controller import AppController
@@ -23,18 +23,10 @@ _CAIDO_TOKEN_CACHE_TTL = 60.0
 
 
 class HealthCoordinator:
-    """Runs Docker, Ollama, LLM, and Caido health checks with coalescing and TTL caching."""
+    """Runs Docker, LLM, and Caido health checks with coalescing and TTL caching."""
 
     def __init__(self, ctrl: AppController) -> None:
         self._ctrl = ctrl
-
-    def probe_ollama(
-        self, url: str | None = None, model: str | None = None
-    ) -> dict:
-        ctrl = self._ctrl
-        with ctrl._lock:
-            cur_flags = dict(ctrl._session["flags"])
-        return probe_ollama(ctrl._opener, cur_flags=cur_flags, url=url, model=model)
 
     def probe_llm(
         self,
@@ -42,18 +34,29 @@ class HealthCoordinator:
         provider: str | None = None,
         model: str | None = None,
         base_url: str | None = None,
-        ollama_info: dict | None = None,
     ) -> dict:
         ctrl = self._ctrl
         with ctrl._lock:
             cur_flags = dict(ctrl._session["flags"])
-            prov = (
-                str(provider or cur_flags.get("provider") or "ollama").strip().lower()
-            )
-            if prov not in VALID_PROVIDERS:
-                prov = "ollama"
+            if provider is not None:
+                prov = str(provider).strip().lower()
+            else:
+                prov = str(cur_flags.get("provider") or "aimlapi").strip().lower()
+                if prov not in VALID_PROVIDERS:
+                    prov = "aimlapi"
             eff_key, key_source = ctrl._effective_api_key_unlocked(prov)
             extra_secrets = ctrl._all_known_secrets_unlocked()
+
+        if prov not in VALID_PROVIDERS:
+            return {
+                "ok": False,
+                "provider": prov,
+                "url": "",
+                "model": "",
+                "api_key_set": False,
+                "key_source": "none",
+                "detail": f"Неизвестный провайдер: {prov}",
+            }
 
         explicit_url = (
             str(base_url).strip()
@@ -76,7 +79,6 @@ class HealthCoordinator:
             api_key=eff_key,
             key_source=key_source,
             cur_flags=cur_flags,
-            ollama_info=ollama_info,
             extra_secrets=extra_secrets,
         )
 
@@ -146,11 +148,10 @@ class HealthCoordinator:
         cur_flags = ctrl._session["flags"]
         return (
             ctrl._session_gen,
-            str(cur_flags.get("provider") or "ollama"),
+            str(cur_flags.get("provider") or "aimlapi"),
             str(cur_flags.get("base_url") or ""),
             str(cur_flags.get("model") or ""),
             tuple(sorted(ctrl._api_key_overrides.items())),
-            ctrl._staged_api_key,
         )
 
     def refresh_health(self, *, custom_caido: bool = False) -> dict:
@@ -186,15 +187,11 @@ class HealthCoordinator:
             with ctrl._lock:
                 return copy.deepcopy(ctrl._health)
 
-        snap_provider = str(desired_key[1])
         committed_ok = False
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-                fut_ollama = pool.submit(ctrl._probe_ollama)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 fut_docker = pool.submit(ctrl._probe_docker)
-                fut_llm = (
-                    pool.submit(ctrl._probe_llm) if snap_provider != "ollama" else None
-                )
+                fut_llm = pool.submit(ctrl._probe_llm)
                 fut_caido_http = (
                     None
                     if custom_caido
@@ -207,12 +204,7 @@ class HealthCoordinator:
                 else:
                     fut_custom_caido = None
                     fut_token = pool.submit(ctrl._cached_caido_token_exists, docker)
-                ollama = fut_ollama.result()
-                llm = (
-                    fut_llm.result()
-                    if fut_llm is not None
-                    else ctrl._probe_llm(provider="ollama", ollama_info=ollama)
-                )
+                llm = fut_llm.result()
                 if custom_caido:
                     assert fut_custom_caido is not None
                     caido = fut_custom_caido.result()
@@ -229,7 +221,6 @@ class HealthCoordinator:
                 if my_health_gen >= ctrl._health_commit_gen:
                     ctrl._health_commit_gen = my_health_gen
                     docker["building"] = bool(ctrl._health["docker"].get("building"))
-                    ctrl._health["ollama"] = ollama
                     ctrl._health["docker"] = docker
                     ctrl._health["caido"] = caido
 
@@ -237,9 +228,6 @@ class HealthCoordinator:
                         keys_set, key_sources = ctrl._llm_key_maps_unlocked()
                         llm["api_keys_set"] = keys_set
                         llm["key_sources"] = key_sources
-                        if snap_provider == "ollama" and ctrl._staged_api_key:
-                            llm["api_key_set"] = True
-                            llm["key_source"] = "session"
                         ctrl._health["llm"] = llm
                     ctrl._state_seq += 1
                     ctrl._emit_domain_unlocked("health")

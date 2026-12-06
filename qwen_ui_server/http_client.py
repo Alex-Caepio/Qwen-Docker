@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from typing import Callable
 
-from qwen_common import is_loopback_host, should_send_api_key  # noqa: F401
+from qwen_common import _SENSITIVE_HEADER_NAMES, is_loopback_host, should_send_api_key  # noqa: F401
 
 
 class SSRFBlockedError(ValueError):
@@ -73,6 +73,34 @@ SENSITIVE_CUSTOM_HEADERS = frozenset(
         "api-secret",
     }
 )
+_SENSITIVE_HEADER_MARKERS = (
+    "api-key",
+    "apikey",
+    "api_key",
+    "auth",
+    "token",
+    "secret",
+    "cookie",
+    "session",
+    "passwd",
+    "password",
+    "passphrase",
+    "csrf",
+    "xsrf",
+    "credential",
+)
+
+
+def is_sensitive_header_name(name: str) -> bool:
+    """Return True if an HTTP header name denotes credentials, tokens, cookies, or session keys."""
+    if not isinstance(name, str):
+        return False
+    low = name.strip().lower()
+    if not low:
+        return False
+    if low in _SENSITIVE_HEADER_NAMES or low in SENSITIVE_CUSTOM_HEADERS:
+        return True
+    return any(marker in low for marker in _SENSITIVE_HEADER_MARKERS)
 SAFE_REPLAY_HEADERS = frozenset(
     {
         "accept",
@@ -231,7 +259,12 @@ def classify_ip_address(
         return "loopback", ip_obj
     if any(ip_obj in net for net in _PRIVATE_NETWORKS):
         return "private", ip_obj
-    if ip_obj.is_reserved or any(ip_obj in net for net in _RESERVED_NETWORKS):
+    if (
+        ip_obj.is_reserved
+        or any(ip_obj in net for net in _RESERVED_NETWORKS)
+        or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.is_site_local)
+        or not ip_obj.is_global
+    ):
         return "reserved", ip_obj
     return "public", ip_obj
 

@@ -15,16 +15,13 @@ class TestProviderResolution:
         env = {
             "AIMLAPI_BASE_URL": "https://aiml.custom/v1",
             "OPENAI_BASE_URL": "https://openai.custom/v1",
-            "OLLAMA_URL": "http://127.0.0.1:22434",
         }
         assert qwen_common.resolve_base_url("aimlapi", env=env) == "https://aiml.custom/v1"
         assert qwen_common.resolve_base_url("openai", env=env) == "https://openai.custom/v1"
-        assert qwen_common.resolve_base_url("ollama", env=env) == "http://127.0.0.1:22434"
 
         # Without env vars, openai must default to DEFAULT_OPENAI_URL, not AIMLAPI
         assert qwen_common.resolve_base_url("openai", env={}) == qwen_common.DEFAULT_OPENAI_URL
         assert qwen_common.resolve_base_url("aimlapi", env={}) == qwen_common.DEFAULT_AIMLAPI_URL
-        assert qwen_common.resolve_base_url("ollama", env={}) == qwen_common.DEFAULT_OLLAMA_URL
         assert qwen_common.DEFAULT_OPENAI_URL != qwen_common.DEFAULT_AIMLAPI_URL
 
         # Only AIMLAPI_BASE_URL set must not affect openai
@@ -33,56 +30,92 @@ class TestProviderResolution:
             == qwen_common.DEFAULT_OPENAI_URL
         )
 
+        # Ollama symbols removed from qwen_common
+        for removed in (
+            "MODEL",
+            "MODEL_NAME",
+            "DEFAULT_OLLAMA_URL",
+            "DEFAULT_OLLAMA_NUM_CTX",
+            "DEFAULT_OLLAMA_NUM_PREDICT",
+            "default_ollama_history_limit",
+        ):
+            assert not hasattr(qwen_common, removed)
+
     def test_api_keys_isolated_no_cross_fallback(self):
-        """API keys never cross-fallback between openai, aimlapi, and ollama."""
+        """API keys never cross-fallback between openai and aimlapi."""
         env_aiml_only = {"AIMLAPI_API_KEY": "sk-aiml-secret"}
         assert qwen_common.resolve_api_key("aimlapi", env=env_aiml_only) == ("sk-aiml-secret", "env")
         assert qwen_common.resolve_api_key("openai", env=env_aiml_only) == ("", "none")
-        assert qwen_common.resolve_api_key("ollama", env=env_aiml_only) == ("", "none")
 
         env_openai_only = {"OPENAI_API_KEY": "sk-openai-secret"}
         assert qwen_common.resolve_api_key("openai", env=env_openai_only) == ("sk-openai-secret", "env")
         assert qwen_common.resolve_api_key("aimlapi", env=env_openai_only) == ("", "none")
-        assert (
-            qwen_common.resolve_api_key("ollama", session_override="should-ignore", env=env_openai_only)
-            == ("", "none")
-        )
 
         # Session override wins over env for cloud providers
         assert (
             qwen_common.resolve_api_key("openai", session_override="sk-session", env=env_openai_only)
             == ("sk-session", "session")
         )
+        assert qwen_common.provider_env_key_name("aimlapi") == "AIMLAPI_API_KEY"
+        assert qwen_common.provider_env_key_name("openai") == "OPENAI_API_KEY"
 
     def test_model_defaults_per_provider(self):
         """Each provider has its own default model and respects explicit/LLM_MODEL."""
-        assert qwen_common.resolve_model("ollama", env={}) == qwen_common.MODEL
         assert qwen_common.resolve_model("aimlapi", env={}) == qwen_common.DEFAULT_AIMLAPI_MODEL
         assert qwen_common.resolve_model("openai", env={}) == qwen_common.DEFAULT_OPENAI_MODEL
         assert qwen_common.resolve_model("openai", explicit_model="gpt-4.1", env={"LLM_MODEL": "x"}) == "gpt-4.1"
         assert qwen_common.resolve_model("openai", env={"LLM_MODEL": "gpt-4o"}) == "gpt-4o"
 
     def test_parse_provider_validation(self):
-        """parse_provider rejects unknown providers with ValueError."""
+        """parse_provider defaults to aimlapi and rejects ollama and unknown providers with ValueError."""
+        assert qwen_common.VALID_PROVIDERS == ("aimlapi", "openai")
+        assert qwen_common.normalize_provider(None) == "aimlapi"
+        assert qwen_common.normalize_provider("ollama") == "aimlapi"
+        assert qwen_common.normalize_provider("OpenAI") == "openai"
+
+        assert qwen_common.parse_provider(None, env={}) == "aimlapi"
         assert qwen_common.parse_provider("OpenAI", env={}) == "openai"
         assert qwen_common.parse_provider(None, env={"LLM_PROVIDER": "AIMLAPI"}) == "aimlapi"
         with pytest.raises(ValueError):
+            qwen_common.parse_provider("ollama", env={})
+        with pytest.raises(ValueError):
+            qwen_common.parse_provider(None, env={"LLM_PROVIDER": "ollama"})
+        with pytest.raises(ValueError):
             qwen_common.parse_provider("anthropic", env={})
 
-    def test_history_limit_honors_env_for_ollama_and_scales_with_ctx(self):
-        """LLM_HISTORY_LIMIT is honored for ollama; default scales safely below num_ctx."""
-        assert qwen_common.history_limit_for_provider("ollama", env={}) == qwen_common.HISTORY_LIMIT
-        assert qwen_common.HISTORY_LIMIT <= 16384
-        assert qwen_common.history_limit_for_provider("ollama", env={"LLM_HISTORY_LIMIT": "9000"}) == 9000
+    def test_history_limit_and_max_tool_steps_defaults_and_env(self):
+        """HISTORY_LIMIT and MAX_TOOL_STEPS use cloud defaults and LLM_HISTORY_LIMIT is honored."""
+        assert qwen_common.HISTORY_LIMIT == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT == 240000
+        assert qwen_common.MAX_TOOL_STEPS == qwen_common.DEFAULT_CLOUD_MAX_TOOL_STEPS == 40
         assert (
             qwen_common.history_limit_for_provider("aimlapi", env={})
             == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT
         )
-        bigger = qwen_common.default_ollama_history_limit(num_ctx=32768, num_predict=1800)
-        assert bigger > qwen_common.HISTORY_LIMIT
+        assert (
+            qwen_common.history_limit_for_provider("openai", env={})
+            == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT
+        )
+        assert qwen_common.history_limit_for_provider("aimlapi", env={"LLM_HISTORY_LIMIT": "9000"}) == 9000
+        assert (
+            qwen_common.history_limit_for_provider("openai", env={"LLM_HISTORY_LIMIT": "bad"}, strict=False)
+            == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT
+        )
+        with pytest.raises(ValueError):
+            qwen_common.history_limit_for_provider("openai", env={"LLM_HISTORY_LIMIT": "0"}, strict=True)
 
     def test_resolve_llm_config_full(self):
-        """resolve_llm_config validates positive int env vars and combines fields."""
+        """resolve_llm_config validates positive int env vars and combines fields without ollama params."""
+        default_cfg = qwen_common.resolve_llm_config(env={})
+        assert default_cfg["provider"] == "aimlapi"
+        assert default_cfg["model"] == qwen_common.DEFAULT_AIMLAPI_MODEL
+        assert default_cfg["base_url"] == qwen_common.DEFAULT_AIMLAPI_URL
+        assert default_cfg["api_key"] == ""
+        assert default_cfg["api_key_source"] == "none"
+        assert default_cfg["history_limit"] == 240000
+        assert default_cfg["max_steps"] == 40
+        assert "num_ctx" not in default_cfg
+        assert "num_predict" not in default_cfg
+
         cfg = qwen_common.resolve_llm_config(
             provider="openai",
             env={
@@ -98,11 +131,15 @@ class TestProviderResolution:
         assert cfg["api_key_source"] == "env"
         assert cfg["max_steps"] == 25
         assert cfg["max_tokens"] == 4096
+        assert "num_ctx" not in cfg
+        assert "num_predict" not in cfg
 
         with pytest.raises(ValueError):
-            qwen_common.resolve_llm_config(provider="ollama", env={"LLM_MAX_TOKENS": "0"})
+            qwen_common.resolve_llm_config(provider="ollama", env={})
         with pytest.raises(ValueError):
-            qwen_common.resolve_llm_config(provider="ollama", env={"LLM_MAX_STEPS": "abc"})
+            qwen_common.resolve_llm_config(provider="aimlapi", env={"LLM_MAX_TOKENS": "0"})
+        with pytest.raises(ValueError):
+            qwen_common.resolve_llm_config(provider="openai", env={"LLM_MAX_STEPS": "abc"})
 
 
 class TestUrlAndRedaction:
@@ -189,7 +226,7 @@ class TestUrlAndRedaction:
     def test_resolve_llm_config_rejects_invalid_base_url(self):
         """resolve_llm_config rejects non-HTTP or userinfo-bearing base URLs."""
         with pytest.raises(ValueError):
-            qwen_common.resolve_llm_config(provider="ollama", env={"OLLAMA_URL": "file:///etc/passwd"})
+            qwen_common.resolve_llm_config(provider="aimlapi", env={"AIMLAPI_BASE_URL": "file:///etc/passwd"})
         with pytest.raises(ValueError):
             qwen_common.resolve_llm_config(
                 provider="openai",

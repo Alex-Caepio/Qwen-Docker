@@ -18,8 +18,8 @@ export function computeFlagsDiffState(
   const sfProvider = normalizeProvider(serverFlags.provider);
   const modelVal = String(draft.model || "").trim();
   const sfModelVal = String(serverFlags.model || "").trim();
-  const draftBaseUrl = provider === "ollama" ? "" : normalizeBaseUrlForCompare(draft.base_url);
-  const sfBaseUrl = sfProvider === "ollama" ? "" : normalizeBaseUrlForCompare(serverFlags.base_url);
+  const draftBaseUrl = normalizeBaseUrlForCompare(draft.base_url);
+  const sfBaseUrl = normalizeBaseUrlForCompare(serverFlags.base_url);
   const securityMode = normalizeSecurityMode(draft.security);
   const sfSecurityMode = normalizeSecurityMode(serverFlags.security);
 
@@ -58,7 +58,7 @@ export function syncDraftFlagsFromState(prevFlags, nextFlags) {
     const p = normalizeProvider(nextFlags.provider);
     store.providerDrafts[p] = {
       model: String(nextFlags.model ?? ""),
-      base_url: p === "ollama" ? "" : String(nextFlags.base_url ?? ""),
+      base_url: String(nextFlags.base_url ?? ""),
     };
     store.flagsInitialized = true;
     return;
@@ -76,10 +76,10 @@ export function syncDraftFlagsFromState(prevFlags, nextFlags) {
       store.draftFlags.model = String(nextFlags.model ?? "");
     }
   }
-  const prevBase = prevProv === "ollama" ? "" : normalizeBaseUrlForCompare(prevFlags.base_url);
-  const draftBase = draftProv === "ollama" ? "" : normalizeBaseUrlForCompare(store.draftFlags.base_url);
+  const prevBase = normalizeBaseUrlForCompare(prevFlags.base_url);
+  const draftBase = normalizeBaseUrlForCompare(store.draftFlags.base_url);
   if (draftBase === prevBase && draftProv === prevProv) {
-    store.draftFlags.base_url = nextProv === "ollama" ? "" : String(nextFlags.base_url ?? "");
+    store.draftFlags.base_url = String(nextFlags.base_url ?? "");
   }
 
   for (const boolKey of ["caido", "network", "proxy", "login"]) {
@@ -98,7 +98,7 @@ export function syncDraftFlagsFromState(prevFlags, nextFlags) {
   if (draftProv === nextProv) {
     store.providerDrafts[nextProv] = {
       model: String(store.draftFlags.model ?? ""),
-      base_url: nextProv === "ollama" ? "" : String(store.draftFlags.base_url ?? ""),
+      base_url: String(store.draftFlags.base_url ?? ""),
     };
   }
 }
@@ -112,14 +112,14 @@ export function reconcileSubmittedFlags(submittedFlags) {
     if (String(store.draftFlags.model || "").trim() === String(submittedFlags.model || "").trim()) {
       store.draftFlags.model = String(sf.model ?? "");
     }
-    const subUrl = subProv === "ollama" ? "" : normalizeBaseUrlForCompare(submittedFlags.base_url);
-    const curUrl = curProv === "ollama" ? "" : normalizeBaseUrlForCompare(store.draftFlags.base_url);
+    const subUrl = normalizeBaseUrlForCompare(submittedFlags.base_url);
+    const curUrl = normalizeBaseUrlForCompare(store.draftFlags.base_url);
     if (curUrl === subUrl) {
-      store.draftFlags.base_url = subProv === "ollama" ? "" : String(sf.base_url ?? "");
+      store.draftFlags.base_url = String(sf.base_url ?? "");
     }
     store.providerDrafts[subProv] = {
       model: String(store.draftFlags.model ?? ""),
-      base_url: subProv === "ollama" ? "" : String(store.draftFlags.base_url ?? ""),
+      base_url: String(store.draftFlags.base_url ?? ""),
     };
   }
 
@@ -150,8 +150,7 @@ export function getLlmKeyMeta(llm, provider) {
   const activeMatchesProvider =
     !llm ||
     !llm.provider ||
-    normalizeProvider(llm.provider) === normProv ||
-    (normalizeProvider(llm.provider) === "ollama" && Boolean(llm.api_key_set));
+    normalizeProvider(llm.provider) === normProv;
 
   const rawSource = hasPerProviderSources
     ? String(llm.key_sources[normProv] || "")
@@ -191,9 +190,17 @@ export function getLlmKeyMeta(llm, provider) {
     keySource: "none",
     isSet: false,
     label: "Ключ: не задан",
-    badgeCls: normProv === "aimlapi" ? "badge badge-amber" : "badge badge-neutral",
-    pillCls: normProv === "aimlapi" ? "mini-pill is-warn" : "mini-pill",
+    badgeCls: "badge badge-amber",
+    pillCls: "mini-pill is-warn",
   };
+}
+
+export function hasActiveLlmApiKey(curState = store.state) {
+  const llm = curState?.health?.llm;
+  const activeProvider = normalizeProvider(
+    curState?.session?.flags?.provider || llm?.provider
+  );
+  return getLlmKeyMeta(llm, activeProvider).isSet;
 }
 
 export function dedupeModelList(rawModels) {
@@ -221,7 +228,7 @@ export function clearCloudModelsCache() {
 
 export function getBaseUrlConfirmationState(provider, baseUrl) {
   const normProv = normalizeProvider(provider);
-  const normUrl = normProv === "ollama" ? "" : normalizeBaseUrlForCompare(baseUrl);
+  const normUrl = normalizeBaseUrlForCompare(baseUrl);
   const cacheKey = `${normProv}|${normUrl}`;
   if (!normUrl) {
     return {
@@ -234,7 +241,7 @@ export function getBaseUrlConfirmationState(provider, baseUrl) {
       isConfirmed: true,
     };
   }
-  const meta = LLM_PROVIDER_META[normProv] || LLM_PROVIDER_META.ollama;
+  const meta = LLM_PROVIDER_META[normProv] || LLM_PROVIDER_META.aimlapi;
   const defaultUrl = normalizeBaseUrlForCompare(meta.defaultBaseUrl);
   const sf = store.state.session.flags;
   const serverUrl =
@@ -258,8 +265,8 @@ export function getBaseUrlConfirmationState(provider, baseUrl) {
 
 export function getModelOptionsFor(provider, baseUrl) {
   const normProv = normalizeProvider(provider);
-  const meta = LLM_PROVIDER_META[normProv] || LLM_PROVIDER_META.ollama;
-  const cleanUrl = normProv === "ollama" ? "" : normalizeBaseUrlForCompare(baseUrl);
+  const meta = LLM_PROVIDER_META[normProv] || LLM_PROVIDER_META.aimlapi;
+  const cleanUrl = normalizeBaseUrlForCompare(baseUrl);
   const cacheKey = `${normProv}|${cleanUrl}`;
   const cached = store.modelsCache.get(cacheKey);
   const list = [];
@@ -280,10 +287,6 @@ export function getModelOptionsFor(provider, baseUrl) {
     }
   } else {
     meta.suggestedModels.forEach(addItem);
-  }
-
-  if (normProv === "ollama" && (!cached || !cached.ok || cached.models.length > 0)) {
-    addItem(store.state.health.ollama?.model);
   }
 
   return {

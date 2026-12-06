@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsp
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from qwen_common import is_loopback_host, redact_url_credentials
+from qwen_common import _SENSITIVE_QUERY_KEYS, is_loopback_host, redact_secret, redact_url_credentials
 
 from .http_client import (
     NoRedirectHandler,
@@ -26,6 +26,7 @@ from .http_client import (
     build_safe_opener,
     classify_ip_address,
     format_network_error,
+    is_sensitive_header_name,
     parse_ip_literal,
     unwrap_ip_address,
     validate_custom_headers,
@@ -79,6 +80,85 @@ _NoRedirect = NoRedirectHandler
 _CURRENT_IP_VALIDATOR: contextvars.ContextVar = contextvars.ContextVar(
     "qwen_assessment_ip_validator", default=None
 )
+_SETUP_SECRETS_COLLECTOR: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "qwen_assessment_setup_secrets", default=None
+)
+_SETUP_SECRET_NAME_RE = re.compile(
+    r"(?:token|auth|secret|pass(?:word|wd)?|api[_-]?key|jwt|session|cookie|csrf|xsrf|bearer|cred)",
+    re.IGNORECASE,
+)
+
+
+@contextmanager
+def _collect_setup_secrets():
+    bucket: list[str] = []
+    token = _SETUP_SECRETS_COLLECTOR.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _SETUP_SECRETS_COLLECTOR.reset(token)
+
+
+def _is_trackable_setup_secret(val: str) -> bool:
+    s = str(val or "").strip()
+    if len(s) < 6:
+        return False
+    low = s.lower()
+    if low in ("true", "false", "null", "none", "undefined"):
+        return False
+    if s.isalpha() and len(s) < 10:
+        return False
+    return True
+
+
+def _record_setup_secrets(
+    data: dict,
+    extract_map: dict[str, str],
+    text_vars: dict[str, str],
+) -> tuple[str, ...]:
+    if not text_vars:
+        return ()
+    secret_vars: set[str] = set()
+    for var_name, val in text_vars.items():
+        dot_path = str(extract_map.get(var_name) or "")
+        if _SETUP_SECRET_NAME_RE.search(var_name) or _SETUP_SECRET_NAME_RE.search(dot_path):
+            secret_vars.add(var_name)
+    for hdr_key in ("authorization", "cookie"):
+        raw_hdr = data.get(hdr_key)
+        if isinstance(raw_hdr, str) and "{{" in raw_hdr:
+            for m in _PLACEHOLDER_RE.finditer(raw_hdr):
+                secret_vars.add(m.group(1))
+    for url_key in ("url", "readback_url", "other_url"):
+        raw_u = data.get(url_key)
+        if isinstance(raw_u, str) and "{{" in raw_u and "?" in raw_u:
+            try:
+                q = urlsplit(raw_u).query
+            except ValueError:
+                q = ""
+            for qk, qv in parse_qsl(q, keep_blank_values=True):
+                if qk.strip().lower() in _SENSITIVE_QUERY_KEYS and "{{" in qv:
+                    for m in _PLACEHOLDER_RE.finditer(qv):
+                        secret_vars.add(m.group(1))
+
+    collected: list[str] = []
+    for var_name in secret_vars:
+        val = text_vars.get(var_name)
+        if isinstance(val, str) and _is_trackable_setup_secret(val):
+            s = val.strip()
+            if s not in collected:
+                collected.append(s)
+            parts = s.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() in ("bearer", "basic", "token"):
+                bare = parts[1].strip()
+                if _is_trackable_setup_secret(bare) and bare not in collected:
+                    collected.append(bare)
+
+    collector = _SETUP_SECRETS_COLLECTOR.get()
+    if collector is not None:
+        for item in collected:
+            if item not in collector:
+                collector.append(item)
+    return tuple(collected)
 _VOLATILE_JSON_KEYS = frozenset(
     {
         "timestamp",
@@ -594,7 +674,7 @@ def _request_template(
                     raise AssessmentInputError("Тело должно быть form-urlencoded.") from exc
     authorization = _private_header(authorization, "Authorization")
     cookie = _private_header(cookie, "Cookie")
-    has_sensitive_replay = any(key in SENSITIVE_CUSTOM_HEADERS for key in replay_headers)
+    has_sensitive_replay = any(is_sensitive_header_name(key) for key in replay_headers)
     if authorization or cookie or has_sensitive_replay:
         if parsed.scheme != "https" and not is_loopback_host(parsed.hostname):
             raise AssessmentInputError("Учётные данные можно отправлять только по HTTPS или на loopback-адрес.")
@@ -1724,7 +1804,7 @@ def _access_cred_signature(tmpl: dict) -> tuple[str, str, tuple[tuple[str, str],
         sorted(
             (k, v)
             for k, v in tmpl["replay_headers"].items()
-            if k in SENSITIVE_CUSTOM_HEADERS
+            if is_sensitive_header_name(k)
         )
     )
     return tmpl["authorization"], tmpl["cookie"], sensitive_replay
@@ -1807,7 +1887,7 @@ def run_access_comparison(
         method, location, body_str, content_type, authorization, cookie, replay_headers = _request_template(
             merged_account, acct_parsed
         )
-        has_cred_header = any(k in SENSITIVE_CUSTOM_HEADERS for k in replay_headers)
+        has_cred_header = any(is_sensitive_header_name(k) for k in replay_headers)
         if not authorization and not cookie and not has_cred_header:
             raise AssessmentInputError(f"Для {label} укажите Authorization или Cookie.")
         templates.append(
@@ -1984,7 +2064,7 @@ def run_access_comparison(
         if include_unauth:
             unauth_headers = {
                 k: v for k, v in owner_tmpl["replay_headers"].items()
-                if k not in SENSITIVE_CUSTOM_HEADERS
+                if not is_sensitive_header_name(k)
             }
             unauth_body: bytes | None = None
             if owner_tmpl["method"] in MUTATING_METHOD_SET and (owner_tmpl["location"] in ("json", "form") or owner_tmpl["body"]):

@@ -96,20 +96,20 @@
             </div>
 
             <div class="health-list">
-              <!-- Active LLM (Ollama / AI/ML API / OpenAI-compatible) -->
-              <article id="health-ollama" class="health-card" data-state="unknown">
+              <!-- Active LLM (AI/ML API / OpenAI-compatible) -->
+              <article id="health-llm" class="health-card" data-state="unknown">
                 <div class="health-top">
                   <span class="health-name">
                     <span class="dot" aria-hidden="true"></span>
-                    <span id="health-llm-title">Ollama</span>
+                    <span id="health-llm-title">AI/ML API</span>
                   </span>
-                  <span id="health-ollama-badge" class="badge badge-neutral">Проверка...</span>
+                  <span id="health-llm-badge" class="badge badge-neutral">Проверка...</span>
                 </div>
-                <div id="health-ollama-model" class="health-meta mono">—</div>
-                <div id="health-llm-pills" class="health-pills" hidden>
-                  <span id="health-llm-key" class="mini-pill">Ключ: не задан</span>
+                <div id="health-llm-model" class="health-meta mono">—</div>
+                <div id="health-llm-pills" class="health-pills">
+                  <span id="health-llm-key" class="mini-pill is-warn">Ключ: не задан</span>
                 </div>
-                <div id="health-ollama-detail" class="health-detail">Ожидание данных</div>
+                <div id="health-llm-detail" class="health-detail">Ожидание данных</div>
               </article>
 
               <!-- Caido -->
@@ -168,9 +168,8 @@
                   <label for="flag-provider" class="flag-label">Провайдер</label>
                 </div>
                 <select id="flag-provider" class="select-input">
-                  <option value="ollama">Локальная Ollama (127.0.0.1:11434)</option>
                   <option value="aimlapi">AI/ML API (api.aimlapi.com/v1)</option>
-                  <option value="openai">OpenAI-compatible (свой URL)</option>
+                  <option value="openai">OpenAI / Compatible API (api.openai.com/v1)</option>
                 </select>
               </div>
 
@@ -190,7 +189,7 @@
                     list="llm-model-list"
                     autocomplete="off"
                     spellcheck="false"
-                    placeholder="hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"
+                    placeholder="aimlapi/qwen4-35b-a3b-uncensored"
                   />
                   <button
                     type="button"
@@ -205,7 +204,7 @@
                 <span id="llm-model-hint" class="flag-desc">Оставьте пустым для модели по умолчанию</span>
               </div>
 
-              <div id="llm-base-url-group" class="flag-select-row" hidden>
+              <div id="llm-base-url-group" class="flag-select-row">
                 <div class="flag-select-head">
                   <label for="flag-base-url" class="flag-label">Base URL</label>
                   <span class="flag-desc">необязательно</span>
@@ -221,10 +220,10 @@
                 <span class="flag-desc">Оставьте пустым для URL по умолчанию</span>
               </div>
 
-              <div id="llm-key-section" class="llm-key-section" hidden>
+              <div id="llm-key-section" class="llm-key-section">
                 <div class="flag-select-head">
                   <label for="llm-api-key-input" class="flag-label">API-ключ</label>
-                  <span id="llm-key-status" class="badge badge-neutral">Ключ: не задан</span>
+                  <span id="llm-key-status" class="badge badge-amber">Ключ: не задан</span>
                 </div>
                 <form id="llm-key-form" class="llm-key-controls" autocomplete="off">
                   <input
@@ -233,15 +232,18 @@
                     class="text-input mono"
                     autocomplete="new-password"
                     spellcheck="false"
-                    placeholder="Введите API-ключ..."
+                    placeholder="Введите API-ключ (AIMLAPI_API_KEY)..."
                   />
                   <div class="llm-key-actions">
                     <button type="submit" id="llm-key-save-btn" class="btn btn-primary btn-xs">Применить</button>
                     <button type="button" id="llm-key-clear-btn" class="btn btn-secondary btn-xs">Сбросить</button>
                   </div>
                 </form>
+                <div id="llm-key-required-hint" class="inline-alert inline-alert-amber">
+                  Для работы с AI/ML API требуется API-ключ (AIMLAPI_API_KEY). Введите ключ выше и нажмите «Применить».
+                </div>
                 <p class="llm-privacy-hint">
-                  Ключ хранится только в памяти сервера (не пишется на диск и в образ). В облачный API отправляются промпты, SCOPE.md и выводы инструментов.
+                  Ключ хранится только в памяти сервера (не пишется на диск и в образ). В API провайдера отправляются промпты, SCOPE.md и выводы инструментов.
                 </p>
               </div>
 
@@ -361,7 +363,7 @@
               <div id="context-budget-bar" class="budget-track" role="progressbar" aria-label="Использование бюджета контекста" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                 <div id="context-budget-fill" class="budget-fill level-ok"></div>
               </div>
-              <div id="context-budget-text" class="budget-meta mono">0 / 14 000 байт</div>
+              <div id="context-budget-text" class="budget-meta mono">0 / 240 000 байт</div>
             </div>
           </section>
 
@@ -428,7 +430,7 @@
             <span class="spinner-ring" aria-hidden="true"></span>
             <div class="phase-banner-copy">
               <strong id="phase-banner-title" aria-live="polite">Думает...</strong>
-              <span id="phase-banner-sub" class="phase-banner-sub">Локальная модель Qwen обрабатывает запрос</span>
+              <span id="phase-banner-sub" class="phase-banner-sub">API-модель Qwen обрабатывает запрос</span>
             </div>
           </div>
           <div class="phase-banner-right">
@@ -486,7 +488,7 @@
                   </svg>
                 </div>
                 <h2 class="empty-hero-title">Рабочее пространство Qwen + Caido</h2>
-                <p>Автономный локальный и облачный AppSec-ассистент в изолированных Docker-контейнерах с поддержкой ручного подтверждения инструментов или режима Bypass.</p>
+                <p>Автономный AppSec-ассистент в изолированных Docker-контейнерах с поддержкой ручного подтверждения инструментов или режима Bypass.</p>
               </div>
 
               <div class="cap-grid">
@@ -586,6 +588,10 @@
 
         <!-- Composer -->
         <footer class="composer-bar">
+          <div id="composer-key-warning" class="inline-alert inline-alert-amber composer-key-warning" hidden role="status">
+            <span id="composer-key-warning-text">Для отправки запроса укажите API-ключ провайдера в панели LLM слева.</span>
+            <button type="button" id="composer-key-focus-btn" class="link-btn">Указать ключ</button>
+          </div>
           <form id="composer-form" class="composer-form">
             <textarea
               id="composer-input"

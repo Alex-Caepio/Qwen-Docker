@@ -198,10 +198,12 @@ class TestHistoryAndRecovery:
         assert h2[-1]["role"] == "assistant"
         assert "лимит шагов" in h2[-1]["content"].lower()
 
-    def test_large_scope_capped_for_ollama_history_limit_without_bricking_step_zero(self, monkeypatch):
-        """A 16KB SCOPE.md under Ollama's 14KB HISTORY_LIMIT is capped safely with a warning."""
+    def test_large_scope_capped_for_tight_history_limit_without_bricking_step_zero(self, monkeypatch):
+        """A 16KB SCOPE.md under a tight 14KB history_limit is capped safely with a warning."""
+        tight_limit = 14000
         huge_scope = "Allow: https://example.com/api/v1\n" * 500
-        assert len(huge_scope.encode("utf-8")) > qconfig.HISTORY_LIMIT
+        assert len(huge_scope.encode("utf-8")) > tight_limit
+        assert qconfig.HISTORY_LIMIT == qconfig.DEFAULT_CLOUD_HISTORY_LIMIT == 240000
         monkeypatch.setattr(client, "_read_scope", lambda: huge_scope)
         emitted = []
         monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
@@ -225,7 +227,7 @@ class TestHistoryAndRecovery:
                 call_ok,
                 is_rpc=True,
                 bypass_state={"enabled": True},
-                history_limit=qconfig.HISTORY_LIMIT,
+                history_limit=tight_limit,
                 max_steps=2,
             )
         )
@@ -233,7 +235,7 @@ class TestHistoryAndRecovery:
         assert len(seen_histories) == 1
         assert h[-1]["content"] == "Готово"
         assert "[SCOPE.md truncated to fit history_limit]" in h[0]["content"]
-        assert qhistory._history_bytes(h[:2]) <= qconfig.HISTORY_LIMIT
+        assert qhistory._history_bytes(h[:2]) <= tight_limit
         assert any(e.get("event") == "warning" for e in emitted)
 
     def test_history_compaction_token_aware_cyrillic_and_valid_tail_on_limit(self, monkeypatch):
@@ -290,7 +292,7 @@ class TestHistoryAndRecovery:
 
 
 class TestProvidersStreamingAndMerging:
-    """Tests for OpenAI non-SSE/reasoning/SSE-error-retry, Ollama errors, and tool_call merging."""
+    """Tests for OpenAI/AIMLAPI non-SSE/reasoning/SSE-error-retry, mandatory API keys, and tool_call merging."""
 
     def test_tool_call_merging_handles_empty_arguments_and_distinct_complete_calls(self):
         assert not qproviders._is_complete_tool_call({"function": {"name": "bash", "arguments": ""}})
@@ -425,21 +427,16 @@ class TestProvidersStreamingAndMerging:
         assert attempts["n"] == 2
         assert res["content"] == "Recovered"
 
-    def test_post_chat_ollama_error_with_null_message_and_retry(self, monkeypatch):
-        """Ollama error payload with message:null raises/retries cleanly, and empty stream fails."""
-        attempts = {"n": 0}
-        monkeypatch.setattr(qproviders, "_sleep_retry", lambda delay, cancel=None: True)
+    def test_post_chat_requires_api_key_for_both_providers_and_rejects_ollama(self, monkeypatch):
+        """Both aimlapi and openai require non-empty api_key (even for custom base_url), and ollama is rejected."""
+        called = {"n": 0}
 
         def handler(request: httpx.Request) -> httpx.Response:
-            attempts["n"] += 1
-            if attempts["n"] == 1:
-                return httpx.Response(
-                    200,
-                    content=b'{"message": null, "error": {"code": 503, "message": "model overloaded"}}\n',
-                )
+            called["n"] += 1
             return httpx.Response(
                 200,
-                content=b'{"message": {"role": "assistant", "content": "OK"}}\n',
+                headers={"content-type": "application/json"},
+                json={"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}]},
             )
 
         transport = httpx.MockTransport(handler)
@@ -450,20 +447,41 @@ class TestProvidersStreamingAndMerging:
             lambda *a, **kw: orig_client(*a, transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
         )
 
-        res = qproviders._post_chat_ollama(
-            [{"role": "user", "content": "hi"}],
-            [],
-            base_url="http://127.0.0.1:11434",
-        )
-        assert attempts["n"] == 2
-        assert res["content"] == "OK"
+        with pytest.raises(httpx.HTTPError, match="Не задан API-ключ AIMLAPI_API_KEY"):
+            qproviders._post_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="aimlapi",
+                base_url="https://api.aimlapi.com/v1",
+                api_key="",
+            )
+        with pytest.raises(httpx.HTTPError, match="Не задан API-ключ OPENAI_API_KEY"):
+            qproviders._post_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                base_url="http://127.0.0.1:8000/v1",
+                api_key="",
+            )
+        with pytest.raises(httpx.HTTPError, match="Не задан API-ключ OPENAI_API_KEY"):
+            qproviders._post_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                base_url="https://custom.proxy.example/v1",
+                api_key="   ",
+            )
+        with pytest.raises(ValueError, match="Unsupported LLM provider"):
+            qproviders._post_chat(
+                [{"role": "user", "content": "hi"}],
+                [],
+                config={"provider": "ollama", "model": "qwen", "base_url": "http://127.0.0.1:11434", "api_key": "k"},
+            )
+        assert called["n"] == 0
 
-    def test_is_official_openai_url_and_post_chat_openai_blocks_remote_http_api_key(self, monkeypatch):
-        """Official OpenAI check uses exact hostname, and non-loopback HTTP blocks Bearer keys."""
-        assert qproviders._is_official_openai_url("https://api.openai.com/v1")
-        assert qproviders._is_official_openai_url("https://API.OPENAI.COM/v1")
-        assert not qproviders._is_official_openai_url("https://api.openai.com.evil.com/v1")
-        assert not qproviders._is_official_openai_url("http://api.openai.com/v1")
+    def test_post_chat_openai_blocks_remote_http_api_key_and_requires_key_everywhere(self, monkeypatch):
+        """Non-loopback HTTP blocks Bearer keys, loopback HTTP with key succeeds, and empty keys fail without HTTP."""
+        assert not hasattr(qproviders, "_is_official_openai_url")
 
         called = {"n": 0}
 
@@ -494,6 +512,17 @@ class TestProvidersStreamingAndMerging:
             )
         assert called["n"] == 0
 
+        # Remote http:// without API key is ALSO rejected (no unauthenticated bypass)
+        with pytest.raises(httpx.HTTPError, match="Не задан API-ключ OPENAI_API_KEY"):
+            qproviders._post_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                base_url="http://10.20.30.40:8000/v1",
+                api_key="",
+            )
+        assert called["n"] == 0
+
         # Loopback http:// with API key remains allowed
         res_local = qproviders._post_chat_openai(
             [{"role": "user", "content": "hi"}],
@@ -504,17 +533,6 @@ class TestProvidersStreamingAndMerging:
         )
         assert res_local["content"] == "OK"
         assert called["n"] == 1
-
-        # Remote http:// without API key (unauthenticated proxy/server) remains allowed
-        res_no_key = qproviders._post_chat_openai(
-            [{"role": "user", "content": "hi"}],
-            [],
-            provider="openai",
-            base_url="http://10.20.30.40:8000/v1",
-            api_key="",
-        )
-        assert res_no_key["content"] == "OK"
-        assert called["n"] == 2
 
     def test_provider_surfaces_usage_finish_reason_truncation_and_separates_reasoning(self, monkeypatch):
         """Async provider returns usage/finish_reason/truncated and keeps reasoning separate from content."""
@@ -988,6 +1006,7 @@ class TestMcpToolsAndAsyncRpc:
             # Playwright must still be open (not exited) while only Shell reconnected
             assert not any(ev[:3] == ("exit", "Playwright", 1) for ev in events)
 
+        monkeypatch.setenv("AIMLAPI_API_KEY", "sk-test")
         monkeypatch.setattr(client, "stdio_client", fake_stdio_client)
         monkeypatch.setattr(client, "ClientSession", _FakeSession)
         monkeypatch.setattr(client, "_run_cli", fake_run_cli)
@@ -1353,7 +1372,7 @@ class TestMcpToolsAndAsyncRpc:
 
         monkeypatch.setattr(client, "_post_chat", fake_with_cancel)
         ev = threading.Event()
-        qapp._invoke_post_chat([], [], llm_cfg={"provider": "ollama"}, cancel_event=ev)
+        qapp._invoke_post_chat([], [], llm_cfg={"provider": "aimlapi"}, cancel_event=ev)
         assert seen == [ev]
 
         seen_no_kw = []
@@ -1363,7 +1382,7 @@ class TestMcpToolsAndAsyncRpc:
             return {"role": "assistant", "content": "ok"}
 
         monkeypatch.setattr(client, "_post_chat", fake_without_cancel)
-        qapp._invoke_post_chat([{"role": "user", "content": "hi"}], [], llm_cfg={"provider": "ollama"}, cancel_event=ev)
+        qapp._invoke_post_chat([{"role": "user", "content": "hi"}], [], llm_cfg={"provider": "aimlapi"}, cancel_event=ev)
         assert seen_no_kw == [1]
 
     def test_rpc_cancel_aborts_stalled_async_http_socket_immediately_and_keeps_session(self, monkeypatch):
@@ -1507,23 +1526,40 @@ class TestMcpToolsAndAsyncRpc:
         asyncio.run(_scenario())
 
     def test_runtime_config_preserves_client_module_overrides(self, monkeypatch, tmp_path):
-        """RuntimeConfig and shared helpers honor client.* overrides cleanly."""
+        """RuntimeConfig and shared helpers honor client.* overrides cleanly and omit Ollama symbols."""
         import qwen_common
 
         assert qconfig.decode_utf8_bounded is qwen_common.decode_utf8_bounded
+        for removed in (
+            "OLLAMA_TIMEOUT",
+            "DEFAULT_OLLAMA_URL",
+            "DEFAULT_OLLAMA_NUM_CTX",
+            "DEFAULT_OLLAMA_NUM_PREDICT",
+            "MODEL",
+            "_post_chat_ollama",
+            "_format_ollama_messages",
+            "_raise_ollama_error",
+        ):
+            assert not hasattr(client, removed)
+        assert not hasattr(qproviders, "_post_chat_ollama")
+        assert not hasattr(qproviders, "_apost_chat_ollama")
+        assert not hasattr(qhistory, "_format_ollama_messages")
+        assert not hasattr(qredaction, "_raise_ollama_error")
+        assert not hasattr(qconfig.RuntimeConfig, "resolve_default_ollama_model")
+
         custom_scope = tmp_path / "CUSTOM_SCOPE.md"
         custom_scope.write_text("custom.example", encoding="utf-8")
         custom_timeout = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
         monkeypatch.setattr(client, "SCOPE_PATH", custom_scope)
         monkeypatch.setattr(client, "url", "http://127.0.0.1:9090/")
         monkeypatch.setattr(client, "home", str(tmp_path / "auth"))
-        monkeypatch.setattr(client, "OLLAMA_TIMEOUT", custom_timeout)
+        monkeypatch.setattr(client, "OPENAI_TIMEOUT", custom_timeout)
 
         cfg = qconfig.RuntimeConfig.from_args(client.build_parser().parse_args([]))
         assert cfg.scope_path == custom_scope
         assert cfg.caido_url == "http://127.0.0.1:9090"
         assert cfg.auth_home == str(tmp_path / "auth")
-        assert cfg.ollama_timeout is custom_timeout
+        assert cfg.openai_timeout is custom_timeout
 
     def test_rpc_turn_emits_retry_event_on_transient_error(self, monkeypatch):
         """RPC turns emit {"event": "retry", ...} when provider retries transient errors."""
@@ -2043,9 +2079,9 @@ class TestWave1Hardening:
                 chat_part1,
                 lambda n, a: ("", False),
                 llm_config={
-                    "provider": "ollama",
+                    "provider": "aimlapi",
                     "model": "m",
-                    "base_url": "http://127.0.0.1:11434",
+                    "base_url": "https://api.aimlapi.com/v1",
                     "api_key": "",
                     "history_limit": 14000,
                     "max_steps": 4,
@@ -2103,7 +2139,7 @@ class TestWave1Hardening:
                         on_delta=on_delta,
                         provider="openai",
                         base_url=f"http://127.0.0.1:{port}/v1",
-                        api_key="",
+                        api_key="sk-test",
                         cancel_event=cancel_event,
                     )
                 finally:
@@ -2125,7 +2161,7 @@ class TestWave1Hardening:
                         "provider": "openai",
                         "model": "gpt-4o-mini",
                         "base_url": f"http://127.0.0.1:{port}/v1",
-                        "api_key": "",
+                        "api_key": "sk-test",
                         "history_limit": 240000,
                         "max_steps": 4,
                     },
@@ -2330,7 +2366,6 @@ class TestWave2Hardening:
         monkeypatch.setenv("LLM_TIMEOUT", "45")
         monkeypatch.setenv("LLM_READ_TIMEOUT", "90")
         monkeypatch.setenv("LLM_TEMPERATURE", "0.2")
-        monkeypatch.setenv("LLM_THINK", "true")
 
         _, _, _, r_payload, r_timeout = qproviders._prepare_openai_request(
             [{"role": "user", "content": "hi"}],
@@ -2355,14 +2390,6 @@ class TestWave2Hardening:
         )
         assert std_payload["temperature"] == 0.2
         assert std_payload["max_tokens"] == 1500
-
-        _, ol_payload, ol_timeout = qproviders._prepare_ollama_request(
-            [{"role": "user", "content": "hi"}],
-            [],
-        )
-        assert ol_payload["think"] is True
-        assert ol_payload["options"]["temperature"] == 0.2
-        assert ol_timeout.read == 90.0
 
         # 3) Multi-line SSE data: event + bounded JSON body rejection
         seen_mode = {"n": 0}
@@ -2558,6 +2585,7 @@ class TestWave2Hardening:
             assert err2 is False and out2 == "recovered-gen-3"
             assert call1_calls == [(1, "bash"), (3, "bash")]
 
+        monkeypatch.setenv("AIMLAPI_API_KEY", "sk-test")
         monkeypatch.setattr(client, "stdio_client", fake_stdio)
         monkeypatch.setattr(client, "ClientSession", _FakeSession)
         monkeypatch.setattr(client, "_run_cli", fake_run_cli)
@@ -2703,7 +2731,7 @@ class TestWave3Cleanup:
         assert "overloaded" in detail_bytes
 
     def test_invoke_apost_chat_honors_provider_and_client_overrides(self, monkeypatch):
-        """_invoke_apost_chat respects monkeypatches on client._post_chat_openai, client._post_chat_ollama, and providers._apost_chat."""
+        """_invoke_apost_chat respects monkeypatches on client._post_chat_openai and providers._apost_chat."""
         from qwen_client import app as qapp
 
         seen = []
@@ -2711,10 +2739,6 @@ class TestWave3Cleanup:
         def fake_openai(h, tools, on_delta=None, **_kw):
             seen.append("client_openai")
             return {"role": "assistant", "content": "from-client-openai"}
-
-        def fake_ollama(h, tools, on_delta=None, **_kw):
-            seen.append("client_ollama")
-            return {"role": "assistant", "content": "from-client-ollama"}
 
         async def fake_apost(h, tools, on_delta=None, **_kw):
             seen.append("providers_apost")
@@ -2729,21 +2753,14 @@ class TestWave3Cleanup:
                 assert res1["content"] == "from-client-openai"
 
             with monkeypatch.context() as mp:
-                mp.setattr(client, "_post_chat_ollama", fake_ollama, raising=False)
-                res2 = await qapp._invoke_apost_chat(
-                    [], [], llm_cfg={"provider": "ollama", "model": "qwen", "base_url": "http://127.0.0.1:11434"}
-                )
-                assert res2["content"] == "from-client-ollama"
-
-            with monkeypatch.context() as mp:
                 mp.setattr(qproviders, "_apost_chat", fake_apost)
-                res3 = await qapp._invoke_apost_chat(
-                    [], [], llm_cfg={"provider": "ollama", "model": "qwen", "base_url": "http://127.0.0.1:11434"}
+                res2 = await qapp._invoke_apost_chat(
+                    [], [], llm_cfg={"provider": "aimlapi", "model": "aimlapi/qwen4-35b-a3b-uncensored", "base_url": "https://api.aimlapi.com/v1", "api_key": "k"}
                 )
-                assert res3["content"] == "from-providers-apost"
+                assert res2["content"] == "from-providers-apost"
 
         asyncio.run(_scenario())
-        assert seen == ["client_openai", "client_ollama", "providers_apost"]
+        assert seen == ["client_openai", "providers_apost"]
 
     def test_runtime_config_and_flags_consistency(self):
         """FLAGS matches parser options and RuntimeConfig.resolve_args respects client.a."""
@@ -3005,3 +3022,126 @@ class TestWave3Cleanup:
                     assert "лимит" in msg["content"].lower()
 
         asyncio.run(_run())
+
+    def test_app_main_api_key_requirements_across_modes(self, monkeypatch):
+        """Interactive CLI and --test fail fast with exit code 2 without API key; --check/--rpc work without it; ollama rejected."""
+        from qwen_client import app as qapp
+
+        for key_env in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "LLM_PROVIDER"):
+            monkeypatch.delenv(key_env, raising=False)
+
+        shown: list[str] = []
+        monkeypatch.setattr(qapp, "show", shown.append)
+
+        mcp_started = {"n": 0}
+
+        def fail_if_mcp_started(_params):
+            mcp_started["n"] += 1
+            raise AssertionError("MCP should not start when API key is missing")
+
+        monkeypatch.setattr(client, "stdio_client", fail_if_mcp_started)
+
+        # 1) Interactive CLI without AIMLAPI_API_KEY -> exit 2 before MCP startup
+        rc_cli = asyncio.run(qapp.main(client.build_parser().parse_args([])))
+        assert rc_cli == 2
+        assert any("AIMLAPI_API_KEY" in s for s in shown)
+        assert mcp_started["n"] == 0
+
+        # 2) --test without API key -> exit 2 before MCP startup
+        shown.clear()
+        rc_test = asyncio.run(qapp.main(client.build_parser().parse_args(["--test"])))
+        assert rc_test == 2
+        assert any("AIMLAPI_API_KEY" in s for s in shown)
+        assert mcp_started["n"] == 0
+
+        # 3) --provider openai with only AIMLAPI_API_KEY set -> exit 2 (no cross-fallback)
+        shown.clear()
+        monkeypatch.setenv("AIMLAPI_API_KEY", "sk-aiml-only")
+        rc_openai = asyncio.run(qapp.main(client.build_parser().parse_args(["--provider", "openai"])))
+        assert rc_openai == 2
+        assert any("OPENAI_API_KEY" in s for s in shown)
+        assert mcp_started["n"] == 0
+        monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+
+        # 4) --provider ollama rejected by CLI parser; LLM_PROVIDER=ollama rejected by main()
+        with pytest.raises(SystemExit) as exc_info:
+            client.build_parser().parse_args(["--provider", "ollama"])
+        assert exc_info.value.code == 2
+
+        monkeypatch.setenv("LLM_PROVIDER", "ollama")
+        shown.clear()
+        rc_ollama_env = asyncio.run(qapp.main(client.build_parser().parse_args([])))
+        assert rc_ollama_env == 2
+        assert any("ollama" in s.lower() for s in shown)
+        monkeypatch.delenv("LLM_PROVIDER", raising=False)
+
+        # 5) --check and --rpc work without any API key in env
+        class _FakeTransport:
+            def __init__(self, label: str):
+                self.label = label
+
+            async def __aenter__(self):
+                return (self.label, self.label)
+
+            async def __aexit__(self, *a):
+                return False
+
+        class _FakeSession:
+            def __init__(self, r, _w):
+                self.label = r
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def initialize(self):
+                return None
+
+            async def list_tools(self):
+                name = "bash" if self.label == "Shell" else "browser_navigate"
+                return types.SimpleNamespace(
+                    tools=[types.SimpleNamespace(name=name, description="d", inputSchema={})]
+                )
+
+            async def call_tool(self, name, arguments=None):
+                return types.SimpleNamespace(
+                    isError=False,
+                    content=[types.SimpleNamespace(text="exit=0\n/data" if name == "bash" else "ok")],
+                )
+
+        monkeypatch.setattr(
+            client,
+            "stdio_client",
+            lambda params: _FakeTransport("Shell" if params.command == "socat" else "Playwright"),
+        )
+        monkeypatch.setattr(client, "ClientSession", _FakeSession)
+
+        rc_check = asyncio.run(qapp.main(client.build_parser().parse_args(["--check"])))
+        assert rc_check == 0
+
+        emitted: list[dict] = []
+        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        monkeypatch.setattr(qrpc, "_read_scope", lambda: "")
+
+        class _QuitPipe:
+            def __init__(self):
+                self._lines = [
+                    json.dumps({"cmd": "set_api_key", "provider": "aimlapi", "api_key": "sk-rpc-key"}) + "\n",
+                    json.dumps({"cmd": "quit"}) + "\n",
+                ]
+
+            async def readline(self):
+                return self._lines.pop(0) if self._lines else ""
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: _QuitPipe())
+        rc_rpc = asyncio.run(qapp.main(client.build_parser().parse_args(["--rpc"])))
+        assert rc_rpc == 0
+        ready_ev = next(e for e in emitted if e.get("event") == "ready")
+        assert ready_ev["provider"] == "aimlapi"
+        assert ready_ev["api_key_set"] is False
+        assert any(e.get("event") == "api_key_status" and e.get("api_key_set") is True for e in emitted)

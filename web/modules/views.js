@@ -10,6 +10,7 @@ import {
   getBaseUrlConfirmationState,
   getLlmKeyMeta,
   getModelOptionsFor,
+  hasActiveLlmApiKey,
 } from "./flags.js";
 import {
   getApparmorBannerState,
@@ -79,7 +80,7 @@ export function renderLlmKeyControls() {
 
 export function renderModelDatalist() {
   const provider = normalizeProvider(store.draftFlags.provider);
-  const baseUrl = provider === "ollama" ? "" : String(store.draftFlags.base_url || "").trim();
+  const baseUrl = String(store.draftFlags.base_url || "").trim();
   const { models, fromServer, serverCount, error } = getModelOptionsFor(provider, baseUrl);
   const listKey = JSON.stringify([provider, baseUrl, ...models]);
 
@@ -171,89 +172,58 @@ export function renderApparmorBanner() {
 }
 
 export function renderHealth() {
-  const { ollama, llm, caido, docker } = store.state.health;
+  const { llm, caido, docker } = store.state.health;
   const provider = normalizeProvider(
-    (llm && llm.provider) || store.state.session?.flags?.provider || "ollama"
+    (llm && llm.provider) || store.state.session?.flags?.provider
   );
-  const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.ollama;
+  const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.aimlapi;
 
   if (els.healthLlmTitle) els.healthLlmTitle.textContent = meta.title;
 
+  const keyMeta = getLlmKeyMeta(llm, provider);
+  if (els.healthLlmPills) els.healthLlmPills.hidden = false;
+  if (els.healthLlmKey) {
+    els.healthLlmKey.className = keyMeta.pillCls;
+    els.healthLlmKey.textContent = keyMeta.label;
+  }
+
   let llmState = "err";
   let llmBadgeCls = "badge-red";
-  let llmBadgeText = provider === "ollama" ? "Недоступна" : "Недоступен";
-  let llmModel = "—";
-  let llmUrl = "";
-  let llmDetail = "";
+  let llmBadgeText = "Недоступен";
 
-  if (provider === "ollama") {
-    if (els.healthLlmPills) els.healthLlmPills.hidden = true;
-    if (ollama.ok) {
-      if (ollama.model_loaded) {
-        llmState = "ok";
-        llmBadgeCls = "badge-ok";
-        llmBadgeText = "Модель загружена";
-      } else if (ollama.model_installed) {
-        llmState = "warn";
-        llmBadgeCls = "badge-cyan";
-        llmBadgeText = "Установлена (в ожидании)";
-      } else {
-        llmState = "err";
-        llmBadgeCls = "badge-red";
-        llmBadgeText = "Модель не найдена";
-      }
-    } else if (llm && llm.ok) {
-      llmState = "ok";
-      llmBadgeCls = "badge-ok";
-      llmBadgeText = "Готов";
-    }
-    llmModel = (llm && llm.model) || ollama.model || "—";
-    llmUrl = (llm && llm.url) || ollama.url || "";
-    llmDetail = (llm && llm.detail) || ollama.detail || llmUrl || "";
-  } else {
-    const keyMeta = getLlmKeyMeta(llm, provider);
-    if (els.healthLlmPills) els.healthLlmPills.hidden = false;
-    if (els.healthLlmKey) {
-      els.healthLlmKey.className = keyMeta.pillCls;
-      els.healthLlmKey.textContent = keyMeta.label;
-    }
-
-    if (provider === "aimlapi" && !keyMeta.isSet) {
-      llmState = "warn";
-      llmBadgeCls = "badge-amber";
-      llmBadgeText = "Ключ не задан";
-    } else if (llm && llm.ok) {
-      llmState = "ok";
-      llmBadgeCls = "badge-ok";
-      llmBadgeText = "Готов";
-    } else {
-      llmState = "err";
-      llmBadgeCls = "badge-red";
-      llmBadgeText = "Недоступен";
-    }
-
-    llmModel =
-      (llm && llm.model) ||
-      store.state.session?.flags?.model ||
-      meta.defaultModel ||
-      "—";
-    llmUrl =
-      (llm && llm.url) ||
-      store.state.session?.flags?.base_url ||
-      meta.defaultBaseUrl;
-    llmDetail = (llm && llm.detail) || llmUrl || "";
+  if (!keyMeta.isSet) {
+    llmState = "warn";
+    llmBadgeCls = "badge-amber";
+    llmBadgeText = "Ключ не задан";
+  } else if (llm && llm.ok) {
+    llmState = "ok";
+    llmBadgeCls = "badge-ok";
+    llmBadgeText = "Готов";
   }
 
-  if (els.healthOllama) els.healthOllama.dataset.state = llmState;
-  if (els.healthOllamaBadge) {
-    els.healthOllamaBadge.className = `badge ${llmBadgeCls}`;
-    els.healthOllamaBadge.textContent = llmBadgeText;
+  const llmModel =
+    (llm && llm.model) ||
+    store.state.session?.flags?.model ||
+    meta.defaultModel ||
+    "—";
+  const llmUrl =
+    (llm && llm.url) ||
+    store.state.session?.flags?.base_url ||
+    meta.defaultBaseUrl;
+  const llmDetail =
+    (llm && llm.detail) ||
+    (!keyMeta.isSet ? `Требуется API-ключ ${meta.envVar}` : llmUrl || "");
+
+  if (els.healthLlm) els.healthLlm.dataset.state = llmState;
+  if (els.healthLlmBadge) {
+    els.healthLlmBadge.className = `badge ${llmBadgeCls}`;
+    els.healthLlmBadge.textContent = llmBadgeText;
   }
-  if (els.healthOllamaModel) {
-    els.healthOllamaModel.textContent = llmModel;
-    els.healthOllamaModel.title = llmUrl ? `${llmModel} (${llmUrl})` : llmModel;
+  if (els.healthLlmModel) {
+    els.healthLlmModel.textContent = llmModel;
+    els.healthLlmModel.title = llmUrl ? `${llmModel} (${llmUrl})` : llmModel;
   }
-  if (els.healthOllamaDetail) els.healthOllamaDetail.textContent = llmDetail;
+  if (els.healthLlmDetail) els.healthLlmDetail.textContent = llmDetail;
 
   // Caido
   const caidoState = caido.ok ? (caido.token_exists ? "ok" : "warn") : "err";
@@ -380,7 +350,7 @@ export function renderBypassControls() {
 
 export function renderFlags() {
   const provider = normalizeProvider(store.draftFlags.provider);
-  const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.ollama;
+  const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.aimlapi;
 
   if (els.flagProvider && els.flagProvider.value !== provider) {
     els.flagProvider.value = provider;
@@ -397,9 +367,8 @@ export function renderFlags() {
     els.flagModelClearBtn.hidden = !modelVal.trim();
   }
 
-  const showCloudFields = provider !== "ollama";
-  if (els.llmBaseUrlGroup) els.llmBaseUrlGroup.hidden = !showCloudFields;
-  const baseUrlVal = showCloudFields ? String(store.draftFlags.base_url ?? "") : "";
+  if (els.llmBaseUrlGroup) els.llmBaseUrlGroup.hidden = false;
+  const baseUrlVal = String(store.draftFlags.base_url ?? "");
   if (els.flagBaseUrl) {
     if (els.flagBaseUrl.value !== baseUrlVal) {
       els.flagBaseUrl.value = baseUrlVal;
@@ -407,11 +376,22 @@ export function renderFlags() {
     els.flagBaseUrl.placeholder = meta.defaultBaseUrl;
   }
 
-  if (els.llmKeySection) els.llmKeySection.hidden = !showCloudFields;
+  if (els.llmKeySection) els.llmKeySection.hidden = false;
   const keyMeta = getLlmKeyMeta(store.state.health.llm, provider);
   if (els.llmKeyStatus) {
     els.llmKeyStatus.className = keyMeta.badgeCls;
     els.llmKeyStatus.textContent = keyMeta.label;
+  }
+  if (els.llmApiKeyInput) {
+    els.llmApiKeyInput.placeholder = meta.envVar
+      ? `Введите API-ключ (${meta.envVar})...`
+      : "Введите API-ключ...";
+  }
+  if (els.llmKeyRequiredHint) {
+    els.llmKeyRequiredHint.hidden = keyMeta.isSet;
+    if (!keyMeta.isSet) {
+      els.llmKeyRequiredHint.textContent = `Для работы с ${meta.title} требуется API-ключ (${meta.envVar}). Введите ключ выше и нажмите «Применить».`;
+    }
   }
   renderLlmKeyControls();
   renderModelDatalist();
@@ -494,7 +474,7 @@ export function renderSessionAndBudget() {
   renderEmptyErrorBanner();
 
   const used = Math.max(0, Number(store.state.session.history_bytes) || 0);
-  const limit = Math.max(1, Number(store.state.session.history_limit) || 14000);
+  const limit = Math.max(1, Number(store.state.session.history_limit) || 240000);
   const pct = Math.min(100, Math.round((used / limit) * 100));
 
   if (els.contextBudgetPct) els.contextBudgetPct.textContent = `${pct}%`;
@@ -670,16 +650,13 @@ export function renderPhaseBanner() {
   } else {
     const activeProvider = normalizeProvider(
       (store.state.health.llm && store.state.health.llm.provider) ||
-        store.state.session?.flags?.provider ||
-        "ollama"
+        store.state.session?.flags?.provider
     );
     els.phaseBannerTitle.textContent = "Думает...";
     els.phaseBannerSub.textContent =
-      activeProvider === "aimlapi"
-        ? "AI/ML API формирует ответ"
-        : activeProvider === "openai"
-          ? "OpenAI-compatible API формирует ответ"
-          : "Локальная модель Qwen формирует ответ (может занять до минуты)";
+      activeProvider === "openai"
+        ? "OpenAI / Compatible API формирует ответ"
+        : "AI/ML API формирует ответ";
   }
   renderPhaseTimersOnly();
 }
@@ -720,15 +697,32 @@ export function renderApprovalDock() {
 
   const isAssessmentRun = pending.name === "assessment_run";
   const reqMethod = String(argsObj.request_method || "").trim().toUpperCase();
-  const rawSummaryMethod =
-    String(argsObj.raw_request_summary || "").trim().split(/\s+/)[0]?.toUpperCase() || "";
-  const setupSummaryMethod =
-    String(argsObj.setup_summary || "").trim().split(/\s+/)[0]?.toUpperCase() || "";
+  const extractSummaryMethods = (rawSummary) => {
+    const text = String(rawSummary || "").trim();
+    if (!text) return [];
+    const found = [];
+    for (const seg of text.split(/[;|,\n]+/)) {
+      const stripped = seg.trim().replace(/^(?:owner|other|setup)\s*[:=]\s*/i, "");
+      const m = stripped.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/i);
+      if (m) {
+        const upper = m[1].toUpperCase();
+        if (!found.includes(upper)) found.push(upper);
+      }
+    }
+    return found;
+  };
+  const rawSummaryMethods = extractSummaryMethods(argsObj.raw_request_summary);
+  const setupSummaryMethods = extractSummaryMethods(argsObj.setup_summary);
   const mutatingMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-  const isExplicitGet = reqMethod === "GET" || rawSummaryMethod === "GET";
+  const hasMutatingRequestMethod =
+    mutatingMethods.has(reqMethod) || rawSummaryMethods.some((m) => mutatingMethods.has(m));
+  const isExplicitGet =
+    !hasMutatingRequestMethod && (reqMethod === "GET" || rawSummaryMethods.includes("GET"));
   const checksList = Array.isArray(argsObj.checks) ? argsObj.checks : [];
+  const paramLoc = String(argsObj.parameter_location || "").trim().toLowerCase();
+  const hasJsonBodyKeys = Array.isArray(argsObj.json_body_keys) && argsObj.json_body_keys.length > 0;
   const mutatingReasons = [];
-  for (const methodName of [reqMethod, rawSummaryMethod, setupSummaryMethod]) {
+  for (const methodName of [reqMethod, ...rawSummaryMethods, ...setupSummaryMethods]) {
     if (mutatingMethods.has(methodName) && !mutatingReasons.includes(methodName)) {
       mutatingReasons.push(methodName);
     }
@@ -737,7 +731,8 @@ export function renderApprovalDock() {
     if (
       (chk === "nosql_operator" ||
         chk === "mass_assignment" ||
-        (chk === "graphql_schema" && !isExplicitGet)) &&
+        (chk === "graphql_schema" && !isExplicitGet) ||
+        (chk === "ssrf_probe" && (paramLoc === "json" || paramLoc === "form" || hasJsonBodyKeys))) &&
       !mutatingReasons.includes(chk)
     ) {
       mutatingReasons.push(chk);
@@ -866,13 +861,30 @@ export function renderComposer() {
   const trimmed = String(els.composerInput?.value || "").trim();
   const isSlashNew = trimmed === "/new";
   const hasText = Boolean(trimmed);
+  const hasApiKey = hasActiveLlmApiKey();
+  const activeProvider = normalizeProvider(
+    store.state.session?.flags?.provider || store.state.health?.llm?.provider
+  );
+  const activeMeta = LLM_PROVIDER_META[activeProvider] || LLM_PROVIDER_META.aimlapi;
 
   const canSend = isSlashNew
     ? canNewChat
-    : st === "running" && ph === "idle" && !store.state.pending_approval && !store.inFlight.prompt && hasText;
+    : st === "running" &&
+      ph === "idle" &&
+      !store.state.pending_approval &&
+      !store.inFlight.prompt &&
+      hasText &&
+      hasApiKey;
 
   if (els.composerSendBtn) els.composerSendBtn.disabled = !canSend;
   if (els.composerNewBtn) els.composerNewBtn.disabled = !canNewChat;
+
+  if (els.composerKeyWarning) {
+    els.composerKeyWarning.hidden = !(st === "running" && !hasApiKey);
+  }
+  if (els.composerKeyWarningText && st === "running" && !hasApiKey) {
+    els.composerKeyWarningText.textContent = `Для отправки запроса укажите API-ключ (${activeMeta.envVar}) в панели LLM слева.`;
+  }
 
   if (els.composerInput) {
     if (st !== "running") {
@@ -887,6 +899,8 @@ export function renderComposer() {
       els.composerInput.placeholder = "Qwen генерирует ответ... Можно подготовить следующий запрос";
     } else if (ph !== "idle") {
       els.composerInput.placeholder = "Qwen выполняет задачу... Можно подготовить следующий запрос";
+    } else if (!hasApiKey) {
+      els.composerInput.placeholder = `Укажите API-ключ (${activeMeta.envVar}) в панели LLM слева перед отправкой запроса`;
     } else {
       els.composerInput.placeholder =
         "Введите задачу для Qwen... (Enter — отправить, Shift+Enter — новая строка, /new — новый чат)";

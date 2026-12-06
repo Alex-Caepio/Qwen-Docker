@@ -235,9 +235,9 @@ def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
                 call_fn,
                 bypass_state={"enabled": True},
                 llm_config={
-                    "provider": "ollama",
+                    "provider": "aimlapi",
                     "model": "m",
-                    "base_url": "http://127.0.0.1:11434",
+                    "base_url": "https://api.aimlapi.com/v1",
                     "api_key": "",
                     "history_limit": 240000,
                     "max_steps": 4,
@@ -370,9 +370,9 @@ def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
                 call_fn,
                 bypass_state={"enabled": True},
                 llm_config={
-                    "provider": "ollama",
+                    "provider": "aimlapi",
                     "model": "m",
-                    "base_url": "http://127.0.0.1:11434",
+                    "base_url": "https://api.aimlapi.com/v1",
                     "api_key": "",
                     "history_limit": 240000,
                     "max_steps": 4,
@@ -420,9 +420,9 @@ def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
                 call_fn,
                 bypass_state={"enabled": True},
                 llm_config={
-                    "provider": "ollama",
+                    "provider": "aimlapi",
                     "model": "m",
-                    "base_url": "http://127.0.0.1:11434",
+                    "base_url": "https://api.aimlapi.com/v1",
                     "api_key": "",
                     "history_limit": 240000,
                     "max_steps": 4,
@@ -505,7 +505,7 @@ def test_app_main_registers_rpc_assessment_tools_and_wires_dispatcher(monkeypatc
 
     async def _driver():
         main_task = asyncio.create_task(
-            app.main(config.build_parser().parse_args(["--rpc", "--bypass-permissions", "--provider", "ollama"]))
+            app.main(config.build_parser().parse_args(["--rpc", "--bypass-permissions", "--provider", "aimlapi"]))
         )
         for _ in range(100):
             if any(e.get("event") == "assessment_request" for e in events):
@@ -2012,9 +2012,9 @@ def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_end_to_end(
                 call_fn,
                 bypass_state={"enabled": True},
                 llm_config={
-                    "provider": "ollama",
+                    "provider": "aimlapi",
                     "model": "m",
-                    "base_url": "http://127.0.0.1:11434",
+                    "base_url": "https://api.aimlapi.com/v1",
                     "api_key": "",
                     "history_limit": 240000,
                     "max_steps": 4,

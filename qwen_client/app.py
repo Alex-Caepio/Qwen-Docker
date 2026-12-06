@@ -13,7 +13,7 @@ import httpx
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from qwen_common import redact_secret, validate_base_url
+from qwen_common import provider_env_key_name, redact_secret, validate_base_url
 from qwen_client.config import (
     CAIDO_MCP_SERVER_PATH,
     MCP_STARTUP_TIMEOUT,
@@ -65,7 +65,6 @@ _CAIDO_LOGIN_SAFE_ENV_KEYS = (
     "XAUTHORITY",
 )
 _ORIG_POST_CHAT = _post_chat
-_ORIG_POST_CHAT_OLLAMA = _providers._post_chat_ollama
 _ORIG_POST_CHAT_OPENAI = _providers._post_chat_openai
 _ORIG_RUN_RPC = _run_rpc
 _ORIG_RUN_CLI = _run_cli
@@ -130,12 +129,7 @@ def _resolve_sync_chat_override():
     return _post_chat
 
 
-def _has_provider_sync_override(provider: str) -> bool:
-    if provider == "ollama":
-        return (
-            get_client_override("_post_chat_ollama", None, _ORIG_POST_CHAT_OLLAMA) is not None
-            or _providers._post_chat_ollama is not _ORIG_POST_CHAT_OLLAMA
-        )
+def _has_provider_sync_override(provider: str = "aimlapi") -> bool:
     return (
         get_client_override("_post_chat_openai", None, _ORIG_POST_CHAT_OPENAI) is not None
         or _providers._post_chat_openai is not _ORIG_POST_CHAT_OPENAI
@@ -153,36 +147,21 @@ def _invoke_post_chat(
 ):
     fn = _resolve_sync_chat_override()
     if fn is _ORIG_POST_CHAT:
-        prov = str(llm_cfg.get("provider") or "ollama")
-        if prov == "ollama":
-            ov = get_client_override("_post_chat_ollama", None, _ORIG_POST_CHAT_OLLAMA)
-            if ov is not None:
-                return ov(
-                    h,
-                    tool_defs,
-                    on_delta=on_delta,
-                    model_name=llm_cfg.get("model"),
-                    base_url=llm_cfg.get("base_url"),
-                    num_ctx=llm_cfg.get("num_ctx"),
-                    num_predict=llm_cfg.get("num_predict"),
-                    cancel_event=cancel_event,
-                    on_retry=on_retry,
-                )
-        else:
-            ov = get_client_override("_post_chat_openai", None, _ORIG_POST_CHAT_OPENAI)
-            if ov is not None:
-                return ov(
-                    h,
-                    tool_defs,
-                    on_delta=on_delta,
-                    provider=prov,
-                    model_name=llm_cfg.get("model"),
-                    base_url=llm_cfg.get("base_url"),
-                    api_key=llm_cfg.get("api_key", ""),
-                    max_tokens=llm_cfg.get("max_tokens"),
-                    cancel_event=cancel_event,
-                    on_retry=on_retry,
-                )
+        prov = str(llm_cfg.get("provider") or "aimlapi")
+        ov = get_client_override("_post_chat_openai", None, _ORIG_POST_CHAT_OPENAI)
+        if ov is not None:
+            return ov(
+                h,
+                tool_defs,
+                on_delta=on_delta,
+                provider=prov,
+                model_name=llm_cfg.get("model"),
+                base_url=llm_cfg.get("base_url"),
+                api_key=llm_cfg.get("api_key", ""),
+                max_tokens=llm_cfg.get("max_tokens"),
+                cancel_event=cancel_event,
+                on_retry=on_retry,
+            )
     sig_ok, kwargs = _build_chat_kwargs(
         fn, llm_cfg=llm_cfg, cancel_event=cancel_event, on_retry=on_retry
     )
@@ -201,7 +180,7 @@ async def _invoke_apost_chat(
     on_retry=None,
 ):
     fn = _resolve_sync_chat_override()
-    prov = str(llm_cfg.get("provider") or "ollama")
+    prov = str(llm_cfg.get("provider") or "aimlapi")
     if (
         fn is _ORIG_POST_CHAT
         and not _has_provider_sync_override(prov)
@@ -241,6 +220,8 @@ async def main(args=None) -> int:
     """Run MCP client in --check, --test, --rpc, or interactive CLI mode."""
     cur = RuntimeConfig.resolve_args(args)
     is_rpc = bool(getattr(cur, "rpc", False))
+    is_check = bool(getattr(cur, "check", False))
+    is_caido_login = bool(getattr(cur, "caido_login", False))
     try:
         runtime_cfg = RuntimeConfig.from_args(
             cur,
@@ -254,10 +235,23 @@ async def main(args=None) -> int:
             show(f"Ошибка конфигурации: {exc}")
         return 2
 
+    llm_cfg = runtime_cfg.llm
+    if (
+        not is_rpc
+        and not is_check
+        and not is_caido_login
+        and not str(llm_cfg.get("api_key") or "").strip()
+    ):
+        env_key = provider_env_key_name(llm_cfg.get("provider") or "aimlapi")
+        show(
+            f"Ошибка: не задан API-ключ {env_key} для провайдера "
+            f"{llm_cfg.get('provider')}. Задайте {env_key} или используйте --rpc (Web UI)."
+        )
+        return 2
+
     _harden_process_secrets()
     assessment_runtime = load_assessment_runtime()
 
-    llm_cfg = runtime_cfg.llm
     caido_url = runtime_cfg.caido_url
     auth_home = runtime_cfg.auth_home
 

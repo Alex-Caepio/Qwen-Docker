@@ -1,5 +1,6 @@
 import {
   APPROVAL_SHORTCUT_DEBOUNCE_MS,
+  LLM_PROVIDER_META,
   SCOPE_TEMPLATES,
   normalizeProvider,
   normalizeSecurityMode,
@@ -9,6 +10,8 @@ import {
   clearCloudModelsCache,
   dedupeModelList,
   getBaseUrlConfirmationState,
+  getLlmKeyMeta,
+  hasActiveLlmApiKey,
   reconcileSubmittedFlags,
 } from "./flags.js";
 import {
@@ -52,9 +55,10 @@ import {
 
 export function collectFlagsPayload(flags = store.draftFlags) {
   const provider = normalizeProvider(flags.provider);
-  const payload = {
+  return {
     provider,
     model: String(flags.model || "").trim(),
+    base_url: String(flags.base_url || "").trim(),
     caido: Boolean(flags.caido),
     network: Boolean(flags.network),
     proxy: Boolean(flags.proxy),
@@ -62,18 +66,11 @@ export function collectFlagsPayload(flags = store.draftFlags) {
     security: normalizeSecurityMode(flags.security),
     bypass_permissions: Boolean(flags.bypass_permissions),
   };
-  if (provider === "ollama") {
-    payload.base_url = "";
-  } else {
-    payload.base_url = String(flags.base_url || "").trim();
-  }
-  return payload;
 }
 
 export async function handleRefreshModels({ quiet = false } = {}) {
   const provider = normalizeProvider(store.draftFlags.provider);
-  const baseUrl =
-    provider === "ollama" ? "" : String(store.draftFlags.base_url || "").trim();
+  const baseUrl = String(store.draftFlags.base_url || "").trim();
   const { cacheKey, serverUrl, isDefaultUrl, isServerUrl, isCustomUrl, isConfirmed } =
     getBaseUrlConfirmationState(provider, baseUrl);
   if (quiet && isCustomUrl && !isConfirmed) {
@@ -81,6 +78,10 @@ export async function handleRefreshModels({ quiet = false } = {}) {
     return;
   }
   if (quiet && isDefaultUrl && serverUrl && !isServerUrl) {
+    renderModelDatalist();
+    return;
+  }
+  if (quiet && !getLlmKeyMeta(store.state.health.llm, provider).isSet) {
     renderModelDatalist();
     return;
   }
@@ -164,14 +165,13 @@ export async function handleLlmKeySave() {
     await apiPost("/api/llm/key", { provider, api_key: key });
     clearCloudModelsCache();
     showToast("API-ключ сохранён в памяти сервера.", "ok");
-    if (provider !== "ollama") {
-      handleRefreshModels({ quiet: true });
-    }
+    handleRefreshModels({ quiet: true });
   } catch (err) {
     showToast(`Ошибка сохранения API-ключа: ${err.message}`, "error");
   } finally {
     store.inFlight.llmKey = false;
     renderFlags();
+    renderComposer();
   }
 }
 
@@ -191,6 +191,7 @@ export async function handleLlmKeyClear() {
   } finally {
     store.inFlight.llmKey = false;
     renderFlags();
+    renderComposer();
   }
 }
 
@@ -417,6 +418,21 @@ export async function handleComposerSubmit() {
     showToast("Дождитесь завершения текущего шага или подтвердите инструмент.", "error");
     return;
   }
+  if (!hasActiveLlmApiKey()) {
+    const activeProvider = normalizeProvider(
+      store.state.session?.flags?.provider || store.state.health?.llm?.provider
+    );
+    const keyEnv = LLM_PROVIDER_META[activeProvider]?.envVar || "API-ключ";
+    showToast(
+      `Не задан API-ключ (${keyEnv}). Введите ключ в панели LLM и нажмите «Применить».`,
+      "amber"
+    );
+    if (els.sidebar?.inert) {
+      openMobileSidebar();
+    }
+    els.llmApiKeyInput?.focus();
+    return;
+  }
   if (store.inFlight.prompt) return;
 
   store.inFlight.prompt = true;
@@ -486,7 +502,7 @@ export function switchDraftProvider(nextProviderRaw) {
 
   store.providerDrafts[prevProv] = {
     model: String(store.draftFlags.model ?? ""),
-    base_url: prevProv === "ollama" ? "" : String(store.draftFlags.base_url ?? ""),
+    base_url: String(store.draftFlags.base_url ?? ""),
   };
 
   const nextSaved = store.providerDrafts[nextProv] || { model: "", base_url: "" };
@@ -494,7 +510,7 @@ export function switchDraftProvider(nextProviderRaw) {
     ...store.draftFlags,
     provider: nextProv,
     model: nextSaved.model,
-    base_url: nextProv === "ollama" ? "" : nextSaved.base_url,
+    base_url: nextSaved.base_url,
   };
 }
 
@@ -617,7 +633,7 @@ export function bindEvents() {
   const onFlagChange = () => {
     const provider = normalizeProvider(els.flagProvider?.value);
     const model = els.flagModel?.value ?? "";
-    const baseUrl = provider === "ollama" ? "" : (els.flagBaseUrl?.value ?? "");
+    const baseUrl = els.flagBaseUrl?.value ?? "";
     store.providerDrafts[provider] = { model, base_url: baseUrl };
     store.draftFlags = {
       ...store.draftFlags,
@@ -752,6 +768,13 @@ export function bindEvents() {
 
   els.approveYesBtn?.addEventListener("click", () => submitApproval(true));
   els.approveNoBtn?.addEventListener("click", () => submitApproval(false));
+
+  els.composerKeyFocusBtn?.addEventListener("click", () => {
+    if (els.sidebar?.inert) {
+      openMobileSidebar();
+    }
+    els.llmApiKeyInput?.focus();
+  });
 
   els.composerForm?.addEventListener("submit", (ev) => {
     ev.preventDefault();

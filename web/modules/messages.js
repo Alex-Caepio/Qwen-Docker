@@ -26,6 +26,7 @@ import {
   splitMarkdownBlocks,
 } from "./markdown.js";
 import { store } from "./state.js";
+import { hasActiveLlmApiKey } from "./flags.js";
 
 const messageCallbacks = {
   onPhaseChange: () => {},
@@ -1126,14 +1127,19 @@ export function renderMessages() {
     if (els.emptyStatusHint) {
       const imageLabel = String(store.state.health.docker?.image || "").trim();
       const imageSuffix = imageLabel ? ` ${imageLabel}` : "";
+      const hasApiKey = hasActiveLlmApiKey();
       els.emptyStatusHint.textContent =
         st === "running"
-          ? "Сессия активна. Выберите готовый сценарий или введите запрос ниже."
+          ? hasApiKey
+            ? "Сессия активна. Выберите готовый сценарий или введите запрос ниже."
+            : "Сессия активна, но не задан API-ключ. Введите API-ключ в панели LLM слева перед отправкой запроса."
           : st === "starting"
             ? "Идёт запуск Docker-контейнеров и инициализация MCP-серверов..."
             : imgMissing
               ? `Docker-образ${imageSuffix} ещё не собран. Соберите образ и запустите сессию.`
-              : "Сессия остановлена. Проверьте параметры слева и запустите контейнерную среду.";
+              : hasApiKey
+                ? "Сессия остановлена. Проверьте параметры слева и запустите контейнерную среду."
+                : "Сессия остановлена. Укажите API-ключ провайдера слева, проверьте параметры и запустите контейнерную среду.";
     }
 
     if (els.messagesList && (els.messagesList.childElementCount > 0 || store.renderedMessageCache.size > 0)) {

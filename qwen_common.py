@@ -9,10 +9,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Iterable, Mapping
 
-VALID_PROVIDERS = ("ollama", "aimlapi", "openai")
+VALID_PROVIDERS = ("aimlapi", "openai")
 
-MODEL = "hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"
-MODEL_NAME = MODEL
 DEFAULT_AIMLAPI_MODEL = "aimlapi/qwen4-35b-a3b-uncensored"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
@@ -25,16 +23,14 @@ CURATED_AIMLAPI_MODELS = (
     "openai/gpt-4o-mini",
 )
 
-DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_AIMLAPI_URL = "https://api.aimlapi.com/v1"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 DEFAULT_CAIDO_URL = "http://127.0.0.1:8080"
 
-DEFAULT_OLLAMA_NUM_CTX = 16384
-DEFAULT_OLLAMA_NUM_PREDICT = 1800
 DEFAULT_CLOUD_HISTORY_LIMIT = 240000
-MAX_TOOL_STEPS = 12
+HISTORY_LIMIT = DEFAULT_CLOUD_HISTORY_LIMIT
 DEFAULT_CLOUD_MAX_TOOL_STEPS = 40
+MAX_TOOL_STEPS = DEFAULT_CLOUD_MAX_TOOL_STEPS
 DEFAULT_CLOUD_MAX_TOKENS = 8192
 
 _SENSITIVE_QUERY_KEYS = frozenset(
@@ -136,24 +132,6 @@ _JSON_SECRET_RE = re.compile(
 _EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"'\)\]}\`]+")
 
 
-def default_ollama_history_limit(
-    num_ctx: int = DEFAULT_OLLAMA_NUM_CTX,
-    num_predict: int = DEFAULT_OLLAMA_NUM_PREDICT,
-) -> int:
-    """Compute a conservative UTF-8 byte history budget for Ollama num_ctx/num_predict."""
-    ctx = max(2048, int(num_ctx))
-    predict = max(256, min(int(num_predict), ctx // 2))
-    tools_reserve = min(2048, max(512, ctx // 4))
-    available_tokens = max(1024, ctx - predict - tools_reserve)
-    # Account for ~1.5-2x Cyrillic/JSON token density so scopes are not evicted.
-    return max(1024, (available_tokens * 14000) // 12536)
-
-
-HISTORY_LIMIT = default_ollama_history_limit(
-    DEFAULT_OLLAMA_NUM_CTX, DEFAULT_OLLAMA_NUM_PREDICT
-)
-
-
 def parse_positive_int_env(
     name: str,
     default: int,
@@ -174,7 +152,7 @@ def parse_positive_int_env(
     return value
 
 
-def normalize_provider(raw: str | None = None, *, default: str = "ollama") -> str:
+def normalize_provider(raw: str | None = None, *, default: str = "aimlapi") -> str:
     """Normalize provider name, falling back to default if unknown."""
     prov = str(raw or "").strip().lower()
     return prov if prov in VALID_PROVIDERS else default
@@ -183,7 +161,7 @@ def normalize_provider(raw: str | None = None, *, default: str = "ollama") -> st
 def parse_provider(
     raw: str | None = None,
     *,
-    default: str = "ollama",
+    default: str = "aimlapi",
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Resolve provider from explicit value or LLM_PROVIDER, raising ValueError if invalid."""
@@ -270,12 +248,12 @@ def normalize_caido_url(
 
 
 def resolve_model(
-    provider: str,
+    provider: str = "aimlapi",
     explicit_model: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve model for provider without leaking Ollama GGUF defaults to cloud providers."""
+    """Resolve model name for the active provider."""
     source = os.environ if env is None else env
     prov = normalize_provider(provider)
     cleaned = str(explicit_model or "").strip()
@@ -284,15 +262,13 @@ def resolve_model(
     env_model = str(source.get("LLM_MODEL") or "").strip()
     if env_model:
         return env_model
-    if prov == "aimlapi":
-        return DEFAULT_AIMLAPI_MODEL
     if prov == "openai":
         return DEFAULT_OPENAI_MODEL
-    return MODEL
+    return DEFAULT_AIMLAPI_MODEL
 
 
 def resolve_base_url(
-    provider: str,
+    provider: str = "aimlapi",
     explicit_url: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
@@ -306,27 +282,21 @@ def resolve_base_url(
     env_llm_url = normalize_base_url(source.get("LLM_BASE_URL"))
     if env_llm_url:
         return env_llm_url
-    if prov == "ollama":
-        return normalize_base_url(source.get("OLLAMA_URL")) or DEFAULT_OLLAMA_URL
-    if prov == "aimlapi":
-        return (
-            normalize_base_url(source.get("AIMLAPI_BASE_URL")) or DEFAULT_AIMLAPI_URL
-        )
-    return normalize_base_url(source.get("OPENAI_BASE_URL")) or DEFAULT_OPENAI_URL
+    if prov == "openai":
+        return normalize_base_url(source.get("OPENAI_BASE_URL")) or DEFAULT_OPENAI_URL
+    return normalize_base_url(source.get("AIMLAPI_BASE_URL")) or DEFAULT_AIMLAPI_URL
 
 
-def provider_env_key_name(provider: str) -> str:
+def provider_env_key_name(provider: str = "aimlapi") -> str:
     """Return the environment variable name holding the API key for provider."""
     prov = normalize_provider(provider)
-    if prov == "aimlapi":
-        return "AIMLAPI_API_KEY"
     if prov == "openai":
         return "OPENAI_API_KEY"
-    return ""
+    return "AIMLAPI_API_KEY"
 
 
 def resolve_api_key(
-    provider: str,
+    provider: str = "aimlapi",
     *,
     session_override: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -334,8 +304,6 @@ def resolve_api_key(
     """Return (api_key, source) strictly for the given provider without cross-fallback."""
     source = os.environ if env is None else env
     prov = normalize_provider(provider)
-    if prov == "ollama":
-        return "", "none"
     override = str(session_override or "").strip()
     if override:
         return override, "session"
@@ -347,11 +315,9 @@ def resolve_api_key(
 
 
 def history_limit_for_provider(
-    provider: str,
+    provider: str = "aimlapi",
     *,
     env: Mapping[str, str] | None = None,
-    num_ctx: int | None = None,
-    num_predict: int | None = None,
     strict: bool = False,
 ) -> int:
     """Resolve LLM history limit, honoring LLM_HISTORY_LIMIT for all providers."""
@@ -367,45 +333,7 @@ def history_limit_for_provider(
         except ValueError:
             pass
 
-    prov = normalize_provider(provider)
-    if prov == "ollama":
-        if strict:
-            ctx = (
-                num_ctx
-                if num_ctx is not None
-                else parse_positive_int_env(
-                    "LLM_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX, env=source
-                )
-            )
-            pred = (
-                num_predict
-                if num_predict is not None
-                else parse_positive_int_env(
-                    "LLM_NUM_PREDICT", DEFAULT_OLLAMA_NUM_PREDICT, env=source
-                )
-            )
-        else:
-            try:
-                ctx = (
-                    num_ctx
-                    if num_ctx is not None
-                    else parse_positive_int_env(
-                        "LLM_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX, env=source
-                    )
-                )
-            except ValueError:
-                ctx = DEFAULT_OLLAMA_NUM_CTX
-            try:
-                pred = (
-                    num_predict
-                    if num_predict is not None
-                    else parse_positive_int_env(
-                        "LLM_NUM_PREDICT", DEFAULT_OLLAMA_NUM_PREDICT, env=source
-                    )
-                )
-            except ValueError:
-                pred = DEFAULT_OLLAMA_NUM_PREDICT
-        return default_ollama_history_limit(ctx, pred)
+    _ = normalize_provider(provider)
     return DEFAULT_CLOUD_HISTORY_LIMIT
 
 
@@ -423,18 +351,13 @@ def resolve_llm_config(
     """Resolve the complete LLM runtime config from CLI overrides and environment."""
     source = os.environ if env is None else env
     prov = parse_provider(provider, env=source)
-    num_ctx = parse_positive_int_env("LLM_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX, env=source)
-    num_predict = parse_positive_int_env(
-        "LLM_NUM_PREDICT", DEFAULT_OLLAMA_NUM_PREDICT, env=source
-    )
     max_tokens = parse_positive_int_env(
         "LLM_MAX_TOKENS", DEFAULT_CLOUD_MAX_TOKENS, env=source
     )
-    default_steps = MAX_TOOL_STEPS if prov == "ollama" else DEFAULT_CLOUD_MAX_TOOL_STEPS
-    max_steps = parse_positive_int_env("LLM_MAX_STEPS", default_steps, env=source)
-    history_limit = history_limit_for_provider(
-        prov, env=source, num_ctx=num_ctx, num_predict=num_predict, strict=True
+    max_steps = parse_positive_int_env(
+        "LLM_MAX_STEPS", DEFAULT_CLOUD_MAX_TOOL_STEPS, env=source
     )
+    history_limit = history_limit_for_provider(prov, env=source, strict=True)
     active_model = resolve_model(prov, model, env=source)
     active_base_url = resolve_base_url(prov, base_url, env=source)
     if not validate_base_url(active_base_url):
@@ -453,8 +376,6 @@ def resolve_llm_config(
         "history_limit": history_limit,
         "max_steps": max_steps,
         "max_tokens": max_tokens,
-        "num_ctx": num_ctx,
-        "num_predict": num_predict,
     }
 
 

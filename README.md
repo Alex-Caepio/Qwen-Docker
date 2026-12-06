@@ -21,19 +21,19 @@ qwen-ui
 qwen-ui --caido
 ```
 
-Скрипт проверяет доступ к Docker, при отсутствии или изменении исходников автоматически собирает раздельные образы `qwen-caido-shell:1` (изолированный bash-контейнер без браузера/Node/Caido-MCP) и `qwen-caido-client:1` (клиент с Chromium/Node/Caido-MCP без сканеров), поднимает локальный сервер на `127.0.0.1:8765` (или свободном порту) с токеном и открывает браузер. При передаче `--no-build` или `QWEN_IMAGE` поддерживается единый fallback-образ `qwen-caido:1` (лаунчеры выводят предупреждение, так как client и сканеры объединены в одном контейнере). В интерфейсе доступны управление сессией и флагами изоляции (`auto`/`apparmor`/`unconfined`/`seccomp`), переключатель `Bypass Permissions` (по умолчанию выключен в `qwen-ui` и `client.py`, может включаться флагом `--bypass-permissions` или переключаться на лету в интерфейсе), интерактивное подтверждение вызовов инструментов (`y`/`n`), редактор `SCOPE.md`, проверка состояния Ollama/Caido/Docker, авторизация Caido и поток логов.
+Скрипт проверяет доступ к Docker, при отсутствии или изменении исходников автоматически собирает раздельные образы `qwen-caido-shell:1` (изолированный bash-контейнер без браузера/Node/Caido-MCP) и `qwen-caido-client:1` (клиент с Chromium/Node/Caido-MCP без сканеров), поднимает локальный сервер на `127.0.0.1:8765` (или свободном порту) с токеном и открывает браузер. При передаче `--no-build` или `QWEN_IMAGE` поддерживается единый fallback-образ `qwen-caido:1` (лаунчеры выводят предупреждение, так как client и сканеры объединены в одном контейнере). В интерфейсе доступны управление сессией и флагами изоляции (`auto`/`apparmor`/`unconfined`/`seccomp`), переключатель `Bypass Permissions` (по умолчанию выключен в `qwen-ui` и `client.py`, может включаться флагом `--bypass-permissions` или переключаться на лету в интерфейсе), интерактивное подтверждение вызовов инструментов (`y`/`n`), редактор `SCOPE.md`, настройка провайдера и API-ключа LLM (`aimlapi` / `openai`), проверка состояния LLM/Caido/Docker, авторизация Caido и поток логов.
 
 Основные флаги `qwen-ui`:
 - `--caido` — подключить MCP-сервер Caido и прокси браузера;
 - `--network` — включить сеть Docker `bridge` для контейнера Bash;
-- `--host-network` — запустить контейнер клиента в `--network host` (по умолчанию используется `bridge`; эквивалентно `QWEN_CLIENT_NETWORK=host` и нужно для прямого доступа клиента к loopback-целям/`Ollama`/`Caido` на `127.0.0.1`; для проверок из диалога Qwen через pipe-канал `QWEN_ASSESSMENT_RPC=1` флаг `--host-network` не требуется);
+- `--host-network` — запустить контейнер клиента в `--network host` (по умолчанию используется `bridge`; эквивалентно `QWEN_CLIENT_NETWORK=host` и нужно для прямого доступа клиента к loopback-целям/`Caido` на `127.0.0.1`; для проверок из диалога Qwen через pipe-канал `QWEN_ASSESSMENT_RPC=1` флаг `--host-network` не требуется);
 - `--proxy` — проксировать браузер через Caido без MCP Caido;
 - `--login` — использовать постоянный профиль браузера (`logged-in`);
 - `--bypass-permissions` — включить `Bypass Permissions` (авто-подтверждение вызовов инструментов; последний переданный флаг побеждает `--no-bypass`, также можно включить в Web UI);
 - `--no-bypass` — явно отключить `Bypass Permissions` (поведение по умолчанию в `qwen-ui` и `client.py`: каждый вызов инструмента требует подтверждения);
 - `--security <auto|apparmor|unconfined|seccomp>` — выбрать режим изоляции контейнера клиента (по умолчанию `auto`);
 - `--require-apparmor` — fail-closed режим (требовать загруженный профиль AppArmor `qwen-browser`, эквивалентно `QWEN_REQUIRE_APPARMOR=1`);
-- `--provider <ollama|aimlapi|openai>`, `--model <id>`, `--base-url <url>` — выбрать провайдера LLM, модель и URL API;
+- `--provider <aimlapi|openai>`, `--model <id>`, `--base-url <url>` — выбрать провайдера LLM (по умолчанию `aimlapi`), модель и URL OpenAI-compatible API;
 - `--rebuild` — принудительно пересобрать образы `qwen-caido-shell:1` и `qwen-caido-client:1` перед запуском Web UI с `--no-cache` (выставляет `QWEN_FORCE_REBUILD=1`; в интерфейсе также доступна кнопка пересборки с опцией без кэша);
 - `--no-build` — пропустить проверку свежести и пересборку существующих образов перед запуском Web UI (выставляет `QWEN_NO_BUILD=1`; удобно после `docker load`, поддерживает `qwen-caido:1`; `ui_server.py` принимает `--rebuild`/`--no-build` только для совместимости CLI);
 - `--install` — установить глобальный симлинк `~/.local/bin/qwen-ui` и выйти;
@@ -89,27 +89,33 @@ qwen-ui --caido
 
 В Web UI можно попросить Qwen показать доступные проверки и запустить их для конкретного URL: например, «Покажи сценарии активной проверки» или «Проверь заголовки и CORS на `https://example.test/api`». Qwen вызывает `assessment_catalog` и `assessment_run`. При запуске через Web UI контейнер клиента работает в pipe-режиме (`QWEN_ASSESSMENT_RPC=1`), передавая запросы и результаты через стандартный канал RPC (`stdin`/`stdout`) хост-сервера `ui_server.py`, поэтому **проверки из чата работают «из коробки» в сетевом режиме Docker `bridge` по умолчанию** — флаг `--host-network` не требуется, а токены/порты сервера не передаются в окружение контейнера. Для HTTP- и Access-проверок действуют лимиты до 8 и 7 запросов соответственно, а для всех восьми API-проверок — до 16 запросов; поддерживаются методы `GET`/`POST`/`PUT`/`PATCH`/`DELETE`, `custom_headers`, `raw_request`, `setup_request` и `openapi_spec`/`openapi_url`. Чтение каталога `assessment_catalog` разрешено без лишнего диалога подтверждения, тогда как изменяющие проверки (`nosql_operator`, `mass_assignment`, `POST`/`PUT`/`PATCH`/`DELETE`, изменяющие `raw_request`/`setup_request`) **всегда** требуют явного подтверждения пользователя, даже если включён режим `Bypass Permissions`. Действуют ограничения частоты запусков из чата (не более 6 вызовов `assessment_run` за один ход и по умолчанию 12 запусков в минуту на сервере), а отмена шага (`POST /api/chat/cancel`) или `POST /api/assessment/cancel` немедленно прерывает активную проверку и освобождает блокировку.
 
-Каждый вызов идёт через тот же серверный движок, что и форма «Аудит»: действуют текущий `SCOPE.md`, дополнительное разрешение на изменяющие пробы, лимиты запросов, ограничение частоты и запрет перехода по редиректам. Результат появляется в диалоге, а открытая вкладка «Аудит» синхронизирует завершённые проверки и находки по SSE-событию `assessment_finished` (без сохранения секретов и значений ответов). Если указываете `Authorization`, `Cookie`, `custom_headers`, тело или скопированный запрос, приложение скрывает секреты в событиях вызова инструмента и истории диалога, но текст самого сообщения пользователя передаётся выбранному провайдеру Qwen. Для закрытых учётных данных выбирайте локальную модель или вводите их в форме «Аудит».
+Каждый вызов идёт через тот же серверный движок, что и форма «Аудит»: действуют текущий `SCOPE.md`, дополнительное разрешение на изменяющие пробы, лимиты запросов, ограничение частоты и запрет перехода по редиректам. Результат появляется в диалоге, а открытая вкладка «Аудит» синхронизирует завершённые проверки и находки по SSE-событию `assessment_finished` (без сохранения секретов и значений ответов). Если указываете `Authorization`, `Cookie`, `custom_headers`, тело или скопированный запрос, приложение скрывает секреты в событиях вызова инструмента и истории диалога, но текст самого сообщения пользователя передаётся выбранному API-провайдеру LLM. Для закрытых учётных данных вводите их непосредственно в форме «Аудит» (в чат они не передаются).
 
-## Облачные провайдеры и AI/ML API (`aimlapi` / `openai`)
+## Провайдеры LLM и API-ключи (`aimlapi` / `openai`)
 
-По умолчанию используется локальная Ollama (`127.0.0.1:11434`). Для работы через облачный **AI/ML API** (`https://api.aimlapi.com/v1`, модель по умолчанию `aimlapi/qwen4-35b-a3b-uncensored`) задайте ключ в окружении и передайте `--provider aimlapi` (или настройте провайдера, модель и ключ в панели «Провайдер и модель (LLM)» в Web UI):
+Приложение работает исключительно по API-ключу (`aimlapi` или `openai`). По умолчанию используется **AI/ML API** (`https://api.aimlapi.com/v1`, модель по умолчанию `aimlapi/qwen4-35b-a3b-uncensored`).
+
+Задать ключ можно двумя способами:
+- В переменной окружения: `AIMLAPI_API_KEY` для `aimlapi` или `OPENAI_API_KEY` для `openai`;
+- В панели «Провайдер и модель (LLM)» в Web UI (`./qwen-ui` можно открыть без ключа в окружении, но запросы к LLM не выполняются, пока ключ не задан).
+
+Запуск Web UI:
 
 ```bash
 export AIMLAPI_API_KEY="ваш_ключ"
-./qwen-ui --caido --provider aimlapi
+./qwen-ui --caido
 ```
 
-Либо через CLI-лаунчер без Web UI:
+Запуск через автономный CLI-лаунчер без Web UI (ключ активного провайдера в окружении обязателен для интерактивного режима и `--test`; при отсутствии ключа `run` завершается с кодом `2`):
 
 ```bash
 export AIMLAPI_API_KEY="ваш_ключ"
-bash run --caido --provider aimlapi
+bash run --caido
 ```
 
-Для любого другого OpenAI-compatible API передайте `--provider openai --base-url <url> --model <id>` (при необходимости задайте `OPENAI_API_KEY`).
+Для OpenAI или любого другого OpenAI-compatible API передайте `--provider openai` (при необходимости `--base-url <url> --model <id>`) и задайте `OPENAI_API_KEY` в окружении (либо введите ключ в Web UI).
 
-**Приватность и хранение ключа:** введённый в Web UI ключ хранится только в памяти сервера (`ui_server.py`) и в Web UI-сессиях передаётся активному облачному провайдеру контейнера клиента по RPC `stdin` (без `docker run -e`, поэтому не светится в `docker inspect`). В автономном CLI-лаунчере `run` ключи окружения пробрасываются только для активного провайдера (`AIMLAPI_API_KEY` только для `aimlapi`, `OPENAI_API_KEY` только для `openai`; при выборе `ollama` ключи не передаются). Приложение не записывает ключ в файлы репозитория, образ Docker, логи, состояние UI или изолированный контейнер `serve-shell`. В отличие от локальной Ollama, при использовании облачного провайдера ваши запросы, содержимое `SCOPE.md` и выводы инструментов отправляются на внешний API.
+**Приватность и хранение ключа:** введённый в Web UI ключ хранится только в памяти сервера (`ui_server.py`) и в Web UI-сессиях передаётся активному провайдеру контейнера клиента по RPC `stdin` (без `docker run -e`, поэтому не светится в `docker inspect`). В автономном CLI-лаунчере `run` ключи окружения пробрасываются только для активного провайдера (`AIMLAPI_API_KEY` только для `aimlapi`, `OPENAI_API_KEY` только для `openai`). Приложение не записывает ключ в файлы репозитория, образ Docker, логи, состояние UI или изолированный контейнер `serve-shell`. Ваши запросы в чате, содержимое `SCOPE.md` и выводы инструментов отправляются на внешний API.
 
 ## Первый запуск
 
@@ -121,19 +127,20 @@ docker build --target client -t qwen-caido-client:1 .
 # либо единый fallback-образ:
 # docker build -t qwen-caido:1 .
 bash run --check
-ollama pull hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M
+export AIMLAPI_API_KEY="ваш_ключ"
 bash run --test
 ```
 
-Пропустите pull, если модель уже есть. Ollama должна работать на хосте на порту 11434. `--check` проверяет наличие утилит и запуск браузера без модели. `--test` дополнительно вызывает `pwd` через Qwen. При ошибке sandbox проверьте разрешение user namespaces и политику AppArmor. Не включайте `privileged`.
+`--check` проверяет наличие утилит и запуск браузера без вызова LLM и без API-ключа. `--test` дополнительно вызывает `pwd` через выбранного API-провайдера (требуется `AIMLAPI_API_KEY` или `OPENAI_API_KEY`). При ошибке sandbox проверьте разрешение user namespaces и политику AppArmor. Не включайте `privileged`.
 
 ## Caido
 
-Запустите Caido на хосте на 127.0.0.1:8080 и выберите тестовый проект. При необходимости задайте `CAIDO_URL` и `OLLAMA_URL` в окружении. Для HTTPS положите рядом с `run` публичный сертификат вашего Caido в PEM под именем `caido.crt`. Не копируйте закрытый ключ. Сертификат импортируется только в контейнер клиента (NSS DB для Chromium, а также `SSL_CERT_FILE` для `caido-mcp-server`/`caido-check.py` и `NODE_EXTRA_CA_CERTS` для Node). Файлы `SCOPE.md` и `caido.crt` должны быть читаемы UID 10001 (`chmod a+r` или POSIX ACL `setfacl -m u:10001:r`). В образ клиента также включена утилита `/app/caido-check.py` для диагностики подключения к Caido.
+Запустите Caido на хосте на 127.0.0.1:8080 и выберите тестовый проект. При необходимости задайте `CAIDO_URL` в окружении. Для HTTPS положите рядом с `run` публичный сертификат вашего Caido в PEM под именем `caido.crt`. Не копируйте закрытый ключ. Сертификат импортируется только в контейнер клиента (NSS DB для Chromium, а также `SSL_CERT_FILE` для `caido-mcp-server`/`caido-check.py` и `NODE_EXTRA_CA_CERTS` для Node). Файлы `SCOPE.md` и `caido.crt` должны быть читаемы UID 10001 (`chmod a+r` или POSIX ACL `setfacl -m u:10001:r`). В образ клиента также включена утилита `/app/caido-check.py` для диагностики подключения к Caido.
 
 ```bash
 bash run --caido-login
 bash run --caido --check
+export AIMLAPI_API_KEY="ваш_ключ"
 bash run --caido
 ```
 
@@ -143,7 +150,7 @@ bash run --caido
 
 По умолчанию Chromium работает без окна в эфемерном `--isolated` профиле (без сохранения cookies/localStorage между запусками), а `/state` монтируется во временный `tmpfs`. При `--login` без `--caido` постоянный профиль (`/state/profiles/logged-in`) хранится в отдельном томе `qwen-profiles` (без доступа к токенам Caido в `qwen-state`) и защищён файловой блокировкой `flock` от одновременного запуска нескольких контейнеров; том `qwen-state:/state` подключается только при `--caido` или `--caido-login`. Для видимого окна на Linux с X11 задайте `DISPLAY` и `QWEN_XAUTH` с абсолютным путём к отдельному читаемому файлу авторизации X11 для UID 10001 (рекомендуется `chmod 600` + `setfacl -m u:10001:r`, а при `o+r` лаунчер выведет предупреждение); лаунчеры проверяют оба файла и монтируют только конкретный сокет `/tmp/.X11-unix/X<N>` в режиме только для чтения (`:ro`, без переразметки SELinux). Доступ к X11 даёт доступ к рабочему столу — используйте изолированный тестовый дисплей. Без X11 можно работать в браузере Caido на хосте и смотреть историю через MCP, но его сессия не переносится в Playwright.
 
-Используются два раздельных образа и контейнера с ограничениями ресурсов (`--memory`, `--cpus`, ограниченный `tmpfs /tmp`, `--pids-limit 512`): клиент (`qwen-caido-client:1`, без pentest-сканеров) по умолчанию запускается в сети Docker `bridge` (`QWEN_CLIENT_NETWORK=bridge` с пробросом `host.docker.internal:host-gateway`, перенаправлением loopback-адресов `OLLAMA_URL`/`CAIDO_URL` на хост-шлюз и запретом отправки HTTP API-ключа на не-loopback `host.docker.internal` без HTTPS); встроенные проверки из чата работают в этом режиме по pipe-RPC (`QWEN_ASSESSMENT_RPC=1`) без открытия портов хоста и без `--host-network`. Для прямого доступа клиента к сервисам, слушающим только `127.0.0.1` (`Ollama`, `Caido`, локальные loopback-цели в браузере или `caido.crt` без SAN `host.docker.internal`), явно передайте `--host-network` (`QWEN_CLIENT_NETWORK=host`). Bash (`qwen-caido-shell:1`, без Chromium/Node/Caido-MCP) изолирован отдельным контейнером без сети (с тем же строгим `seccomp.json`) и без доступа к тому клиента; `--network` включает сеть Docker `bridge` только для Bash без фильтра доменов и без автоматического проксирования. Сырые сокеты недоступны. Лаунчер `run` пробрасывает настройки `OLLAMA_URL`, `CAIDO_URL`, `QWEN_CLIENT_NETWORK`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `AIMLAPI_BASE_URL`, `OPENAI_BASE_URL`, `LLM_HISTORY_LIMIT`, `LLM_MAX_STEPS`, `LLM_MAX_TOKENS`, `LLM_NUM_CTX`, `LLM_NUM_PREDICT` и ключ только активного провайдера. Для работы задайте разрешённые цели и лимиты в `SCOPE.md` (это инструкция модели, не сетевой фильтр). По умолчанию в `client.py` и `qwen-ui` `Bypass Permissions` выключен (каждый вызов инструмента требует подтверждения перед нажатием `y`); при необходимости передайте `--bypass-permissions` (или включите переключатель в Web UI). `/new` сбрасывает контекст диалога, `/quit` завершает сеанс.
+Используются два раздельных образа и контейнера с ограничениями ресурсов (`--memory`, `--cpus`, ограниченный `tmpfs /tmp`, `--pids-limit 512`): клиент (`qwen-caido-client:1`, без pentest-сканеров) по умолчанию запускается в сети Docker `bridge` (`QWEN_CLIENT_NETWORK=bridge` с пробросом `host.docker.internal:host-gateway`, перенаправлением loopback-адресов `CAIDO_URL` и `LLM_BASE_URL`/`AIMLAPI_BASE_URL`/`OPENAI_BASE_URL` на хост-шлюз и запретом отправки HTTP API-ключа на не-loopback `host.docker.internal` без HTTPS); встроенные проверки из чата работают в этом режиме по pipe-RPC (`QWEN_ASSESSMENT_RPC=1`) без открытия портов хоста и без `--host-network`. Для прямого доступа клиента к сервисам, слушающим только `127.0.0.1` (`Caido`, локальные loopback-цели в браузере или `caido.crt` без SAN `host.docker.internal`), явно передайте `--host-network` (`QWEN_CLIENT_NETWORK=host`). Bash (`qwen-caido-shell:1`, без Chromium/Node/Caido-MCP) изолирован отдельным контейнером без сети (с тем же строгим `seccomp.json`) и без доступа к тому клиента; `--network` включает сеть Docker `bridge` только для Bash без фильтра доменов и без автоматического проксирования. Сырые сокеты недоступны. Лаунчер `run` пробрасывает настройки `CAIDO_URL`, `QWEN_CLIENT_NETWORK`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `AIMLAPI_BASE_URL`, `OPENAI_BASE_URL`, `LLM_HISTORY_LIMIT`, `LLM_MAX_STEPS`, `LLM_MAX_TOKENS` и ключ только активного провайдера (`AIMLAPI_API_KEY` или `OPENAI_API_KEY`). Для работы задайте разрешённые цели и лимиты в `SCOPE.md` (это инструкция модели, не сетевой фильтр). По умолчанию в `client.py` и `qwen-ui` `Bypass Permissions` выключен (каждый вызов инструмента требует подтверждения перед нажатием `y`); при необходимости передайте `--bypass-permissions` (или включите переключатель в Web UI). `/new` сбрасывает контекст диалога, `/quit` завершает сеанс.
 
 ### Режимы изоляции контейнера клиента (`--security`)
 
@@ -160,7 +167,7 @@ bash run --caido
   sudo apparmor_parser -r -W qwen-browser.apparmor
   ```
 - **Fedora / RHEL / Rocky / Arch (без AppArmor / с SELinux)**: работает без `sudo`; для примонтированных `SCOPE.md`, `caido.crt`, `QWEN_XAUTH` и X11-сокета автоматически добавляется метка `,z` при активном SELinux (за исключением X11-сокета `:ro`).
-- **Rootless Docker**: при `--host-network` (`--network host`) адрес `127.0.0.1` внутри контейнера относится к rootless netns — при необходимости задайте `OLLAMA_URL` / `CAIDO_URL` явно.
+- **Rootless Docker**: при `--host-network` (`--network host`) адрес `127.0.0.1` внутри контейнера относится к rootless netns — при необходимости задайте `CAIDO_URL` явно.
 - **CLI-лаунчеры `run` и `run-aa`**: `bash run` поддерживает переменную окружения `QWEN_SECURITY=auto|apparmor|unconfined|seccomp` (по умолчанию `auto`) и `QWEN_CLIENT_NETWORK=bridge|host` (`--host-network`), а `bash run-aa` принудительно включает `--require-apparmor` (профиль `qwen-browser.apparmor` для AppArmor 4.0+ либо подсказка по `qwen-browser-aa3.apparmor` для AppArmor 3.x).
 
 ## Перенос без пересборки
@@ -179,7 +186,7 @@ docker load -i /путь/к/qwen-caido.tar
 # или: bash run --check
 ```
 
-На новом компьютере отдельно настройте Ollama с моделью и Caido, повторите вход. Проекты Caido и настройки GPU остаются на хосте. Именованные тома `qwen-state` (токены/состояние для `--caido`), `qwen-profiles` (постоянный профиль `--login`) и `qwen-data` (файлы Bash) сохраняются между запусками, но не входят в образ. Не запускайте два клиента с одним профилем одновременно. Не распространяйте токены, данные проектов и заполненный SCOPE.md.
+На новом компьютере задайте API-ключ провайдера (`AIMLAPI_API_KEY` / `OPENAI_API_KEY` или в Web UI) и при использовании Caido отдельно настройте Caido и повторите вход. Проекты Caido остаются на хосте. Именованные тома `qwen-state` (токены/состояние для `--caido`), `qwen-profiles` (постоянный профиль `--login`) и `qwen-data` (файлы Bash) сохраняются между запусками, но не входят в образ. Не запускайте два клиента с одним профилем одновременно. Не распространяйте токены, данные проектов и заполненный SCOPE.md.
 
 Профиль seccomp взят из [Playwright](https://github.com/microsoft/playwright/blob/main/utils/docker/seccomp_profile.json). [Документация Caido MCP](https://docs.caido.io/app/tutorials/mcp).
 

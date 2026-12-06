@@ -43,10 +43,10 @@ usage() {
   --security <auto|apparmor|unconfined|seccomp>
                         Режим изоляции контейнера (по умолчанию auto; unconfined — browser-seccomp без sudo)
   --require-apparmor    Запретить откат на apparmor=unconfined (fail-closed; экспортирует QWEN_REQUIRE_APPARMOR=1)
-  --provider <ollama|aimlapi|openai>
-                        Провайдер LLM (по умолчанию ollama или LLM_PROVIDER)
+  --provider <aimlapi|openai>
+                        Провайдер LLM (по умолчанию aimlapi или LLM_PROVIDER)
   --model <id>          Модель LLM (по умолчанию зависит от провайдера)
-  --base-url <url>      Base URL OpenAI-compatible/Ollama API
+  --base-url <url>      Base URL OpenAI-compatible API
   --no-open             Не открывать браузер автоматически
   --no-start            Запустить Web UI без автозапуска контейнеров сессии
   --rebuild             Принудительно пересобрать образы qwen-caido-shell:1 и qwen-caido-client:1 (--no-cache)
@@ -54,6 +54,9 @@ usage() {
   --port <N>            Порт локального сервера (по умолчанию 8765 или свободный)
   --install             Установить глобальную команду qwen-ui в ~/.local/bin/qwen-ui и выйти
   -h, --help            Показать эту справку и выйти
+
+Для работы LLM требуется API-ключ выбранного провайдера (AIMLAPI_API_KEY или
+OPENAI_API_KEY в окружении, либо ввод ключа в панели LLM в Web UI).
 EOF
 }
 

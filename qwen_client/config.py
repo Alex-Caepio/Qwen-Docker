@@ -19,19 +19,16 @@ from qwen_common import (
     DEFAULT_CLOUD_HISTORY_LIMIT,
     DEFAULT_CLOUD_MAX_TOKENS,
     DEFAULT_CLOUD_MAX_TOOL_STEPS,
-    DEFAULT_OLLAMA_NUM_CTX,
-    DEFAULT_OLLAMA_NUM_PREDICT,
-    DEFAULT_OLLAMA_URL,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_OPENAI_URL,
     HISTORY_LIMIT,
     MAX_TOOL_STEPS,
-    MODEL,
     VALID_PROVIDERS,
     decode_utf8_bounded,
     default_auth_home as _common_default_auth_home,
     normalize_caido_url,
     parse_positive_int_env,
+    provider_env_key_name,
     resolve_llm_config,
     validate_base_url,
 )
@@ -62,7 +59,6 @@ TOOL_CALL_TIMEOUT = 150.0
 MCP_STARTUP_TIMEOUT = 30.0
 TOOL_OUTPUT_MAX_CHARS = 4000
 OPENAI_TIMEOUT = httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0)
-OLLAMA_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0)
 RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 HISTORY_COMPACT_PREFIX = "[сокращено из-за лимита истории]\n"
 SYSTEM_PROMPT_PREFIX = (
@@ -166,7 +162,6 @@ class RuntimeConfig:
     auth_home: str
     scope_path: Path
     bypass_state: dict
-    ollama_timeout: httpx.Timeout
     openai_timeout: httpx.Timeout
 
     @staticmethod
@@ -202,14 +197,6 @@ class RuntimeConfig:
         return default_auth_home()
 
     @staticmethod
-    def resolve_default_ollama_model() -> str:
-        """Resolve default Ollama model name honoring monkeypatched client.model."""
-        val = get_client_override("model", MODEL)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-        return MODEL
-
-    @staticmethod
     def resolve_args(args=None):
         """Resolve parsed CLI arguments from explicit args, client.a, or parser."""
         if args is not None:
@@ -236,7 +223,6 @@ class RuntimeConfig:
             auth_home=cls.resolve_auth_home(initial_auth_home),
             scope_path=cls.resolve_scope_path(),
             bypass_state=_resolve_bypass_state(cur),
-            ollama_timeout=cls.resolve_timeout("OLLAMA_TIMEOUT", OLLAMA_TIMEOUT),
             openai_timeout=cls.resolve_timeout("OPENAI_TIMEOUT", OPENAI_TIMEOUT),
         )
 
@@ -526,9 +512,6 @@ __all__ = [
     "DEFAULT_CLOUD_HISTORY_LIMIT",
     "DEFAULT_CLOUD_MAX_TOKENS",
     "DEFAULT_CLOUD_MAX_TOOL_STEPS",
-    "DEFAULT_OLLAMA_NUM_CTX",
-    "DEFAULT_OLLAMA_NUM_PREDICT",
-    "DEFAULT_OLLAMA_URL",
     "DEFAULT_OPENAI_MODEL",
     "DEFAULT_OPENAI_URL",
     "FLAGS",
@@ -536,8 +519,6 @@ __all__ = [
     "HISTORY_LIMIT",
     "MAX_TOOL_STEPS",
     "MCP_STARTUP_TIMEOUT",
-    "MODEL",
-    "OLLAMA_TIMEOUT",
     "OPENAI_TIMEOUT",
     "PLAYWRIGHT_CLI_PATH",
     "PROFILES_DIR",

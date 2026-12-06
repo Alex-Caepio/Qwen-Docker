@@ -165,7 +165,7 @@ def _raise_redacted_http_error(exc, api_key: str = ""):
     raise exc
 
 
-def _raise_provider_error(r, detail, label: str = "Ollama", api_key: str = ""):
+def _raise_provider_error(r, detail, label: str = "LLM", api_key: str = ""):
     """Raise HTTPStatusError with provider label, redacted detail, and scrubbed request."""
     safe_detail = _redact_secret(detail, api_key)
     safe_req = _safe_request_for_error(r)
@@ -175,11 +175,6 @@ def _raise_provider_error(r, detail, label: str = "Ollama", api_key: str = ""):
         request=safe_req,
         response=safe_resp,
     )
-
-
-def _raise_ollama_error(r, detail, label: str = "Ollama", api_key: str = ""):
-    """Backward-compatible wrapper around _raise_provider_error."""
-    _raise_provider_error(r, detail, label=label, api_key=api_key)
 
 
 def _retry_delay_seconds(resp, default_delay: float) -> float:
@@ -220,7 +215,6 @@ def _retry_delay_seconds(resp, default_delay: float) -> float:
 
 __all__ = [
     "_extract_error_detail",
-    "_raise_ollama_error",
     "_raise_provider_error",
     "_raise_redacted_http_error",
     "_redact_secret",

@@ -193,7 +193,7 @@ class RpcEventReducer:
         scope_changed = bool(ctrl._scope.get("dirty_since_session"))
         ctrl._scope["dirty_since_session"] = False
         active_prov = str(
-            ctrl._session["flags"].get("provider") or "ollama"
+            ctrl._session["flags"].get("provider") or "aimlapi"
         ).strip().lower()
         eff_key, _ = ctrl._effective_api_key_unlocked(active_prov)
         post_lock_proc = ctrl._client_proc

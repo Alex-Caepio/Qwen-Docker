@@ -305,7 +305,6 @@ class CaidoLoginRunner:
             for w in apply_bridge_network_urls(
                 login_env,
                 client_network=client_network,
-                include_ollama=False,
                 include_caido=True,
                 include_llm_bases=False,
                 warn_caido=True,

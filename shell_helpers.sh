@@ -53,12 +53,12 @@ qwen_validate_provider() {
     local normalized=""
     normalized="$(qwen_lowercase "$raw")"
     case "$normalized" in
-        ollama|aimlapi|openai)
+        aimlapi|openai)
             printf '%s\n' "$normalized"
             return 0
             ;;
         *)
-            echo "Ошибка: недопустимый $label '$raw' (допустимо: ollama, aimlapi, openai)." >&2
+            echo "Ошибка: недопустимый $label '$raw' (допустимо: aimlapi, openai)." >&2
             return 2
             ;;
     esac

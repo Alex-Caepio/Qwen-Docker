@@ -516,7 +516,7 @@ def _apply_set_api_key(msg: dict, cfg: dict, active_secrets: set[str]) -> bool:
     active_prov = str(cfg.get("provider") or "").strip().lower()
     raw_key = msg.get("api_key")
     new_key = "" if raw_key is None else str(raw_key).strip()
-    if active_prov != "ollama" and req_prov == active_prov:
+    if req_prov and req_prov == active_prov:
         old_key = str(cfg.get("api_key") or "").strip()
         if old_key:
             active_secrets.add(old_key)
@@ -566,11 +566,7 @@ async def _run_rpc(
     elif cfg.get("max_steps") is not None:
         active_max_steps = cfg["max_steps"]
     else:
-        active_max_steps = (
-            MAX_TOOL_STEPS
-            if cfg.get("provider", "ollama") == "ollama"
-            else DEFAULT_CLOUD_MAX_TOOL_STEPS
-        )
+        active_max_steps = DEFAULT_CLOUD_MAX_TOOL_STEPS
 
     scope_fn = _get_read_scope_fn()
     ready_scope = scope_fn()

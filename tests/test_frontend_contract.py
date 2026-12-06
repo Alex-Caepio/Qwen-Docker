@@ -137,7 +137,13 @@ class TestIndexHtmlCspAndA11y:
         assert parser.api_key_in_form, "#llm-api-key-input should be wrapped in a <form>"
         for required_id in (
             "open-assessment",
+            "health-llm",
+            "health-llm-badge",
+            "health-llm-model",
+            "health-llm-detail",
             "llm-key-form",
+            "llm-key-required-hint",
+            "composer-key-warning",
             "toast-polite",
             "toast-assertive",
             "jump-to-bottom-btn",
@@ -147,6 +153,9 @@ class TestIndexHtmlCspAndA11y:
             "cancel-turn-btn",
         ):
             assert f'id="{required_id}"' in html, f"Missing #{required_id} in web/index.html"
+        assert "ollama" not in html.lower()
+        assert 'value="aimlapi"' in html
+        assert 'value="openai"' in html
         assert 'aria-busy=' in html
         assert re.search(r'id="edit-scope-btn"[^>]*\bdisabled\b', html)
         assert re.search(r'id="empty-scope-btn"[^>]*\bdisabled\b', html)
@@ -233,6 +242,10 @@ class TestEsModuleGraphAndJsContracts:
         assert re.search(r"\bMAX_LOGS\s*=\s*1000\b", constants_js)
         assert qwen_common.DEFAULT_OPENAI_URL in constants_js
         assert qwen_common.DEFAULT_AIMLAPI_URL in constants_js
+        assert qwen_common.DEFAULT_AIMLAPI_MODEL in constants_js
+        assert qwen_common.DEFAULT_OPENAI_MODEL in constants_js
+        assert 'VALID_LLM_PROVIDERS = ["aimlapi", "openai"]' in constants_js
+        assert "ollama" not in constants_js.lower()
 
     def test_security_and_lifecycle_js_contracts(self):
         js_sources = {
@@ -263,7 +276,7 @@ class TestEsModuleGraphAndJsContracts:
         utils_js = js_sources["utils.js"]
         views_js = js_sources["views.js"]
 
-        assert 'provider === "ollama"' in actions_js
+        assert "ollama" not in combined.lower()
         assert 'isApproveKey' in actions_js
         # Ensure Enter is NOT part of isApproveKey
         approve_line = [line for line in actions_js.splitlines() if "const isApproveKey" in line]
@@ -447,6 +460,57 @@ class TestEsModuleGraphAndJsContracts:
                 assert f'"{rule_id}"' in assessment_helpers_js, (
                     f"Missing rule {rule_id!r} in RETEST_SCENARIOS in assessment_helpers.js"
                 )
+
+        # Full active.* + api.* retest rule parity against RULE_CLASSIFICATION
+        for rule_id in assessment_runner.RULE_CLASSIFICATION:
+            assert f'"{rule_id}"' in assessment_helpers_js, (
+                f"Missing RULE_CLASSIFICATION rule {rule_id!r} in assessment_helpers.js"
+            )
+
+        # HTTP methods, GET-only scenarios, and mutating methods parity
+        for method in assessment_runner.SUPPORTED_METHODS:
+            assert f'"{method}"' in assessment_helpers_js
+        for scenario in assessment_runner.GET_ONLY_SCENARIOS:
+            assert f'"{scenario}"' in assessment_helpers_js
+        for method in assessment_runner.MUTATING_METHODS:
+            assert f'"{method}"' in assessment_helpers_js
+
+        # Disallowed custom headers parity against qwen_ui_server.http_client.DISALLOWED_CUSTOM_HEADERS
+        from qwen_ui_server import http_client
+
+        disallowed_match = re.search(
+            r"export const DISALLOWED_CUSTOM_HEADERS = new Set\(\[(.*?)\]\);",
+            assessment_helpers_js,
+            re.DOTALL,
+        )
+        assert disallowed_match is not None, "Missing exported DISALLOWED_CUSTOM_HEADERS Set in assessment_helpers.js"
+        fe_disallowed = set(re.findall(r'"([^"]+)"', disallowed_match.group(1)))
+        assert fe_disallowed == set(http_client.DISALLOWED_CUSTOM_HEADERS)
+
+        # Limits and HTML5 number input step validity parity
+        limits = catalog.get("limits", {})
+        max_delay_ms = int(limits["max_delay_ms"])
+        max_url_length = int(limits["max_url_length"])
+        assert f"num > {max_delay_ms}" in assessment_helpers_js
+        assert f'maxlength="{max_url_length}"' in assessment_html
+        assessment_checks_js = (WEB_DIR / "assessment_checks.js").read_text(encoding="utf-8")
+        assert int(limits["max_openapi_bytes"]) == 512 * 1024
+        assert "MAX_ARTIFACT_BYTES = 512 * 1024" in assessment_checks_js
+
+        for delay_id in ("assessment-active-delay", "assessment-access-delay", "assessment-api-delay"):
+            tag_match = re.search(rf'<input[^>]*id="{delay_id}"[^>]*>', assessment_html)
+            assert tag_match is not None, f"Missing #{delay_id} input in web/assessment.html"
+            tag = tag_match.group(0)
+            attrs = dict(re.findall(r'(\w+)="([^"]*)"', tag))
+            min_val = int(attrs["min"])
+            max_val = int(attrs["max"])
+            step_val = int(attrs["step"])
+            default_val = int(attrs["value"])
+            assert max_val == max_delay_ms
+            assert min_val <= default_val <= max_val
+            assert (default_val - min_val) % step_val == 0, (
+                f"#{delay_id} default value={default_val} fails HTML5 step={step_val} with min={min_val}"
+            )
 
         # Ensure web/assessment.html has zero duplicate id= attributes
         inspector = _HtmlInspector()

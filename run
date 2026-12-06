@@ -44,12 +44,15 @@ usage() {
   --bypass-permissions  Включить авто-подтверждение инструментов (по умолчанию выключено)
   --no-bypass           Явно отключить авто-подтверждение инструментов (по умолчанию)
   --require-apparmor    Запретить откат на apparmor=unconfined (fail-closed)
-  --provider <id>       Провайдер LLM: ollama, aimlapi, openai
+  --provider <id>       Провайдер LLM: aimlapi (по умолч.), openai
   --model <id>          Идентификатор модели LLM
-  --base-url <url>      Base URL OpenAI-compatible/Ollama API
+  --base-url <url>      Base URL OpenAI-compatible API
   -h, --help            Показать эту справку и выйти
 
 Переменные окружения:
+  LLM_PROVIDER          Провайдер LLM по умолчанию: aimlapi (по умолч.) или openai
+  AIMLAPI_API_KEY       API-ключ для провайдера aimlapi (обязателен для CLI и --test)
+  OPENAI_API_KEY        API-ключ для провайдера openai (обязателен для CLI и --test)
   QWEN_SECURITY         Режим изоляции: auto (по умолч.), apparmor, unconfined, seccomp
   QWEN_REQUIRE_APPARMOR 1/true — требовать загруженный профиль AppArmor qwen-browser
   QWEN_CLIENT_NETWORK   Сеть контейнера client: bridge (по умолч.) или host
@@ -157,8 +160,10 @@ if [[ -z "$client_net" ]]; then
     client_net="bridge"
 fi
 sec_mode="${QWEN_SECURITY:-auto}"
-active_provider="${LLM_PROVIDER:-ollama}"
+active_provider="${LLM_PROVIDER:-aimlapi}"
 is_caido_login=0
+is_check=0
+is_rpc=0
 has_caido=0
 has_proxy=0
 has_login=0
@@ -204,7 +209,15 @@ while [[ $idx -lt $# ]]; do
             has_proxy=1
             forward_args+=("$arg")
             ;;
-        --check|--test|--rpc|--bypass-permissions|--no-bypass)
+        --check)
+            is_check=1
+            forward_args+=("$arg")
+            ;;
+        --rpc)
+            is_rpc=1
+            forward_args+=("$arg")
+            ;;
+        --test|--bypass-permissions|--no-bypass)
             forward_args+=("$arg")
             ;;
         --provider)
@@ -250,7 +263,7 @@ while [[ $idx -lt $# ]]; do
 done
 
 if [[ -z "$active_provider" ]]; then
-    active_provider="ollama"
+    active_provider="aimlapi"
 fi
 active_provider="$(qwen_validate_provider "$active_provider" "провайдер")"
 qwen_validate_client_net "$client_net"
@@ -259,6 +272,21 @@ qwen_validate_sec_mode "$sec_mode" "режим безопасности QWEN_SEC
 if [[ $require_apparmor -eq 1 && ( "$sec_mode" == "unconfined" || "$sec_mode" == "seccomp" ) ]]; then
     echo "Ошибка: --require-apparmor / QWEN_REQUIRE_APPARMOR=1 несовместим с режимом '$sec_mode'." >&2
     exit 2
+fi
+
+if [[ $is_rpc -eq 0 && $is_check -eq 0 && $is_caido_login -eq 0 ]]; then
+    required_api_key_var=""
+    case "$active_provider" in
+        aimlapi) required_api_key_var="AIMLAPI_API_KEY" ;;
+        openai)  required_api_key_var="OPENAI_API_KEY" ;;
+    esac
+    required_api_key_val="${!required_api_key_var:-}"
+    required_api_key_val="${required_api_key_val#"${required_api_key_val%%[![:space:]]*}"}"
+    required_api_key_val="${required_api_key_val%"${required_api_key_val##*[![:space:]]}"}"
+    if [[ -z "$required_api_key_val" ]]; then
+        echo "Ошибка: не задан API-ключ $required_api_key_var для провайдера '$active_provider'. Задайте $required_api_key_var в окружении или используйте Web UI (./qwen-ui)." >&2
+        exit 2
+    fi
 fi
 
 if [[ $is_caido_login -eq 0 && ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
@@ -487,9 +515,7 @@ common=(--init --cap-drop ALL --security-opt no-new-privileges --read-only --pid
 shell_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=512m" --memory "${QWEN_SHELL_MEMORY:-2g}" --cpus "${QWEN_SHELL_CPUS:-2}")
 client_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=1g" --memory "${QWEN_CLIENT_MEMORY:-4g}" --cpus "${QWEN_CLIENT_CPUS:-2}" --shm-size 1g)
 
-ollama_url_container=""
 caido_url_container=""
-ollama_loopback=0
 caido_loopback=0
 rewrote_loopback_base_url=0
 http_api_key_note=0
@@ -500,27 +526,14 @@ if [[ "$client_net" == "host" ]]; then
     client_net_args=(--network host)
     caido_login_env_args=(-e CAIDO_URL)
     env_args=(
-        -e OLLAMA_URL -e CAIDO_URL
+        -e CAIDO_URL
         -e LLM_PROVIDER -e LLM_MODEL -e LLM_BASE_URL
         -e AIMLAPI_BASE_URL -e OPENAI_BASE_URL
         -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
-        -e LLM_NUM_CTX -e LLM_NUM_PREDICT
     )
     echo "Внимание: клиентский контейнер запускается в --network host (QWEN_CLIENT_NETWORK=host / --host-network); изолированный сетевой namespace отключён." >&2
 else
     client_net_args=(--network bridge --add-host=host.docker.internal:host-gateway)
-
-    if [[ -n "${OLLAMA_URL:-}" ]]; then
-        if rewritten_url="$(rewrite_loopback_url_for_bridge "$OLLAMA_URL")"; then
-            ollama_url_container="$rewritten_url"
-            ollama_loopback=1
-        else
-            ollama_url_container="$rewritten_url"
-        fi
-    else
-        ollama_url_container="http://host.docker.internal:11434"
-        ollama_loopback=1
-    fi
 
     if [[ -n "${CAIDO_URL:-}" ]]; then
         if rewritten_url="$(rewrite_loopback_url_for_bridge "$CAIDO_URL")"; then
@@ -536,7 +549,6 @@ else
 
     caido_login_env_args=(-e "CAIDO_URL=$caido_url_container")
     env_args=(
-        -e "OLLAMA_URL=$ollama_url_container"
         -e "CAIDO_URL=$caido_url_container"
         -e LLM_PROVIDER -e LLM_MODEL
     )
@@ -547,7 +559,7 @@ else
             if rewritten_url="$(rewrite_loopback_url_for_bridge "$base_env_val")"; then
                 env_args+=(-e "${base_env_name}=$rewritten_url")
                 rewrote_loopback_base_url=1
-                if [[ "$active_provider" != "ollama" && "$rewritten_url" == http://* ]]; then
+                if [[ "$rewritten_url" == http://* ]]; then
                     http_api_key_note=1
                 fi
             else
@@ -560,7 +572,6 @@ else
 
     env_args+=(
         -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
-        -e LLM_NUM_CTX -e LLM_NUM_PREDICT
     )
 
     if [[ ${#forward_args[@]} -gt 0 ]]; then
@@ -575,7 +586,7 @@ else
                 if rewritten_url="$(rewrite_loopback_url_for_bridge "$b_val")"; then
                     rewritten_forward+=("$rewritten_url")
                     rewrote_loopback_base_url=1
-                    if [[ "$active_provider" != "ollama" && "$rewritten_url" == http://* ]]; then
+                    if [[ "$rewritten_url" == http://* ]]; then
                         http_api_key_note=1
                     fi
                 else
@@ -586,7 +597,7 @@ else
                 if rewritten_url="$(rewrite_loopback_url_for_bridge "$b_val")"; then
                     rewritten_forward+=("--base-url=$rewritten_url")
                     rewrote_loopback_base_url=1
-                    if [[ "$active_provider" != "ollama" && "$rewritten_url" == http://* ]]; then
+                    if [[ "$rewritten_url" == http://* ]]; then
                         http_api_key_note=1
                     fi
                 else
@@ -600,8 +611,8 @@ else
         forward_args=("${rewritten_forward[@]}")
     fi
 
-    if [[ ( "$active_provider" == "ollama" && $ollama_loopback -eq 1 ) || ( ( $has_caido -eq 1 || $is_caido_login -eq 1 || $has_proxy -eq 1 ) && $caido_loopback -eq 1 ) || $rewrote_loopback_base_url -eq 1 ]]; then
-        echo "Примечание: client запущен в --network bridge с host.docker.internal (loopback-адреса перенаправлены на хост-шлюз). На Linux сервисы, слушающие только 127.0.0.1 (Ollama/Caido) или caido.crt без SAN host.docker.internal, требуют прослушивания на шлюзе/интерфейсе или --host-network (QWEN_CLIENT_NETWORK=host)." >&2
+    if [[ ( ( $has_caido -eq 1 || $is_caido_login -eq 1 || $has_proxy -eq 1 ) && $caido_loopback -eq 1 ) || $rewrote_loopback_base_url -eq 1 ]]; then
+        echo "Примечание: client запущен в --network bridge с host.docker.internal (loopback-адреса перенаправлены на хост-шлюз). На Linux сервисы, слушающие только 127.0.0.1 (например, Caido) или caido.crt без SAN host.docker.internal, требуют прослушивания на шлюзе/интерфейсе или --host-network (QWEN_CLIENT_NETWORK=host)." >&2
     fi
     if [[ $http_api_key_note -eq 1 ]]; then
         echo "Внимание: HTTP API-ключ не отправляется на не-loopback host.docker.internal; используйте HTTPS или --host-network (QWEN_CLIENT_NETWORK=host)." >&2

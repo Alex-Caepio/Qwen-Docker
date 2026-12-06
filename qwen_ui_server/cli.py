@@ -94,7 +94,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=VALID_PROVIDERS,
         default=None,
-        help="Провайдер LLM (ollama, aimlapi, openai)",
+        help="Провайдер LLM (aimlapi, openai)",
     )
     parser.add_argument(
         "--model",
@@ -104,7 +104,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--base-url",
         default=None,
-        help="Base URL OpenAI-compatible/Ollama API",
+        help="Base URL OpenAI-compatible API",
     )
     parser.add_argument("--no-open", action="store_true", help="Не открывать браузер")
     parser.add_argument(

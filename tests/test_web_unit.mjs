@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 class MockTextNode {
   constructor(value) {
@@ -723,6 +726,7 @@ import {
   computeFlagsDiffState,
   getBaseUrlConfirmationState,
   getLlmKeyMeta,
+  hasActiveLlmApiKey,
 } from "../web/modules/flags.js";
 import { getApparmorBannerState, getSecurityHint } from "../web/modules/security_hints.js";
 import {
@@ -776,6 +780,8 @@ import {
   handleBuildImage,
   handleComposerSubmit,
   handleGlobalKeydown,
+  handleLlmKeyClear,
+  handleLlmKeySave,
   handleRefreshModels,
   handleSessionStart,
   switchDraftProvider,
@@ -787,8 +793,13 @@ import {
 } from "../web/assessment_checks.js";
 import { toHtml, toSarif } from "../web/assessment_exports.js";
 import {
+  ACTIVE_SCENARIOS,
+  API_CHECKS,
+  DISALLOWED_CUSTOM_HEADERS,
   MAX_CHECKS,
   MAX_OUTCOMES,
+  RETEST_SCENARIOS,
+  applyAssessmentCatalog,
   buildAccessPayload,
   buildActivePayload,
   buildApiPayload,
@@ -801,6 +812,7 @@ import {
   parseQueueDelayMs,
   parseScopeSections,
   prepareRetestForm,
+  sanitizeNonSecretUrl,
   sarifFindings,
   sendAssessment,
   teardownAssessmentPageForTest,
@@ -809,8 +821,16 @@ import {
   findMatchingAsset,
   normalizeChatAssessmentEvent,
   readJsonFile,
+  sanitizeNonSecretPath,
 } from "../web/modules/assessment_helpers.js";
-import { MAX_LOGS, THEME_STORAGE_KEY, TOKEN_STORAGE_KEY } from "../web/modules/constants.js";
+import {
+  DEFAULT_STATE,
+  MAX_LOGS,
+  THEME_STORAGE_KEY,
+  TOKEN_STORAGE_KEY,
+  VALID_LLM_PROVIDERS,
+  normalizeProvider,
+} from "../web/modules/constants.js";
 
 function installWorkbenchElements(env) {
   const specs = [
@@ -830,13 +850,13 @@ function installWorkbenchElements(env) {
     ["logs-badge", "span", "topbar", { hidden: true }],
     ["theme-toggle-btn", "button", "topbar"],
 
-    ["health-ollama", "article", "sidebar"],
-    ["health-llm-title", "span", "health-ollama"],
-    ["health-ollama-badge", "span", "health-ollama"],
-    ["health-ollama-model", "div", "health-ollama"],
-    ["health-llm-pills", "div", "health-ollama", { hidden: true }],
+    ["health-llm", "article", "sidebar"],
+    ["health-llm-title", "span", "health-llm"],
+    ["health-llm-badge", "span", "health-llm"],
+    ["health-llm-model", "div", "health-llm"],
+    ["health-llm-pills", "div", "health-llm"],
     ["health-llm-key", "span", "health-llm-pills"],
-    ["health-ollama-detail", "div", "health-ollama"],
+    ["health-llm-detail", "div", "health-llm"],
 
     ["health-caido", "article", "sidebar"],
     ["health-caido-badge", "span", "health-caido"],
@@ -853,20 +873,21 @@ function installWorkbenchElements(env) {
     ["build-image-btn-text", "span", "build-image-btn"],
     ["build-no-cache", "input", "health-docker", { type: "checkbox" }],
 
-    ["flag-provider", "select", "sidebar", { value: "ollama" }],
+    ["flag-provider", "select", "sidebar", { value: "aimlapi" }],
     ["flag-model", "input", "sidebar", { type: "text" }],
     ["flag-model-clear-btn", "button", "sidebar", { hidden: true }],
     ["llm-model-list", "datalist", "sidebar"],
     ["refresh-models-btn", "button", "sidebar"],
     ["llm-model-hint", "span", "sidebar"],
-    ["llm-base-url-group", "div", "sidebar", { hidden: true }],
+    ["llm-base-url-group", "div", "sidebar"],
     ["flag-base-url", "input", "llm-base-url-group", { type: "url" }],
-    ["llm-key-section", "div", "sidebar", { hidden: true }],
+    ["llm-key-section", "div", "sidebar"],
     ["llm-key-form", "form", "llm-key-section"],
     ["llm-key-status", "span", "llm-key-section"],
     ["llm-api-key-input", "input", "llm-key-form", { type: "password" }],
     ["llm-key-save-btn", "button", "llm-key-form"],
     ["llm-key-clear-btn", "button", "llm-key-form"],
+    ["llm-key-required-hint", "div", "llm-key-section"],
     ["llm-restart-hint", "div", "sidebar", { hidden: true }],
 
     ["flags-dirty-badge", "span", "sidebar", { hidden: true }],
@@ -946,6 +967,9 @@ function installWorkbenchElements(env) {
     ["approve-no-btn", "button", "approval-dock"],
     ["approve-yes-btn", "button", "approval-dock"],
 
+    ["composer-key-warning", "div", "main-pane", { hidden: true }],
+    ["composer-key-warning-text", "span", "composer-key-warning"],
+    ["composer-key-focus-btn", "button", "composer-key-warning"],
     ["composer-form", "form", "main-pane"],
     ["composer-input", "textarea", "composer-form"],
     ["composer-bypass-btn", "button", "composer-form"],
@@ -1553,11 +1577,15 @@ describe("state.js, flags.js & security_hints.js", () => {
       },
     });
 
-    assert.equal(getBaseUrlConfirmationState("ollama", "https://ignored.local").isConfirmed, true);
+    assert.equal(getBaseUrlConfirmationState("aimlapi", "").isConfirmed, true);
     const def = getBaseUrlConfirmationState("aimlapi", "https://api.aimlapi.com/v1/");
     assert.equal(def.isDefaultUrl, true);
     assert.equal(def.isCustomUrl, false);
     assert.equal(def.isConfirmed, true);
+
+    const defOpenAi = getBaseUrlConfirmationState("openai", "https://api.openai.com/v1");
+    assert.equal(defOpenAi.isDefaultUrl, true);
+    assert.equal(defOpenAi.isConfirmed, true);
 
     const srv = getBaseUrlConfirmationState("openai", "https://server.local/v1/");
     assert.equal(srv.isServerUrl, true);
@@ -1571,15 +1599,22 @@ describe("state.js, flags.js & security_hints.js", () => {
     assert.equal(getBaseUrlConfirmationState("openai", "https://custom.local/v1").isConfirmed, true);
   });
 
-  it("computeFlagsDiffState, getLlmKeyMeta, and security_hints work cleanly without DOM", () => {
+  it("computeFlagsDiffState, getLlmKeyMeta, hasActiveLlmApiKey, and security_hints enforce API-key-only aimlapi/openai defaults", () => {
+    assert.deepEqual(VALID_LLM_PROVIDERS, ["aimlapi", "openai"]);
+    assert.equal(DEFAULT_STATE.session.flags.provider, "aimlapi");
+    assert.equal(DEFAULT_STATE.health.llm.provider, "aimlapi");
+    assert.equal(DEFAULT_STATE.health.llm.model, "aimlapi/qwen4-35b-a3b-uncensored");
+    assert.equal(DEFAULT_STATE.health.llm.url, "https://api.aimlapi.com/v1");
+    assert.equal(normalizeProvider("unknown-provider"), "aimlapi");
+
     const diff = computeFlagsDiffState(
       { provider: "aimlapi", model: "m1", base_url: "", caido: true, security: "auto" },
-      { provider: "ollama", model: "m1", base_url: "", caido: true, security: "auto" }
+      { provider: "openai", model: "m1", base_url: "", caido: true, security: "auto" }
     );
     assert.equal(diff.isLlmDiff, true);
     assert.equal(diff.isContainerDiff, false);
 
-    const keyMeta = getLlmKeyMeta(
+    const keyMetaMissingOpenAi = getLlmKeyMeta(
       {
         provider: "aimlapi",
         api_keys_set: { aimlapi: true, openai: false },
@@ -1587,8 +1622,36 @@ describe("state.js, flags.js & security_hints.js", () => {
       },
       "openai"
     );
-    assert.equal(keyMeta.isSet, false);
-    assert.equal(keyMeta.keySource, "none");
+    assert.equal(keyMetaMissingOpenAi.isSet, false);
+    assert.equal(keyMetaMissingOpenAi.keySource, "none");
+    assert.equal(keyMetaMissingOpenAi.badgeCls, "badge badge-amber");
+    assert.equal(keyMetaMissingOpenAi.pillCls, "mini-pill is-warn");
+
+    const keyMetaMissingAiml = getLlmKeyMeta(
+      {
+        provider: "aimlapi",
+        api_key_set: false,
+        key_source: "none",
+      },
+      "aimlapi"
+    );
+    assert.equal(keyMetaMissingAiml.isSet, false);
+    assert.equal(keyMetaMissingAiml.badgeCls, "badge badge-amber");
+
+    assert.equal(
+      hasActiveLlmApiKey({
+        session: { flags: { provider: "openai" } },
+        health: { llm: { provider: "openai", api_key_set: false } },
+      }),
+      false
+    );
+    assert.equal(
+      hasActiveLlmApiKey({
+        session: { flags: { provider: "openai" } },
+        health: { llm: { provider: "openai", api_key_set: true } },
+      }),
+      true
+    );
 
     const hint = getSecurityHint("auto", { ok: true, image_exists: true, apparmor_loaded: false });
     assert.equal(hint.cls, "is-info");
@@ -2203,7 +2266,6 @@ describe("views.js", () => {
     };
     store.draftFlags = { ...store.state.session.flags };
     store.state.health = {
-      ollama: { ok: false, model: "m" },
       llm: {
         ok: true,
         provider: "aimlapi",
@@ -2229,7 +2291,7 @@ describe("views.js", () => {
 
     renderHealth();
     assert.equal(els.healthLlmTitle.textContent, "AI/ML API");
-    assert.equal(els.healthOllamaBadge.textContent, "Готов");
+    assert.equal(els.healthLlmBadge.textContent, "Готов");
     assert.equal(els.healthDockerImage.textContent, "qwen-caido-client:1");
     store.state.health.docker.image = "";
     renderHealth();
@@ -2238,6 +2300,7 @@ describe("views.js", () => {
 
     renderFlags();
     assert.equal(els.llmKeySection.hidden, false);
+    assert.equal(els.llmKeyRequiredHint.hidden, true);
     assert.equal(els.llmKeyStatus.textContent, "Ключ: в памяти");
 
     renderSessionAndBudget();
@@ -2420,6 +2483,151 @@ describe("views.js", () => {
     };
     renderApprovalDock();
     assert.equal(els.approvalHighlights.textContent.includes("State-Changing"), false);
+
+    // Owner/other prefixed mutating raw_request_summary must trigger State-Changing
+    store.state.pending_approval = {
+      id: "apr-access-owner-post",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "access",
+        access_kind: "object",
+        raw_request_summary: "owner: POST /api/orders/1",
+        url: "https://staging.example.org/api/orders/1",
+      }),
+    };
+    renderApprovalDock();
+    assert.match(els.approvalHighlights.textContent, /State-Changing/);
+
+    store.state.pending_approval = {
+      id: "apr-access-other-delete",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "access",
+        access_kind: "object",
+        raw_request_summary: "owner: GET /api/orders/1; other: DELETE /api/orders/2",
+        url: "https://staging.example.org/api/orders/1",
+      }),
+    };
+    renderApprovalDock();
+    assert.match(els.approvalHighlights.textContent, /State-Changing/);
+
+    // Benign GET paths containing /post/ must not trigger State-Changing
+    store.state.pending_approval = {
+      id: "apr-access-get-post-path",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "access",
+        access_kind: "object",
+        raw_request_summary: "owner: GET /api/post/1; other: GET /api/post/2",
+        url: "https://staging.example.org/api/post/1",
+      }),
+    };
+    renderApprovalDock();
+    assert.equal(els.approvalHighlights.textContent.includes("State-Changing"), false);
+
+    // ssrf_probe with json/form body location triggers State-Changing even without explicit POST
+    store.state.pending_approval = {
+      id: "apr-ssrf-json",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        parameter_location: "json",
+        json_body_keys: ["webhook"],
+        url: "https://staging.example.org/api/fetch",
+        checks: ["ssrf_probe"],
+      }),
+    };
+    renderApprovalDock();
+    assert.match(els.approvalHighlights.textContent, /State-Changing/);
+  });
+
+  it("renders mandatory API key status, hints, and composer lock for both aimlapi and openai", () => {
+    for (const [provider, title, envVar] of [
+      ["aimlapi", "AI/ML API", "AIMLAPI_API_KEY"],
+      ["openai", "OpenAI / Compatible API", "OPENAI_API_KEY"],
+    ]) {
+      store.state.session = {
+        status: "running",
+        phase: "idle",
+        flags: {
+          provider,
+          model: "",
+          base_url: "",
+          caido: false,
+          network: false,
+          proxy: false,
+          login: false,
+          security: "auto",
+          bypass_permissions: false,
+        },
+        tools: [],
+        mcp_servers: {},
+        history_bytes: 0,
+        history_limit: 240000,
+        last_error: null,
+      };
+      store.draftFlags = { ...store.state.session.flags };
+      store.state.health = {
+        llm: {
+          ok: false,
+          provider,
+          url: "",
+          model: "",
+          api_key_set: false,
+          key_source: "none",
+          api_keys_set: { aimlapi: false, openai: false },
+          key_sources: { aimlapi: "none", openai: "none" },
+          detail: "",
+        },
+        caido: { ok: false, token_exists: false, cert_exists: false, detail: "" },
+        docker: { ok: true, image: "qwen:1", image_exists: true, apparmor_loaded: true },
+      };
+
+      renderHealth();
+      assert.equal(els.healthLlmTitle.textContent, title);
+      assert.equal(els.healthLlm.dataset.state, "warn");
+      assert.equal(els.healthLlmBadge.textContent, "Ключ не задан");
+      assert.equal(els.healthLlmPills.hidden, false);
+      assert.equal(els.healthLlmKey.textContent, "Ключ: не задан");
+      assert.ok(els.healthLlmKey.classList.contains("is-warn"));
+      assert.ok(els.healthLlmDetail.textContent.includes(envVar));
+
+      renderFlags();
+      assert.equal(els.llmBaseUrlGroup.hidden, false);
+      assert.equal(els.llmKeySection.hidden, false);
+      assert.equal(els.llmKeyRequiredHint.hidden, false);
+      assert.ok(els.llmKeyRequiredHint.textContent.includes(envVar));
+      assert.equal(els.llmKeyStatus.textContent, "Ключ: не задан");
+      assert.ok(els.llmKeyStatus.classList.contains("badge-amber"));
+
+      els.composerInput.value = "Привет";
+      renderComposer();
+      assert.equal(els.composerKeyWarning.hidden, false);
+      assert.ok(els.composerKeyWarningText.textContent.includes(envVar));
+      assert.equal(els.composerSendBtn.disabled, true);
+
+      els.composerInput.value = "/new";
+      renderComposer();
+      assert.equal(els.composerSendBtn.disabled, false);
+
+      store.state.health.llm = {
+        ...store.state.health.llm,
+        ok: true,
+        api_key_set: true,
+        key_source: "session",
+        api_keys_set: { aimlapi: provider === "aimlapi", openai: provider === "openai" },
+        key_sources: { aimlapi: provider === "aimlapi" ? "session" : "none", openai: provider === "openai" ? "session" : "none" },
+        detail: "Доступен",
+      };
+      els.composerInput.value = "Привет";
+      renderHealth();
+      renderFlags();
+      renderComposer();
+      assert.equal(els.healthLlmBadge.textContent, "Готов");
+      assert.equal(els.llmKeyRequiredHint.hidden, true);
+      assert.equal(els.composerKeyWarning.hidden, true);
+      assert.equal(els.composerSendBtn.disabled, false);
+    }
   });
 });
 
@@ -2442,23 +2650,24 @@ describe("actions.js", () => {
     refreshEls();
   });
 
-  it("collectFlagsPayload strips ollama base_url and switchDraftProvider preserves per-provider drafts", () => {
+  it("collectFlagsPayload preserves aimlapi/openai base_url and switchDraftProvider preserves per-provider drafts", () => {
     const payload = collectFlagsPayload({
-      provider: "ollama",
-      model: " qwen3 ",
-      base_url: "https://ignored.invalid",
+      provider: "aimlapi",
+      model: " aimlapi/qwen4-35b-a3b-uncensored ",
+      base_url: " https://api.aimlapi.com/v1 ",
       caido: true,
       security: "invalid-mode",
     });
-    assert.equal(payload.provider, "ollama");
-    assert.equal(payload.model, "qwen3");
-    assert.equal(payload.base_url, "");
+    assert.equal(payload.provider, "aimlapi");
+    assert.equal(payload.model, "aimlapi/qwen4-35b-a3b-uncensored");
+    assert.equal(payload.base_url, "https://api.aimlapi.com/v1");
     assert.equal(payload.security, "auto");
 
     store.draftFlags = { provider: "openai", model: "gpt-4o", base_url: "https://custom.local/v1" };
     switchDraftProvider("aimlapi");
     assert.equal(store.draftFlags.provider, "aimlapi");
     assert.equal(store.draftFlags.model, "");
+    assert.equal(store.draftFlags.base_url, "");
     switchDraftProvider("openai");
     assert.equal(store.draftFlags.model, "gpt-4o");
     assert.equal(store.draftFlags.base_url, "https://custom.local/v1");
@@ -2518,7 +2727,7 @@ describe("actions.js", () => {
     };
 
     // Initialize session flags first so syncDraftFlagsFromState doesn't overwrite user draft changes
-    applyState({ state_seq: 1, session: { status: "stopped", flags: { provider: "ollama" } } });
+    applyState({ state_seq: 1, session: { status: "stopped", flags: { provider: "aimlapi" } } });
 
     // Unconfirmed custom URL skipped on quiet refresh
     store.draftFlags = {
@@ -2607,6 +2816,121 @@ describe("actions.js", () => {
       await handleBuildImage();
       assert.match(els.toastPolite.textContent, /custom\/qwen:3\.0/);
       assert.equal(els.toastPolite.textContent.includes("qwen-caido:1"), false);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
+
+  it("handleComposerSubmit blocks chat when API key is missing and handleLlmKeySave/Clear update key state", async () => {
+    const calls = [];
+    let currentKeySet = false;
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ url, method: init.method || "GET", body });
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-key" }), { status: 200 });
+      }
+      if (url === "/api/llm/key") {
+        currentKeySet = Boolean(body?.api_key);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            state: {
+              state_seq: currentKeySet ? 2 : 3,
+              session: {
+                status: "running",
+                phase: "idle",
+                flags: { provider: "openai", model: "gpt-4o-mini", base_url: "" },
+              },
+              health: {
+                llm: {
+                  ok: currentKeySet,
+                  provider: "openai",
+                  api_key_set: currentKeySet,
+                  key_source: currentKeySet ? "session" : "none",
+                  api_keys_set: { aimlapi: false, openai: currentKeySet },
+                  key_sources: { aimlapi: "none", openai: currentKeySet ? "session" : "none" },
+                },
+                caido: { ok: false },
+                docker: { ok: true, image_exists: true },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/llm/models")) {
+        return new Response(JSON.stringify({ ok: true, models: ["gpt-4o-mini"] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    els.toastPolite = domEnv.doc.createElement("div");
+    els.toastAssertive = domEnv.doc.createElement("div");
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay >= 1000) return 0;
+      return origSetTimeout(fn, delay, ...args);
+    };
+
+    try {
+      applyState({
+        state_seq: 1,
+        session: {
+          status: "running",
+          phase: "idle",
+          flags: { provider: "openai", model: "gpt-4o-mini", base_url: "" },
+        },
+        health: {
+          llm: {
+            ok: false,
+            provider: "openai",
+            api_key_set: false,
+            key_source: "none",
+            api_keys_set: { aimlapi: false, openai: false },
+            key_sources: { aimlapi: "none", openai: "none" },
+          },
+        },
+      });
+
+      els.composerInput.value = "Проверь эндпоинты";
+      await handleComposerSubmit();
+      assert.equal(calls.some((c) => c.url === "/api/chat/prompt"), false);
+      assert.equal(els.composerInput.value, "Проверь эндпоинты");
+      assert.match(els.toastPolite.textContent, /OPENAI_API_KEY/);
+
+      els.llmApiKeyInput.value = "sk-test-secret";
+      await handleLlmKeySave();
+      assert.equal(els.llmApiKeyInput.value, "");
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url === "/api/llm/key" &&
+            c.body?.provider === "openai" &&
+            c.body?.api_key === "sk-test-secret"
+        )
+      );
+      assert.equal(hasActiveLlmApiKey(), true);
+      assert.equal(els.composerKeyWarning.hidden, true);
+      assert.equal(els.llmKeyRequiredHint.hidden, true);
+
+      await handleComposerSubmit();
+      assert.ok(
+        calls.some((c) => c.url === "/api/chat/prompt" && c.body?.text === "Проверь эндпоинты")
+      );
+      assert.equal(els.composerInput.value, "");
+
+      await handleLlmKeyClear();
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url === "/api/llm/key" &&
+            c.body?.provider === "openai" &&
+            c.body?.api_key === ""
+        )
+      );
+      assert.equal(hasActiveLlmApiKey(), false);
+      assert.equal(els.composerKeyWarning.hidden, false);
     } finally {
       globalThis.setTimeout = origSetTimeout;
     }
@@ -4619,5 +4943,176 @@ describe("assessment.js", () => {
     const sarifRoundTrip = sarifFindings(toSarif(reimported));
     assert.equal(sarifRoundTrip[0].owasp_api, "API9:2023");
     assert.equal(sarifRoundTrip[0].cwe, "CWE-1059");
+  });
+
+  it("handles non-array HTMLCollection in prepareRetestForm, valid HTML5 delay step, disallowed headers, secret query params, and prototype safety", () => {
+    // 1. HTMLCollection / HTMLOptionsCollection (Array.isArray === false) in prepareRetestForm
+    const urlEl = { value: "", checkValidity: () => true };
+    const parameterEl = { value: "" };
+    let dispatchedChange = 0;
+    const optionItems = [
+      { value: "GET:query" },
+      { value: "POST:form" },
+      { value: "POST:json" },
+      { value: "PUT:form" },
+    ];
+    const htmlCollectionLike = {
+      length: optionItems.length,
+      0: optionItems[0],
+      1: optionItems[1],
+      2: optionItems[2],
+      3: optionItems[3],
+    };
+    assert.equal(Array.isArray(htmlCollectionLike), false);
+    const methodEl = {
+      value: "GET:query",
+      children: htmlCollectionLike,
+      dispatchEvent(ev) {
+        if (ev?.type === "change") dispatchedChange += 1;
+      },
+    };
+    const formEl = {
+      querySelectorAll: () => [{ value: "reflection", checked: false, disabled: false }],
+    };
+    const prep = prepareRetestForm({
+      finding: {
+        source: "active",
+        rule: "active.reflection",
+        target_url: "https://staging.example.org/search",
+        method: "POST",
+        parameter: "q",
+        parameter_location: "json",
+      },
+      urlEl,
+      methodEl,
+      parameterEl,
+      formEl,
+    });
+    assert.equal(prep.ok, true);
+    assert.equal(methodEl.value, "POST:json");
+    assert.equal(parameterEl.value, "q");
+    assert.equal(dispatchedChange, 1);
+
+    // Also verify .options collection preference over .children when both are array-like
+    const methodWithOptions = {
+      value: "GET:query",
+      options: {
+        length: 2,
+        0: { value: "GET:query" },
+        1: { value: "PUT:form" },
+        [Symbol.iterator]: function* () {
+          yield this[0];
+          yield this[1];
+        },
+      },
+      children: { length: 0 },
+      dispatchEvent() {},
+    };
+    const prepPut = prepareRetestForm({
+      finding: {
+        source: "active",
+        rule: "active.sql-error",
+        target_url: "https://staging.example.org/items",
+        method: "PUT",
+        parameter: "name",
+        parameter_location: "form",
+      },
+      urlEl: { value: "", checkValidity: () => true },
+      methodEl: methodWithOptions,
+      parameterEl: { value: "" },
+      formEl: { querySelectorAll: () => [{ value: "sql_error", checked: false, disabled: false }] },
+    });
+    assert.equal(prepPut.ok, true);
+    assert.equal(methodWithOptions.value, "PUT:form");
+
+    // 2. HTML5 delay step validation in web/assessment.html matches default value=250
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const assessmentHtml = fs.readFileSync(path.join(repoRoot, "web", "assessment.html"), "utf8");
+    for (const delayId of ["assessment-active-delay", "assessment-access-delay", "assessment-api-delay"]) {
+      const m = assessmentHtml.match(new RegExp(`<input[^>]*id="${delayId}"[^>]*>`));
+      assert.ok(m, `Missing #${delayId}`);
+      const minAttr = Number(m[0].match(/min="(\d+)"/)?.[1]);
+      const maxAttr = Number(m[0].match(/max="(\d+)"/)?.[1]);
+      const stepAttr = Number(m[0].match(/step="(\d+)"/)?.[1]);
+      const valAttr = Number(m[0].match(/value="(\d+)"/)?.[1]);
+      assert.equal(valAttr, 250);
+      assert.equal((valAttr - minAttr) % stepAttr, 0);
+      assert.equal(parseQueueDelayMs(String(valAttr)), 250);
+      assert.ok(valAttr >= minAttr && valAttr <= maxAttr);
+    }
+
+    // 3. Disallowed custom headers parity (all 27 server-blocked headers)
+    assert.equal(DISALLOWED_CUSTOM_HEADERS.size, 27);
+    for (const hdr of [
+      "Authorization",
+      "Cookie",
+      "Set-Cookie",
+      "Content-Type",
+      "Host",
+      "X-Forwarded-Host",
+      "X-Forwarded-For",
+      "X-Forwarded-Proto",
+      "Forwarded",
+      "X-HTTP-Method-Override",
+      "X-Method-Override",
+      "X-Original-Url",
+      "X-Rewrite-Url",
+      "Proxy-Authorization",
+    ]) {
+      assert.throws(() => parseCustomHeadersInput(`${hdr}: bad-value`), /запрещён/);
+      assert.throws(() => parseCustomHeadersInput({ [hdr]: "bad-value" }), /запрещён/);
+    }
+
+    // 4. Prototype keys rejected in parseCustomHeadersInput and applyAssessmentCatalog
+    for (const badPayload of [
+      '{"__proto__":"evil"}',
+      '{"constructor":"evil"}',
+      '{"prototype":"evil"}',
+      "constructor: evil",
+      "prototype: evil",
+    ]) {
+      assert.throws(() => parseCustomHeadersInput(badPayload));
+    }
+    assert.equal(({}).evil, undefined);
+
+    const prevApiLen = API_CHECKS.length;
+    applyAssessmentCatalog({
+      http: { scenarios: ["__proto__", "constructor", "prototype"] },
+      api: {
+        checks: ["__proto__", "constructor"],
+        labels: { __proto__: "bad", constructor: "bad" },
+        rules: {
+          rate_limit: ["__proto__", "constructor", "prototype"],
+          __proto__: ["api.evil"],
+        },
+      },
+      labels: { __proto__: "bad", constructor: "bad" },
+      retest_rules: { __proto__: "headers", constructor: "headers", prototype: "headers" },
+    });
+    assert.equal(API_CHECKS.length, prevApiLen);
+    assert.equal(Object.hasOwn(ACTIVE_SCENARIOS, "__proto__"), false);
+    assert.equal(Object.hasOwn(ACTIVE_SCENARIOS, "constructor"), false);
+    assert.equal(Object.hasOwn(RETEST_SCENARIOS, "__proto__"), false);
+    assert.equal(Object.hasOwn(RETEST_SCENARIOS, "constructor"), false);
+    assert.equal(Object.hasOwn(RETEST_SCENARIOS, "prototype"), false);
+
+    // 5. SECRET_QUERY_KEY_RE redacts hyphenated & short session params without over-redacting benign params
+    const maskedUrl = sanitizeNonSecretUrl(
+      "https://api.example.org/items?api-key=k1&x-api-key=k2&access-token=t1&auth-token=t2&client-secret=s1&session-id=sid1&sid=s2&jsessionid=j1&page=3&user_id=9"
+    );
+    assert.match(maskedUrl, /api-key=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /x-api-key=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /access-token=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /auth-token=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /client-secret=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /session-id=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /sid=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /jsessionid=%5BREDACTED%5D/);
+    assert.match(maskedUrl, /page=3/);
+    assert.match(maskedUrl, /user_id=9/);
+    assert.equal(
+      sanitizeNonSecretPath("/callback?x-api-key=secret123&sid=abc&view=full"),
+      "/callback?x-api-key=%5BREDACTED%5D&sid=%5BREDACTED%5D&view=full"
+    );
   });
 });

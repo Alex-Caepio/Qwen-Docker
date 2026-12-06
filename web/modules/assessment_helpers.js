@@ -113,18 +113,37 @@ export const RETEST_SCENARIOS = {
 export const GET_ONLY_SCENARIOS = new Set(["headers", "cors", "trace"]);
 
 const SECRET_QUERY_KEY_RE =
-  /^(?:.*_)?(token|secret|key|apikey|api_key|auth|password|passwd|pwd|sig|signature|session|cookie|jwt|bearer)$/i;
-const DISALLOWED_CUSTOM_HEADERS = new Set([
-  "host",
-  "content-length",
-  "transfer-encoding",
+  /^(?:.*[_-])?(?:token|secret|key|apikey|api[-_]?key|api[-_]?secret|access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|xsrf[-_]?token|client[-_]?secret|auth|authorization|password|passwd|pwd|sig|signature|session(?:[-_]?id)?|cookie|jwt|bearer|sid|jsessionid|phpsessid)$/i;
+export const DISALLOWED_CUSTOM_HEADERS = new Set([
   "connection",
   "keep-alive",
-  "upgrade",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
   "te",
   "trailer",
-  "proxy-connection",
+  "transfer-encoding",
+  "upgrade",
+  "host",
+  "content-length",
+  "content-type",
+  "authorization",
+  "cookie",
+  "set-cookie",
+  "expect",
+  "max-forwards",
+  "range",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "forwarded",
+  "via",
+  "x-http-method-override",
+  "x-method-override",
+  "x-original-url",
+  "x-rewrite-url",
 ]);
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -555,9 +574,28 @@ export function extractMethodFromRawRequest(raw) {
   return match ? match[1].toUpperCase() : "";
 }
 
+function assignValidatedCustomHeader(out, rawName, rawVal) {
+  const name = String(rawName ?? "").trim();
+  const val = String(rawVal ?? "").trim();
+  if (!/^[A-Za-z0-9-]+$/.test(name)) {
+    throw new Error(`Некорректное имя заголовка: ${name || "(пустой)"}.`);
+  }
+  const lowerName = name.toLowerCase();
+  if (FORBIDDEN_OBJECT_KEYS.has(lowerName)) {
+    throw new Error(`Недопустимое имя заголовка: ${name}.`);
+  }
+  if (DISALLOWED_CUSTOM_HEADERS.has(lowerName)) {
+    throw new Error(`Заголовок ${name} запрещён для ручной подстановки.`);
+  }
+  if ([...val].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) {
+    throw new Error(`Некорректные символы в значении заголовка ${name}.`);
+  }
+  out[name] = val;
+}
+
 /**
  * Parse custom headers from either JSON object text or "Header-Name: Value" lines.
- * Rejects control characters and hop-by-hop/Host smuggling headers.
+ * Rejects control characters, prototype keys, and hop-by-hop/smuggling/secret headers.
  * @param {string|Record<string, string>} raw
  * @returns {Record<string, string>}
  */
@@ -566,15 +604,7 @@ export function parseCustomHeadersInput(raw) {
   if (object(raw)) {
     const out = {};
     for (const [k, v] of Object.entries(raw)) {
-      const name = String(k).trim();
-      const val = String(v ?? "").trim();
-      if (!/^[A-Za-z0-9-]+$/.test(name) || DISALLOWED_CUSTOM_HEADERS.has(name.toLowerCase())) {
-        throw new Error(`Недопустимый заголовок: ${name || "(пустой)"}.`);
-      }
-      if ([...val].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) {
-        throw new Error(`Некорректные символы в значении заголовка ${name}.`);
-      }
-      out[name] = val;
+      assignValidatedCustomHeader(out, k, v);
     }
     return out;
   }
@@ -603,18 +633,7 @@ export function parseCustomHeadersInput(raw) {
     if (colon <= 0) {
       throw new Error("Укажите каждый заголовок в формате «Name: Value».");
     }
-    const name = line.slice(0, colon).trim();
-    const val = line.slice(colon + 1).trim();
-    if (!/^[A-Za-z0-9-]+$/.test(name)) {
-      throw new Error(`Некорректное имя заголовка: ${name}.`);
-    }
-    if (DISALLOWED_CUSTOM_HEADERS.has(name.toLowerCase())) {
-      throw new Error(`Заголовок ${name} запрещён для ручной подстановки.`);
-    }
-    if ([...val].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) {
-      throw new Error(`Некорректные символы в значении заголовка ${name}.`);
-    }
-    out[name] = val;
+    assignValidatedCustomHeader(out, line.slice(0, colon), line.slice(colon + 1));
   }
   return out;
 }
@@ -749,6 +768,10 @@ export function buildFindingDedupKey(item) {
  */
 export function applyAssessmentCatalog(catalog) {
   if (!object(catalog)) return null;
+  const isSafeKey = (key) =>
+    typeof key === "string" &&
+    Boolean(key.trim()) &&
+    !FORBIDDEN_OBJECT_KEYS.has(key.trim().toLowerCase());
   const registerItems = (items, { isApi = false } = {}) => {
     if (!Array.isArray(items)) return;
     for (const entry of items) {
@@ -762,7 +785,7 @@ export function applyAssessmentCatalog(catalog) {
           label = entry.label.trim().slice(0, 120);
         }
       }
-      if (!id) continue;
+      if (!isSafeKey(id)) continue;
       if (label) ACTIVE_SCENARIOS[id] = label;
       else if (!has(ACTIVE_SCENARIOS, id)) ACTIVE_SCENARIOS[id] = id;
       if (isApi && !API_CHECKS.includes(id)) API_CHECKS.push(id);
@@ -781,7 +804,12 @@ export function applyAssessmentCatalog(catalog) {
   for (const map of labelSources) {
     if (!object(map)) continue;
     for (const [id, label] of Object.entries(map)) {
-      if (typeof id === "string" && /^[a-z0-9_]{1,64}$/.test(id) && typeof label === "string" && label.trim()) {
+      if (
+        isSafeKey(id) &&
+        /^[a-z0-9_]{1,64}$/.test(id) &&
+        typeof label === "string" &&
+        label.trim()
+      ) {
         ACTIVE_SCENARIOS[id] = label.trim().slice(0, 120);
       }
     }
@@ -789,16 +817,21 @@ export function applyAssessmentCatalog(catalog) {
 
   if (object(catalog.retest_rules)) {
     for (const [rule, scenario] of Object.entries(catalog.retest_rules)) {
-      if (typeof rule === "string" && rule.trim() && typeof scenario === "string" && has(ACTIVE_SCENARIOS, scenario)) {
+      if (
+        isSafeKey(rule) &&
+        typeof scenario === "string" &&
+        isSafeKey(scenario) &&
+        has(ACTIVE_SCENARIOS, scenario)
+      ) {
         RETEST_SCENARIOS[rule.trim()] = scenario;
       }
     }
   }
   if (object(catalog.api?.rules)) {
     for (const [checkName, ruleIds] of Object.entries(catalog.api.rules)) {
-      if (!has(ACTIVE_SCENARIOS, checkName) || !Array.isArray(ruleIds)) continue;
+      if (!isSafeKey(checkName) || !has(ACTIVE_SCENARIOS, checkName) || !Array.isArray(ruleIds)) continue;
       for (const rule of ruleIds) {
-        if (typeof rule === "string" && rule.trim()) {
+        if (isSafeKey(rule)) {
           RETEST_SCENARIOS[rule.trim()] = checkName;
         }
       }
@@ -1264,7 +1297,8 @@ export function prepareRetestForm({
       } else if (findingMethod && !GET_ONLY_SCENARIOS.has(scenario)) {
         const loc = finding?.parameter_location || (findingMethod === "GET" ? "query" : "json");
         const candidate = `${findingMethod}:${loc}`;
-        const options = Array.isArray(methodEl.children) ? methodEl.children : [];
+        const rawOptions = methodEl.options || methodEl.children;
+        const options = rawOptions ? Array.from(rawOptions) : [];
         const matched =
           options.find((opt) => opt.value === candidate)?.value ||
           options.find((opt) => String(opt.value || "").startsWith(`${findingMethod}:`))?.value ||

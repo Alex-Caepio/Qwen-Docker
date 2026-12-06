@@ -246,7 +246,7 @@
             </fieldset>
             <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
             <label for="assessment-active-delay">Пауза между запросами, мс (0–2000)</label>
-            <input id="assessment-active-delay" class="text-input" type="number" min="0" max="2000" step="100" value="250" />
+            <input id="assessment-active-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
             <label for="assessment-active-queue">Серия точных URL, по одному в строке (до 10)</label>
             <textarea id="assessment-active-queue" class="text-input mono" rows="3" placeholder="https://staging.example.org/search?q=one"></textarea>
             <div class="assessment-actions">
@@ -300,7 +300,7 @@
               <span>Также сравнить с неавторизованным запросом (include_unauth)</span>
             </label>
             <label for="assessment-access-delay">Пауза между запросами, мс (0–2000)</label>
-            <input id="assessment-access-delay" class="text-input" type="number" min="0" max="2000" step="100" value="250" />
+            <input id="assessment-access-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
             <button type="submit" class="btn btn-primary">Сравнить два ответа</button>
           </fieldset>
         </form>
@@ -350,7 +350,7 @@
             <label for="assessment-api-readback-url">URL чтения тестового объекта (необязательно, для массового назначения)</label>
             <input id="assessment-api-readback-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/api/items/test-id" />
             <label for="assessment-api-delay">Пауза между запросами, мс (0–2000)</label>
-            <input id="assessment-api-delay" class="text-input" type="number" min="0" max="2000" step="100" value="250" />
+            <input id="assessment-api-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
             <p>Изменяющие пробы (POST/PUT/PATCH/DELETE, NoSQL, массовое назначение) требуют точного URL в разделе «Разрешённые изменения» SCOPE.md. Тело, токены и значения ответа не сохраняются в отчёте.</p>
             <button type="submit" class="btn btn-primary">Проверить API</button>
           </fieldset>

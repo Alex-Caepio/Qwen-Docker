@@ -286,12 +286,13 @@ class TestRepoMetadataAndDockerfile:
         for var in (
             "AIMLAPI_BASE_URL",
             "OPENAI_BASE_URL",
+            "LLM_HISTORY_LIMIT",
             "LLM_MAX_STEPS",
             "LLM_MAX_TOKENS",
-            "LLM_NUM_CTX",
-            "LLM_NUM_PREDICT",
         ):
             assert var in run_text, f"run missing env forwarding for {var}"
+        for removed_var in ("OLLAMA_URL", "LLM_NUM_CTX", "LLM_NUM_PREDICT"):
+            assert removed_var not in run_text, f"run must not forward {removed_var}"
         assert "trap cleanup EXIT INT TERM" in run_text
         assert "--memory" in run_text and "--cpus" in run_text
         assert "size=" in run_text
@@ -300,6 +301,29 @@ class TestRepoMetadataAndDockerfile:
         assert "--no-cache" in qwen_ui_text
         assert "qwen_common.py" in qwen_ui_text
         assert "qwen_client" in qwen_ui_text
+        assert "ollama" not in qwen_ui_text.lower()
+
+        # shell_helpers.sh qwen_validate_provider allows only aimlapi/openai and rejects ollama
+        helpers_path = REPO_ROOT / "shell_helpers.sh"
+        for good_prov, expected in (("aimlapi", "aimlapi"), ("AIMLAPI", "aimlapi"), ("openai", "openai"), ("OpenAI", "openai")):
+            res_good = subprocess.run(
+                ["bash", "-c", f'source "{helpers_path}" && qwen_validate_provider "$1"', "_", good_prov],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_good.returncode == 0, res_good.stderr
+            assert res_good.stdout.strip() == expected
+        for bad_prov in ("ollama", "OLLAMA", "anthropic", ""):
+            res_bad = subprocess.run(
+                ["bash", "-c", f'source "{helpers_path}" && qwen_validate_provider "$1"', "_", bad_prov],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_bad.returncode == 2
+            assert "aimlapi, openai" in res_bad.stderr
+            assert "ollama" not in res_bad.stderr.lower().replace(bad_prov.lower(), "")
 
         # Execute CLI validation checks without invoking docker
         bad_run = subprocess.run(
@@ -321,6 +345,8 @@ class TestRepoMetadataAndDockerfile:
             ["--port=65536"],
             ["--port", "99999"],
             ["--provider", "anthropic"],
+            ["--provider", "ollama"],
+            ["--provider=ollama"],
             ["--security", "invalid"],
             ["--model"],
         ):
@@ -341,6 +367,9 @@ class TestRepoMetadataAndDockerfile:
         )
         assert help_ui.returncode == 0
         assert "qwen-ui" in help_ui.stdout
+        assert "aimlapi" in help_ui.stdout
+        assert "openai" in help_ui.stdout
+        assert "ollama" not in help_ui.stdout.lower()
 
         start_text = (REPO_ROOT / "start").read_text(encoding="utf-8")
         assert "flock" in start_text
@@ -491,22 +520,45 @@ class TestRepoMetadataAndDockerfile:
         os.chmod(mock_docker, 0o755)
 
         base_env = {
-            **os.environ,
-            "PATH": f"{bin_dir}:/bin:/usr/bin",
-            "DOCKER_LOG": str(docker_log),
-            "VOL_STATE": str(vol_state),
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "LLM_PROVIDER")
         }
+        base_env.update(
+            {
+                "PATH": f"{bin_dir}:/bin:/usr/bin",
+                "DOCKER_LOG": str(docker_log),
+                "VOL_STATE": str(vol_state),
+            }
+        )
 
         # --help and bad args exit without calling docker
         help_res = subprocess.run(["bash", str(run_copy), "--help"], env=base_env, capture_output=True, text=True, check=False)
         assert help_res.returncode == 0
+        assert "aimlapi" in help_res.stdout
+        assert "openai" in help_res.stdout
+        assert "AIMLAPI_API_KEY" in help_res.stdout
+        assert "OPENAI_API_KEY" in help_res.stdout
+        assert "ollama" not in help_res.stdout.lower()
         assert not docker_log.exists()
 
-        bad_prov = subprocess.run(["bash", str(run_copy), "--provider", "anthropic"], env=base_env, capture_output=True, text=True, check=False)
-        assert bad_prov.returncode == 2
-        assert not docker_log.exists()
+        for bad_prov_args, extra_env in (
+            (["--provider", "anthropic"], {}),
+            (["--provider", "ollama"], {}),
+            (["--provider=ollama"], {}),
+            (["--check"], {"LLM_PROVIDER": "ollama"}),
+        ):
+            bad_prov = subprocess.run(
+                ["bash", str(run_copy), *bad_prov_args],
+                env={**base_env, **extra_env},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_prov.returncode == 2
+            assert not docker_log.exists()
 
-        # Normal run passes seccomp.json to serve-shell and retries docker volume rm
+        # Normal --check works without API key, passes seccomp.json to serve-shell and retries docker volume rm
         ok_res = subprocess.run(["bash", str(run_copy), "--check"], env=base_env, capture_output=True, text=True, check=False)
         assert ok_res.returncode == 0, ok_res.stderr
         logged = docker_log.read_text(encoding="utf-8").splitlines()
@@ -590,6 +642,12 @@ class TestStage2SecurityHardening:
         assert "по умолчанию выключен" in readme
         assert "qwen-profiles" in readme
         assert "--require-apparmor" in readme
+        assert "ollama" not in readme.lower()
+        assert "11434" not in readme
+        assert "LLM_NUM_CTX" not in readme
+        assert "LLM_NUM_PREDICT" not in readme
+        assert "AIMLAPI_API_KEY" in readme
+        assert "OPENAI_API_KEY" in readme
 
     def test_run_conditional_state_mounts_and_legacy_fallback_warning(self, tmp_path):
         """run mounts qwen-state only for --caido/--caido-login, qwen-profiles for --login, tmpfs otherwise."""
@@ -1080,7 +1138,7 @@ class TestStage3PortabilityAndExecution:
         assert "Использование: run" in res_aa.stdout
 
     def test_run_missing_seccomp_and_provider_network_forwarding(self, tmp_path):
-        """run fails clearly when seccomp.json is missing and isolates provider keys + --network flags."""
+        """run defaults to aimlapi, enforces CLI API key, allows --check/--caido-login/--rpc without key, and isolates provider keys."""
         docker_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -1093,29 +1151,97 @@ class TestStage3PortabilityAndExecution:
         )
         app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
         docker_log = tmp_path / "docker.log"
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "LLM_PROVIDER")
+        }
+        clean_env.update(
+            {
+                "PATH": f"{bin_dir}:/bin:/usr/bin",
+                "DOCKER_LOG": str(docker_log),
+            }
+        )
         base_env = {
-            **os.environ,
-            "PATH": f"{bin_dir}:/bin:/usr/bin",
-            "DOCKER_LOG": str(docker_log),
+            **clean_env,
             "AIMLAPI_API_KEY": "sk-aiml-secret",
             "OPENAI_API_KEY": "sk-openai-secret",
         }
 
-        # --network and --provider aimlapi forwarding
-        res_aiml = subprocess.run(
-            ["bash", str(app_dir / "run"), "--network", "--provider", "aimlapi", "--check"],
+        # Default provider (aimlapi) forwards AIMLAPI_API_KEY and NOT OPENAI_API_KEY
+        res_default = subprocess.run(
+            ["bash", str(app_dir / "run"), "--network", "--check"],
             env=base_env,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res_aiml.returncode == 0, res_aiml.stderr
+        assert res_default.returncode == 0, res_default.stderr
         logged = docker_log.read_text(encoding="utf-8").splitlines()
         shell_cmd = [l for l in logged if " serve-shell" in l][-1]
         client_cmd = [l for l in logged if "qwen-caido-client:1" in l][-1]
         assert "--network bridge" in shell_cmd
         assert "-e AIMLAPI_API_KEY" in client_cmd
         assert "OPENAI_API_KEY" not in client_cmd
+
+        # --provider openai forwards OPENAI_API_KEY and NOT AIMLAPI_API_KEY
+        docker_log.unlink()
+        res_openai = subprocess.run(
+            ["bash", str(app_dir / "run"), "--provider", "openai", "--check"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_openai.returncode == 0, res_openai.stderr
+        client_openai_cmd = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l][-1]
+        assert "-e OPENAI_API_KEY" in client_openai_cmd
+        assert "AIMLAPI_API_KEY" not in client_openai_cmd
+
+        # Interactive CLI and --test fail fast (exit 2, no docker call) without active provider's API key
+        docker_log.unlink()
+        for cli_args, env_overrides, expected_key in (
+            ([], {}, "AIMLAPI_API_KEY"),
+            (["--test"], {"AIMLAPI_API_KEY": "   ", "OPENAI_API_KEY": "sk-openai-only"}, "AIMLAPI_API_KEY"),
+            (["--provider", "openai"], {"AIMLAPI_API_KEY": "sk-aiml-only"}, "OPENAI_API_KEY"),
+            (["--test"], {"LLM_PROVIDER": "openai", "OPENAI_API_KEY": ""}, "OPENAI_API_KEY"),
+        ):
+            res_missing_key = subprocess.run(
+                ["bash", str(app_dir / "run"), *cli_args],
+                env={**clean_env, **env_overrides},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_missing_key.returncode == 2
+            assert expected_key in res_missing_key.stderr
+            assert not docker_log.exists()
+
+        # Interactive CLI and --test succeed when active provider's API key is present
+        for cli_args, env_overrides in (
+            ([], {"AIMLAPI_API_KEY": "sk-aiml-secret"}),
+            (["--test"], {"AIMLAPI_API_KEY": "sk-aiml-secret"}),
+            (["--provider", "openai", "--test"], {"OPENAI_API_KEY": "sk-openai-secret"}),
+        ):
+            res_with_key = subprocess.run(
+                ["bash", str(app_dir / "run"), *cli_args],
+                env={**clean_env, **env_overrides},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_with_key.returncode == 0, res_with_key.stderr
+
+        # --check, --caido-login, and --rpc work without any API key in env
+        for exempt_args in (["--check"], ["--caido-login"], ["--rpc"], ["--provider", "openai", "--rpc"]):
+            res_exempt = subprocess.run(
+                ["bash", str(app_dir / "run"), *exempt_args],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_exempt.returncode == 0, f"{exempt_args} failed without API key: {res_exempt.stderr}"
 
         # Missing seccomp.json fails clearly before starting any container
         (app_dir / "seccomp.json").unlink()
@@ -1406,7 +1532,7 @@ class TestStage4DevExAndTooling:
         )
         assert bad_ui.returncode == 2
 
-        # Default bridge mode rewrites loopback URLs and --base-url to host.docker.internal
+        # Default bridge mode rewrites loopback URLs and --base-url to host.docker.internal without forwarding OLLAMA_URL/LLM_NUM_*
         res_bridge = subprocess.run(
             [
                 "bash",
@@ -1421,6 +1547,8 @@ class TestStage4DevExAndTooling:
             env={
                 **base_env,
                 "OLLAMA_URL": "http://localhost.:11435",
+                "LLM_NUM_CTX": "8192",
+                "LLM_NUM_PREDICT": "1024",
                 "CAIDO_URL": "http://[::1]:8081",
                 "OPENAI_BASE_URL": "https://api.openai.com/v1",
                 "LLM_BASE_URL": "http://127.0.0.1:5000",
@@ -1436,7 +1564,9 @@ class TestStage4DevExAndTooling:
         assert "--network bridge" in client_cmd
         assert "--network host" not in client_cmd
         assert "--add-host=host.docker.internal:host-gateway" in client_cmd
-        assert "OLLAMA_URL=http://host.docker.internal:11435" in client_cmd
+        assert "OLLAMA_URL" not in client_cmd
+        assert "LLM_NUM_CTX" not in client_cmd
+        assert "LLM_NUM_PREDICT" not in client_cmd
         assert "CAIDO_URL=http://host.docker.internal:8081" in client_cmd
         assert "LLM_BASE_URL=http://host.docker.internal:5000" in client_cmd
         assert "--base-url http://host.docker.internal:4000/v1" in client_cmd
@@ -1474,6 +1604,9 @@ class TestStage4DevExAndTooling:
         assert "--network host" in host_cmd
         assert "--add-host=host.docker.internal:host-gateway" not in host_cmd
         assert "--host-network" not in host_cmd
+        assert "OLLAMA_URL" not in host_cmd
+        assert "LLM_NUM_CTX" not in host_cmd
+        assert "LLM_NUM_PREDICT" not in host_cmd
         assert "--base-url=http://127.0.0.1:4000/v1" in host_cmd
         assert "--network host" in res_host.stderr
 
@@ -1705,7 +1838,7 @@ class TestStage4DevExAndTooling:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="sec-client",
             ipc_vol="sec-ipc",
-            flags={"provider": "ollama", "security": "seccomp"},
+            flags={"provider": "aimlapi", "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -1716,7 +1849,7 @@ class TestStage4DevExAndTooling:
         assert "QWEN_ASSESSMENT_TOKEN" not in cmd
         assert "QWEN_ASSESSMENT_PORT" not in cmd
         child_env = build_child_env(
-            provider="ollama",
+            provider="aimlapi",
             model="",
             base_url="",
             api_key_override=None,

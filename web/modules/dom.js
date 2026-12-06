@@ -22,13 +22,13 @@ const ELEMENT_ID_MAP = {
   themeToggleBtn: "theme-toggle-btn",
 
   refreshHealthBtn: "refresh-health-btn",
-  healthOllama: "health-ollama",
+  healthLlm: "health-llm",
   healthLlmTitle: "health-llm-title",
-  healthOllamaBadge: "health-ollama-badge",
-  healthOllamaModel: "health-ollama-model",
+  healthLlmBadge: "health-llm-badge",
+  healthLlmModel: "health-llm-model",
   healthLlmPills: "health-llm-pills",
   healthLlmKey: "health-llm-key",
-  healthOllamaDetail: "health-ollama-detail",
+  healthLlmDetail: "health-llm-detail",
 
   healthCaido: "health-caido",
   healthCaidoBadge: "health-caido-badge",
@@ -59,6 +59,7 @@ const ELEMENT_ID_MAP = {
   llmApiKeyInput: "llm-api-key-input",
   llmKeySaveBtn: "llm-key-save-btn",
   llmKeyClearBtn: "llm-key-clear-btn",
+  llmKeyRequiredHint: "llm-key-required-hint",
   llmRestartHint: "llm-restart-hint",
 
   flagsDirtyBadge: "flags-dirty-badge",
@@ -140,6 +141,9 @@ const ELEMENT_ID_MAP = {
   approveNoBtn: "approve-no-btn",
   approveYesBtn: "approve-yes-btn",
 
+  composerKeyWarning: "composer-key-warning",
+  composerKeyWarningText: "composer-key-warning-text",
+  composerKeyFocusBtn: "composer-key-focus-btn",
   composerForm: "composer-form",
   composerInput: "composer-input",
   composerBypassBtn: "composer-bypass-btn",

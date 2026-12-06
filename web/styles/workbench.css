@@ -1714,6 +1714,11 @@ kbd {
   border-top: 1px solid var(--border-subtle);
 }
 
+.composer-key-warning {
+  max-width: 900px;
+  margin: 0 auto 8px;
+}
+
 .composer-form {
   max-width: 900px;
   margin: 0 auto;

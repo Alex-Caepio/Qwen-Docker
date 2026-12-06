@@ -34,20 +34,12 @@ export const SCOPE_TEMPLATES = {
   ].join("\n"),
 };
 
-export const VALID_LLM_PROVIDERS = ["ollama", "aimlapi", "openai"];
+export const VALID_LLM_PROVIDERS = ["aimlapi", "openai"];
 
 export const LLM_PROVIDER_META = {
-  ollama: {
-    title: "Ollama",
-    defaultModel: "hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
-    modelPlaceholder: "hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
-    defaultBaseUrl: "http://127.0.0.1:11434",
-    suggestedModels: [
-      "hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
-    ],
-  },
   aimlapi: {
     title: "AI/ML API",
+    envVar: "AIMLAPI_API_KEY",
     defaultModel: "aimlapi/qwen4-35b-a3b-uncensored",
     modelPlaceholder: "aimlapi/qwen4-35b-a3b-uncensored",
     defaultBaseUrl: "https://api.aimlapi.com/v1",
@@ -61,7 +53,8 @@ export const LLM_PROVIDER_META = {
     ],
   },
   openai: {
-    title: "OpenAI API",
+    title: "OpenAI / Compatible API",
+    envVar: "OPENAI_API_KEY",
     defaultModel: "gpt-4o-mini",
     modelPlaceholder: "gpt-4o-mini (или ID модели)",
     defaultBaseUrl: "https://api.openai.com/v1",
@@ -77,7 +70,7 @@ export const VALID_SECURITY_MODES = ["auto", "apparmor", "unconfined", "seccomp"
 
 export function normalizeProvider(value) {
   const p = String(value || "").trim().toLowerCase();
-  return VALID_LLM_PROVIDERS.includes(p) ? p : "ollama";
+  return VALID_LLM_PROVIDERS.includes(p) ? p : "aimlapi";
 }
 
 export function normalizeSecurityMode(value) {
@@ -95,7 +88,7 @@ export const DEFAULT_STATE = {
     status: "stopped",
     phase: "idle",
     flags: {
-      provider: "ollama",
+      provider: "aimlapi",
       model: "",
       base_url: "",
       caido: false,
@@ -108,25 +101,19 @@ export const DEFAULT_STATE = {
     tools: [],
     mcp_servers: {},
     history_bytes: 0,
-    history_limit: 14000,
+    history_limit: 240000,
     last_error: null,
   },
   health: {
-    ollama: {
-      ok: false,
-      url: "http://127.0.0.1:11434",
-      model: "hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
-      model_installed: false,
-      model_loaded: false,
-      detail: "Ожидание проверки...",
-    },
     llm: {
       ok: false,
-      provider: "ollama",
-      url: "http://127.0.0.1:11434",
-      model: "hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+      provider: "aimlapi",
+      url: "https://api.aimlapi.com/v1",
+      model: "aimlapi/qwen4-35b-a3b-uncensored",
       api_key_set: false,
       key_source: "none",
+      api_keys_set: { aimlapi: false, openai: false },
+      key_sources: { aimlapi: "none", openai: "none" },
       detail: "Ожидание проверки...",
     },
     caido: {

@@ -51,6 +51,7 @@ const transportCallbacks = {
   onRenderMessages: () => {},
   onRenderScopeCard: () => {},
   onRenderCaidoLoginModal: () => {},
+  onRenderComposer: () => {},
   onCancelStreamingFlush: () => {},
 };
 
@@ -428,6 +429,7 @@ export async function apiPost(path, body = {}) {
         store.state.health = normalizeHealth(data.health);
         transportCallbacks.onRenderHealth();
         transportCallbacks.onRenderFlags();
+        transportCallbacks.onRenderComposer();
         transportCallbacks.onRenderMessages();
         if (els.caidoLoginModal && !els.caidoLoginModal.hidden) {
           transportCallbacks.onRenderCaidoLoginModal();

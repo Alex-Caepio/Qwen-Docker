@@ -10,7 +10,6 @@ export const store = {
   state: structuredClone(DEFAULT_STATE),
   draftFlags: structuredClone(DEFAULT_STATE.session.flags),
   providerDrafts: {
-    ollama: { model: "", base_url: "" },
     aimlapi: { model: "", base_url: "" },
     openai: { model: "", base_url: "" },
   },
@@ -116,7 +115,6 @@ export function resetStateStoreForTest() {
   store.state = structuredClone(DEFAULT_STATE);
   store.draftFlags = structuredClone(DEFAULT_STATE.session.flags);
   store.providerDrafts = {
-    ollama: { model: "", base_url: "" },
     aimlapi: { model: "", base_url: "" },
     openai: { model: "", base_url: "" },
   };
@@ -160,10 +158,24 @@ export function resetStateStoreForTest() {
 
 export function normalizeHealth(rawHealth) {
   const h = rawHealth && typeof rawHealth === "object" ? rawHealth : {};
-  const hasLlm = h.llm && typeof h.llm === "object";
+  const rawLlm = h.llm && typeof h.llm === "object" ? h.llm : {};
   return {
-    ollama: { ...DEFAULT_STATE.health.ollama, ...(h.ollama || {}) },
-    llm: hasLlm ? { ...DEFAULT_STATE.health.llm, ...h.llm } : null,
+    llm: {
+      ...DEFAULT_STATE.health.llm,
+      ...rawLlm,
+      api_keys_set: {
+        ...DEFAULT_STATE.health.llm.api_keys_set,
+        ...(rawLlm.api_keys_set && typeof rawLlm.api_keys_set === "object"
+          ? rawLlm.api_keys_set
+          : {}),
+      },
+      key_sources: {
+        ...DEFAULT_STATE.health.llm.key_sources,
+        ...(rawLlm.key_sources && typeof rawLlm.key_sources === "object"
+          ? rawLlm.key_sources
+          : {}),
+      },
+    },
     caido: { ...DEFAULT_STATE.health.caido, ...(h.caido || {}) },
     docker: { ...DEFAULT_STATE.health.docker, ...(h.docker || {}) },
   };
@@ -192,7 +204,7 @@ export function normalizeSession(rawSessionInput) {
       ...rawFlags,
       provider: prov,
       model: String(rawFlags.model ?? ""),
-      base_url: prov === "ollama" ? "" : String(rawFlags.base_url ?? ""),
+      base_url: String(rawFlags.base_url ?? ""),
       security: normalizeSecurityMode(rawFlags.security),
       bypass_permissions:
         rawFlags.bypass_permissions === undefined
@@ -465,6 +477,7 @@ export function applyIncrementalEvent(eventName, raw) {
     store.state.health = normalizeHealth(raw.health);
     callbacks.onRenderHealth();
     callbacks.onRenderFlags();
+    callbacks.onRenderComposer();
     if (store.state.messages.length === 0) {
       callbacks.onRenderMessages();
     }

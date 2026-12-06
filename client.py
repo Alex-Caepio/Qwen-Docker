@@ -18,9 +18,6 @@ from qwen_client import (
     DEFAULT_CLOUD_HISTORY_LIMIT,
     DEFAULT_CLOUD_MAX_TOKENS,
     DEFAULT_CLOUD_MAX_TOOL_STEPS,
-    DEFAULT_OLLAMA_NUM_CTX,
-    DEFAULT_OLLAMA_NUM_PREDICT,
-    DEFAULT_OLLAMA_URL,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_OPENAI_URL,
     FLAGS,
@@ -28,8 +25,6 @@ from qwen_client import (
     HISTORY_LIMIT,
     MAX_TOOL_STEPS,
     MCP_STARTUP_TIMEOUT,
-    MODEL,
-    OLLAMA_TIMEOUT,
     OPENAI_TIMEOUT,
     PLAYWRIGHT_CLI_PATH,
     PROFILES_DIR,
@@ -55,7 +50,6 @@ from qwen_client import (
     _estimate_tools_bytes,
     _extract_error_detail,
     _finalize_tool_calls,
-    _format_ollama_messages,
     _format_openai_messages,
     _handle_tool_call,
     _history_bytes,
@@ -65,9 +59,7 @@ from qwen_client import (
     _parse_positive_int_env,
     _parse_tool_index,
     _post_chat,
-    _post_chat_ollama,
     _post_chat_openai,
-    _raise_ollama_error,
     _raise_provider_error,
     _raise_redacted_http_error,
     _read_rpc_command,
@@ -122,7 +114,7 @@ p = build_parser()
 a = None
 url = default_caido_url()
 home = default_auth_home()
-model = MODEL
+model = DEFAULT_AIMLAPI_MODEL
 
 
 if __name__ == "__main__":

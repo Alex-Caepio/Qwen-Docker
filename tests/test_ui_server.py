@@ -54,7 +54,7 @@ from qwen_ui_server.host_probe import (
     ensure_scope_file,
 )
 from qwen_ui_server import docker_probe, llm_probe
-from qwen_ui_server.llm_probe import fetch_llm_models, probe_caido
+from qwen_ui_server.llm_probe import fetch_llm_models, probe_caido, probe_llm
 
 
 @pytest.fixture
@@ -266,10 +266,10 @@ class TestSsrfRedirectsAndValidation:
     def test_models_ssrf_guard_and_plaintext_key_blocking(self, running_server):
         _, ctrl, base = running_server
         with httpx.Client(trust_env=False) as client:
-            # Set session API key
+            # Set session API key for openai
             r_key = client.post(
                 f"{base}/api/llm/key",
-                json={"api_key": "sk-test-secret-123"},
+                json={"provider": "openai", "api_key": "sk-test-secret-123"},
                 headers={"X-Qwen-Token": ctrl.token},
             )
             assert r_key.status_code == 200
@@ -374,7 +374,7 @@ class TestConcurrencyLifecycleAndSse:
 
         def _worker():
             barrier.wait()
-            results.append(isolated_controller.start_session({"provider": "ollama"}))
+            results.append(isolated_controller.start_session({"provider": "aimlapi"}))
 
         t1 = threading.Thread(target=_worker)
         t2 = threading.Thread(target=_worker)
@@ -411,7 +411,7 @@ class TestConcurrencyLifecycleAndSse:
             "_probe_docker",
             lambda: {"ok": True, "client_image": "qwen-caido-client:1", "shell_image": "qwen-caido-shell:1"},
         )
-        ok, err = isolated_controller.start_session({"provider": "ollama"})
+        ok, err = isolated_controller.start_session({"provider": "aimlapi"})
         assert ok and err is None
         # Wait for session thread to finish handling TimeoutExpired
         deadline = time.monotonic() + 3.0
@@ -488,6 +488,7 @@ class TestConcurrencyLifecycleAndSse:
 
     def test_rpc_failure_rollbacks_state_and_pending_args_cleared_on_exit(self, isolated_controller):
         """send_prompt, send_approval, and set_bypass_permissions roll back cleanly on pipe failure."""
+        isolated_controller.set_api_key("sk-rpc-rollback-test", provider="aimlapi")
         with isolated_controller._lock:
             isolated_controller._session["status"] = "running"
             isolated_controller._session["phase"] = "idle"
@@ -570,20 +571,37 @@ class TestConcurrencyLifecycleAndSse:
         assert "AIMLAPI_API_KEY" in cmd_aiml_env
         assert "OPENAI_API_KEY" not in cmd_aiml_env
 
-        cmd_ollama = build_client_container_cmd(
+        cmd_openai = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
             caido_cert_path=cert,
             client_name="c2",
             ipc_vol="v2",
-            flags={"provider": "ollama", "login": False, "security": "seccomp"},
+            flags={"provider": "openai", "login": False, "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
             client_image=CLIENT_IMAGE_NAME,
         )
-        assert "AIMLAPI_API_KEY" not in cmd_ollama
-        assert "OPENAI_API_KEY" not in cmd_ollama
+        assert "AIMLAPI_API_KEY" not in cmd_openai
+        assert "OPENAI_API_KEY" not in cmd_openai
+        assert "OLLAMA_URL" not in cmd_openai
+        assert "LLM_NUM_CTX" not in cmd_openai
+        assert "LLM_NUM_PREDICT" not in cmd_openai
+
+        with pytest.raises(ValueError, match="Неизвестный провайдер"):
+            build_client_container_cmd(
+                base_dir=REPO_ROOT,
+                scope_path=tmp_path / "SCOPE.md",
+                caido_cert_path=cert,
+                client_name="c-bad",
+                ipc_vol="v-bad",
+                flags={"provider": "ollama", "login": False, "security": "seccomp"},
+                apparmor_loaded=False,
+                apparmor_enabled=False,
+                selinux_enforcing=False,
+                client_image=CLIENT_IMAGE_NAME,
+            )
 
         # Directory/relative QWEN_XAUTH rejected
         xp, _, warns = validate_xauth_env(str(tmp_path), ":0")
@@ -598,7 +616,7 @@ class TestConcurrencyLifecycleAndSse:
             caido_cert_path=tmp_path / "missing.crt",
             client_name="c3",
             ipc_vol="v3",
-            flags={"provider": "ollama", "login": True, "security": "seccomp"},
+            flags={"provider": "aimlapi", "login": True, "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -642,7 +660,7 @@ class TestConcurrencyLifecycleAndSse:
         def slow_probe(*args, **kwargs):
             with isolated_controller._lock:
                 isolated_controller._session["flags"]["provider"] = "openai"
-            return {"ok": True, "provider": "ollama", "url": "http://127.0.0.1:11434", "model": "old", "detail": "stale"}
+            return {"ok": True, "provider": "aimlapi", "url": "https://api.aimlapi.com/v1", "model": "old", "detail": "stale"}
 
         monkeypatch.setattr(isolated_controller, "_probe_llm", slow_probe)
         monkeypatch.setattr(isolated_controller, "_probe_docker", lambda: {"ok": False, "detail": "skip"})
@@ -903,7 +921,7 @@ class TestStage1Hardening:
         assert state["session"]["flags"]["bypass_permissions"] is False
         assert json.loads(pipe.lines[0]) == {"cmd": "set_bypass", "enabled": False}
 
-    def test_api_key_overrides_scoped_per_provider_and_ollama_clean(
+    def test_api_key_overrides_scoped_per_provider_and_ollama_rejected(
         self, isolated_controller, monkeypatch
     ):
         monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
@@ -926,24 +944,28 @@ class TestStage1Hardening:
 
         st_ol, _ = isolated_controller.set_api_key("not-allowed", provider="ollama")
         assert st_ol == 400
+        st_ol_clear, _ = isolated_controller.set_api_key("", provider="ollama")
+        assert st_ol_clear == 400
 
         st_clr, _ = isolated_controller.set_api_key("", provider="openai")
         assert st_clr == 200
         assert isolated_controller._effective_api_key("openai") == ("", "none")
         assert isolated_controller._effective_api_key("aimlapi") == ("aiml-secret-1", "session")
 
-    def test_per_provider_key_visibility_staged_from_ollama_and_refresh(
+    def test_per_provider_key_visibility_and_refresh(
         self, isolated_controller, monkeypatch
     ):
         monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
-        init_llm = isolated_controller.get_state()["health"]["llm"]
-        assert init_llm["provider"] == "ollama"
+        init_health = isolated_controller.get_state()["health"]
+        assert "ollama" not in init_health
+        init_llm = init_health["llm"]
+        assert init_llm["provider"] == "aimlapi"
         assert init_llm["api_keys_set"] == {"aimlapi": False, "openai": False}
         assert init_llm["key_sources"] == {"aimlapi": "none", "openai": "none"}
 
-        # Stage keys independently for openai & aimlapi while active provider is ollama.
+        # Set key for openai while active provider is aimlapi.
         st1, p1 = isolated_controller.set_api_key("sk-openai-1", provider="openai")
         assert st1 == 200
         llm1 = p1["state"]["health"]["llm"]
@@ -955,13 +977,23 @@ class TestStage1Hardening:
         st2, p2 = isolated_controller.set_api_key("sk-aiml-1", provider="aimlapi")
         assert st2 == 200
         llm2 = p2["state"]["health"]["llm"]
+        assert llm2["api_key_set"] is True
+        assert llm2["key_source"] == "session"
         assert llm2["api_keys_set"] == {"aimlapi": True, "openai": True}
         assert llm2["key_sources"] == {"aimlapi": "session", "openai": "session"}
 
         monkeypatch.setattr(
             isolated_controller,
-            "_probe_ollama",
-            lambda: {"ok": False, "url": "http://127.0.0.1:11434", "model": "m", "model_installed": False, "model_loaded": False, "detail": "off"},
+            "_probe_llm",
+            lambda: {
+                "ok": True,
+                "provider": "aimlapi",
+                "url": "https://api.aimlapi.com/v1",
+                "model": "aimlapi/qwen4-35b-a3b-uncensored",
+                "api_key_set": True,
+                "key_source": "session",
+                "detail": "Доступен (ключ в памяти сессии)",
+            },
         )
         monkeypatch.setattr(
             isolated_controller,
@@ -1029,7 +1061,7 @@ class TestStage1Hardening:
             lambda: {"ok": True, "client_image": CLIENT_IMAGE_NAME, "shell_image": SHELL_IMAGE_NAME},
         )
 
-        ok, err = isolated_controller.start_session({"provider": "ollama"})
+        ok, err = isolated_controller.start_session({"provider": "aimlapi"})
         assert ok and err is None
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and isolated_controller._client_proc is None:
@@ -1134,7 +1166,7 @@ class TestStage2SecurityHardening:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="c-def",
             ipc_vol="v-def",
-            flags={"provider": "ollama", "security": "seccomp"},
+            flags={"provider": "aimlapi", "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -1142,6 +1174,8 @@ class TestStage2SecurityHardening:
         )
         assert "--no-bypass" in cmd
         assert "--bypass-permissions" not in cmd
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--provider", "ollama"])
 
     def test_start_session_requires_confirm_base_url_and_sanitizes_cli_url(
         self, running_server, monkeypatch, tmp_path
@@ -1207,7 +1241,7 @@ class TestStage2SecurityHardening:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="c-anon",
             ipc_vol="v1",
-            flags={"provider": "ollama", "caido": False, "login": False, "security": "seccomp"},
+            flags={"provider": "aimlapi", "caido": False, "login": False, "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -1224,7 +1258,7 @@ class TestStage2SecurityHardening:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="c-login",
             ipc_vol="v2",
-            flags={"provider": "ollama", "caido": False, "login": True, "security": "seccomp"},
+            flags={"provider": "aimlapi", "caido": False, "login": True, "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -1241,7 +1275,7 @@ class TestStage2SecurityHardening:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="c-caido",
             ipc_vol="v3",
-            flags={"provider": "ollama", "caido": True, "login": False, "security": "seccomp"},
+            flags={"provider": "aimlapi", "caido": True, "login": False, "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -1285,7 +1319,7 @@ class TestStage2SecurityHardening:
                 caido_cert_path=tmp_path / "caido.crt",
                 client_name="c-aa",
                 ipc_vol="v-aa",
-                flags={"provider": "ollama", "security": "auto", "require_apparmor": True},
+                flags={"provider": "aimlapi", "security": "auto", "require_apparmor": True},
                 apparmor_loaded=False,
                 apparmor_enabled=True,
                 selinux_enforcing=False,
@@ -1304,7 +1338,7 @@ class TestStage2SecurityHardening:
                 "shell_image": SHELL_IMAGE_NAME,
             },
         )
-        ok, err = isolated_controller.start_session({"provider": "ollama"})
+        ok, err = isolated_controller.start_session({"provider": "aimlapi"})
         assert ok and err is None
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -1324,7 +1358,7 @@ class TestStage2SecurityHardening:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="c-warn",
             ipc_vol="v-w",
-            flags={"provider": "ollama", "security": "auto", "require_apparmor": False},
+            flags={"provider": "aimlapi", "security": "auto", "require_apparmor": False},
             apparmor_loaded=False,
             apparmor_enabled=True,
             selinux_enforcing=False,
@@ -1776,6 +1810,7 @@ class TestStage3ReliabilityAndPerf:
             def flush(self):
                 pass
 
+        ctrl.set_api_key("sk-stale-test")
         with ctrl._lock:
             ctrl._session_gen = 1
             ctrl._session["status"] = "running"
@@ -1877,22 +1912,9 @@ class TestStage3ReliabilityAndPerf:
     def test_refresh_health_coalescing_parallel_caido_cached_token_and_build_guards(
         self, isolated_controller, monkeypatch
     ):
-        probe_calls = {"ollama": 0, "docker": 0, "llm": 0, "token": 0, "caido_http": 0}
+        probe_calls = {"docker": 0, "llm": 0, "token": 0, "caido_http": 0}
         entered_probe = threading.Event()
         release_probe = threading.Event()
-
-        def slow_ollama():
-            probe_calls["ollama"] += 1
-            entered_probe.set()
-            release_probe.wait(timeout=2.0)
-            return {
-                "ok": True,
-                "url": "http://127.0.0.1:11434",
-                "model": "qwen3",
-                "model_installed": True,
-                "model_loaded": True,
-                "detail": "ok",
-            }
 
         def fake_docker():
             probe_calls["docker"] += 1
@@ -1913,15 +1935,17 @@ class TestStage3ReliabilityAndPerf:
                 "detail": "ok",
             }
 
-        def fake_llm(**_kw):
+        def slow_llm(**_kw):
             probe_calls["llm"] += 1
+            entered_probe.set()
+            release_probe.wait(timeout=2.0)
             return {
                 "ok": True,
-                "provider": "ollama",
-                "url": "http://127.0.0.1:11434",
-                "model": "qwen3",
-                "api_key_set": False,
-                "key_source": "none",
+                "provider": "aimlapi",
+                "url": "https://api.aimlapi.com/v1",
+                "model": "aimlapi/qwen4-35b-a3b-uncensored",
+                "api_key_set": True,
+                "key_source": "session",
                 "detail": "ok",
             }
 
@@ -1940,9 +1964,8 @@ class TestStage3ReliabilityAndPerf:
             probe_calls["token"] += 1
             return True
 
-        monkeypatch.setattr(isolated_controller, "_probe_ollama", slow_ollama)
         monkeypatch.setattr(isolated_controller, "_probe_docker", fake_docker)
-        monkeypatch.setattr(isolated_controller, "_probe_llm", fake_llm)
+        monkeypatch.setattr(isolated_controller, "_probe_llm", slow_llm)
         monkeypatch.setattr("qwen_ui_server.controller.probe_caido_http", fake_caido_http)
         monkeypatch.setattr(isolated_controller, "check_caido_token_exists", fake_check_token)
 
@@ -1962,7 +1985,7 @@ class TestStage3ReliabilityAndPerf:
             t.join(timeout=3.0)
 
         assert len(results) == 3
-        assert probe_calls["ollama"] == 1
+        assert "ollama" not in results[0]
         assert probe_calls["docker"] == 1
         assert probe_calls["llm"] == 1
         assert probe_calls["caido_http"] == 1
@@ -1971,7 +1994,7 @@ class TestStage3ReliabilityAndPerf:
 
         # Second refresh reuses cached Caido token within TTL
         isolated_controller.refresh_health()
-        assert probe_calls["ollama"] == 2
+        assert probe_calls["llm"] == 2
         assert probe_calls["caido_http"] == 2
         assert probe_calls["token"] == 1
 
@@ -2222,7 +2245,7 @@ class TestStage4DecompositionAndApiPolish:
                 ctrl._health["docker"]["building"] = True
             r_conflict_start = client.post(
                 f"{base}/api/session/start",
-                json={"provider": "ollama"},
+                json={"provider": "aimlapi"},
                 headers={"X-Qwen-Token": ctrl.token},
             )
             assert r_conflict_start.status_code == 409
@@ -2241,7 +2264,7 @@ class TestStage4DecompositionAndApiPolish:
             ctrl._shutdown_event.set()
             r_shut_start = client.post(
                 f"{base}/api/session/start",
-                json={"provider": "ollama"},
+                json={"provider": "aimlapi"},
                 headers={"X-Qwen-Token": ctrl.token},
             )
             assert r_shut_start.status_code == 503
@@ -2294,9 +2317,9 @@ class TestStage4DecompositionAndApiPolish:
 
         # Partial provider switch clears inherited stale model and base_url
         cur = {
-            "provider": "ollama",
-            "model": "qwen3:32b",
-            "base_url": "http://127.0.0.1:11434",
+            "provider": "aimlapi",
+            "model": "aimlapi/qwen4-max",
+            "base_url": "https://proxy-aiml.example/v1",
             "security": "auto",
             "bypass_permissions": False,
         }
@@ -2307,6 +2330,12 @@ class TestStage4DecompositionAndApiPolish:
         assert switched["provider"] == "openai"
         assert switched["model"] == ""
         assert switched["base_url"] == ""
+
+        # Rejected invalid provider ("ollama")
+        bad_prov, bad_err = isolated_controller._validate_session_flags(
+            cur, {"provider": "ollama"}
+        )
+        assert bad_prov is None and bad_err and "Неизвестный провайдер" in bad_err
 
         # Explicit model/base_url in same request is preserved
         explicit, err2 = isolated_controller._validate_session_flags(
@@ -2436,26 +2465,36 @@ class TestWave1P0BackendFixes:
 
         warnings: list[str] = []
         env_bridge = build_child_env(
-            provider="ollama",
+            provider="openai",
             model="",
-            base_url="http://localhost:11434",
+            base_url="http://localhost:8000/v1",
             api_key_override=None,
             warnings_out=warnings,
         )
-        assert env_bridge["OLLAMA_URL"] == "http://host.docker.internal:11434"
+        assert "OLLAMA_URL" not in env_bridge
+        assert "LLM_NUM_CTX" not in env_bridge
+        assert "LLM_NUM_PREDICT" not in env_bridge
         assert env_bridge["CAIDO_URL"] == "http://host.docker.internal:8080"
-        assert env_bridge["LLM_BASE_URL"] == "http://host.docker.internal:11434"
+        assert env_bridge["LLM_BASE_URL"] == "http://host.docker.internal:8000/v1"
         assert "OLLAMA_URL" not in os.environ
         assert warnings
 
         env_host = build_child_env(
-            provider="ollama",
+            provider="openai",
             model="",
-            base_url="http://localhost:11434",
+            base_url="http://localhost:8000/v1",
             api_key_override=None,
             client_network="host",
         )
-        assert env_host["LLM_BASE_URL"] == "http://localhost:11434"
+        assert env_host["LLM_BASE_URL"] == "http://localhost:8000/v1"
+
+        with pytest.raises(ValueError, match="Неизвестный провайдер"):
+            build_child_env(
+                provider="ollama",
+                model="",
+                base_url="",
+                api_key_override=None,
+            )
 
         monkeypatch.setenv("QWEN_CLIENT_NETWORK", "invalid-net")
         with pytest.raises(ValueError):
@@ -2563,7 +2602,7 @@ class TestWave1P0BackendFixes:
         res = SessionResources(55)
         with isolated_controller._lock:
             isolated_controller._session_gen = 55
-            isolated_controller._session["flags"]["provider"] = "ollama"
+            isolated_controller._session["flags"]["provider"] = "aimlapi"
 
         def fake_subproc_run(cmd, **_kw):
             if cmd[:3] == ["docker", "volume", "create"]:
@@ -3029,7 +3068,7 @@ class TestWave2Fixes:
             lambda *_a, **_kw: (False, "bypass failed"),
         )
         isolated_controller._rpc_reducer._complete_ready_handoff(
-            1, {"bypass_permissions": False}, None, "ollama", None, True, False
+            1, {"bypass_permissions": False}, None, "aimlapi", None, True, False
         )
         st = isolated_controller.get_state()
         assert st["session"]["status"] == "error"
@@ -3048,13 +3087,14 @@ class TestWave2Fixes:
 
         monkeypatch.setattr(isolated_controller, "_send_rpc_cmd", flip_override)
         isolated_controller._rpc_reducer._complete_ready_handoff(
-            2, {"bypass_permissions": False}, None, "ollama", None, True, False
+            2, {"bypass_permissions": False}, None, "aimlapi", None, True, False
         )
         st2 = isolated_controller.get_state()
         assert st2["session"]["status"] == "error"
         assert "лимит синхронизации" in (st2["session"]["last_error"] or "").lower()
 
         # 3. Pre-assistant_start cancelled pops dangling user message and emits state
+        isolated_controller.set_api_key("sk-wave2-prompt", provider="aimlapi")
         with isolated_controller._lock:
             isolated_controller._session_gen = 3
             isolated_controller._session["status"] = "running"
@@ -3098,30 +3138,18 @@ class TestWave2Fixes:
         finally:
             isolated_controller.remove_subscriber(q)
 
-    def test_refresh_health_staged_key_ollama_and_parallel_token_probe(
+    def test_refresh_health_per_provider_keys_and_parallel_token_probe(
         self, isolated_controller, monkeypatch
     ):
-        with isolated_controller._lock:
-            isolated_controller._session["flags"]["provider"] = "ollama"
-        st_k, _ = isolated_controller.set_api_key("sk-staged-wave2-9999")
+        monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        st_k, _ = isolated_controller.set_api_key("sk-aiml-wave2-9999", provider="aimlapi")
         assert st_k == 200
 
         caido_started = threading.Event()
         token_checked = threading.Event()
         release_caido = threading.Event()
 
-        monkeypatch.setattr(
-            isolated_controller,
-            "_probe_ollama",
-            lambda: {
-                "ok": True,
-                "url": "http://127.0.0.1:11434",
-                "model": "qwen3",
-                "model_installed": True,
-                "model_loaded": True,
-                "detail": "ok",
-            },
-        )
         monkeypatch.setattr(
             isolated_controller,
             "_probe_docker",
@@ -3147,11 +3175,11 @@ class TestWave2Fixes:
             "_probe_llm",
             lambda **_kw: {
                 "ok": True,
-                "provider": "ollama",
-                "url": "http://127.0.0.1:11434",
-                "model": "qwen3",
-                "api_key_set": False,
-                "key_source": "none",
+                "provider": "aimlapi",
+                "url": "https://api.aimlapi.com/v1",
+                "model": "aimlapi/qwen4-35b-a3b-uncensored",
+                "api_key_set": True,
+                "key_source": "session",
                 "detail": "ok",
             },
         )
@@ -3179,9 +3207,11 @@ class TestWave2Fixes:
 
         health = isolated_controller.refresh_health()
         assert token_checked.is_set()
+        assert set(health.keys()) == {"llm", "caido", "docker"}
         assert health["caido"]["token_exists"] is True
         assert health["llm"]["api_key_set"] is True
         assert health["llm"]["key_source"] == "session"
+        assert health["llm"]["api_keys_set"] == {"aimlapi": True, "openai": False}
 
     def test_http_get_json_closes_http_error_before_raising(self):
         import urllib.error
@@ -3189,7 +3219,7 @@ class TestWave2Fixes:
 
         closed = {"done": False}
         err = urllib.error.HTTPError(
-            "http://127.0.0.1:11434/api/tags", 500, "err", None, io.BytesIO(b"fail")
+            "http://127.0.0.1:8000/v1/models", 500, "err", None, io.BytesIO(b"fail")
         )
         orig_close = err.close
 
@@ -3204,7 +3234,7 @@ class TestWave2Fixes:
                 raise err
 
         with pytest.raises(urllib.error.HTTPError):
-            llm_probe.http_get_json(FailOpener(), "http://127.0.0.1:11434/api/tags")  # type: ignore[arg-type]
+            llm_probe.http_get_json(FailOpener(), "http://127.0.0.1:8000/v1/models")  # type: ignore[arg-type]
         assert closed["done"] is True
 
     def test_caido_login_runner_incremental_utf8_and_oauth_url(
@@ -3515,7 +3545,7 @@ class TestAssessmentRpcCancelAndSseSync:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="c-rpc",
             ipc_vol="v-rpc",
-            flags={"provider": "ollama", "security": "seccomp"},
+            flags={"provider": "aimlapi", "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -3533,7 +3563,7 @@ class TestAssessmentRpcCancelAndSseSync:
             caido_cert_path=tmp_path / "caido.crt",
             client_name="c-norpc",
             ipc_vol="v-norpc",
-            flags={"provider": "ollama", "security": "seccomp"},
+            flags={"provider": "aimlapi", "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -3545,7 +3575,7 @@ class TestAssessmentRpcCancelAndSseSync:
         assert "QWEN_ASSESSMENT_PORT" not in cmd_disabled
 
         child_env = build_child_env(
-            provider="ollama",
+            provider="aimlapi",
             model="",
             base_url="",
             api_key_override=None,
@@ -3616,7 +3646,7 @@ class TestAssessmentRpcCancelAndSseSync:
         with isolated_controller._lock:
             isolated_controller._session_gen = 10
             isolated_controller._session["status"] = "starting"
-            isolated_controller._session["flags"]["provider"] = "ollama"
+            isolated_controller._session["flags"]["provider"] = "aimlapi"
         isolated_controller._run_session_thread(10, res)
 
         assert len(captured) == 1
@@ -5076,6 +5106,229 @@ class TestP2BridgeDiagnosticsAndIntegrationGaps:
                 ).status_code
                 == 200
             )
+
+
+class TestApiKeyOnlyProviders:
+    """Verify Ollama removal, aimlapi default, mandatory API keys on probes/models/chat."""
+
+    def test_removed_ollama_symbols_and_env_fallback(self, tmp_path, monkeypatch):
+        from qwen_ui_server import constants as ui_constants
+
+        for sym in ("MODEL", "MODEL_NAME", "DEFAULT_OLLAMA_URL"):
+            assert not hasattr(ui_server, sym)
+            assert not hasattr(ui_constants, sym)
+        assert not hasattr(llm_probe, "probe_ollama")
+        assert not hasattr(AppController, "_probe_ollama")
+
+        monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("LLM_PROVIDER", raising=False)
+        ctrl_clean = AppController(base_dir=tmp_path, token="tok-clean")
+        try:
+            clean_state = ctrl_clean.get_state()
+            assert clean_state["session"]["flags"]["provider"] == "aimlapi"
+            assert "ollama" not in clean_state["health"]
+            assert clean_state["health"]["llm"]["provider"] == "aimlapi"
+            assert clean_state["health"]["llm"]["api_key_set"] is False
+            assert "AIMLAPI_API_KEY" in clean_state["health"]["llm"]["detail"]
+            assert not hasattr(ctrl_clean, "_staged_api_key")
+        finally:
+            ctrl_clean.shutdown()
+
+        monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+        ctrl = AppController(base_dir=tmp_path, token="tok-fallback")
+        try:
+            state = ctrl.get_state()
+            assert state["session"]["flags"]["provider"] == "aimlapi"
+            assert "ollama" not in state["health"]
+            assert state["health"]["llm"]["provider"] == "aimlapi"
+            assert state["health"]["llm"]["api_key_set"] is False
+            assert "Неизвестный LLM_PROVIDER" in state["health"]["llm"]["detail"]
+            assert any("LLM_PROVIDER" in log["text"] for log in state["logs"])
+        finally:
+            ctrl.shutdown()
+
+    def test_probe_llm_and_fetch_models_require_api_key_without_http(self, monkeypatch):
+        class _NeverCallOpener:
+            def open(self, *_args, **_kwargs):
+                raise AssertionError("Unauthenticated HTTP request must not be sent")
+
+        opener = _NeverCallOpener()
+        for prov, env_name in (("aimlapi", "AIMLAPI_API_KEY"), ("openai", "OPENAI_API_KEY")):
+            probe_res = probe_llm(
+                opener,  # type: ignore[arg-type]
+                provider=prov,
+                active_url=(
+                    "https://api.aimlapi.com/v1"
+                    if prov == "aimlapi"
+                    else "https://api.openai.com/v1"
+                ),
+                active_model="m",
+                api_key="",
+                key_source="none",
+            )
+            assert probe_res["ok"] is False
+            assert probe_res["api_key_set"] is False
+            assert f"Не задан API-ключ {env_name}" == probe_res["detail"]
+
+            st, models_res = fetch_llm_models(
+                opener,  # type: ignore[arg-type]
+                provider=prov,
+                resolved_url=(
+                    "https://api.aimlapi.com/v1"
+                    if prov == "aimlapi"
+                    else "https://api.openai.com/v1"
+                ),
+                api_key="",
+            )
+            assert st == 200
+            assert models_res["ok"] is False
+            assert models_res["provider"] == prov
+            assert models_res["error"] == f"Не задан API-ключ {env_name}"
+            if prov == "aimlapi":
+                assert models_res["models"] == list(CURATED_AIMLAPI_MODELS)
+            else:
+                assert models_res["models"] == []
+
+        assert llm_probe.fallback_models_for("openai", "https://api.openai.com/v1") == []
+        assert llm_probe.fallback_models_for("aimlapi", "https://api.aimlapi.com/v1") == list(
+            CURATED_AIMLAPI_MODELS
+        )
+
+    def test_ollama_rejected_across_http_and_chat_requires_key(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+        pipe_cmds: list[dict] = []
+
+        class _RecordingPipe:
+            closed = False
+
+            def write(self, data):
+                pipe_cmds.append(json.loads(data))
+                return len(data)
+
+            def flush(self):
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+            ctrl._session["phase"] = "idle"
+            ctrl._session["flags"]["provider"] = "aimlapi"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_RecordingPipe())
+
+        with httpx.Client(trust_env=False) as client:
+            # Ollama rejected everywhere
+            r_start = client.post(
+                f"{base}/api/session/start",
+                json={"provider": "ollama"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_start.status_code == 400
+            assert "Неизвестный провайдер" in r_start.json()["error"]
+
+            r_get_models = client.get(
+                f"{base}/api/llm/models?provider=ollama",
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_get_models.status_code == 400
+
+            r_post_models = client.post(
+                f"{base}/api/llm/models",
+                json={"provider": "ollama"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_post_models.status_code == 400
+
+            # Chat prompt rejected with HTTP 400 when active provider has no API key
+            r_chat_no_key = client.post(
+                f"{base}/api/chat/prompt",
+                json={"text": "hello"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_chat_no_key.status_code == 400
+            assert "AIMLAPI_API_KEY" in r_chat_no_key.json()["error"]
+            assert ctrl.get_state()["messages"] == []
+            assert pipe_cmds == []
+
+            # Also rejected for openai when active provider is openai without OPENAI_API_KEY
+            with ctrl._lock:
+                ctrl._session["flags"]["provider"] = "openai"
+            r_chat_oai_no_key = client.post(
+                f"{base}/api/chat/prompt",
+                json={"text": "hello"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_chat_oai_no_key.status_code == 400
+            assert "OPENAI_API_KEY" in r_chat_oai_no_key.json()["error"]
+            assert pipe_cmds == []
+
+            # Setting key via Web UI endpoint unblocks chat prompt and syncs RPC key
+            r_set_key = client.post(
+                f"{base}/api/llm/key",
+                json={"provider": "openai", "api_key": "sk-live-web-ui-123"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_set_key.status_code == 200
+            r_chat_ok = client.post(
+                f"{base}/api/chat/prompt",
+                json={"text": "hello"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_chat_ok.status_code == 200
+            assert pipe_cmds == [
+                {
+                    "cmd": "set_api_key",
+                    "provider": "openai",
+                    "api_key": "sk-live-web-ui-123",
+                },
+                {"cmd": "prompt", "text": "hello"},
+            ]
+
+    def test_bridge_network_and_rootless_note_without_ollama(self, tmp_path, monkeypatch):
+        from qwen_ui_server.docker_ops import apply_bridge_network_urls
+
+        env = {"OLLAMA_URL": "http://127.0.0.1:11434"}
+        warns = apply_bridge_network_urls(
+            env,
+            client_network="bridge",
+            active_provider="aimlapi",
+        )
+        assert env["OLLAMA_URL"] == "http://127.0.0.1:11434"
+        assert env["CAIDO_URL"] == "http://host.docker.internal:8080"
+        assert all("OLLAMA_URL" not in w for w in warns)
+
+        monkeypatch.setattr(
+            docker_probe.subprocess,
+            "run",
+            lambda *_a, **_kw: types.SimpleNamespace(returncode=0, stdout="[]\n", stderr=""),
+        )
+        monkeypatch.setattr(
+            docker_probe,
+            "detect_host_capabilities",
+            lambda _opts=None: {
+                "apparmor_enabled": False,
+                "apparmor_restrict_userns": False,
+                "unprivileged_userns_disabled": False,
+                "selinux_enforcing": False,
+                "rootless": True,
+            },
+        )
+        monkeypatch.setattr(docker_probe, "docker_image_created", lambda _img: "2026-01-01T00:00:00Z")
+        monkeypatch.setattr(
+            docker_probe, "resolve_apparmor_status", lambda *_a, **_kw: (False, False)
+        )
+        info, _, _ = docker_probe.probe_docker(
+            tmp_path, building=False, cached_apparmor_ok=False
+        )
+        assert "CAIDO_URL" in info["detail"]
+        assert "OLLAMA_URL" not in info["detail"]
+
 
 
 

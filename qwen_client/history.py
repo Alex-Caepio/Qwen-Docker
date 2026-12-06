@@ -304,17 +304,6 @@ def ensure_valid_history_tail(h: list, reason_text: str) -> list:
     return h
 
 
-def _format_ollama_messages(messages) -> list[dict]:
-    """Return Ollama-compatible message list (stripping tool_call_id from tool messages)."""
-    formatted = []
-    for msg in messages:
-        if msg.get("role") == "tool" and "tool_call_id" in msg:
-            formatted.append({k: v for k, v in msg.items() if k != "tool_call_id"})
-        else:
-            formatted.append(dict(msg))
-    return formatted
-
-
 def _format_openai_messages(messages) -> list[dict]:
     """Format conversation history for OpenAI-compatible /chat/completions."""
     formatted = []
@@ -388,7 +377,6 @@ __all__ = [
     "_compact_history_if_needed",
     "_estimate_tokens",
     "_estimate_tools_bytes",
-    "_format_ollama_messages",
     "_format_openai_messages",
     "_history_bytes",
     "ensure_valid_history_tail",
