@@ -29,7 +29,7 @@ class _AssessmentHtmlInspector(HTMLParser):
 
 def test_assessment_files_exist():
     """All assessment standalone HTML/JS files exist in web/."""
-    for name in ("assessment.html", "assessment.js", "assessment_checks.js"):
+    for name in ("assessment.html", "assessment.js", "assessment_checks.js", "assessment_exports.js"):
         path = REPO_ROOT / "web" / name
         assert path.is_file(), f"Missing preserved file: web/{name}"
         assert path.stat().st_size > 0
@@ -94,5 +94,5 @@ def test_ui_server_preserves_assessment_routes():
     if pkg_dir.is_dir():
         candidates.extend(sorted(pkg_dir.glob("*.py")))
     combined = "\n".join(p.read_text(encoding="utf-8") for p in candidates if p.is_file())
-    for route in ('"/assessment"', '"/assessment.js"', '"/assessment_checks.js"'):
+    for route in ('"/assessment"', '"/assessment.js"', '"/assessment_checks.js"', '"/assessment_exports.js"'):
         assert re.search(re.escape(route), combined), f"Route {route} missing from backend"

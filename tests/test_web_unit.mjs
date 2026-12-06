@@ -127,6 +127,27 @@ import {
   run as runAssessmentChecks,
   utf8ByteLength,
 } from "../web/assessment_checks.js";
+import { toHtml, toSarif } from "../web/assessment_exports.js";
+
+describe("assessment_exports.js", () => {
+  it("exports SARIF 2.1.0 and escapes untrusted HTML evidence", () => {
+    const report = {
+      assets: [{ id: "asset", name: "<target>", scope: "scope" }],
+      findings: [{ assetId: "asset", rule: "active.reflection", severity: "medium",
+        status: "open", title: "<script>alert(1)</script>", evidence: "<img src=x onerror=alert(1)>",
+        recommendation: "escape & validate" }],
+    };
+    const sarif = toSarif(report);
+    assert.equal(sarif.version, "2.1.0");
+    assert.equal(sarif.runs[0].results[0].ruleId, "active.reflection");
+    assert.equal(sarif.runs[0].results[0].properties.asset, "<target>");
+    const html = toHtml(report);
+    assert.match(html, /default-src 'none'/);
+    assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
+    assert.ok(!html.includes("<script>"));
+  });
+});
 
 describe("markdown.js", () => {
   let restoreDoc;

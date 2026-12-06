@@ -33,6 +33,8 @@
         <button id="assessment-open-report" class="btn btn-secondary btn-sm" type="button">Открыть отчёт JSON</button>
         <input id="assessment-report-file" type="file" accept=".json,application/json" hidden />
         <button id="assessment-export" class="btn btn-primary btn-sm" type="button" disabled>Скачать отчёт JSON</button>
+        <button id="assessment-export-sarif" class="btn btn-secondary btn-sm" type="button" disabled>Скачать SARIF</button>
+        <button id="assessment-export-html" class="btn btn-secondary btn-sm" type="button" disabled>Скачать HTML</button>
         <button id="assessment-reset-draft" class="btn btn-danger-outline btn-sm" type="button" disabled>Сбросить черновик</button>
       </div>
     </div>
@@ -87,8 +89,19 @@
           <fieldset id="assessment-active-fields" disabled>
             <label for="assessment-active-url">Точный URL проверяемой страницы</label>
             <input id="assessment-active-url" class="text-input" type="url" required maxlength="2048" placeholder="https://staging.example.org/search?q=test" />
-            <label for="assessment-active-parameter">Имя параметра для отражения, редиректа, SQL, заголовка и шаблона</label>
+            <label for="assessment-active-parameter">Имя параметра или путь к полю JSON через точку</label>
             <input id="assessment-active-parameter" class="text-input" maxlength="64" placeholder="q" />
+            <label for="assessment-active-method">Метод и место параметра</label>
+            <select id="assessment-active-method" class="select-input">
+              <option value="GET:query">GET, query</option>
+              <option value="POST:form">POST, form-urlencoded</option>
+              <option value="POST:json">POST, JSON</option>
+            </select>
+            <label for="assessment-active-body">Тело POST (до 16 КиБ)</label>
+            <textarea id="assessment-active-body" class="text-input mono" rows="3" placeholder='{"q":"тест"}'></textarea>
+            <label for="assessment-active-raw">Или вставьте HTTP/1.x запрос из Caido Replay</label>
+            <textarea id="assessment-active-raw" class="text-input mono" rows="5" placeholder="POST /search HTTP/1.1&#10;Host: staging.example.org&#10;Content-Type: application/json&#10;&#10;{&quot;q&quot;:&quot;test&quot;}"></textarea>
+            <p>Путь и Host должны совпадать с URL выше. Из копии используются метод, тело, Content-Type, Authorization, Cookie, Accept, Accept-Language, X-Requested-With и X-CSRF-Token; остальные заголовки не воспроизводятся.</p>
             <label for="assessment-active-authorization">Authorization для этой проверки (необязательно)</label>
             <input id="assessment-active-authorization" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="Bearer …" />
             <label for="assessment-active-cookie">Cookie для этой проверки (необязательно)</label>
@@ -106,10 +119,41 @@
               <label><input type="checkbox" name="scenario" value="trace" /> Метод TRACE</label>
             </fieldset>
             <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
+            <label for="assessment-active-delay">Пауза между запросами, мс (0–2000)</label>
+            <input id="assessment-active-delay" class="text-input" type="number" min="0" max="2000" step="100" value="250" />
+            <label for="assessment-active-queue">Серия точных URL, по одному в строке (до 10)</label>
+            <textarea id="assessment-active-queue" class="text-input mono" rows="3" placeholder="https://staging.example.org/search?q=one"></textarea>
+            <div class="assessment-actions">
+              <button id="assessment-active-start-queue" class="btn btn-secondary" type="button">Запустить серию</button>
+              <button id="assessment-active-pause-queue" class="btn btn-secondary" type="button" disabled>Пауза</button>
+              <button id="assessment-active-resume-queue" class="btn btn-secondary" type="button" disabled>Продолжить</button>
+            </div>
           </fieldset>
         </form>
         <p id="assessment-active-message" class="assessment-message" role="status"></p>
         <ol id="assessment-active-results" class="assessment-history"></ol>
+      </section>
+
+      <section class="panel assessment-panel" aria-labelledby="assessment-access-title">
+        <h2 id="assessment-access-title">Сравнение доступа к объекту</h2>
+        <p>Укажите URL объекта, который должен принадлежать первой учётной записи. Одинаковый ответ второй записи — сигнал для ручной проверки IDOR/BOLA.</p>
+        <form id="assessment-access-form">
+          <fieldset id="assessment-access-fields" disabled>
+            <label for="assessment-access-url">Точный URL объекта</label>
+            <input id="assessment-access-url" class="text-input" type="url" required maxlength="2048" />
+            <label for="assessment-access-owner-auth">Authorization владельца</label>
+            <input id="assessment-access-owner-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" />
+            <label for="assessment-access-owner-cookie">Cookie владельца</label>
+            <input id="assessment-access-owner-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" />
+            <label for="assessment-access-other-auth">Authorization второй записи</label>
+            <input id="assessment-access-other-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" />
+            <label for="assessment-access-other-cookie">Cookie второй записи</label>
+            <input id="assessment-access-other-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" />
+            <button type="submit" class="btn btn-primary">Сравнить два ответа</button>
+          </fieldset>
+        </form>
+        <p id="assessment-access-message" class="assessment-message" role="status"></p>
+        <ol id="assessment-access-results" class="assessment-history"></ol>
       </section>
 
       <section class="panel assessment-panel assessment-results" aria-labelledby="assessment-results-title">
