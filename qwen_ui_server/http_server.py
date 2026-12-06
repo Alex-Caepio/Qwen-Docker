@@ -483,6 +483,11 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self._send_json(200, scope)
             return
 
+        if path == "/api/assessment/run":
+            status, payload = self.controller.run_http_assessment(body)
+            self._send_json(status, payload)
+            return
+
         if path == "/api/health/refresh":
             health = self.controller.refresh_health()
             self._send_json(200, {"ok": True, "health": health})
