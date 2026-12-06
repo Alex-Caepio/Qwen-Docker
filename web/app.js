@@ -1,4 +1,4 @@
-import { refreshEls } from "./modules/dom.js";
+import { els, refreshEls } from "./modules/dom.js";
 import { initTheme } from "./modules/utils.js";
 import { registerStateCallbacks, updatePhaseTimerTracking } from "./modules/state.js";
 import {
@@ -21,13 +21,17 @@ import {
   initSidebarResponsiveness,
   renderCaidoLoginModal,
   renderLogsBadge,
+  renderLogsModal,
 } from "./modules/modals.js";
 import {
   renderAll,
+  renderApprovalDock,
+  renderAuthBanner,
   renderComposer,
   renderFlags,
   renderHeader,
   renderHealth,
+  renderMcpTools,
   renderPhaseBanner,
   renderPhaseTimersOnly,
   renderScopeCard,
@@ -43,6 +47,18 @@ function init() {
 
   registerStateCallbacks({
     onRenderAll: renderAll,
+    onRenderHeader: renderHeader,
+    onRenderHealth: renderHealth,
+    onRenderFlags: renderFlags,
+    onRenderSessionAndBudget: renderSessionAndBudget,
+    onRenderMcpTools: renderMcpTools,
+    onRenderScopeCard: renderScopeCard,
+    onRenderPhaseBanner: renderPhaseBanner,
+    onRenderMessages: renderMessages,
+    onRenderApprovalDock: renderApprovalDock,
+    onRenderComposer: renderComposer,
+    onRenderCaidoLoginModal: renderCaidoLoginModal,
+    onRenderLogsModal: renderLogsModal,
     onRenderLogs: appendLogToLogsModal,
     onRenderCaidoLogs: appendLogToCaidoModal,
     onRenderLogsBadge: renderLogsBadge,
@@ -50,10 +66,18 @@ function init() {
     onInitialModels: () => handleRefreshModels({ quiet: true }),
     onCancelStreamFlush: cancelScheduledStreamingFlush,
     onStreamRecovered: scheduleStreamingFlush,
+    onApprovalChanged: () => {
+      if (els.approvalJsonDetails) {
+        els.approvalJsonDetails.open = false;
+      }
+    },
+    isLogsModalOpen: () => Boolean(els.logsModal && !els.logsModal.hidden),
+    isCaidoLoginModalOpen: () => Boolean(els.caidoLoginModal && !els.caidoLoginModal.hidden),
   });
 
   registerTransportCallbacks({
     onAssistantDelta: handleAssistantDelta,
+    onRenderAuthBanner: renderAuthBanner,
     onRenderHealth: renderHealth,
     onRenderFlags: renderFlags,
     onRenderMessages: renderMessages,

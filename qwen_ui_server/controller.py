@@ -12,19 +12,16 @@ import queue
 import secrets
 import subprocess
 import threading
-import urllib.parse
+import time
 import uuid
 
+from .assessment_runner import AssessmentInputError, run_assessment
 from .constants import (
     BASE_DIR,
-    CLIENT_IMAGE_NAME,
-    CODE_HYPHEN_RE,
-    CODE_IS_RE,
-    CODE_LABELED_RE,
     DEFAULT_PORT,
+    IMAGE_NAME,
     MAX_LOGS,
     SHELL_IMAGE_NAME,
-    URL_RE,
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
     history_limit_for_provider,
@@ -42,13 +39,22 @@ from .constants import (
 )
 from .docker_ops import (
     SessionResources,
-    build_caido_login_cmd,
     build_child_env,
     build_client_container_cmd,
     build_shell_container_cmd,
+    cleanup_session_resources,
     docker_rm_force,
+    ensure_profiles_volume,
     resolve_security_mode,
 )
+from .docker_probe import (
+    check_caido_token_exists,
+    probe_caido,
+    probe_caido_http,
+    probe_docker,
+    build_caido_status,
+)
+from .event_bus import EventBus, TooManySubscribersError
 from .host_probe import (
     detect_apparmor_loaded,
     detect_host_capabilities,
@@ -59,15 +65,16 @@ from .host_probe import (
 )
 from .llm_probe import (
     build_safe_opener,
-    check_caido_token_exists,
     fallback_models_for,
     fetch_llm_models,
-    probe_caido,
-    probe_docker,
     probe_llm,
     probe_ollama,
 )
-from .assessment_runner import AssessmentInputError, run_assessment
+from .rpc_reducer import RpcEventReducer, new_assistant_message, truncate_tool_output
+from .runners import BuildRunner, CaidoLoginRunner
+
+
+_CAIDO_TOKEN_CACHE_TTL = 60.0
 
 
 class AppController:
@@ -89,16 +96,18 @@ class AppController:
         self._csrf_token = secrets.token_urlsafe(24)
         self.port: int = DEFAULT_PORT
 
-        # Strict lock acquisition order: _lifecycle_lock -> _lock -> _sub_lock.
+        # Strict lock acquisition order: _lifecycle_lock -> _lock -> _event_bus._sub_lock.
         # _rpc_write_lock is never acquired while holding _lock.
         self._lifecycle_lock = threading.Lock()
         self._lock = threading.RLock()
-        self._sub_lock = threading.Lock()
         self._rpc_write_lock = threading.Lock()
         self._assessment_lock = threading.Lock()
-        self._subscribers: set[queue.Queue] = set()
+        self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
-        self._api_key_override: str | None = None
+        self._api_key_overrides: dict[str, str] = {}
+        self._staged_api_key: str | None = None
+        self._retired_secrets: set[str] = set()
+        self._bootstrap_codes: dict[str, float] = {}
 
         env_warnings: list[str] = []
         env_provider = (os.getenv("LLM_PROVIDER") or "ollama").strip().lower()
@@ -120,25 +129,42 @@ class AppController:
         else:
             raw_env_url = raw_env_url.rstrip("/")
 
+        env_req_aa = (os.getenv("QWEN_REQUIRE_APPARMOR") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
         flags: dict = {
             "caido": False,
             "network": False,
             "proxy": False,
             "login": False,
             "security": "auto",
-            "bypass_permissions": True,
+            "bypass_permissions": False,
+            "require_apparmor": env_req_aa,
             "provider": env_provider,
             "model": raw_env_model,
             "base_url": raw_env_url,
         }
         if initial_flags:
             for k, v in initial_flags.items():
-                if k in ("provider", "model", "base_url", "bypass_permissions") and v is None:
+                if (
+                    k in ("provider", "model", "base_url", "bypass_permissions", "require_apparmor")
+                    and v is None
+                ):
                     continue
                 flags[k] = v
 
-        for bkey in ("caido", "network", "proxy", "login", "bypass_permissions"):
-            default_val = True if bkey == "bypass_permissions" else False
+        for bkey in (
+            "caido",
+            "network",
+            "proxy",
+            "login",
+            "bypass_permissions",
+            "require_apparmor",
+        ):
+            default_val = env_req_aa if bkey == "require_apparmor" else False
             val = flags.get(bkey, default_val)
             flags[bkey] = val if isinstance(val, bool) else bool(val)
 
@@ -207,6 +233,8 @@ class AppController:
                 "model": active_model,
                 "api_key_set": bool(eff_key),
                 "key_source": key_source,
+                "api_keys_set": {},
+                "key_sources": {},
                 "detail": env_warnings[0] if env_warnings else "Проверка не выполнялась",
             },
             "caido": {
@@ -243,17 +271,13 @@ class AppController:
             "dirty_since_session": False,
         }
         self._messages: list[dict] = []
+        self._streaming_msg_by_id: dict[str, dict] = {}
         self._pending_approval: dict | None = None
         self._pending_args_by_id: dict[str, dict] = {}
-        self._caido_login: dict = {
-            "running": False,
-            "url": None,
-            "code": None,
-        }
-        self._login_code_from_url = False
         self._logs: collections.deque[dict] = collections.deque(maxlen=MAX_LOGS)
 
         self._session_gen = 0
+        self._pending_bypass_override: bool | None = None
         self._client_proc: subprocess.Popen | None = None
         self._client_name: str | None = None
         self._shell_cid: str | None = None
@@ -261,13 +285,27 @@ class AppController:
         self._active_resources: dict[int, SessionResources] = {}
         self._session_threads: dict[int, threading.Thread] = {}
 
-        self._login_gen = 0
-        self._login_proc: subprocess.Popen | None = None
-        self._login_name: str | None = None
-        self._build_proc: subprocess.Popen | None = None
+        self._health_cv = threading.Condition()
+        self._health_inflight = False
+        self._health_inflight_key: tuple | None = None
+        self._health_committed_key: tuple | None = None
+        self._health_committed_ok = False
+        self._health_gen = 0
+        self._health_commit_gen = 0
+        self._caido_token_cache: tuple[bool | None, float, str | None] | None = None
+
+        self._rpc_reducer = RpcEventReducer(self)
+        self._build_runner = BuildRunner(self)
+        self._caido_login_runner = CaidoLoginRunner(
+            self,
+            docker_rm_fn=lambda name, **kw: docker_rm_force(name, **kw),
+        )
         self._docker_apparmor_ok: bool = False
 
         self._opener = build_safe_opener()
+        keys_set, key_sources = self._llm_key_maps_unlocked()
+        self._health["llm"]["api_keys_set"] = keys_set
+        self._health["llm"]["key_sources"] = key_sources
 
         for warn in env_warnings:
             self.append_log("session", warn)
@@ -283,15 +321,66 @@ class AppController:
     def csrf_token(self) -> str:
         return self._csrf_token
 
+    def issue_bootstrap_code(self, *, ttl_seconds: float = 60.0) -> str:
+        """Issue a single-use short-lived bootstrap code for opening the UI URL."""
+        now = time.monotonic()
+        code = secrets.token_urlsafe(24)
+        with self._lock:
+            expired = [k for k, exp in self._bootstrap_codes.items() if exp <= now]
+            for k in expired:
+                self._bootstrap_codes.pop(k, None)
+            self._bootstrap_codes[code] = now + max(1.0, float(ttl_seconds))
+        return code
+
+    def _match_bootstrap_code_unlocked(self, candidate: str) -> str | None:
+        now = time.monotonic()
+        expired = [k for k, exp in self._bootstrap_codes.items() if exp <= now]
+        for k in expired:
+            self._bootstrap_codes.pop(k, None)
+        matched_key: str | None = None
+        for k in self._bootstrap_codes:
+            if secrets.compare_digest(candidate, k):
+                matched_key = k
+        return matched_key
+
+    def has_bootstrap_code(self, candidate: str) -> bool:
+        """Check whether candidate matches a non-expired bootstrap code without consuming it."""
+        if not candidate or not isinstance(candidate, str):
+            return False
+        with self._lock:
+            return self._match_bootstrap_code_unlocked(candidate) is not None
+
+    def consume_bootstrap_code(self, candidate: str) -> bool:
+        """Consume a valid non-expired bootstrap code exactly once."""
+        if not candidate or not isinstance(candidate, str):
+            return False
+        with self._lock:
+            matched_key = self._match_bootstrap_code_unlocked(candidate)
+            if matched_key is None:
+                return False
+            self._bootstrap_codes.pop(matched_key, None)
+            return True
+
     def _all_known_secrets_unlocked(self) -> tuple[str, ...]:
-        secrets_list: list[str] = []
-        if self._api_key_override:
-            secrets_list.append(self._api_key_override)
+        secrets_list: list[str] = [
+            val for val in self._api_key_overrides.values() if val
+        ]
+        if self._staged_api_key:
+            secrets_list.append(self._staged_api_key)
+        for val in self._retired_secrets:
+            if val:
+                secrets_list.append(val)
         for env_name in ("AIMLAPI_API_KEY", "OPENAI_API_KEY"):
             val = (os.getenv(env_name) or "").strip()
             if val:
                 secrets_list.append(val)
         return tuple(secrets_list)
+
+    def redact_text(self, text: str) -> str:
+        """Scrub known API keys and credentials from text."""
+        with self._lock:
+            extra = self._all_known_secrets_unlocked()
+        return redact_secret(text, extra_secrets=extra)
 
     def run_http_assessment(self, body: dict) -> tuple[int, dict]:
         """Run bounded checks using the current on-disk scope, one run at a time."""
@@ -334,6 +423,7 @@ class AppController:
             if new_content != self._scope.get("content"):
                 self._scope["content"] = new_content
                 self._state_seq += 1
+                self._emit_domain_unlocked("scope")
 
     def _snapshot_unlocked(self) -> dict:
         return {
@@ -348,6 +438,49 @@ class AppController:
             "logs": [dict(entry) for entry in self._logs],
         }
 
+    # ------------------------------------------------------------------
+    # Component delegation accessors (test/backwards-compat properties)
+    # ------------------------------------------------------------------
+    @property
+    def _subscribers(self) -> set[queue.Queue]:
+        return self._event_bus.subscribers
+
+    @property
+    def _build_proc(self) -> subprocess.Popen | None:
+        return self._build_runner._proc
+
+    @_build_proc.setter
+    def _build_proc(self, proc: subprocess.Popen | None) -> None:
+        self._build_runner._proc = proc
+
+    @property
+    def _caido_login(self) -> dict:
+        return self._caido_login_runner._state
+
+    @property
+    def _login_gen(self) -> int:
+        return self._caido_login_runner._gen
+
+    @_login_gen.setter
+    def _login_gen(self, val: int) -> None:
+        self._caido_login_runner._gen = val
+
+    @property
+    def _login_proc(self) -> subprocess.Popen | None:
+        return self._caido_login_runner._proc
+
+    @_login_proc.setter
+    def _login_proc(self, proc: subprocess.Popen | None) -> None:
+        self._caido_login_runner._proc = proc
+
+    @property
+    def _login_name(self) -> str | None:
+        return self._caido_login_runner._name
+
+    @_login_name.setter
+    def _login_name(self, name: str | None) -> None:
+        self._caido_login_runner._name = name
+
     def get_state(self) -> dict:
         self._sync_scope_from_disk()
         with self._lock:
@@ -357,25 +490,33 @@ class AppController:
         with self._lock:
             return self._state_seq
 
-    def subscribe_with_snapshot(self) -> tuple[queue.Queue, dict]:
+    def subscribe_with_snapshot(
+        self, max_subscribers: int | None = None
+    ) -> tuple[queue.Queue, dict]:
         """Atomically capture state snapshot and register a new SSE subscriber queue."""
         self._sync_scope_from_disk()
-        q: queue.Queue = queue.Queue(maxsize=4096)
         with self._lock:
-            snapshot = self._snapshot_unlocked()
-            with self._sub_lock:
-                self._subscribers.add(q)
+            q = self._event_bus.register(max_subscribers=max_subscribers)
+            try:
+                snapshot = self._snapshot_unlocked()
+            except Exception:
+                self._event_bus.remove(q)
+                raise
         return q, snapshot
 
-    def add_subscriber(self) -> queue.Queue:
-        q: queue.Queue = queue.Queue(maxsize=4096)
-        with self._sub_lock:
-            self._subscribers.add(q)
-        return q
-
     def remove_subscriber(self, q: queue.Queue) -> None:
-        with self._sub_lock:
-            self._subscribers.discard(q)
+        self._event_bus.remove(q)
+
+    def _publish_unlocked(
+        self,
+        event_name: str,
+        payload_json: str,
+        *,
+        state_seq: int | None = None,
+    ) -> None:
+        """Publish an event while holding self._lock (strict _lock -> _sub_lock order)."""
+        cur_seq = self._state_seq if state_seq is None else state_seq
+        self._event_bus.publish(event_name, payload_json, state_seq=cur_seq)
 
     def _publish(
         self,
@@ -384,64 +525,78 @@ class AppController:
         *,
         state_seq: int | None = None,
     ) -> None:
-        dead: list[queue.Queue] = []
-        item = (event_name, payload_json)
-        with self._sub_lock:
-            subs = list(self._subscribers)
-        if not subs:
-            return
         cur_seq = state_seq if state_seq is not None else self.get_state_seq()
-        for q in subs:
-            try:
-                q.put_nowait(item)
-            except queue.Full:
-                while True:
-                    try:
-                        q.get_nowait()
-                    except queue.Empty:
-                        break
-                resync_payload = json.dumps({"state_seq": cur_seq}, ensure_ascii=False)
-                try:
-                    q.put_nowait(("resync", resync_payload))
-                except queue.Full:
-                    try:
-                        q.put_nowait(None)
-                    except queue.Full:
-                        pass
-                    dead.append(q)
-        if dead:
-            with self._sub_lock:
-                for q in dead:
-                    self._subscribers.discard(q)
+        self._event_bus.publish(event_name, payload_json, state_seq=cur_seq)
+
+    def _emit_domain_unlocked(
+        self,
+        event_name: str,
+        *,
+        msg: dict | None = None,
+    ) -> None:
+        """Build and atomically enqueue a domain SSE event while holding self._lock."""
+        if self._shutdown_event.is_set() or not self._event_bus.has_subscribers():
+            return
+        seq = self._state_seq
+        if event_name == "state":
+            payload_obj = self._snapshot_unlocked()
+        elif event_name == "health":
+            payload_obj = {"state_seq": seq, "health": copy.deepcopy(self._health)}
+        elif event_name == "scope":
+            payload_obj = {"state_seq": seq, "scope": dict(self._scope)}
+        elif event_name == "session_status":
+            payload_obj = {
+                "state_seq": seq,
+                "session": copy.deepcopy(self._session),
+                "pending_approval": copy.deepcopy(self._pending_approval),
+            }
+        elif event_name == "caido_login":
+            payload_obj = {"state_seq": seq, "caido_login": dict(self._caido_login)}
+        elif event_name == "message":
+            payload_obj = {
+                "state_seq": seq,
+                "message": copy.deepcopy(msg),
+                "session": copy.deepcopy(self._session),
+                "pending_approval": copy.deepcopy(self._pending_approval),
+            }
+        else:
+            raise ValueError(f"Unknown SSE domain event: {event_name}")
+        payload = json.dumps(payload_obj, ensure_ascii=False)
+        self._publish_unlocked(event_name, payload, state_seq=seq)
 
     def _broadcast_state(self) -> None:
-        if self._shutdown_event.is_set():
-            return
         with self._lock:
-            snap = self._snapshot_unlocked()
-        payload = json.dumps(snap, ensure_ascii=False)
-        self._publish("state", payload, state_seq=snap["state_seq"])
+            self._emit_domain_unlocked("state")
+
+    def _append_log_unlocked(self, source: str, text: str) -> None:
+        clean = strip_ansi(text).rstrip("\r\n")
+        if not clean:
+            return
+        self._log_seq += 1
+        entry = {
+            "seq": self._log_seq,
+            "ts": now_iso(),
+            "source": source,
+            "text": clean,
+        }
+        self._logs.append(entry)
+        if not self._shutdown_event.is_set() and self._event_bus.has_subscribers():
+            payload = json.dumps(entry, ensure_ascii=False)
+            self._event_bus.publish("log", payload, state_seq=self._state_seq)
 
     def append_log(self, source: str, text: str) -> None:
         clean = strip_ansi(text).rstrip("\r\n")
         if not clean:
             return
         with self._lock:
-            self._log_seq += 1
-            entry = {
-                "seq": self._log_seq,
-                "ts": now_iso(),
-                "source": source,
-                "text": clean,
-            }
-            self._logs.append(entry)
-            cur_seq = self._state_seq
-        if not self._shutdown_event.is_set():
-            self._publish(
-                "log",
-                json.dumps(entry, ensure_ascii=False),
-                state_seq=cur_seq,
-            )
+            self._append_log_unlocked(source, clean)
+
+    def _append_message_unlocked(self, msg: dict) -> bool:
+        return self._rpc_reducer.append_message_unlocked(msg)
+
+    @staticmethod
+    def _truncate_tool_output(output: str) -> str:
+        return truncate_tool_output(output)
 
     # ------------------------------------------------------------------
     # API Key & Model Discovery
@@ -450,9 +605,18 @@ class AppController:
         prov = str(
             provider or self._session["flags"].get("provider") or "ollama"
         ).strip().lower()
+        if prov == "ollama":
+            return "", "none"
+        override = self._api_key_overrides.get(prov, "")
+        if (
+            not override
+            and self._staged_api_key
+            and self._session["flags"].get("provider") == "ollama"
+        ):
+            override = self._staged_api_key
         return resolve_api_key(
             prov,
-            session_override=self._api_key_override or "",
+            session_override=override,
             env=os.environ,
         )
 
@@ -460,41 +624,103 @@ class AppController:
         with self._lock:
             return self._effective_api_key_unlocked(provider)
 
-    def set_api_key(self, raw_key: str) -> tuple[int, dict]:
+    def _llm_key_maps_unlocked(self) -> tuple[dict[str, bool], dict[str, str]]:
+        keys_set: dict[str, bool] = {}
+        key_sources: dict[str, str] = {}
+        for prov in ("aimlapi", "openai"):
+            eff_key, src = self._effective_api_key_unlocked(prov)
+            keys_set[prov] = bool(eff_key)
+            key_sources[prov] = src
+        return keys_set, key_sources
+
+    def set_api_key(
+        self, raw_key: str, provider: str | None = None
+    ) -> tuple[int, dict]:
         if not isinstance(raw_key, str):
             return 400, {"error": "Поле api_key должно быть строкой"}
+        if provider is not None and not isinstance(provider, str):
+            return 400, {"error": "Поле provider должно быть строкой"}
+        req_prov = provider.strip().lower() if provider is not None else ""
+        if req_prov and req_prov not in VALID_PROVIDERS:
+            return 400, {"error": f"Неизвестный провайдер: {req_prov}"}
         if not validate_api_key(raw_key):
             return 400, {
                 "error": "API-ключ должен содержать только печатные ASCII-символы без пробелов и управляющих символов"
             }
         key = raw_key.strip()
+        if req_prov == "ollama" and key:
+            return 400, {"error": "Провайдер ollama не использует API-ключ"}
+
+        sync_rpc_provider: str | None = None
+        sync_rpc_key: str | None = None
+        sync_rpc_gen: int | None = None
+        sync_rpc_proc: subprocess.Popen | None = None
 
         with self._lock:
+            active_prov = str(
+                self._session["flags"].get("provider") or "ollama"
+            ).strip().lower()
+            target_prov = req_prov or active_prov
+            for prev_val in self._api_key_overrides.values():
+                if prev_val:
+                    self._retired_secrets.add(prev_val)
+            if self._staged_api_key:
+                self._retired_secrets.add(self._staged_api_key)
             if not key:
-                self._api_key_override = None
-                log_msg = "API-ключ сессии сброшен."
+                if req_prov:
+                    self._api_key_overrides.pop(req_prov, None)
+                    if req_prov == "ollama":
+                        self._staged_api_key = None
+                    log_msg = f"API-ключ сессии ({req_prov}) сброшен."
+                elif active_prov in ("aimlapi", "openai"):
+                    self._api_key_overrides.pop(active_prov, None)
+                    self._staged_api_key = None
+                    log_msg = f"API-ключ сессии ({active_prov}) сброшен."
+                else:
+                    self._staged_api_key = None
+                    self._api_key_overrides.clear()
+                    log_msg = "API-ключ сессии сброшен."
+            elif target_prov in ("aimlapi", "openai"):
+                self._api_key_overrides[target_prov] = key
+                self._staged_api_key = None
+                log_msg = f"API-ключ ({target_prov}) задан в памяти сессии."
             else:
-                self._api_key_override = key
+                self._staged_api_key = key
                 log_msg = "API-ключ задан в памяти сессии."
 
+            if (
+                self._session["status"] == "running"
+                and self._client_proc is not None
+                and target_prov == active_prov
+                and active_prov in ("aimlapi", "openai")
+            ):
+                active_eff_key, _ = self._effective_api_key_unlocked(active_prov)
+                sync_rpc_provider = active_prov
+                sync_rpc_key = active_eff_key
+                sync_rpc_gen = self._session_gen
+                sync_rpc_proc = self._client_proc
+
             llm_health = dict(self._health.get("llm") or {})
-            provider = str(
+            health_prov = str(
                 llm_health.get("provider")
                 or self._session["flags"].get("provider")
                 or "ollama"
-            )
-            eff_key, key_source = self._effective_api_key_unlocked(provider)
-            if provider == "ollama" and self._api_key_override:
+            ).strip().lower()
+            eff_key, key_source = self._effective_api_key_unlocked(health_prov)
+            if health_prov == "ollama" and self._staged_api_key:
                 # Preserve visibility in UI when user enters a key while switching from ollama.
                 llm_health["api_key_set"] = True
                 llm_health["key_source"] = "session"
             else:
                 llm_health["api_key_set"] = bool(eff_key)
                 llm_health["key_source"] = key_source
-            if provider == "aimlapi" and not eff_key:
+            keys_set, key_sources = self._llm_key_maps_unlocked()
+            llm_health["api_keys_set"] = keys_set
+            llm_health["key_sources"] = key_sources
+            if health_prov == "aimlapi" and not eff_key:
                 llm_health["ok"] = False
                 llm_health["detail"] = "Не задан API-ключ AIMLAPI_API_KEY"
-            elif provider in ("aimlapi", "openai") and eff_key:
+            elif health_prov in ("aimlapi", "openai") and eff_key:
                 if not llm_health.get("ok") and (
                     "ключ" in str(llm_health.get("detail") or "").lower()
                 ):
@@ -503,9 +729,34 @@ class AppController:
                     )
             self._health["llm"] = llm_health
             self._state_seq += 1
+            self._append_log_unlocked("session", log_msg)
+            if sync_rpc_provider is None:
+                self._emit_domain_unlocked("health")
 
-        self.append_log("session", log_msg)
-        self._broadcast_state()
+        if sync_rpc_provider is not None and sync_rpc_key is not None:
+            ok_rpc, err_rpc = self._send_rpc_cmd(
+                {
+                    "cmd": "set_api_key",
+                    "provider": sync_rpc_provider,
+                    "api_key": sync_rpc_key,
+                },
+                expected_gen=sync_rpc_gen,
+                expected_proc=sync_rpc_proc,
+            )
+            if not ok_rpc:
+                err_msg = err_rpc or "Ошибка передачи API-ключа контейнеру сессии"
+                with self._lock:
+                    self._append_log_unlocked("error", err_msg)
+                    if self._session_gen == sync_rpc_gen:
+                        self._session["last_error"] = err_msg
+                        self._state_seq += 1
+                        self._emit_domain_unlocked("session_status")
+                    self._emit_domain_unlocked("health")
+                if self._session_gen != sync_rpc_gen:
+                    return 409, {"error": err_msg}
+                return 500, {"error": err_msg}
+            with self._lock:
+                self._emit_domain_unlocked("health")
         return 200, {"ok": True, "state": self.get_state()}
 
     def fetch_llm_models(
@@ -570,7 +821,7 @@ class AppController:
             resolved_url = resolve_base_url(prov, explicit_url)
             if resolved_url != configured_url:
                 if not allow_custom_url:
-                    return 403, {
+                    return 400, {
                         "ok": False,
                         "provider": prov,
                         "error": "Передача пользовательского base_url через GET запрещена; используйте POST /api/llm/models",
@@ -667,61 +918,145 @@ class AppController:
             client_img = docker_info.get("client_image")
         return check_caido_token_exists(docker_info, image_name=client_img)
 
+    def _cached_caido_token_exists(
+        self, docker_info: dict | None, *, force: bool = False
+    ) -> bool | None:
+        """Return cached Caido token existence within TTL unless forced."""
+        if not isinstance(docker_info, dict) or not docker_info.get("ok"):
+            return None
+        client_img = docker_info.get("client_image")
+        if not force:
+            with self._lock:
+                cached = self._caido_token_cache
+            if cached is not None:
+                c_val, c_ts, c_img = cached
+                if (
+                    c_img == client_img
+                    and c_val is not None
+                    and (time.monotonic() - c_ts) < _CAIDO_TOKEN_CACHE_TTL
+                ):
+                    return c_val
+        val = self.check_caido_token_exists(docker_info)
+        if val is not None:
+            with self._lock:
+                self._caido_token_cache = (val, time.monotonic(), client_img)
+        return val
+
     def _probe_caido(self, docker_info: dict) -> dict:
         client_img = (
             docker_info.get("client_image")
             if isinstance(docker_info, dict)
             else None
         )
+        token_state = self._cached_caido_token_exists(docker_info)
         return probe_caido(
             self.caido_cert_path,
             docker_info,
             client_image=client_img,
+            token_state=token_state,
+        )
+
+    def _health_probe_key_unlocked(self) -> tuple:
+        cur_flags = self._session["flags"]
+        return (
+            self._session_gen,
+            str(cur_flags.get("provider") or "ollama"),
+            str(cur_flags.get("base_url") or ""),
+            str(cur_flags.get("model") or ""),
+            tuple(sorted(self._api_key_overrides.items())),
+            self._staged_api_key,
         )
 
     def refresh_health(self) -> dict:
-        with self._lock:
-            snap_gen = self._session_gen
-            snap_flags = dict(self._session["flags"])
-            snap_provider = str(snap_flags.get("provider") or "ollama")
-            snap_url = str(snap_flags.get("base_url") or "")
-            snap_model = str(snap_flags.get("model") or "")
-            snap_key = self._api_key_override
+        """Run health probes with single-flight coalescing and monotonic commit ordering."""
+        joined_gen: int | None = None
+        break_to_return = False
+        my_health_gen = 0
+        desired_key: tuple = ()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            fut_ollama = pool.submit(self._probe_ollama)
-            fut_docker = pool.submit(self._probe_docker)
-            fut_llm = (
-                pool.submit(self._probe_llm) if snap_provider != "ollama" else None
-            )
-            ollama = fut_ollama.result()
-            docker = fut_docker.result()
-            llm = (
-                fut_llm.result()
-                if fut_llm is not None
-                else self._probe_llm(provider="ollama", ollama_info=ollama)
-            )
-        caido = self._probe_caido(docker)
+        while True:
+            with self._lock:
+                desired_key = self._health_probe_key_unlocked()
+            with self._health_cv:
+                if not self._health_inflight:
+                    if (
+                        joined_gen is not None
+                        and self._health_committed_ok
+                        and self._health_committed_key == desired_key
+                    ):
+                        break_to_return = True
+                        break
+                    self._health_inflight = True
+                    self._health_inflight_key = desired_key
+                    self._health_gen += 1
+                    my_health_gen = self._health_gen
+                    break
+                if self._health_inflight_key == desired_key:
+                    joined_gen = self._health_gen
+                self._health_cv.wait()
 
-        with self._lock:
-            docker["building"] = bool(self._health["docker"].get("building"))
-            self._health["ollama"] = ollama
-            self._health["docker"] = docker
-            self._health["caido"] = caido
+        if break_to_return:
+            with self._lock:
+                return copy.deepcopy(self._health)
 
-            cur_flags = self._session["flags"]
-            same_llm_target = (
-                self._session_gen == snap_gen
-                and cur_flags.get("provider") == snap_provider
-                and cur_flags.get("base_url") == snap_url
-                and cur_flags.get("model") == snap_model
-                and self._api_key_override == snap_key
-            )
-            if same_llm_target:
-                self._health["llm"] = llm
-            self._state_seq += 1
-        self._broadcast_state()
-        return self.get_state()["health"]
+        snap_provider = str(desired_key[1])
+        custom_caido = (
+            "_probe_caido" in self.__dict__
+            or type(self)._probe_caido is not AppController._probe_caido
+        )
+        committed_ok = False
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                fut_ollama = pool.submit(self._probe_ollama)
+                fut_docker = pool.submit(self._probe_docker)
+                fut_llm = (
+                    pool.submit(self._probe_llm) if snap_provider != "ollama" else None
+                )
+                fut_caido_http = (
+                    None
+                    if custom_caido
+                    else pool.submit(probe_caido_http, self.caido_cert_path)
+                )
+                ollama = fut_ollama.result()
+                docker = fut_docker.result()
+                llm = (
+                    fut_llm.result()
+                    if fut_llm is not None
+                    else self._probe_llm(provider="ollama", ollama_info=ollama)
+                )
+                if custom_caido:
+                    caido = self._probe_caido(docker)
+                else:
+                    assert fut_caido_http is not None
+                    caido_http = fut_caido_http.result()
+                    token_state = self._cached_caido_token_exists(docker)
+                    caido = build_caido_status(caido_http, token_state)
+
+            with self._lock:
+                if my_health_gen >= self._health_commit_gen:
+                    self._health_commit_gen = my_health_gen
+                    docker["building"] = bool(self._health["docker"].get("building"))
+                    self._health["ollama"] = ollama
+                    self._health["docker"] = docker
+                    self._health["caido"] = caido
+
+                    if self._health_probe_key_unlocked() == desired_key:
+                        keys_set, key_sources = self._llm_key_maps_unlocked()
+                        llm["api_keys_set"] = keys_set
+                        llm["key_sources"] = key_sources
+                        self._health["llm"] = llm
+                    self._state_seq += 1
+                    self._emit_domain_unlocked("health")
+                result_health = copy.deepcopy(self._health)
+            committed_ok = True
+            return result_health
+        finally:
+            with self._health_cv:
+                self._health_inflight = False
+                self._health_inflight_key = None
+                self._health_committed_key = desired_key
+                self._health_committed_ok = committed_ok
+                self._health_cv.notify_all()
 
     # ------------------------------------------------------------------
     # SCOPE.md API
@@ -745,8 +1080,8 @@ class AppController:
             self._scope["content"] = content
             self._state_seq += 1
             scope_copy = dict(self._scope)
-        self.append_log("scope", "Файл SCOPE.md обновлён на хосте.")
-        self._broadcast_state()
+            self._append_log_unlocked("scope", "Файл SCOPE.md обновлён на хосте.")
+            self._emit_domain_unlocked("scope")
         return scope_copy
 
     # ------------------------------------------------------------------
@@ -782,6 +1117,8 @@ class AppController:
         apparmor_enabled: bool | None = None,
         selinux_enforcing: bool | None = None,
         client_image: str | None = None,
+        pass_api_key_via_env: bool = False,
+        require_apparmor: bool | None = None,
     ) -> list[str]:
         with self._lock:
             caps = dict(self._host_caps)
@@ -810,6 +1147,8 @@ class AppController:
             apparmor_enabled=aa_enabled,
             selinux_enforcing=selinux,
             client_image=img,
+            pass_api_key_via_env=pass_api_key_via_env,
+            require_apparmor=require_apparmor,
             log_fn=self.append_log,
         )
 
@@ -829,6 +1168,7 @@ class AppController:
             self._client_name = None
             self._shell_cid = None
             self._ipc_volume = None
+            self._pending_bypass_override = None
             if reset_status:
                 self._session["status"] = "stopped"
                 self._session["phase"] = "idle"
@@ -838,14 +1178,13 @@ class AppController:
                 self._session["history_bytes"] = 0
                 self._pending_approval = None
                 self._pending_args_by_id.clear()
+                self._streaming_msg_by_id.clear()
                 self._finalize_streaming_messages_unlocked()
                 self._state_seq += 1
 
         if res is not None:
             res.cleanup_once(log_fn=self.append_log)
         else:
-            from .docker_ops import cleanup_session_resources
-
             cleanup_session_resources(
                 client_proc,
                 client_name,
@@ -882,6 +1221,12 @@ class AppController:
                     return None, f"Поле {key} должно быть булевым"
                 new_flags[key] = val
 
+        if "require_apparmor" in req_flags and req_flags["require_apparmor"] is not None:
+            val = req_flags["require_apparmor"]
+            if not isinstance(val, bool):
+                return None, "Поле require_apparmor должно быть булевым"
+            new_flags["require_apparmor"] = val
+
         if "bypass_permissions" in req_flags and req_flags["bypass_permissions"] is not None:
             val = req_flags["bypass_permissions"]
             if not isinstance(val, bool):
@@ -894,6 +1239,7 @@ class AppController:
                 return None, f"Неизвестный режим изоляции: {sec}"
             new_flags["security"] = sec.strip()
 
+        cur_prov = str(cur_flags.get("provider") or "ollama").strip().lower()
         if "provider" in req_flags and req_flags["provider"] is not None:
             raw_prov = req_flags["provider"]
             if not isinstance(raw_prov, str):
@@ -902,6 +1248,20 @@ class AppController:
             if prov not in VALID_PROVIDERS:
                 return None, f"Неизвестный провайдер: {prov}"
             new_flags["provider"] = prov
+
+        provider_changed = str(new_flags.get("provider") or "ollama") != cur_prov
+        new_prov = str(new_flags.get("provider") or "ollama")
+        if provider_changed:
+            if "model" not in req_flags:
+                cur_model = str(cur_flags.get("model") or "").strip()
+                if cur_model != resolve_model(new_prov, ""):
+                    new_flags["model"] = ""
+            if "base_url" not in req_flags:
+                cur_url = str(cur_flags.get("base_url") or "").strip()
+                if cur_url and resolve_base_url(new_prov, cur_url) != resolve_base_url(
+                    new_prov, ""
+                ):
+                    new_flags["base_url"] = ""
 
         if "model" in req_flags:
             raw_model = req_flags["model"]
@@ -941,30 +1301,65 @@ class AppController:
             )
         return new_flags, None
 
-    def start_session(self, req_flags: dict | None = None) -> tuple[bool, str | None]:
+    def start_session_with_status(
+        self,
+        req_flags: dict | None = None,
+        *,
+        confirm_base_url: bool = False,
+    ) -> tuple[int, str | None]:
+        """Validate session flags, reconcile lifecycle, and return HTTP status + error."""
         with self._lifecycle_lock:
             if self._shutdown_event.is_set():
-                return False, "Сервер завершает работу"
+                return 503, "Сервер завершает работу"
 
             with self._lock:
                 if self._health["docker"].get("building"):
-                    return False, "Дождитесь завершения сборки образа"
+                    return 409, "Дождитесь завершения сборки образа"
                 new_flags, err = self._validate_session_flags(
                     self._session["flags"], req_flags
                 )
                 if err is not None or new_flags is None:
-                    return False, err
+                    return 400, err
+
+                prov = str(new_flags.get("provider") or "ollama")
+                new_url_raw = str(new_flags.get("base_url") or "").strip()
+                if new_url_raw:
+                    resolved_new = resolve_base_url(prov, new_url_raw)
+                    default_url = resolve_base_url(prov, "")
+                    cur_flags = self._session["flags"]
+                    cur_configured = (
+                        resolve_base_url(
+                            prov, str(cur_flags.get("base_url") or "").strip()
+                        )
+                        if cur_flags.get("provider") == prov
+                        and str(cur_flags.get("base_url") or "").strip()
+                        else ""
+                    )
+                    confirmed = bool(confirm_base_url) or (
+                        isinstance(req_flags, dict)
+                        and req_flags.get("confirm_base_url") is True
+                    )
+                    if (
+                        resolved_new != default_url
+                        and resolved_new != cur_configured
+                        and not confirmed
+                    ):
+                        return (
+                            400,
+                            "Требуется confirm_base_url=true для пользовательского Base URL",
+                        )
 
             self._stop_session_under_lifecycle_lock(reset_status=False)
 
             if self._shutdown_event.is_set():
-                return False, "Сервер завершает работу"
+                return 503, "Сервер завершает работу"
 
             with self._lock:
                 self._session_gen += 1
                 gen = self._session_gen
                 res = SessionResources(gen)
                 self._active_resources[gen] = res
+                self._pending_bypass_override = None
 
                 self._session["status"] = "starting"
                 self._session["phase"] = "idle"
@@ -978,11 +1373,17 @@ class AppController:
                 self._session["history_bytes"] = 0
                 self._session["last_error"] = None
                 self._messages = []
+                self._streaming_msg_by_id.clear()
                 self._pending_approval = None
                 self._pending_args_by_id.clear()
                 self._scope["dirty_since_session"] = False
+                self._caido_token_cache = None
 
                 prov = str(new_flags.get("provider") or "ollama")
+                if prov in ("aimlapi", "openai") and self._staged_api_key:
+                    if prov not in self._api_key_overrides:
+                        self._api_key_overrides[prov] = self._staged_api_key
+                    self._staged_api_key = None
                 eff_key, key_source = self._effective_api_key_unlocked(prov)
                 resolved_url = resolve_base_url(prov, str(new_flags.get("base_url") or ""))
                 resolved_model = resolve_model(prov, str(new_flags.get("model") or ""))
@@ -991,6 +1392,7 @@ class AppController:
                     prev_llm.get("provider") != prov
                     or prev_llm.get("url") != redact_url_credentials(resolved_url)
                 )
+                keys_set, key_sources = self._llm_key_maps_unlocked()
                 prev_llm.update(
                     {
                         "provider": prov,
@@ -998,6 +1400,8 @@ class AppController:
                         "model": resolved_model,
                         "api_key_set": bool(eff_key),
                         "key_source": key_source,
+                        "api_keys_set": keys_set,
+                        "key_sources": key_sources,
                     }
                 )
                 if changed_target:
@@ -1015,24 +1419,50 @@ class AppController:
                     daemon=True,
                 )
                 self._session_threads[gen] = t
+                self._emit_domain_unlocked("state")
 
-            self._broadcast_state()
             t.start()
-            return True, None
+            return 200, None
+
+    def start_session(
+        self,
+        req_flags: dict | None = None,
+        *,
+        confirm_base_url: bool = False,
+    ) -> tuple[bool, str | None]:
+        status, err = self.start_session_with_status(
+            req_flags, confirm_base_url=confirm_base_url
+        )
+        return status == 200, err
 
     def _fail_session(self, gen: int, message: str) -> None:
-        self.append_log("session", f"Ошибка: {message}")
         with self._lock:
+            self._append_log_unlocked("session", f"Ошибка: {message}")
             if gen != self._session_gen:
                 return
             self._session["status"] = "error"
             self._session["phase"] = "idle"
             self._session["last_error"] = message
             self._pending_approval = None
+            self._pending_bypass_override = None
             self._pending_args_by_id.clear()
+            self._streaming_msg_by_id.clear()
             self._finalize_streaming_messages_unlocked()
             self._state_seq += 1
-        self._broadcast_state()
+            self._emit_domain_unlocked("state")
+
+    def _redact_session_line(
+        self, text: str, eff_key: str, extra_secrets: tuple[str, ...]
+    ) -> str:
+        scrubbed = redact_secret(text, eff_key, extra_secrets=extra_secrets)
+        return self.redact_text(scrubbed)
+
+    def _is_session_aborted(self, gen: int, res: SessionResources) -> bool:
+        with res._lock:
+            if res.aborted:
+                return True
+        with self._lock:
+            return gen != self._session_gen or self._shutdown_event.is_set()
 
     def _run_session_thread(self, gen: int, res: SessionResources) -> None:
         stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
@@ -1073,25 +1503,59 @@ class AppController:
                     self._scope_size = size
                     self._scope["content"] = content
                     self._state_seq += 1
+                    self._emit_domain_unlocked("scope")
 
             docker_probe = self._probe_docker()
             with self._lock:
                 self._health["docker"] = docker_probe
                 self._state_seq += 1
+                self._emit_domain_unlocked("health")
             if not docker_probe.get("ok"):
                 self._fail_session(
                     gen, docker_probe.get("detail") or "Docker недоступен"
                 )
                 return
 
+            env_req_aa = (os.getenv("QWEN_REQUIRE_APPARMOR") or "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            if (flags.get("require_apparmor") or env_req_aa) and (
+                not docker_probe.get("apparmor_loaded")
+                or not docker_probe.get("apparmor_enabled", True)
+                or self._resolve_security_mode(
+                    str(flags.get("security", "auto")),
+                    bool(docker_probe.get("apparmor_loaded")),
+                )
+                != "apparmor"
+            ):
+                self._fail_session(
+                    gen,
+                    "Профиль AppArmor 'qwen-browser' не загружен (режим require_apparmor). "
+                    "Выполните: sudo apparmor_parser -r -W qwen-browser.apparmor",
+                )
+                return
+
             if flags.get("caido"):
                 token_exists = self.check_caido_token_exists(docker_probe)
+                if token_exists is not None:
+                    with self._lock:
+                        self._caido_token_cache = (
+                            token_exists,
+                            time.monotonic(),
+                            docker_probe.get("client_image"),
+                        )
                 if token_exists is False:
                     self._fail_session(
                         gen,
                         "Токен Caido не найден в томе qwen-state. Выполните «Авторизация Caido» перед запуском с --caido.",
                     )
                     return
+
+            if self._is_session_aborted(gen, res):
+                return
 
             vol_res = subprocess.run(
                 ["docker", "volume", "create"],
@@ -1106,7 +1570,16 @@ class AppController:
                 return
             ipc_vol = vol_res.stdout.strip()
             with res._lock:
-                res.ipc_volume = ipc_vol
+                if res.aborted:
+                    aborted_vol = ipc_vol
+                else:
+                    aborted_vol = ""
+                    res.ipc_volume = ipc_vol
+            if aborted_vol:
+                cleanup_session_resources(
+                    None, None, None, aborted_vol, log_fn=self.append_log
+                )
+                return
 
             with self._lock:
                 if gen != self._session_gen or self._shutdown_event.is_set():
@@ -1128,16 +1601,24 @@ class AppController:
                 or probe_single_img
                 or default_client_img
             )
+            if shell_image == IMAGE_NAME and client_image != IMAGE_NAME:
+                self.append_log(
+                    "session",
+                    f"Внимание: используется устаревший fallback-образ {IMAGE_NAME} для shell вместо {SHELL_IMAGE_NAME}.",
+                )
             shell_name = f"qwen-ui-shell-{os.getpid()}-{gen}"
             shell_cmd = build_shell_container_cmd(
                 shell_name=shell_name,
                 ipc_vol=ipc_vol,
                 net_mode=net_mode,
                 shell_image=shell_image,
+                base_dir=self.base_dir,
             )
 
             # Register deterministic container name BEFORE docker run so timeouts still clean up.
             with res._lock:
+                if res.aborted:
+                    return
                 res.shell_cid = shell_name
             with self._lock:
                 if gen != self._session_gen or self._shutdown_event.is_set():
@@ -1157,7 +1638,16 @@ class AppController:
                 return
             shell_cid = shell_res.stdout.strip() or shell_name
             with res._lock:
-                res.shell_cid = shell_cid
+                if res.aborted:
+                    aborted_shell = shell_cid
+                else:
+                    aborted_shell = ""
+                    res.shell_cid = shell_cid
+            if aborted_shell:
+                cleanup_session_resources(
+                    None, None, aborted_shell, None, log_fn=self.append_log
+                )
+                return
 
             with self._lock:
                 if gen != self._session_gen or self._shutdown_event.is_set():
@@ -1165,10 +1655,24 @@ class AppController:
                 self._shell_cid = shell_cid
                 # Re-read live flags right before spawning client (captures bypass toggle while starting).
                 live_flags = dict(self._session["flags"])
-                key_override = self._api_key_override
+                self._pending_bypass_override = None
+                key_override = (
+                    self._api_key_overrides.get(provider, "")
+                    if provider in ("aimlapi", "openai")
+                    else ""
+                )
                 extra_secrets = self._all_known_secrets_unlocked()
 
             apparmor_loaded = bool(docker_probe.get("apparmor_loaded"))
+            if live_flags.get("login") and not live_flags.get("caido"):
+                prof_ok, prof_err = ensure_profiles_volume(client_image)
+                if not prof_ok:
+                    self._fail_session(
+                        gen,
+                        f"Не удалось подготовить том профилей браузера qwen-profiles: {prof_err}",
+                    )
+                    return
+
             client_name = f"qwen-ui-client-{os.getpid()}-{gen}"
             client_cmd = self.build_client_container_cmd(
                 client_name=client_name,
@@ -1178,6 +1682,7 @@ class AppController:
                 apparmor_enabled=bool(docker_probe.get("apparmor_enabled", True)),
                 selinux_enforcing=bool(docker_probe.get("selinux", False)),
                 client_image=client_image,
+                pass_api_key_via_env=False,
             )
 
             eff_sec = self._resolve_security_mode(
@@ -1188,7 +1693,7 @@ class AppController:
                     return
                 self._session["effective_security"] = eff_sec
                 self._state_seq += 1
-            self._broadcast_state()
+                self._emit_domain_unlocked("session_status")
 
             eff_model = resolve_model(provider, str(live_flags.get("model") or ""))
             self.append_log(
@@ -1204,7 +1709,12 @@ class AppController:
             )
 
             with res._lock:
+                if res.aborted:
+                    return
                 res.client_name = client_name
+            with self._lock:
+                if gen != self._session_gen or self._shutdown_event.is_set():
+                    return
             client_proc = subprocess.Popen(
                 client_cmd,
                 stdin=subprocess.PIPE,
@@ -1217,7 +1727,16 @@ class AppController:
                 bufsize=1,
             )
             with res._lock:
-                res.client_proc = client_proc
+                if res.aborted:
+                    aborted_proc = client_proc
+                else:
+                    aborted_proc = None
+                    res.client_proc = client_proc
+            if aborted_proc is not None:
+                cleanup_session_resources(
+                    aborted_proc, client_name, None, None, log_fn=self.append_log
+                )
+                return
             with self._lock:
                 if gen != self._session_gen or self._shutdown_event.is_set():
                     return
@@ -1229,54 +1748,66 @@ class AppController:
             def _read_stderr() -> None:
                 nonlocal sandbox_hint_logged
                 assert client_proc.stderr is not None
-                for raw in client_proc.stderr:
-                    line = redact_secret(
-                        strip_ansi(raw).rstrip("\r\n"),
-                        eff_key,
-                        extra_secrets=extra_secrets,
-                    )
-                    if line:
-                        stderr_tail.append(line)
-                        self.append_log("client", line)
-                        low = line.lower()
-                        if (
-                            not sandbox_hint_logged
-                            and "credentials.cc" in low
-                            and "permission denied" in low
-                            and (self.base_dir / "qwen-browser.apparmor").is_file()
-                        ):
-                            sandbox_hint_logged = True
-                            self.append_log(
-                                "session",
-                                f"Chromium: ошибка песочницы (credentials.cc Permission denied). {self._sandbox_recovery_hint(eff_sec)}",
-                            )
+                try:
+                    for raw in client_proc.stderr:
+                        line = self._redact_session_line(
+                            strip_ansi(raw).rstrip("\r\n"),
+                            eff_key,
+                            extra_secrets,
+                        )
+                        if line:
+                            stderr_tail.append(line)
+                            self.append_log("client", line)
+                            low = line.lower()
+                            if (
+                                not sandbox_hint_logged
+                                and "credentials.cc" in low
+                                and "permission denied" in low
+                                and (self.base_dir / "qwen-browser.apparmor").is_file()
+                            ):
+                                sandbox_hint_logged = True
+                                self.append_log(
+                                    "session",
+                                    f"Chromium: ошибка песочницы (credentials.cc Permission denied). {self._sandbox_recovery_hint(eff_sec)}",
+                                )
+                except (OSError, ValueError):
+                    # Pipe closed concurrently during stop_session/shutdown teardown.
+                    pass
 
             err_thread = threading.Thread(target=_read_stderr, daemon=True)
             err_thread.start()
 
             assert client_proc.stdout is not None
-            for raw_line in client_proc.stdout:
+            try:
+                for raw_line in client_proc.stdout:
+                    with self._lock:
+                        if gen != self._session_gen or self._shutdown_event.is_set():
+                            break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        self.append_log(
+                            "client",
+                            self._redact_session_line(line, eff_key, extra_secrets),
+                        )
+                        continue
+                    if isinstance(event, dict) and "event" in event:
+                        self._handle_rpc_event(gen, event)
+                    else:
+                        self.append_log(
+                            "client",
+                            self._redact_session_line(line, eff_key, extra_secrets),
+                        )
+            except (OSError, ValueError):
                 with self._lock:
-                    if gen != self._session_gen or self._shutdown_event.is_set():
-                        break
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    self.append_log(
-                        "client",
-                        redact_secret(line, eff_key, extra_secrets=extra_secrets),
+                    tearing_down = (
+                        gen != self._session_gen or self._shutdown_event.is_set()
                     )
-                    continue
-                if isinstance(event, dict) and "event" in event:
-                    self._handle_rpc_event(gen, event)
-                else:
-                    self.append_log(
-                        "client",
-                        redact_secret(line, eff_key, extra_secrets=extra_secrets),
-                    )
+                if not tearing_down:
+                    raise
 
             rc = client_proc.wait()
             err_thread.join(timeout=1.5)
@@ -1317,14 +1848,17 @@ class AppController:
                             self._session["effective_security"] = None
                             self._pending_approval = None
                             self._pending_args_by_id.clear()
+                            self._streaming_msg_by_id.clear()
                             self._finalize_streaming_messages_unlocked()
                             self._state_seq += 1
-                    self.append_log("session", "Контейнер клиента завершил работу.")
-                    self._broadcast_state()
+                            self._append_log_unlocked(
+                                "session", "Контейнер клиента завершил работу."
+                            )
+                            self._emit_domain_unlocked("state")
         except Exception as exc:
             self._fail_session(
                 gen,
-                f"Сбой супервизора: {redact_secret(str(exc), eff_key, extra_secrets=extra_secrets)}",
+                f"Сбой супервизора: {self._redact_session_line(str(exc), eff_key, extra_secrets)}",
             )
         finally:
             with self._lock:
@@ -1348,319 +1882,47 @@ class AppController:
         content: str = "",
         tool_calls: list | None = None,
         streaming: bool = False,
+        usage: dict | None = None,
+        finish_reason: str | None = None,
     ) -> dict:
-        """Build a JSON-serializable assistant chat message dict."""
-        return {
-            "id": msg_id,
-            "role": "assistant",
-            "content": content,
-            "tool_calls": list(tool_calls or []),
-            "streaming": streaming,
-            "ts": now_iso(),
-        }
+        return new_assistant_message(
+            msg_id,
+            content=content,
+            tool_calls=tool_calls,
+            streaming=streaming,
+            usage=usage,
+            finish_reason=finish_reason,
+        )
 
     def _find_message_unlocked(
         self, msg_id: str, *, streaming_only_if_empty: bool = False
     ) -> dict | None:
-        """Return the message matching msg_id under self._lock, or None."""
-        for msg in self._messages:
-            if msg.get("id") != msg_id:
-                continue
-            if (
-                msg_id == ""
-                and streaming_only_if_empty
-                and msg.get("streaming") is not True
-            ):
-                continue
-            return msg
-        return None
+        return self._rpc_reducer.find_message_unlocked(
+            msg_id, streaming_only_if_empty=streaming_only_if_empty
+        )
 
     def _finalize_streaming_messages_unlocked(self) -> None:
-        """Clear streaming flag on any partial messages when session stops or fails."""
-        for msg in self._messages:
-            if msg.get("streaming"):
-                msg["streaming"] = False
-
-    def _sync_history_limit_unlocked(self, ev: dict) -> None:
-        """Sync session history_limit from an RPC event when positive integer."""
-        raw_limit = ev.get("history_limit")
-        if raw_limit is None or isinstance(raw_limit, bool):
-            return
-        try:
-            limit = int(raw_limit)
-        except (TypeError, ValueError):
-            return
-        if limit > 0:
-            self._session["history_limit"] = limit
-
-    def _sync_history_bytes_unlocked(
-        self, ev: dict, *, default_zero: bool = False
-    ) -> None:
-        """Sync session history_bytes from an RPC event when non-negative integer."""
-        raw_bytes = ev.get("history_bytes")
-        if raw_bytes is None:
-            if default_zero:
-                self._session["history_bytes"] = 0
-            return
-        if isinstance(raw_bytes, bool):
-            return
-        try:
-            val = int(raw_bytes)
-        except (TypeError, ValueError):
-            return
-        if val >= 0:
-            self._session["history_bytes"] = val
+        self._rpc_reducer.finalize_streaming_messages_unlocked()
 
     def _handle_rpc_event(self, gen: int, ev: dict) -> None:
-        etype = ev.get("event")
-        delta_payload: str | None = None
-        delta_seq: int | None = None
-        should_broadcast = True
-        log_entries: list[tuple[str, str]] = []
-
-        with self._lock:
-            if gen != self._session_gen:
-                return
-
-            if etype == "mcp_ready":
-                label = str(ev.get("label") or "MCP")
-                tools = list(ev.get("tools") or [])
-                self._session["mcp_servers"][label] = tools
-                merged: list[str] = []
-                for tlist in self._session["mcp_servers"].values():
-                    for tname in tlist:
-                        if tname not in merged:
-                            merged.append(tname)
-                self._session["tools"] = merged
-                self._state_seq += 1
-                log_entries.append(("mcp", f"{label}: {', '.join(tools)}"))
-
-            elif etype == "ready":
-                self._session["status"] = "running"
-                self._session["phase"] = "idle"
-                self._session["last_error"] = None
-                if isinstance(ev.get("tools"), list):
-                    self._session["tools"] = list(ev["tools"])
-                if "bypass_permissions" in ev:
-                    self._session["flags"]["bypass_permissions"] = bool(
-                        ev["bypass_permissions"]
-                    )
-                self._sync_history_limit_unlocked(ev)
-                self._scope["dirty_since_session"] = False
-                self._state_seq += 1
-                log_entries.append(("session", "Сессия готова к работе."))
-
-            elif etype == "bypass_changed":
-                self._session["flags"]["bypass_permissions"] = bool(ev.get("enabled"))
-                self._state_seq += 1
-
-            elif etype == "tool_start":
-                call_id = ev.get("id")
-                args = ev.get("arguments")
-                if call_id is not None and isinstance(args, dict):
-                    self._pending_args_by_id[str(call_id)] = args
-                self._session["phase"] = "running_tool"
-                self._state_seq += 1
-                if ev.get("auto_approved"):
-                    log_entries.append(("tool", f"Запуск {ev.get('name')} (Bypass)"))
-
-            elif etype == "status":
-                state = str(ev.get("state") or "idle")
-                self._session["phase"] = state
-                self._state_seq += 1
-
-            elif etype == "assistant_start":
-                msg_id = str(ev.get("id") or uuid.uuid4())
-                existing = self._find_message_unlocked(msg_id)
-                if existing is None:
-                    self._messages.append(
-                        self._new_assistant_message(msg_id, streaming=True)
-                    )
-                else:
-                    existing["streaming"] = True
-                self._session["phase"] = "streaming"
-                self._state_seq += 1
-
-            elif etype == "assistant_delta":
-                msg_id = str(ev.get("id") or "")
-                raw_delta = ev.get("delta")
-                delta = "" if raw_delta is None else str(raw_delta)
-                msg = self._find_message_unlocked(msg_id, streaming_only_if_empty=True)
-                if msg is None:
-                    msg = self._new_assistant_message(msg_id, streaming=True)
-                    self._messages.append(msg)
-                msg["content"] = (msg.get("content") or "") + delta
-                msg["streaming"] = True
-                self._session["phase"] = "streaming"
-                self._state_seq += 1
-                delta_seq = self._state_seq
-                delta_payload = json.dumps(
-                    {"id": msg_id, "delta": delta, "state_seq": delta_seq},
-                    ensure_ascii=False,
-                )
-                should_broadcast = False
-
-            elif etype == "assistant":
-                self._sync_history_bytes_unlocked(ev)
-                self._sync_history_limit_unlocked(ev)
-                msg_id = str(ev.get("id") or "")
-                content = str(ev.get("content") or "")
-                tool_calls = list(ev.get("tool_calls") or [])
-                existing = self._find_message_unlocked(
-                    msg_id, streaming_only_if_empty=True
-                )
-                if existing is not None:
-                    existing["content"] = content
-                    existing["tool_calls"] = tool_calls
-                    existing["streaming"] = False
-                    existing["ts"] = now_iso()
-                else:
-                    self._messages.append(
-                        self._new_assistant_message(
-                            msg_id or str(uuid.uuid4()),
-                            content=content,
-                            tool_calls=tool_calls,
-                            streaming=False,
-                        )
-                    )
-                self._state_seq += 1
-
-            elif etype == "approval_request":
-                call_id = str(ev.get("id") or uuid.uuid4())
-                name = str(ev.get("name") or "")
-                args = ev.get("arguments")
-                if not isinstance(args, dict):
-                    args = {}
-                self._session["phase"] = "waiting_approval"
-                self._pending_approval = {
-                    "id": call_id,
-                    "name": name,
-                    "arguments": args,
-                }
-                self._pending_args_by_id[call_id] = args
-                self._state_seq += 1
-
-            elif etype == "tool_result":
-                call_id = str(ev.get("id") or uuid.uuid4())
-                name = str(ev.get("name") or "")
-                approved = bool(ev.get("approved"))
-                auto_approved = bool(ev.get("auto_approved"))
-                output = str(ev.get("output") or "")
-                args = self._pending_args_by_id.pop(call_id, None)
-                if (
-                    self._pending_approval is not None
-                    and self._pending_approval.get("id") == call_id
-                ):
-                    if args is None:
-                        args = self._pending_approval.get("arguments")
-                    self._pending_approval = None
-                msg: dict = {
-                    "id": call_id,
-                    "role": "tool",
-                    "name": name,
-                    "approved": approved,
-                    "auto_approved": auto_approved,
-                    "content": output,
-                    "ts": now_iso(),
-                }
-                if args is not None:
-                    msg["arguments"] = args
-                self._messages.append(msg)
-                if name.startswith("browser_") and (
-                    "credentials.cc" in output
-                    or (
-                        "Permission denied" in output
-                        and "Target page, context or browser has been closed" in output
-                    )
-                ):
-                    eff_sec_cur = self._session.get("effective_security")
-                    sandbox_err = (
-                        f"Chromium sandbox заблокирован. "
-                        f"{self._sandbox_recovery_hint(eff_sec_cur)} и перезапустите сессию."
-                    )
-                    self._session["last_error"] = sandbox_err
-                    if eff_sec_cur == "apparmor":
-                        self._docker_apparmor_ok = False
-                        if isinstance(self._health.get("docker"), dict):
-                            self._health["docker"]["apparmor_loaded"] = False
-                    log_entries.append(("error", sandbox_err))
-                self._state_seq += 1
-
-            elif etype == "history_limit":
-                self._sync_history_bytes_unlocked(ev)
-                self._sync_history_limit_unlocked(ev)
-                notice = str(
-                    ev.get("message") or "Лимит истории. Начни заново через /new."
-                )
-                self._session["last_error"] = notice
-                self._messages.append(
-                    {
-                        "id": str(uuid.uuid4()),
-                        "role": "error",
-                        "content": notice,
-                        "ts": now_iso(),
-                    }
-                )
-                self._state_seq += 1
-
-            elif etype == "history_cleared":
-                self._messages = []
-                self._pending_approval = None
-                self._pending_args_by_id.clear()
-                self._sync_history_bytes_unlocked(ev, default_zero=True)
-                self._sync_history_limit_unlocked(ev)
-                self._session["last_error"] = None
-                self._scope["dirty_since_session"] = False
-                self._state_seq += 1
-                log_entries.append(("session", "История чата очищена (/new)."))
-
-            elif etype == "error":
-                self._sync_history_bytes_unlocked(ev)
-                self._sync_history_limit_unlocked(ev)
-                raw_err_id = ev.get("id")
-                if raw_err_id is not None:
-                    err_id = str(raw_err_id)
-                    self._messages = [
-                        m
-                        for m in self._messages
-                        if not (m.get("id") == err_id and m.get("streaming") is True)
-                    ]
-                if self._session["phase"] in ("thinking", "streaming", "running_tool"):
-                    self._session["phase"] = "idle"
-                    self._finalize_streaming_messages_unlocked()
-                eff_key, _ = self._effective_api_key_unlocked()
-                err_msg = redact_secret(
-                    str(ev.get("message") or "Неизвестная ошибка"),
-                    eff_key,
-                    extra_secrets=self._all_known_secrets_unlocked(),
-                )
-                self._session["last_error"] = err_msg
-                self._messages.append(
-                    {
-                        "id": str(uuid.uuid4()),
-                        "role": "error",
-                        "content": err_msg,
-                        "ts": now_iso(),
-                    }
-                )
-                self._state_seq += 1
-                log_entries.append(("error", err_msg))
-
-        for src, text in log_entries:
-            self.append_log(src, text)
-
-        if delta_payload is not None:
-            if not self._shutdown_event.is_set():
-                self._publish("assistant_delta", delta_payload, state_seq=delta_seq)
-        elif should_broadcast:
-            self._broadcast_state()
+        self._rpc_reducer.handle_event(gen, ev)
 
     # ------------------------------------------------------------------
     # Chat actions (pipe I/O outside _lock, with rollback on failure)
     # ------------------------------------------------------------------
-    def _send_rpc_cmd(self, payload: dict) -> tuple[bool, str | None]:
+    def _send_rpc_cmd(
+        self,
+        payload: dict,
+        *,
+        expected_gen: int | None = None,
+        expected_proc: subprocess.Popen | None = None,
+    ) -> tuple[bool, str | None]:
         with self._lock:
+            if expected_gen is not None and self._session_gen != expected_gen:
+                return False, "Сессия перезапущена или остановлена"
             proc = self._client_proc
+            if expected_proc is not None and proc is not expected_proc:
+                return False, "Контейнер сессии изменился"
         if proc is None or proc.stdin is None or proc.stdin.closed:
             return False, "Контейнер сессии не подключён"
         line = json.dumps(payload, ensure_ascii=False) + "\n"
@@ -1685,29 +1947,69 @@ class AppController:
                 return 409, {"error": "Сессия не запущена"}
             if self._session["phase"] != "idle" or self._pending_approval is not None:
                 return 409, {"error": "Дождитесь завершения текущего шага"}
+            snap_gen = self._session_gen
+            snap_proc = self._client_proc
             user_msg = {
                 "id": str(uuid.uuid4()),
                 "role": "user",
                 "content": text,
                 "ts": now_iso(),
             }
-            self._messages.append(user_msg)
+            trimmed = self._append_message_unlocked(user_msg)
             self._session["phase"] = "thinking"
             self._session["last_error"] = None
             self._state_seq += 1
+            self._emit_domain_unlocked(
+                "state" if trimmed else "message", msg=user_msg
+            )
 
-        self._broadcast_state()
-        ok, err = self._send_rpc_cmd({"cmd": "prompt", "text": text})
+        ok, err = self._send_rpc_cmd(
+            {"cmd": "prompt", "text": text},
+            expected_gen=snap_gen,
+            expected_proc=snap_proc,
+        )
         if not ok:
             with self._lock:
+                if self._session_gen != snap_gen:
+                    return 409, {"error": "Сессия перезапущена или остановлена"}
                 self._messages = [
                     m for m in self._messages if m.get("id") != user_msg["id"]
                 ]
                 self._session["phase"] = "idle"
                 self._session["last_error"] = err
                 self._state_seq += 1
-            self._broadcast_state()
+                self._emit_domain_unlocked("state")
             return 500, {"error": err or "Ошибка отправки команды"}
+        return 200, {"ok": True}
+
+    def cancel_turn(self) -> tuple[int, dict]:
+        """Request cancellation of the currently active assistant/tool turn."""
+        with self._lock:
+            if self._session["status"] != "running":
+                return 409, {"error": "Сессия не запущена"}
+            if self._session["phase"] not in (
+                "thinking",
+                "streaming",
+                "running_tool",
+                "waiting_approval",
+            ):
+                return 409, {"error": "Нет активного шага для отмены"}
+            snap_gen = self._session_gen
+            snap_proc = self._client_proc
+
+        ok, err = self._send_rpc_cmd(
+            {"cmd": "cancel"},
+            expected_gen=snap_gen,
+            expected_proc=snap_proc,
+        )
+        if not ok:
+            with self._lock:
+                stale = self._session_gen != snap_gen
+            if stale:
+                return 409, {"error": "Сессия перезапущена или остановлена"}
+            self.append_log("error", err or "Ошибка отправки отмены")
+            return 500, {"error": err or "Ошибка отправки команды"}
+        self.append_log("session", "Запрошена отмена текущего шага.")
         return 200, {"ok": True}
 
     def send_approval(self, call_id: str, allow: bool) -> tuple[int, dict]:
@@ -1718,20 +2020,27 @@ class AppController:
             pa = self._pending_approval
             if pa is None or pa.get("id") != call_id:
                 return 409, {"error": "Нет ожидающего подтверждения с таким id"}
+            snap_gen = self._session_gen
+            snap_proc = self._client_proc
             prev_pa = copy.deepcopy(pa)
             prev_phase = self._session["phase"]
             had_prev_arg = call_id in self._pending_args_by_id
             prev_arg = self._pending_args_by_id.get(call_id)
             self._pending_args_by_id[call_id] = pa.get("arguments") or {}
             self._pending_approval = None
-            if allow:
-                self._session["phase"] = "running_tool"
+            self._session["phase"] = "running_tool" if allow else "thinking"
             self._state_seq += 1
+            self._emit_domain_unlocked("session_status")
 
-        self._broadcast_state()
-        ok, err = self._send_rpc_cmd({"cmd": "approval", "id": call_id, "allow": allow})
+        ok, err = self._send_rpc_cmd(
+            {"cmd": "approval", "id": call_id, "allow": allow},
+            expected_gen=snap_gen,
+            expected_proc=snap_proc,
+        )
         if not ok:
             with self._lock:
+                if self._session_gen != snap_gen:
+                    return 409, {"error": "Сессия перезапущена или остановлена"}
                 self._pending_approval = prev_pa
                 self._session["phase"] = prev_phase
                 if had_prev_arg and prev_arg is not None:
@@ -1740,7 +2049,7 @@ class AppController:
                     self._pending_args_by_id.pop(call_id, None)
                 self._session["last_error"] = err
                 self._state_seq += 1
-            self._broadcast_state()
+                self._emit_domain_unlocked("session_status")
             return 500, {"error": err or "Ошибка отправки подтверждения"}
         return 200, {"ok": True}
 
@@ -1749,39 +2058,69 @@ class AppController:
         if not isinstance(enabled, bool):
             return 400, {"error": "Поле enabled должно быть булевым"}
 
+        log_msg = (
+            "Bypass Permissions включён."
+            if enabled
+            else "Bypass Permissions выключен."
+        )
         with self._lock:
-            is_running = self._session["status"] == "running"
-            has_proc = self._client_proc is not None
+            status = self._session["status"]
+            snap_gen = self._session_gen
+            snap_proc = self._client_proc
+            has_proc = snap_proc is not None
+            if status == "starting":
+                self._pending_bypass_override = enabled
+                self._session["flags"]["bypass_permissions"] = enabled
+                self._state_seq += 1
+                self._append_log_unlocked("session", log_msg)
+                self._emit_domain_unlocked("session_status")
+                is_running = False
+            else:
+                is_running = status == "running"
 
         if is_running and has_proc:
-            ok, err = self._send_rpc_cmd({"cmd": "set_bypass", "enabled": enabled})
+            ok, err = self._send_rpc_cmd(
+                {"cmd": "set_bypass", "enabled": enabled},
+                expected_gen=snap_gen,
+                expected_proc=snap_proc,
+            )
             if not ok:
+                with self._lock:
+                    stale = self._session_gen != snap_gen
+                if stale:
+                    return 409, {"error": "Сессия перезапущена или остановлена"}
                 err_msg = err or "Ошибка отправки set_bypass"
                 self.append_log("error", err_msg)
                 return 500, {"error": err_msg}
 
-        with self._lock:
-            self._session["flags"]["bypass_permissions"] = enabled
-            if self._session["status"] == "running" and enabled and self._pending_approval is not None:
-                pa = self._pending_approval
-                call_id = pa.get("id")
-                if call_id:
-                    self._pending_args_by_id[str(call_id)] = pa.get("arguments") or {}
-                self._pending_approval = None
-                self._session["phase"] = "running_tool"
-            self._state_seq += 1
+        if status != "starting":
+            with self._lock:
+                if self._session_gen != snap_gen and status == "running":
+                    return 409, {"error": "Сессия перезапущена или остановлена"}
+                self._session["flags"]["bypass_permissions"] = enabled
+                if (
+                    self._session["status"] == "running"
+                    and enabled
+                    and self._pending_approval is not None
+                ):
+                    pa = self._pending_approval
+                    call_id = pa.get("id")
+                    if call_id:
+                        self._pending_args_by_id[str(call_id)] = pa.get("arguments") or {}
+                    self._pending_approval = None
+                    self._session["phase"] = "running_tool"
+                self._state_seq += 1
+                self._append_log_unlocked("session", log_msg)
+                self._emit_domain_unlocked("session_status")
 
-        self.append_log(
-            "session",
-            "Bypass Permissions включён." if enabled else "Bypass Permissions выключен.",
-        )
-        self._broadcast_state()
         return 200, self.get_state()
 
     def new_chat(self) -> tuple[int, dict]:
         with self._lock:
             status = self._session["status"]
             phase = self._session["phase"]
+            snap_gen = self._session_gen
+            snap_proc = self._client_proc
             if status == "running":
                 if phase != "idle" or self._pending_approval is not None:
                     return 409, {"error": "Нельзя очистить чат во время выполнения запроса"}
@@ -1789,301 +2128,64 @@ class AppController:
             else:
                 send_to_container = False
                 self._messages = []
+                self._streaming_msg_by_id.clear()
                 self._pending_approval = None
                 self._pending_args_by_id.clear()
                 self._session["history_bytes"] = 0
                 self._session["last_error"] = None
                 self._scope["dirty_since_session"] = False
                 self._state_seq += 1
+                self._emit_domain_unlocked("state")
 
         if send_to_container:
-            ok, err = self._send_rpc_cmd({"cmd": "new"})
+            ok, err = self._send_rpc_cmd(
+                {"cmd": "new"},
+                expected_gen=snap_gen,
+                expected_proc=snap_proc,
+            )
             if not ok:
+                with self._lock:
+                    if self._session_gen != snap_gen:
+                        return 409, {"error": "Сессия перезапущена или остановлена"}
                 return 500, {"error": err or "Ошибка отправки /new"}
-        else:
-            self._broadcast_state()
         return 200, {"ok": True}
 
     # ------------------------------------------------------------------
-    # Background docker build & caido-login
+    # Background docker build & caido-login (delegated to runners.py)
     # ------------------------------------------------------------------
-    def start_build(self) -> tuple[int, dict]:
-        with self._lock:
-            if self._health["docker"].get("building"):
-                return 409, {"error": "Сборка образа уже выполняется"}
-            self._health["docker"]["building"] = True
-            self._state_seq += 1
+    @staticmethod
+    def _build_plan() -> tuple[tuple[str | None, str], ...]:
+        return BuildRunner.build_plan()
 
-        explicit_img = (os.getenv("QWEN_IMAGE") or "").strip()
-        if explicit_img:
-            self.append_log("build", f"Запуск сборки образа {explicit_img}...")
-        else:
-            self.append_log(
-                "build",
-                f"Запуск сборки образов {SHELL_IMAGE_NAME} и {CLIENT_IMAGE_NAME}...",
-            )
-        self._broadcast_state()
-        threading.Thread(target=self._run_build_thread, daemon=True).start()
-        return 200, {"ok": True, "building": True}
+    def start_build(self, *, no_cache: bool = False) -> tuple[int, dict]:
+        return self._build_runner.start(no_cache=no_cache)
 
-    def _run_build_thread(self) -> None:
-        explicit_img = (os.getenv("QWEN_IMAGE") or "").strip()
-        if explicit_img:
-            builds: tuple[tuple[str | None, str], ...] = ((None, explicit_img),)
-        else:
-            builds = (
-                ("shell", SHELL_IMAGE_NAME),
-                ("client", CLIENT_IMAGE_NAME),
-            )
-        try:
-            for target_name, image_tag in builds:
-                if self._shutdown_event.is_set():
-                    break
-                if target_name:
-                    self.append_log(
-                        "build", f"Сборка target={target_name} ({image_tag})..."
-                    )
-                    cmd = [
-                        "docker",
-                        "build",
-                        "--target",
-                        target_name,
-                        "-t",
-                        image_tag,
-                        ".",
-                    ]
-                else:
-                    self.append_log("build", f"Сборка {image_tag}...")
-                    cmd = ["docker", "build", "-t", image_tag, "."]
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(self.base_dir),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                )
-                with self._lock:
-                    self._build_proc = proc
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    self.append_log("build", line)
-                rc = proc.wait()
-                with self._lock:
-                    if self._build_proc is proc:
-                        self._build_proc = None
-                if rc == 0:
-                    self.append_log(
-                        "build", f"Образ {image_tag} успешно собран."
-                    )
-                else:
-                    self.append_log(
-                        "build",
-                        f"Ошибка сборки образа {image_tag} (код {rc}).",
-                    )
-                    break
-        except Exception as exc:
-            self.append_log("build", f"Ошибка запуска сборки: {exc}")
-        finally:
-            with self._lock:
-                self._build_proc = None
-                self._health["docker"]["building"] = False
-                self._state_seq += 1
-            if not self._shutdown_event.is_set():
-                self.refresh_health()
+    def _run_build_thread(
+        self,
+        builds: tuple[tuple[str | None, str], ...] | None = None,
+        *,
+        no_cache: bool = False,
+    ) -> None:
+        self._build_runner.run(builds, no_cache=no_cache)
 
     def _parse_caido_login_text(self, text: str) -> None:
-        clean = strip_ansi(text)
-        url_match = URL_RE.search(clean)
-        labeled_match = CODE_LABELED_RE.search(clean) or CODE_IS_RE.search(clean)
-        hyphen_match = CODE_HYPHEN_RE.search(clean)
-        changed = False
-        with self._lock:
-            if url_match:
-                found_url = url_match.group(0).rstrip(".,;:")
-                cur_url = self._caido_login["url"]
-                if not cur_url or (
-                    found_url.startswith(cur_url) and len(found_url) > len(cur_url)
-                ):
-                    self._caido_login["url"] = found_url
-                    changed = True
-                if not self._caido_login["code"]:
-                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(found_url).query)
-                    for qk in ("user_code", "code"):
-                        if qs.get(qk):
-                            self._caido_login["code"] = qs[qk][0]
-                            self._login_code_from_url = True
-                            changed = True
-                            break
-            if labeled_match:
-                candidate = labeled_match.group(1)
-                if candidate != self._caido_login["code"]:
-                    self._caido_login["code"] = candidate
-                    self._login_code_from_url = False
-                    changed = True
-            elif hyphen_match and not self._login_code_from_url and not self._caido_login["code"]:
-                candidate = hyphen_match.group(1)
-                if candidate != self._caido_login["code"]:
-                    self._caido_login["code"] = candidate
-                    changed = True
-            if changed:
-                self._state_seq += 1
-        if changed:
-            self._broadcast_state()
+        self._caido_login_runner.parse_text(text)
 
     def start_caido_login(self) -> tuple[int, dict]:
-        with self._lock:
-            if self._caido_login["running"]:
-                return 409, {"error": "Авторизация Caido уже выполняется"}
-            self._login_gen += 1
-            lgen = self._login_gen
-            name = f"qwen-ui-caido-login-{os.getpid()}-{lgen}-{uuid.uuid4().hex[:6]}"
-            self._login_name = name
-            self._login_code_from_url = False
-            self._caido_login = {"running": True, "url": None, "code": None}
-            self._state_seq += 1
-
-        self.append_log("caido-login", "Запуск авторизации Caido MCP (--caido-login)...")
-        self._broadcast_state()
-        threading.Thread(
-            target=self._run_caido_login_thread,
-            args=(lgen, name),
-            daemon=True,
-        ).start()
-        return 200, {"ok": True}
+        return self._caido_login_runner.start()
 
     def _run_caido_login_thread(self, lgen: int, name: str) -> None:
-        proc: subprocess.Popen | None = None
-        with self._lock:
-            selinux = bool(self._host_caps.get("selinux_enforcing"))
-            client_img = str(
-                self._health.get("docker", {}).get("client_image") or ""
-            ) or resolve_runtime_images()[0]
-        cmd = build_caido_login_cmd(
-            base_dir=self.base_dir,
-            caido_cert_path=self.caido_cert_path,
-            name=name,
-            selinux_enforcing=selinux,
-            client_image=client_img,
-            log_fn=self.append_log,
-        )
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                bufsize=0,
-            )
-            with self._lock:
-                if lgen != self._login_gen or self._shutdown_event.is_set():
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-                    docker_rm_force(name)
-                    return
-                self._login_proc = proc
-                self._login_name = name
-
-            assert proc.stdout is not None
-            buf = ""
-            while True:
-                chunk = proc.stdout.read(4096)
-                if not chunk:
-                    break
-                text = chunk.decode("utf-8", errors="replace")
-                buf += text
-                while "\n" in buf or "\r" in buf:
-                    n_idx = buf.find("\n")
-                    r_idx = buf.find("\r")
-                    idxs = [i for i in (n_idx, r_idx) if i != -1]
-                    cut = min(idxs)
-                    line = buf[:cut]
-                    buf = buf[cut + 1 :]
-                    if line.strip():
-                        self.append_log("caido-login", line)
-                        self._parse_caido_login_text(line)
-
-            if buf.strip():
-                self.append_log("caido-login", buf)
-                self._parse_caido_login_text(buf)
-
-            rc = proc.wait()
-            if rc == 0:
-                self.append_log("caido-login", "Авторизация Caido завершена успешно.")
-            else:
-                self.append_log("caido-login", f"Авторизация Caido завершена с кодом {rc}.")
-        except Exception as exc:
-            self.append_log("caido-login", f"Ошибка запуска авторизации Caido: {exc}")
-        finally:
-            with self._lock:
-                if self._login_gen == lgen:
-                    if self._login_proc is proc:
-                        self._login_proc = None
-                    if self._login_name == name:
-                        self._login_name = None
-                    self._caido_login["running"] = False
-                    self._state_seq += 1
-            if not self._shutdown_event.is_set():
-                self.refresh_health()
+        self._caido_login_runner.run(lgen, name)
 
     def stop_caido_login(self) -> tuple[int, dict]:
-        with self._lock:
-            self._login_gen += 1
-            proc = self._login_proc
-            name = self._login_name
-            was_running = self._caido_login["running"]
-            self._login_proc = None
-            self._login_name = None
-            self._caido_login["running"] = False
-            if was_running:
-                self._state_seq += 1
-
-        if name:
-            docker_rm_force(name, timeout=5.0)
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1)
-                except Exception:
-                    pass
-        if was_running:
-            self.append_log("caido-login", "Авторизация Caido остановлена пользователем.")
-            self._broadcast_state()
-        return 200, {"ok": True}
+        return self._caido_login_runner.stop()
 
     def shutdown(self) -> None:
         if self._shutdown_event.is_set():
             return
         self._shutdown_event.set()
-        self.stop_caido_login()
-        with self._lock:
-            bproc = self._build_proc
-            self._build_proc = None
-        if bproc is not None:
-            try:
-                bproc.terminate()
-                bproc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    bproc.kill()
-                    bproc.wait(timeout=1.0)
-                except Exception:
-                    pass
+        self._caido_login_runner.stop()
+        self._build_runner.shutdown()
         with self._lifecycle_lock:
             self._stop_session_under_lifecycle_lock(reset_status=False)
-        with self._sub_lock:
-            subs = list(self._subscribers)
-        for q in subs:
-            try:
-                q.put_nowait(None)
-            except queue.Full:
-                pass
+        self._event_bus.shutdown()

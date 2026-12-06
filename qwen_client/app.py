@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack
+import ctypes
 import inspect
 import os
 import sys
+import threading
+import httpx
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from qwen_common import normalize_caido_url
 from qwen_client.config import (
     CAIDO_MCP_SERVER_PATH,
     MCP_STARTUP_TIMEOUT,
+    RuntimeConfig,
     TOOL_CALL_TIMEOUT,
     _emit,
     _resolve_bypass_state,
@@ -21,6 +24,8 @@ from qwen_client.config import (
     build_parser,
     default_auth_home,
     default_caido_url,
+    get_client_override,
+    set_client_parsed_args,
     show,
     validate_caido_token_file,
 )
@@ -29,61 +34,141 @@ from qwen_client.mcp_tools import (
     build_playwright_args,
     call_mcp_tool,
 )
-from qwen_client.providers import _post_chat, close_http_clients
+from qwen_client import providers as _providers
+from qwen_client.providers import (
+    _apost_chat,
+    _post_chat,
+    aclose_http_clients,
+    close_http_clients,
+)
 from qwen_client.rpc import _run_cli, _run_rpc
 
 
 _INITIAL_CAIDO_URL = default_caido_url()
 _INITIAL_AUTH_HOME = default_auth_home()
+_SENSITIVE_LLM_ENV_VARS = ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY")
 _ORIG_POST_CHAT = _post_chat
 _ORIG_RUN_RPC = _run_rpc
 _ORIG_RUN_CLI = _run_cli
 _ORIG_STDIO_CLIENT = stdio_client
 
 
-def _get_client_override(name: str, default, orig=None):
-    client_mod = sys.modules.get("client")
-    if client_mod is not None and hasattr(client_mod, name):
-        val = getattr(client_mod, name)
-        if orig is None or val is not orig:
-            return val
-    return default
+def _harden_process_secrets() -> None:
+    """Scrub LLM API keys from os.environ and disable dumpable/ptrace on Linux."""
+    for env_name in _SENSITIVE_LLM_ENV_VARS:
+        os.environ.pop(env_name, None)
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            prctl = getattr(libc, "prctl", None)
+            if prctl is not None:
+                prctl.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                ]
+                prctl.restype = ctypes.c_int
+                prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4
+        except Exception:
+            pass
+
+
+_get_client_override = get_client_override
 
 
 def _resolve_runtime_caido_url() -> str:
-    raw = _get_client_override("url", _INITIAL_CAIDO_URL)
-    if raw != _INITIAL_CAIDO_URL:
-        return normalize_caido_url(raw)
-    return normalize_caido_url()
+    return RuntimeConfig.resolve_caido_url(_INITIAL_CAIDO_URL)
 
 
 def _resolve_runtime_auth_home() -> str:
-    raw = _get_client_override("home", _INITIAL_AUTH_HOME)
-    if raw != _INITIAL_AUTH_HOME:
-        return str(raw)
-    return default_auth_home()
+    return RuntimeConfig.resolve_auth_home(_INITIAL_AUTH_HOME)
 
 
-def _invoke_post_chat(h, tool_defs, on_delta=None, *, llm_cfg: dict):
-    fn = _get_client_override("_post_chat", _post_chat, _ORIG_POST_CHAT)
+def _invoke_post_chat(
+    h,
+    tool_defs,
+    on_delta=None,
+    *,
+    llm_cfg: dict,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+):
+    fn = get_client_override("_post_chat", _post_chat, _ORIG_POST_CHAT)
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return fn(h, tool_defs, on_delta=on_delta)
     params = sig.parameters
-    if "config" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs = {}
+    if "config" in params or has_varkw:
+        kwargs["config"] = llm_cfg
+    if cancel_event is not None and ("cancel_event" in params or has_varkw):
+        kwargs["cancel_event"] = cancel_event
+    if on_retry is not None and ("on_retry" in params or has_varkw):
+        kwargs["on_retry"] = on_retry
+    return fn(h, tool_defs, on_delta=on_delta, **kwargs)
+
+
+async def _invoke_apost_chat(
+    h,
+    tool_defs,
+    on_delta=None,
+    *,
+    llm_cfg: dict,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+):
+    fn = get_client_override("_post_chat", _post_chat, _ORIG_POST_CHAT)
+    if (
+        fn is _ORIG_POST_CHAT
+        and httpx.Client is _providers._ORIG_HTTPX_CLIENT
+        and httpx.stream is _providers._ORIG_HTTPX_STREAM
     ):
-        return fn(h, tool_defs, on_delta=on_delta, config=llm_cfg)
-    return fn(h, tool_defs, on_delta=on_delta)
+        return await _apost_chat(
+            h,
+            tool_defs,
+            on_delta=on_delta,
+            config=llm_cfg,
+            cancel_event=cancel_event,
+            on_retry=on_retry,
+        )
+    if inspect.iscoroutinefunction(fn):
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs = {}
+            if "config" in params or has_varkw:
+                kwargs["config"] = llm_cfg
+            if cancel_event is not None and ("cancel_event" in params or has_varkw):
+                kwargs["cancel_event"] = cancel_event
+            if on_retry is not None and ("on_retry" in params or has_varkw):
+                kwargs["on_retry"] = on_retry
+            return await fn(h, tool_defs, on_delta=on_delta, **kwargs)
+        except (TypeError, ValueError):
+            return await fn(h, tool_defs, on_delta=on_delta)
+    res = await asyncio.to_thread(
+        _invoke_post_chat,
+        h,
+        tool_defs,
+        on_delta=on_delta,
+        llm_cfg=llm_cfg,
+        cancel_event=cancel_event,
+        on_retry=on_retry,
+    )
+    if inspect.isawaitable(res):
+        return await res
+    return res
 
 
 async def main(args=None) -> int:
     """Run MCP client in --check, --test, --rpc, or interactive CLI mode."""
     cur = args
     if cur is None:
-        client_mod = sys.modules.get("client")
-        cur = getattr(client_mod, "a", None) if client_mod is not None else None
+        cur = get_client_override("a", None)
         if cur is None:
             cur = build_parser().parse_args()
 
@@ -97,6 +182,8 @@ async def main(args=None) -> int:
             show(f"Ошибка конфигурации: {exc}")
         return 2
 
+    _harden_process_secrets()
+
     caido_url = _resolve_runtime_caido_url()
     auth_home = _resolve_runtime_auth_home()
 
@@ -107,8 +194,44 @@ async def main(args=None) -> int:
     async with AsyncExitStack() as stack:
         registry: dict = {}
         server_specs: dict[str, tuple] = {}
+        server_handles: dict[str, tuple[asyncio.Event, asyncio.Task]] = {}
+        all_owner_tasks: set[asyncio.Task] = set()
         tool_to_label: dict[str, str] = {}
         reconnect_lock = asyncio.Lock()
+
+        async def _stop_server_handle(label: str) -> None:
+            handle = server_handles.get(label)
+            if handle is None:
+                return
+            stop_ev, owner_task = handle
+            stop_ev.set()
+            try:
+                await asyncio.shield(owner_task)
+            except Exception:
+                pass
+            finally:
+                if server_handles.get(label) is handle:
+                    server_handles.pop(label, None)
+
+        async def _close_all_server_handles() -> None:
+            for lbl in reversed(list(server_handles)):
+                handle = server_handles.pop(lbl, None)
+                if handle is not None:
+                    stop_ev, owner_task = handle
+                    stop_ev.set()
+                    try:
+                        await owner_task
+                    except Exception:
+                        pass
+            for orphan in list(all_owner_tasks):
+                if not orphan.done():
+                    try:
+                        await orphan
+                    except Exception:
+                        pass
+
+        stack.push_async_callback(_close_all_server_handles)
+        stack.push_async_callback(aclose_http_clients)
 
         def local(cmd: str, cmd_args: list[str]):
             pass_env = {
@@ -129,19 +252,66 @@ async def main(args=None) -> int:
                 StdioServerParameters(command=cmd, args=cmd_args, env=pass_env)
             )
 
+        async def _start_server_stack(
+            label: str, transport_factory, allowed: str
+        ) -> list[str]:
+            await _stop_server_handle(label)
+            loop = asyncio.get_running_loop()
+            ready_fut: asyncio.Future[list[str]] = loop.create_future()
+            ready_fut.add_done_callback(
+                lambda f: None if f.cancelled() else f.exception()
+            )
+            stop_ev = asyncio.Event()
+
+            async def _owner() -> None:
+                srv_stack = AsyncExitStack()
+                try:
+                    names = await add_mcp_server(
+                        srv_stack,
+                        registry,
+                        label,
+                        transport_factory,
+                        allowed,
+                        is_rpc=is_rpc,
+                        timeout=MCP_STARTUP_TIMEOUT,
+                    )
+                except BaseException as exc:
+                    try:
+                        await srv_stack.aclose()
+                    except Exception:
+                        pass
+                    if not ready_fut.done():
+                        ready_fut.set_exception(exc)
+                    return
+
+                for tname in names:
+                    tool_to_label[tname] = label
+                if not ready_fut.done():
+                    ready_fut.set_result(names)
+                try:
+                    await stop_ev.wait()
+                finally:
+                    await srv_stack.aclose()
+
+            owner_task = asyncio.create_task(_owner())
+            all_owner_tasks.add(owner_task)
+            owner_task.add_done_callback(all_owner_tasks.discard)
+            server_handles[label] = (stop_ev, owner_task)
+            try:
+                return await asyncio.shield(ready_fut)
+            except BaseException:
+                stop_ev.set()
+                if server_handles.get(label) == (stop_ev, owner_task):
+                    server_handles.pop(label, None)
+                try:
+                    await asyncio.shield(owner_task)
+                except BaseException:
+                    pass
+                raise
+
         async def register_server(label: str, transport_factory, allowed: str) -> None:
             server_specs[label] = (transport_factory, allowed)
-            names = await add_mcp_server(
-                stack,
-                registry,
-                label,
-                transport_factory,
-                allowed,
-                is_rpc=is_rpc,
-                timeout=MCP_STARTUP_TIMEOUT,
-            )
-            for tname in names:
-                tool_to_label[tname] = label
+            await _start_server_stack(label, transport_factory, allowed)
 
         async def reconnect_for_tool(tool_name: str) -> None:
             label = tool_to_label.get(tool_name)
@@ -149,15 +319,7 @@ async def main(args=None) -> int:
                 return
             transport_factory, allowed = server_specs[label]
             async with reconnect_lock:
-                await add_mcp_server(
-                    stack,
-                    registry,
-                    label,
-                    transport_factory,
-                    allowed,
-                    is_rpc=is_rpc,
-                    timeout=MCP_STARTUP_TIMEOUT,
-                )
+                await _start_server_stack(label, transport_factory, allowed)
 
         try:
             await register_server(
@@ -173,9 +335,9 @@ async def main(args=None) -> int:
                 for env_k in ("PATH", "SSL_CERT_FILE"):
                     if env_k in os.environ:
                         caido_env[env_k] = os.environ[env_k]
-                stdio_fn = _get_client_override(
-                "stdio_client", stdio_client, _ORIG_STDIO_CLIENT
-            )
+                stdio_fn = get_client_override(
+                    "stdio_client", stdio_client, _ORIG_STDIO_CLIENT
+                )
                 await register_server(
                     "Caido",
                     lambda: stdio_fn(
@@ -213,21 +375,34 @@ async def main(args=None) -> int:
             text, _ = await call_detailed(n, d)
             return text
 
-        def chat(h, names, on_delta=None, **_kwargs):
+        def chat(h, names, on_delta=None, **kwargs):
             tool_defs = [registry[n][1] for n in names]
-            return _invoke_post_chat(h, tool_defs, on_delta=on_delta, llm_cfg=llm_cfg)
+            return _invoke_post_chat(
+                h,
+                tool_defs,
+                on_delta=on_delta,
+                llm_cfg=llm_cfg,
+                cancel_event=kwargs.get("cancel_event"),
+                on_retry=kwargs.get("on_retry"),
+            )
+
+        async def achat(h, names, on_delta=None, **kwargs):
+            tool_defs = [registry[n][1] for n in names]
+            return await _invoke_apost_chat(
+                h,
+                tool_defs,
+                on_delta=on_delta,
+                llm_cfg=llm_cfg,
+                cancel_event=kwargs.get("cancel_event"),
+                on_retry=kwargs.get("on_retry"),
+            )
 
         if getattr(cur, "check", False):
             if getattr(cur, "caido", False):
-                name = "caido_list_requests"
-                result = await asyncio.wait_for(
-                    registry[name][0].call_tool(
-                        name, {"limit": 1, "httpql": 'req.host.eq:"mcp-check.invalid"'}
-                    ),
-                    timeout=TOOL_CALL_TIMEOUT,
+                await call(
+                    "caido_list_requests",
+                    {"limit": 1, "httpql": 'req.host.eq:"mcp-check.invalid"'},
                 )
-                if result.isError:
-                    raise RuntimeError(str(result.content)[:1000])
                 display("Caido: запрос истории с фильтром выполнен.")
             result = await call(
                 "bash",
@@ -257,7 +432,7 @@ async def main(args=None) -> int:
                     content="Use bash with exactly the command pwd. Report the returned directory.",
                 )
             ]
-            m = await asyncio.to_thread(chat, h, registry)
+            m = await achat(h, registry)
             display(m)
             tcs = m.get("tool_calls") or []
             if not isinstance(tcs, list) or not tcs or not isinstance(tcs[0], dict):
@@ -281,7 +456,7 @@ async def main(args=None) -> int:
                     ),
                 ]
             )
-            follow = await asyncio.to_thread(chat, h, registry)
+            follow = await achat(h, registry)
             display(follow.get("content") or "")
             return 0
 
@@ -289,10 +464,11 @@ async def main(args=None) -> int:
         run_rpc_fn = _get_client_override("_run_rpc", _run_rpc, _ORIG_RUN_RPC)
         run_cli_fn = _get_client_override("_run_cli", _run_cli, _ORIG_RUN_CLI)
         if is_rpc:
+            rpc_chat = achat if run_rpc_fn is _ORIG_RUN_RPC else chat
             await run_rpc_fn(
                 cur,
                 registry,
-                chat,
+                rpc_chat,
                 call_detailed,
                 bypass_state=bypass_state,
                 history_limit=llm_cfg["history_limit"],
@@ -300,10 +476,11 @@ async def main(args=None) -> int:
                 max_steps=llm_cfg["max_steps"],
             )
         else:
+            cli_chat = achat if run_cli_fn is _ORIG_RUN_CLI else chat
             await run_cli_fn(
                 cur,
                 registry,
-                chat,
+                cli_chat,
                 call_detailed,
                 bypass_state=bypass_state,
                 history_limit=llm_cfg["history_limit"],
@@ -316,9 +493,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments, handle --caido-login / token checks, and run async main."""
     parser = build_parser()
     parsed = parser.parse_args(argv)
-    client_mod = sys.modules.get("client")
-    if client_mod is not None:
-        client_mod.a = parsed
+    set_client_parsed_args(parsed)
 
     caido_url = _resolve_runtime_caido_url()
     auth_home = _resolve_runtime_auth_home()

@@ -165,3 +165,109 @@ class TestUrlAndRedaction:
         assert headers["Authorization"] == "Bearer ***"
         assert headers["X-Api-Key"] == "***"
         assert headers["Content-Type"] == "application/json"
+
+    def test_is_loopback_host_and_should_send_api_key(self):
+        """API keys are allowed over HTTPS or loopback HTTP, never remote plain HTTP."""
+        assert qwen_common.is_loopback_host("localhost")
+        assert qwen_common.is_loopback_host("LOCALHOST.")
+        assert qwen_common.is_loopback_host("127.0.0.1")
+        assert qwen_common.is_loopback_host("::1")
+        assert not qwen_common.is_loopback_host("10.0.0.1")
+        assert not qwen_common.is_loopback_host("example.com")
+        assert not qwen_common.is_loopback_host("")
+        assert not qwen_common.is_loopback_host(None)
+
+        assert qwen_common.should_send_api_key("https://api.openai.com/v1")
+        assert qwen_common.should_send_api_key("http://127.0.0.1:8000/v1")
+        assert qwen_common.should_send_api_key("http://localhost:8000/v1")
+        assert qwen_common.should_send_api_key("http://[::1]:8000/v1")
+        assert not qwen_common.should_send_api_key("http://10.0.0.5:8000/v1")
+        assert not qwen_common.should_send_api_key("http://api.openai.com/v1")
+        assert not qwen_common.should_send_api_key("https://user:pass@api.openai.com/v1")
+        assert not qwen_common.should_send_api_key("file:///etc/passwd")
+
+    def test_resolve_llm_config_rejects_invalid_base_url(self):
+        """resolve_llm_config rejects non-HTTP or userinfo-bearing base URLs."""
+        with pytest.raises(ValueError):
+            qwen_common.resolve_llm_config(provider="ollama", env={"OLLAMA_URL": "file:///etc/passwd"})
+        with pytest.raises(ValueError):
+            qwen_common.resolve_llm_config(
+                provider="openai",
+                env={"OPENAI_BASE_URL": "https://user:pass@api.openai.com/v1"},
+            )
+
+    def test_redact_secret_and_headers_cover_basic_token_cookies_and_non_http_urls(self):
+        """Redaction scrubs Basic/Token auth, Cookie/Set-Cookie/X-Auth-Token, extra query params, and non-HTTP URLs."""
+        headers = qwen_common.sanitize_headers(
+            {
+                "Authorization": "Basic dXNlcjpwYXNz",
+                "Proxy-Authorization": "Token tok-999",
+                "X-Auth-Token": "xauth-secret",
+                "X-API-Key": "xapi-secret",
+                "Cookie": "sid=abc; csrf=123",
+                "Set-Cookie": "sid=abc; Path=/; HttpOnly",
+                "Accept": "application/json",
+            }
+        )
+        assert headers["Authorization"] == "Basic ***"
+        assert headers["Proxy-Authorization"] == "Token ***"
+        assert headers["X-Auth-Token"] == "***"
+        assert headers["X-API-Key"] == "***"
+        assert headers["Cookie"] == "***"
+        assert headers["Set-Cookie"] == "***"
+        assert headers["Accept"] == "application/json"
+
+        raw = (
+            "Authorization: Basic dXNlcjpwYXNz\n"
+            "{'Proxy-Authorization': 'Token tok-999', 'X-Auth-Token': 'xauth-secret'}\n"
+            "X-API-Key: xapi-secret\n"
+            "Cookie: sid=abc; csrf=123\n"
+            "Set-Cookie: sid=xyz; Path=/; HttpOnly\n"
+            "https://ex.com/a?x-api-key=k1&jwt=j2&refresh_token=r3&ok=1\n"
+            "socks5://bob:pw999@proxy.internal:1080/foo\n"
+            "Basic auth check failed with invalid token"
+        )
+        redacted = qwen_common.redact_secret(raw)
+        for leaked in ("dXNlcjpwYXNz", "tok-999", "xauth-secret", "xapi-secret", "sid=abc", "sid=xyz", "k1", "j2", "r3", "bob", "pw999"):
+            assert leaked not in redacted
+        assert "Authorization: Basic ***" in redacted
+        assert "'Proxy-Authorization': 'Token ***'" in redacted
+        assert "Cookie: ***" in redacted
+        assert "Set-Cookie: ***" in redacted
+        assert "ok=1" in redacted
+        assert "socks5://***@proxy.internal:1080/foo" in redacted
+        assert "Basic auth check failed with invalid token" in redacted
+
+    def test_decode_utf8_bounded_and_default_auth_home(self, tmp_path):
+        """decode_utf8_bounded trims broken multi-byte tails and default_auth_home checks env/state/fallback."""
+        raw = "Привет".encode("utf-8")
+        assert qwen_common.decode_utf8_bounded(raw[:-1], truncated=True) == "Приве"
+        assert qwen_common.decode_utf8_bounded(raw, truncated=False) == "Привет"
+
+        state_dir = tmp_path / "state-auth"
+        app_dir = tmp_path / "app"
+        assert (
+            qwen_common.default_auth_home(
+                app_dir=app_dir,
+                env={"CAIDO_AUTH_HOME": "/custom/caido"},
+                state_auth_dir=state_dir,
+            )
+            == "/custom/caido"
+        )
+        assert (
+            qwen_common.default_auth_home(
+                app_dir=app_dir,
+                env={},
+                state_auth_dir=state_dir,
+            )
+            == str((app_dir / ".auth").resolve())
+        )
+        state_dir.mkdir()
+        assert (
+            qwen_common.default_auth_home(
+                app_dir=app_dir,
+                env={},
+                state_auth_dir=state_dir,
+            )
+            == str(state_dir)
+        )

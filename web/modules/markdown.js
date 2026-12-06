@@ -3,8 +3,14 @@ import { copyText, isSafeHttpUrl } from "./utils.js";
 const PYTHON_DUNDER_RE =
   /^(?:init|new|del|repr|str|bytes|format|lt|le|eq|ne|gt|ge|hash|bool|getattr|getattribute|setattr|delattr|dir|get|set|delete|call|len|getitem|setitem|delitem|iter|next|contains|enter|exit|await|aiter|anext|aenter|aexit|name|main|doc|file|package|spec|loader|cached|builtins|dict|class|bases|mro|slots|all|version|author)$/;
 
+const ESCAPABLE_PUNCT_RE = /[\\`*_{}[\]()#+\-.!~|<>]/;
+
 function isWordChar(ch) {
   return Boolean(ch && /[\p{L}\p{N}_]/u.test(ch));
+}
+
+function isEscapedPunct(src, idx, end = src.length) {
+  return src[idx] === "\\" && idx + 1 < end && ESCAPABLE_PUNCT_RE.test(src[idx + 1]);
 }
 
 function appendText(parent, text) {
@@ -18,56 +24,140 @@ function appendText(parent, text) {
 }
 
 /**
- * Parse `[label](url)` starting at `[` index, handling nested balanced parentheses
- * in URLs (e.g. Wikipedia links) and optional `<url>` wrapping.
+ * Find the matching closing backtick run of exact length `ticks` after `openIdx`.
+ * Caches the earliest unmatched position per `ticks` in `firstUnmatchedBacktickPos`
+ * so trailing unmatched backticks skip in O(1) without poisoning earlier valid spans.
  */
-function tryParseMarkdownLink(src, startIdx) {
-  if (src[startIdx] !== "[") return null;
-  let i = startIdx + 1;
-  let bracketDepth = 1;
-  while (i < src.length && bracketDepth > 0) {
+function findClosingBackticks(
+  src,
+  openIdx,
+  endLimit,
+  ticks,
+  firstUnmatchedBacktickPos = null
+) {
+  const failStart = firstUnmatchedBacktickPos?.get(ticks);
+  if (failStart !== undefined && openIdx >= failStart) {
+    return -1;
+  }
+  const needle = "`".repeat(ticks);
+  let close = src.indexOf(needle, openIdx + ticks);
+  while (
+    close !== -1 &&
+    close + ticks <= endLimit &&
+    ((close + ticks < endLimit && src[close + ticks] === "`") || src[close - 1] === "`")
+  ) {
+    close = src.indexOf(needle, close + 1);
+  }
+  if (close === -1 || close + ticks > endLimit) {
+    if (firstUnmatchedBacktickPos && endLimit === src.length) {
+      const prev = firstUnmatchedBacktickPos.get(ticks);
+      if (prev === undefined || openIdx < prev) {
+        firstUnmatchedBacktickPos.set(ticks, openIdx);
+      }
+    }
+    return -1;
+  }
+  return close;
+}
+
+function buildInlineContext(src) {
+  const matchingBrackets = new Map();
+  const stack = [];
+  const firstUnmatchedBacktickPos = new Map();
+  let i = 0;
+  while (i < src.length) {
     const ch = src[i];
-    if (ch === "\\") {
+    if (isEscapedPunct(src, i, src.length)) {
       i += 2;
       continue;
     }
     if (ch === "`") {
       let ticks = 1;
       while (src[i + ticks] === "`") ticks += 1;
-      const close = src.indexOf("`".repeat(ticks), i + ticks);
+      const close = findClosingBackticks(
+        src,
+        i,
+        src.length,
+        ticks,
+        firstUnmatchedBacktickPos
+      );
       if (close !== -1) {
         i = close + ticks;
         continue;
       }
+      i += ticks;
+      continue;
     }
-    if (ch === "[") bracketDepth += 1;
-    else if (ch === "]") bracketDepth -= 1;
+    if (ch === "[") {
+      stack.push(i);
+    } else if (ch === "]" && stack.length > 0) {
+      matchingBrackets.set(stack.pop(), i);
+    }
     i += 1;
   }
-  if (bracketDepth !== 0 || src[i] !== "(") return null;
+  return {
+    matchingBrackets,
+    firstUnmatchedBacktickPos,
+  };
+}
 
-  const label = src.slice(startIdx + 1, i - 1);
-  if (!label) return null;
+/**
+ * Parse `[label](url)` starting at `[` index, handling nested balanced parentheses
+ * in URLs (e.g. Wikipedia links) and optional `<url>` wrapping in O(1) bracket lookup.
+ */
+function tryParseMarkdownLink(src, startIdx, endLimit = src.length, ctx = null) {
+  if (src[startIdx] !== "[") return null;
+  let closeBracketIdx;
+  if (ctx) {
+    closeBracketIdx = ctx.matchingBrackets.get(startIdx);
+    if (closeBracketIdx === undefined || closeBracketIdx >= endLimit) return null;
+  } else {
+    let i = startIdx + 1;
+    let bracketDepth = 1;
+    while (i < endLimit && bracketDepth > 0) {
+      const ch = src[i];
+      if (isEscapedPunct(src, i, endLimit)) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        let ticks = 1;
+        while (i + ticks < endLimit && src[i + ticks] === "`") ticks += 1;
+        const close = findClosingBackticks(src, i, endLimit, ticks);
+        if (close !== -1) {
+          i = close + ticks;
+          continue;
+        }
+      }
+      if (ch === "[") bracketDepth += 1;
+      else if (ch === "]") bracketDepth -= 1;
+      i += 1;
+    }
+    if (bracketDepth !== 0) return null;
+    closeBracketIdx = i - 1;
+  }
 
-  let j = i + 1;
-  while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
-  if (j >= src.length) return null;
+  if (closeBracketIdx <= startIdx + 1 || src[closeBracketIdx + 1] !== "(") return null;
+
+  let j = closeBracketIdx + 2;
+  while (j < endLimit && (src[j] === " " || src[j] === "\t")) j += 1;
+  if (j >= endLimit) return null;
 
   let rawUrl = "";
   if (src[j] === "<") {
     const closeAngle = src.indexOf(">", j + 1);
-    if (closeAngle === -1) return null;
+    if (closeAngle === -1 || closeAngle >= endLimit) return null;
     rawUrl = src.slice(j + 1, closeAngle).trim();
     j = closeAngle + 1;
-    while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
-    if (src[j] !== ")") return null;
+    while (j < endLimit && (src[j] === " " || src[j] === "\t")) j += 1;
+    if (j >= endLimit || src[j] !== ")") return null;
     j += 1;
   } else {
     let parenDepth = 0;
     const urlStart = j;
-    while (j < src.length) {
+    while (j < endLimit) {
       const ch = src[j];
-      if (ch === "\\" && j + 1 < src.length) {
+      if (ch === "\\" && j + 1 < endLimit) {
         j += 2;
         continue;
       }
@@ -87,44 +177,67 @@ function tryParseMarkdownLink(src, startIdx) {
     }
     if (j === urlStart || parenDepth !== 0) return null;
     rawUrl = src.slice(urlStart, j);
-    while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
-    if (src[j] !== ")") return null;
+    while (j < endLimit && (src[j] === " " || src[j] === "\t")) j += 1;
+    if (j >= endLimit || src[j] !== ")") return null;
     j += 1;
   }
 
   return {
-    label,
+    labelStartIdx: startIdx + 1,
+    labelEndIdx: closeBracketIdx,
     url: rawUrl,
     endIdx: j,
     raw: src.slice(startIdx, j),
   };
 }
 
-function findClosingDelimiter(src, startIdx, delim, { requireBoundary = false } = {}) {
+function findClosingDelimiter(
+  src,
+  startIdx,
+  endLimit,
+  delim,
+  { requireBoundary = false, rangeNoClose = null, firstUnmatchedBacktickPos = null } = {}
+) {
+  const cacheKey = `${delim}:${requireBoundary ? 1 : 0}`;
+  if (rangeNoClose) {
+    const failAfter = rangeNoClose.get(cacheKey);
+    if (failAfter !== undefined && startIdx >= failAfter) {
+      return -1;
+    }
+  }
+
   const len = delim.length;
   let i = startIdx;
-  while (i <= src.length - len) {
-    if (src[i] === "\\") {
+  while (i <= endLimit - len) {
+    if (isEscapedPunct(src, i, endLimit)) {
       i += 2;
       continue;
     }
     if (src[i] === "`") {
       let ticks = 1;
-      while (src[i + ticks] === "`") ticks += 1;
-      const close = src.indexOf("`".repeat(ticks), i + ticks);
+      while (i + ticks < endLimit && src[i + ticks] === "`") ticks += 1;
+      const close = findClosingBackticks(
+        src,
+        i,
+        endLimit,
+        ticks,
+        firstUnmatchedBacktickPos
+      );
       if (close !== -1) {
         i = close + ticks;
         continue;
       }
+      i += ticks;
+      continue;
     }
     if (src.startsWith(delim, i)) {
       // Do not close ** with *** or * with ** unless matching exact run
-      if (len === 1 && src[i + 1] === delim) {
+      if (len === 1 && i + 1 < endLimit && src[i + 1] === delim) {
         i += 2;
         continue;
       }
       const prevChar = i > 0 ? src[i - 1] : "";
-      const afterChar = src[i + len] || "";
+      const afterChar = i + len < endLimit ? src[i + len] : "";
       if (i > startIdx && !/\s/.test(prevChar)) {
         if (!requireBoundary || !isWordChar(afterChar)) {
           return i;
@@ -133,18 +246,28 @@ function findClosingDelimiter(src, startIdx, delim, { requireBoundary = false } 
     }
     i += 1;
   }
+  if (rangeNoClose) {
+    rangeNoClose.set(cacheKey, startIdx);
+  }
   return -1;
 }
 
-export function renderInlineMarkdown(text, parent) {
+export function renderInlineMarkdown(
+  text,
+  parent,
+  { start = 0, end = null, inLink = false, ctx = null } = {}
+) {
   const src = String(text || "");
-  let i = 0;
+  const endLimit = end === null ? src.length : Math.min(end, src.length);
+  const inlineCtx = ctx || buildInlineContext(src);
+  const rangeNoClose = new Map();
+  let i = start;
 
-  while (i < src.length) {
+  while (i < endLimit) {
     const ch = src[i];
 
     // Backslash escape for ASCII punctuation
-    if (ch === "\\" && i + 1 < src.length && /[\\`*_{}[\]()#+\-.!~|<>]/.test(src[i + 1])) {
+    if (isEscapedPunct(src, i, endLimit)) {
       appendText(parent, src[i + 1]);
       i += 2;
       continue;
@@ -153,12 +276,14 @@ export function renderInlineMarkdown(text, parent) {
     // Inline code span (supports 1+ backticks)
     if (ch === "`") {
       let ticks = 1;
-      while (src[i + ticks] === "`") ticks += 1;
-      const needle = "`".repeat(ticks);
-      let close = src.indexOf(needle, i + ticks);
-      while (close !== -1 && (src[close + ticks] === "`" || src[close - 1] === "`")) {
-        close = src.indexOf(needle, close + 1);
-      }
+      while (i + ticks < endLimit && src[i + ticks] === "`") ticks += 1;
+      const close = findClosingBackticks(
+        src,
+        i,
+        endLimit,
+        ticks,
+        inlineCtx.firstUnmatchedBacktickPos
+      );
       if (close !== -1) {
         let content = src.slice(i + ticks, close);
         if (content.length >= 2 && content.startsWith(" ") && content.endsWith(" ") && content.trim()) {
@@ -170,21 +295,26 @@ export function renderInlineMarkdown(text, parent) {
         i = close + ticks;
         continue;
       }
-      appendText(parent, needle);
+      appendText(parent, "`".repeat(ticks));
       i += ticks;
       continue;
     }
 
-    // Link [label](url)
-    if (ch === "[") {
-      const link = tryParseMarkdownLink(src, i);
+    // Link [label](url) — guard against nested <a> when already inside a link label
+    if (ch === "[" && !inLink) {
+      const link = tryParseMarkdownLink(src, i, endLimit, inlineCtx);
       if (link) {
         if (isSafeHttpUrl(link.url)) {
           const a = document.createElement("a");
           a.href = link.url.trim();
           a.target = "_blank";
           a.rel = "noopener noreferrer";
-          renderInlineMarkdown(link.label, a);
+          renderInlineMarkdown(src, a, {
+            start: link.labelStartIdx,
+            end: link.labelEndIdx,
+            inLink: true,
+            ctx: inlineCtx,
+          });
           parent.appendChild(a);
         } else {
           appendText(parent, link.raw);
@@ -195,11 +325,19 @@ export function renderInlineMarkdown(text, parent) {
     }
 
     // **bold**
-    if (src.startsWith("**", i) && src[i + 2] && !/\s/.test(src[i + 2])) {
-      const close = findClosingDelimiter(src, i + 2, "**");
+    if (src.startsWith("**", i) && i + 2 < endLimit && !/\s/.test(src[i + 2])) {
+      const close = findClosingDelimiter(src, i + 2, endLimit, "**", {
+        rangeNoClose,
+        firstUnmatchedBacktickPos: inlineCtx.firstUnmatchedBacktickPos,
+      });
       if (close !== -1) {
         const strong = document.createElement("strong");
-        renderInlineMarkdown(src.slice(i + 2, close), strong);
+        renderInlineMarkdown(src, strong, {
+          start: i + 2,
+          end: close,
+          inLink,
+          ctx: inlineCtx,
+        });
         parent.appendChild(strong);
         i = close + 2;
         continue;
@@ -207,12 +345,21 @@ export function renderInlineMarkdown(text, parent) {
     }
 
     // __bold__ (never split intra-word identifiers like foo__bar__baz or Python dunders like __init__)
-    if (src.startsWith("__", i) && !isWordChar(src[i - 1]) && src[i + 2] && !/\s/.test(src[i + 2])) {
-      const close = findClosingDelimiter(src, i + 2, "__", { requireBoundary: true });
+    if (
+      src.startsWith("__", i) &&
+      !isWordChar(src[i - 1]) &&
+      i + 2 < endLimit &&
+      !/\s/.test(src[i + 2])
+    ) {
+      const close = findClosingDelimiter(src, i + 2, endLimit, "__", {
+        requireBoundary: true,
+        rangeNoClose,
+        firstUnmatchedBacktickPos: inlineCtx.firstUnmatchedBacktickPos,
+      });
       if (close !== -1) {
         const inner = src.slice(i + 2, close);
         const prevCh = src[i - 1] || "";
-        const nextCh = src[close + 2] || "";
+        const nextCh = close + 2 < endLimit ? src[close + 2] : "";
         const looksLikeCodeDunder =
           prevCh === "." ||
           nextCh === "(" ||
@@ -221,7 +368,12 @@ export function renderInlineMarkdown(text, parent) {
           /^[a-z0-9]+_[a-z0-9_]+$/.test(inner);
         if (!looksLikeCodeDunder) {
           const strong = document.createElement("strong");
-          renderInlineMarkdown(inner, strong);
+          renderInlineMarkdown(src, strong, {
+            start: i + 2,
+            end: close,
+            inLink,
+            ctx: inlineCtx,
+          });
           parent.appendChild(strong);
           i = close + 2;
           continue;
@@ -230,11 +382,24 @@ export function renderInlineMarkdown(text, parent) {
     }
 
     // *italic*
-    if (ch === "*" && src[i + 1] !== "*" && src[i + 1] && !/\s/.test(src[i + 1])) {
-      const close = findClosingDelimiter(src, i + 1, "*");
+    if (
+      ch === "*" &&
+      (i + 1 >= endLimit || src[i + 1] !== "*") &&
+      i + 1 < endLimit &&
+      !/\s/.test(src[i + 1])
+    ) {
+      const close = findClosingDelimiter(src, i + 1, endLimit, "*", {
+        rangeNoClose,
+        firstUnmatchedBacktickPos: inlineCtx.firstUnmatchedBacktickPos,
+      });
       if (close !== -1) {
         const em = document.createElement("em");
-        renderInlineMarkdown(src.slice(i + 1, close), em);
+        renderInlineMarkdown(src, em, {
+          start: i + 1,
+          end: close,
+          inLink,
+          ctx: inlineCtx,
+        });
         parent.appendChild(em);
         i = close + 1;
         continue;
@@ -242,11 +407,19 @@ export function renderInlineMarkdown(text, parent) {
     }
 
     // ~~strikethrough~~
-    if (src.startsWith("~~", i) && src[i + 2] && !/\s/.test(src[i + 2])) {
-      const close = findClosingDelimiter(src, i + 2, "~~");
+    if (src.startsWith("~~", i) && i + 2 < endLimit && !/\s/.test(src[i + 2])) {
+      const close = findClosingDelimiter(src, i + 2, endLimit, "~~", {
+        rangeNoClose,
+        firstUnmatchedBacktickPos: inlineCtx.firstUnmatchedBacktickPos,
+      });
       if (close !== -1) {
         const del = document.createElement("del");
-        renderInlineMarkdown(src.slice(i + 2, close), del);
+        renderInlineMarkdown(src, del, {
+          start: i + 2,
+          end: close,
+          inLink,
+          ctx: inlineCtx,
+        });
         parent.appendChild(del);
         i = close + 2;
         continue;
@@ -265,15 +438,16 @@ export function createCodeBlockElement(lang, codeText) {
   const header = document.createElement("div");
   header.className = "md-code-header";
 
+  const langLabel = lang || "text";
   const langSpan = document.createElement("span");
   langSpan.className = "mono";
-  langSpan.textContent = lang || "text";
+  langSpan.textContent = langLabel;
 
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "btn btn-ghost btn-xs";
   copyBtn.textContent = "Копировать";
-  copyBtn.addEventListener("click", () => copyText(codeText, copyBtn));
+  copyBtn.setAttribute("aria-label", `Копировать код (${langLabel})`);
 
   header.append(langSpan, copyBtn);
 
@@ -282,6 +456,8 @@ export function createCodeBlockElement(lang, codeText) {
   code.className = "md-pre-code";
   code.textContent = codeText;
   pre.appendChild(code);
+
+  copyBtn.addEventListener("click", () => copyText(code.textContent, copyBtn));
 
   wrap.append(header, pre);
   return wrap;

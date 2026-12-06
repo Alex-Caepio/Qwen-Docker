@@ -1,5 +1,6 @@
 *
 !Dockerfile
+!requirements-shell.txt
 !requirements.txt
 !qwen_common.py
 !qwen_client

@@ -1,12 +1,10 @@
 import {
   DEFAULT_STATE,
-  LLM_PROVIDER_META,
   MAX_LOGS,
-  normalizeBaseUrlForCompare,
   normalizeProvider,
   normalizeSecurityMode,
 } from "./constants.js";
-import { els } from "./dom.js";
+import { syncDraftFlagsFromState } from "./flags.js";
 
 export const store = {
   state: structuredClone(DEFAULT_STATE),
@@ -18,6 +16,7 @@ export const store = {
   },
   flagsInitialized: false,
   lastStateSeq: 0,
+  lastDeltaSeq: 0,
 
   phaseKey: "",
   phaseStartedAt: Date.now(),
@@ -31,16 +30,21 @@ export const store = {
   unreadLogsCount: 0,
   lastSeenLogSeq: 0,
   logEpoch: 0,
+  logSources: new Set(["all"]),
   initialStateLoaded: false,
   initialModelsLoaded: false,
+  authFailed: false,
+  mobileErrorDismissedKey: "",
   activeLogFilter: "all",
   apparmorBannerDismissed: false,
   lastApparmorBannerKey: null,
 
   modelsCache: new Map(),
+  confirmedBaseUrls: new Set(),
   modelsFetchSeq: 0,
   lastRenderedModelListKey: "",
   lastRenderedMcpToolsKey: "",
+  lastRenderedApprovalKey: "",
 
   toolOpenState: new Map(),
   renderedMessageCache: new Map(),
@@ -52,6 +56,7 @@ export const store = {
     start: false,
     stop: false,
     newChat: false,
+    cancel: false,
     refresh: false,
     build: false,
     scopeSave: false,
@@ -66,6 +71,18 @@ export const store = {
 
 const callbacks = {
   onRenderAll: () => {},
+  onRenderHeader: () => {},
+  onRenderHealth: () => {},
+  onRenderFlags: () => {},
+  onRenderSessionAndBudget: () => {},
+  onRenderMcpTools: () => {},
+  onRenderScopeCard: () => {},
+  onRenderPhaseBanner: () => {},
+  onRenderMessages: () => {},
+  onRenderApprovalDock: () => {},
+  onRenderComposer: () => {},
+  onRenderCaidoLoginModal: () => {},
+  onRenderLogsModal: () => {},
   onRenderLogs: () => {},
   onRenderCaidoLogs: () => {},
   onRenderLogsBadge: () => {},
@@ -73,6 +90,9 @@ const callbacks = {
   onInitialModels: () => {},
   onCancelStreamFlush: () => {},
   onStreamRecovered: () => {},
+  onApprovalChanged: () => {},
+  isLogsModalOpen: () => false,
+  isCaidoLoginModalOpen: () => false,
 };
 
 export function registerStateCallbacks(nextCallbacks) {
@@ -89,17 +109,24 @@ export function resetStateStoreForTest() {
   };
   store.flagsInitialized = false;
   store.lastStateSeq = 0;
+  store.lastDeltaSeq = 0;
   store.unreadLogsCount = 0;
   store.lastSeenLogSeq = 0;
   store.logEpoch = 0;
+  store.logSources = new Set(["all"]);
   store.initialStateLoaded = false;
   store.initialModelsLoaded = false;
+  store.authFailed = false;
+  store.mobileErrorDismissedKey = "";
   store.modelsCache.clear();
+  store.confirmedBaseUrls.clear();
   store.toolOpenState.clear();
   store.renderedMessageCache.clear();
   store.pendingStreamMessageIds.clear();
   store.lastRenderedModelListKey = "";
   store.lastRenderedMcpToolsKey = "";
+  store.lastRenderedApprovalKey = "";
+  store.inFlight.cancel = false;
 }
 
 export function normalizeHealth(rawHealth) {
@@ -113,45 +140,50 @@ export function normalizeHealth(rawHealth) {
   };
 }
 
-export function normalizeState(raw) {
-  const next = raw && typeof raw === "object" ? raw : {};
-  const rawSession = next.session && typeof next.session === "object" ? next.session : {};
+export function normalizeSession(rawSessionInput) {
+  const rawSession =
+    rawSessionInput && typeof rawSessionInput === "object" ? rawSessionInput : {};
   const rawFlags = rawSession.flags || {};
   const parsedBytes = Number(rawSession.history_bytes);
   const parsedLimit = Number(rawSession.history_limit);
-  const parsedSeq = Number(next.state_seq);
   const prov = normalizeProvider(rawFlags.provider);
   return {
-    state_seq: Number.isFinite(parsedSeq) && parsedSeq >= 0 ? parsedSeq : 0,
-    session: {
-      ...DEFAULT_STATE.session,
-      ...rawSession,
-      history_bytes:
-        Number.isFinite(parsedBytes) && parsedBytes >= 0
-          ? parsedBytes
-          : DEFAULT_STATE.session.history_bytes,
-      history_limit:
-        Number.isFinite(parsedLimit) && parsedLimit > 0
-          ? parsedLimit
-          : DEFAULT_STATE.session.history_limit,
-      flags: {
-        ...DEFAULT_STATE.session.flags,
-        ...rawFlags,
-        provider: prov,
-        model: String(rawFlags.model ?? ""),
-        base_url: prov === "ollama" ? "" : String(rawFlags.base_url ?? ""),
-        security: normalizeSecurityMode(rawFlags.security),
-        bypass_permissions:
-          rawFlags.bypass_permissions === undefined
-            ? DEFAULT_STATE.session.flags.bypass_permissions
-            : Boolean(rawFlags.bypass_permissions),
-      },
-      tools: Array.isArray(rawSession.tools) ? rawSession.tools : [],
-      mcp_servers:
-        rawSession.mcp_servers && typeof rawSession.mcp_servers === "object"
-          ? rawSession.mcp_servers
-          : {},
+    ...DEFAULT_STATE.session,
+    ...rawSession,
+    history_bytes:
+      Number.isFinite(parsedBytes) && parsedBytes >= 0
+        ? parsedBytes
+        : DEFAULT_STATE.session.history_bytes,
+    history_limit:
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? parsedLimit
+        : DEFAULT_STATE.session.history_limit,
+    flags: {
+      ...DEFAULT_STATE.session.flags,
+      ...rawFlags,
+      provider: prov,
+      model: String(rawFlags.model ?? ""),
+      base_url: prov === "ollama" ? "" : String(rawFlags.base_url ?? ""),
+      security: normalizeSecurityMode(rawFlags.security),
+      bypass_permissions:
+        rawFlags.bypass_permissions === undefined
+          ? DEFAULT_STATE.session.flags.bypass_permissions
+          : Boolean(rawFlags.bypass_permissions),
     },
+    tools: Array.isArray(rawSession.tools) ? rawSession.tools : [],
+    mcp_servers:
+      rawSession.mcp_servers && typeof rawSession.mcp_servers === "object"
+        ? rawSession.mcp_servers
+        : {},
+  };
+}
+
+export function normalizeState(raw) {
+  const next = raw && typeof raw === "object" ? raw : {};
+  const parsedSeq = Number(next.state_seq);
+  return {
+    state_seq: Number.isFinite(parsedSeq) && parsedSeq >= 0 ? parsedSeq : 0,
+    session: normalizeSession(next.session),
     health: normalizeHealth(next.health),
     scope: {
       ...DEFAULT_STATE.scope,
@@ -165,45 +197,6 @@ export function normalizeState(raw) {
     },
     logs: Array.isArray(next.logs) ? next.logs.slice(-MAX_LOGS) : [],
   };
-}
-
-export function computeFlagsDiffState(draft = store.draftFlags, serverFlags = store.state.session.flags) {
-  const provider = normalizeProvider(draft.provider);
-  const sfProvider = normalizeProvider(serverFlags.provider);
-  const modelVal = String(draft.model || "").trim();
-  const sfModelVal = String(serverFlags.model || "").trim();
-  const draftBaseUrl = provider === "ollama" ? "" : normalizeBaseUrlForCompare(draft.base_url);
-  const sfBaseUrl = sfProvider === "ollama" ? "" : normalizeBaseUrlForCompare(serverFlags.base_url);
-  const securityMode = normalizeSecurityMode(draft.security);
-  const sfSecurityMode = normalizeSecurityMode(serverFlags.security);
-
-  const isLlmDiff =
-    provider !== sfProvider ||
-    modelVal !== sfModelVal ||
-    draftBaseUrl !== sfBaseUrl;
-
-  const isContainerDiff =
-    Boolean(draft.caido) !== Boolean(serverFlags.caido) ||
-    Boolean(draft.network) !== Boolean(serverFlags.network) ||
-    Boolean(draft.proxy) !== Boolean(serverFlags.proxy) ||
-    Boolean(draft.login) !== Boolean(serverFlags.login) ||
-    securityMode !== sfSecurityMode;
-
-  return {
-    isLlmDiff,
-    isContainerDiff,
-    isDiff: isLlmDiff || isContainerDiff,
-  };
-}
-
-export function canTriggerNewChat(curState = store.state) {
-  const st = curState.session.status;
-  const isRunning = st === "running";
-  return (
-    ((isRunning && curState.session.phase === "idle" && !curState.pending_approval) ||
-      (!isRunning && st !== "starting" && curState.messages.length > 0)) &&
-    !store.inFlight.newChat
-  );
 }
 
 function logFingerprint(entry) {
@@ -287,86 +280,50 @@ function preserveActiveStreamDeltas(prevMessages, nextState) {
   return preserved;
 }
 
-function syncDraftFlagsFromState(prevFlags, nextFlags) {
-  if (!store.flagsInitialized) {
-    store.draftFlags = { ...nextFlags };
-    const p = normalizeProvider(nextFlags.provider);
-    store.providerDrafts[p] = {
-      model: String(nextFlags.model ?? ""),
-      base_url: p === "ollama" ? "" : String(nextFlags.base_url ?? ""),
-    };
-    store.flagsInitialized = true;
-    return;
-  }
-
-  const prevProv = normalizeProvider(prevFlags.provider);
-  const nextProv = normalizeProvider(nextFlags.provider);
-  const draftProv = normalizeProvider(store.draftFlags.provider);
-
-  if (draftProv === prevProv) {
-    store.draftFlags.provider = nextProv;
-  }
-  if (String(store.draftFlags.model || "").trim() === String(prevFlags.model || "").trim()) {
-    if (draftProv === prevProv) {
-      store.draftFlags.model = String(nextFlags.model ?? "");
-    }
-  }
-  const prevBase = prevProv === "ollama" ? "" : normalizeBaseUrlForCompare(prevFlags.base_url);
-  const draftBase = draftProv === "ollama" ? "" : normalizeBaseUrlForCompare(store.draftFlags.base_url);
-  if (draftBase === prevBase && draftProv === prevProv) {
-    store.draftFlags.base_url = nextProv === "ollama" ? "" : String(nextFlags.base_url ?? "");
-  }
-
-  for (const boolKey of ["caido", "network", "proxy", "login"]) {
-    if (Boolean(store.draftFlags[boolKey]) === Boolean(prevFlags[boolKey])) {
-      store.draftFlags[boolKey] = Boolean(nextFlags[boolKey]);
-    }
-  }
-  if (normalizeSecurityMode(store.draftFlags.security) === normalizeSecurityMode(prevFlags.security)) {
-    store.draftFlags.security = normalizeSecurityMode(nextFlags.security);
-  }
-
-  if (!store.inFlight.bypass) {
-    store.draftFlags.bypass_permissions = Boolean(nextFlags.bypass_permissions);
-  }
-
-  // Keep per-provider draft cache aligned for non-dirty server provider fields
-  if (draftProv === nextProv) {
-    store.providerDrafts[nextProv] = {
-      model: String(store.draftFlags.model ?? ""),
-      base_url: nextProv === "ollama" ? "" : String(store.draftFlags.base_url ?? ""),
-    };
+function syncPendingApprovalTracking() {
+  const nextPendingId = store.state.pending_approval ? store.state.pending_approval.id : null;
+  if (nextPendingId !== store.currentApprovalId) {
+    store.currentApprovalId = nextPendingId;
+    store.approvalAppearedAt = nextPendingId ? Date.now() : 0;
+    store.approvalSubmittingId = null;
+    callbacks.onApprovalChanged(nextPendingId);
   }
 }
 
-export function reconcileSubmittedFlags(submittedFlags) {
-  const sf = store.state.session.flags;
-  const subProv = normalizeProvider(submittedFlags.provider);
-  const curProv = normalizeProvider(store.draftFlags.provider);
+function rebuildLogSourcesFromLogs(logs) {
+  const sources = new Set(["all"]);
+  for (const entry of logs) {
+    if (entry?.source) sources.add(entry.source);
+  }
+  store.logSources = sources;
+}
 
-  if (curProv === subProv) {
-    if (String(store.draftFlags.model || "").trim() === String(submittedFlags.model || "").trim()) {
-      store.draftFlags.model = String(sf.model ?? "");
-    }
-    const subUrl = subProv === "ollama" ? "" : normalizeBaseUrlForCompare(submittedFlags.base_url);
-    const curUrl = curProv === "ollama" ? "" : normalizeBaseUrlForCompare(store.draftFlags.base_url);
-    if (curUrl === subUrl) {
-      store.draftFlags.base_url = subProv === "ollama" ? "" : String(sf.base_url ?? "");
-    }
-    store.providerDrafts[subProv] = {
-      model: String(store.draftFlags.model ?? ""),
-      base_url: subProv === "ollama" ? "" : String(store.draftFlags.base_url ?? ""),
-    };
+function applySessionAndApproval(rawSession, rawPendingApproval) {
+  const prevFlags = store.state.session.flags;
+  const prevPhase = store.state.session.phase;
+  const prevStatus = store.state.session.status;
+  const nextSession = normalizeSession(rawSession);
+  store.state.session = nextSession;
+  if (rawPendingApproval !== undefined) {
+    store.state.pending_approval = rawPendingApproval || null;
   }
+  syncDraftFlagsFromState(prevFlags, nextSession.flags);
+  syncPendingApprovalTracking();
+  updatePhaseTimerTracking();
 
-  for (const boolKey of ["caido", "network", "proxy", "login"]) {
-    if (Boolean(store.draftFlags[boolKey]) === Boolean(submittedFlags[boolKey])) {
-      store.draftFlags[boolKey] = Boolean(sf[boolKey]);
+  let finalizedStreaming = false;
+  if (nextSession.phase !== "streaming") {
+    for (const msg of store.state.messages) {
+      if (msg && msg.streaming) {
+        msg.streaming = false;
+        finalizedStreaming = true;
+      }
+    }
+    if (finalizedStreaming) {
+      callbacks.onCancelStreamFlush();
     }
   }
-  if (normalizeSecurityMode(store.draftFlags.security) === normalizeSecurityMode(submittedFlags.security)) {
-    store.draftFlags.security = normalizeSecurityMode(sf.security);
-  }
+  return { prevPhase, prevStatus, finalizedStreaming };
 }
 
 export function applyState(raw, { preventStartingRegression = false } = {}) {
@@ -376,6 +333,9 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
       return false;
     }
     store.lastStateSeq = seq;
+    if (seq > store.lastDeltaSeq) {
+      store.lastDeltaSeq = seq;
+    }
   }
 
   if (
@@ -402,16 +362,8 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
 
   store.state = nextState;
   syncDraftFlagsFromState(prevFlags, nextState.session.flags);
-
-  const nextPendingId = store.state.pending_approval ? store.state.pending_approval.id : null;
-  if (nextPendingId !== store.currentApprovalId) {
-    store.currentApprovalId = nextPendingId;
-    store.approvalAppearedAt = nextPendingId ? Date.now() : 0;
-    store.approvalSubmittingId = null;
-    if (els.approvalJsonDetails) {
-      els.approvalJsonDetails.open = false;
-    }
-  }
+  syncPendingApprovalTracking();
+  rebuildLogSourcesFromLogs(nextState.logs);
 
   if (nextState.logs.length < prevLogs.length) {
     store.logEpoch += 1;
@@ -427,7 +379,7 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
     store.lastSeenLogSeq = maxSeq;
   } else {
     const added = countNewLogsSince(prevLogs, nextState.logs);
-    if ((!els.logsModal || els.logsModal.hidden) && added > 0) {
+    if (!callbacks.isLogsModalOpen() && added > 0) {
       store.unreadLogsCount += added;
     }
   }
@@ -443,6 +395,125 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
     callbacks.onInitialModels();
   }
   return true;
+}
+
+export function applyIncrementalEvent(eventName, raw) {
+  if (!raw || typeof raw !== "object") return false;
+  if (!store.initialStateLoaded) return false;
+
+  const seq = Number(raw.state_seq);
+  if (Number.isFinite(seq) && seq > 0) {
+    if (store.lastStateSeq > 0 && seq <= store.lastStateSeq) {
+      return false;
+    }
+    store.lastStateSeq = seq;
+    if (seq > store.lastDeltaSeq) {
+      store.lastDeltaSeq = seq;
+    }
+  }
+
+  if (eventName === "health" && raw.health && typeof raw.health === "object") {
+    store.state.health = normalizeHealth(raw.health);
+    callbacks.onRenderHealth();
+    callbacks.onRenderFlags();
+    if (store.state.messages.length === 0) {
+      callbacks.onRenderMessages();
+    }
+    if (callbacks.isCaidoLoginModalOpen()) {
+      callbacks.onRenderCaidoLoginModal();
+    }
+    if (callbacks.isLogsModalOpen()) {
+      callbacks.onRenderLogsModal();
+    }
+    return true;
+  }
+
+  if (eventName === "scope" && raw.scope && typeof raw.scope === "object") {
+    store.state.scope = { ...DEFAULT_STATE.scope, ...raw.scope };
+    callbacks.onRenderScopeCard();
+    return true;
+  }
+
+  if (eventName === "caido_login" && raw.caido_login && typeof raw.caido_login === "object") {
+    store.state.caido_login = { ...DEFAULT_STATE.caido_login, ...raw.caido_login };
+    callbacks.onRenderFlags();
+    if (callbacks.isCaidoLoginModalOpen()) {
+      callbacks.onRenderCaidoLoginModal();
+    }
+    return true;
+  }
+
+  if (eventName === "session_status" && raw.session && typeof raw.session === "object") {
+    const { prevPhase, prevStatus, finalizedStreaming } = applySessionAndApproval(
+      raw.session,
+      "pending_approval" in raw ? raw.pending_approval : undefined
+    );
+    callbacks.onRenderHeader();
+    callbacks.onRenderFlags();
+    callbacks.onRenderSessionAndBudget();
+    callbacks.onRenderMcpTools();
+    callbacks.onRenderScopeCard();
+    callbacks.onRenderPhaseBanner();
+    callbacks.onRenderApprovalDock();
+    callbacks.onRenderComposer();
+    if (
+      store.state.messages.length === 0 ||
+      finalizedStreaming ||
+      prevStatus !== store.state.session.status ||
+      (prevPhase === "streaming" && store.state.session.phase !== "streaming")
+    ) {
+      callbacks.onRenderMessages();
+    }
+    return true;
+  }
+
+  if (eventName === "message") {
+    const incoming = raw.message && typeof raw.message === "object" ? raw.message : null;
+    if (incoming) {
+      const mId =
+        incoming.id !== undefined && incoming.id !== null && incoming.id !== ""
+          ? String(incoming.id)
+          : "";
+      let idx = -1;
+      if (mId) {
+        idx = store.state.messages.findIndex((m) => m && String(m.id ?? "") === mId);
+      }
+      if (idx === -1 && incoming.role === "assistant") {
+        const lastIdx = store.state.messages.length - 1;
+        const tail = lastIdx >= 0 ? store.state.messages[lastIdx] : null;
+        if (tail && tail.role === "assistant" && tail.streaming && tail.id === "__stream_active__") {
+          idx = lastIdx;
+        }
+      }
+      if (idx !== -1) {
+        store.state.messages[idx] = incoming;
+      } else {
+        store.state.messages.push(incoming);
+      }
+      if (!store.state.messages.some((m) => m && m.streaming)) {
+        callbacks.onCancelStreamFlush();
+      }
+    }
+
+    if (raw.session && typeof raw.session === "object") {
+      applySessionAndApproval(
+        raw.session,
+        "pending_approval" in raw ? raw.pending_approval : undefined
+      );
+      callbacks.onRenderHeader();
+      callbacks.onRenderFlags();
+      callbacks.onRenderSessionAndBudget();
+      callbacks.onRenderMcpTools();
+      callbacks.onRenderScopeCard();
+      callbacks.onRenderPhaseBanner();
+      callbacks.onRenderApprovalDock();
+      callbacks.onRenderComposer();
+    }
+    callbacks.onRenderMessages();
+    return true;
+  }
+
+  return false;
 }
 
 export function appendLog(entry) {
@@ -463,18 +534,20 @@ export function appendLog(entry) {
     text: entry.text ?? "",
   };
   store.state.logs.push(item);
+  if (item.source) {
+    store.logSources.add(item.source);
+  }
   if (store.state.logs.length > MAX_LOGS) {
     store.state.logs = store.state.logs.slice(-MAX_LOGS);
   }
 
-  const logsHidden = !els.logsModal || els.logsModal.hidden;
-  if (logsHidden) {
+  if (!callbacks.isLogsModalOpen()) {
     store.unreadLogsCount += 1;
     callbacks.onRenderLogsBadge();
   } else {
     callbacks.onRenderLogs(item);
   }
-  if (els.caidoLoginModal && !els.caidoLoginModal.hidden) {
+  if (callbacks.isCaidoLoginModalOpen()) {
     const src = String(item.source || "").toLowerCase();
     if (src.includes("caido")) {
       callbacks.onRenderCaidoLogs(item);
@@ -499,298 +572,4 @@ export function updatePhaseTimerTracking() {
     clearInterval(store.timerIntervalId);
     store.timerIntervalId = null;
   }
-}
-
-export function getLlmKeyMeta(llm, provider) {
-  const rawSource = llm && typeof llm.key_source === "string" ? llm.key_source : "";
-  const apiKeySet = Boolean(llm && llm.api_key_set);
-  const keySource =
-    rawSource === "session" || rawSource === "env" || rawSource === "none"
-      ? rawSource
-      : apiKeySet
-        ? "env"
-        : "none";
-  const isSet = keySource === "session" || keySource === "env" || apiKeySet;
-
-  if (keySource === "session") {
-    return {
-      keySource: "session",
-      isSet: true,
-      label: "Ключ: в памяти",
-      badgeCls: "badge badge-ok",
-      pillCls: "mini-pill is-ok",
-    };
-  }
-  if (keySource === "env" || isSet) {
-    return {
-      keySource: "env",
-      isSet: true,
-      label: "Ключ: из env",
-      badgeCls: "badge badge-cyan",
-      pillCls: "mini-pill is-ok",
-    };
-  }
-  return {
-    keySource: "none",
-    isSet: false,
-    label: "Ключ: не задан",
-    badgeCls: provider === "aimlapi" ? "badge badge-amber" : "badge badge-neutral",
-    pillCls: provider === "aimlapi" ? "mini-pill is-warn" : "mini-pill",
-  };
-}
-
-export function dedupeModelList(rawModels) {
-  if (!Array.isArray(rawModels)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const item of rawModels) {
-    const m = String(item || "").trim();
-    if (m && !seen.has(m)) {
-      seen.add(m);
-      out.push(m);
-    }
-  }
-  return out;
-}
-
-export function clearCloudModelsCache() {
-  for (const key of Array.from(store.modelsCache.keys())) {
-    if (key.startsWith("aimlapi|") || key.startsWith("openai|")) {
-      store.modelsCache.delete(key);
-    }
-  }
-  store.lastRenderedModelListKey = "";
-}
-
-export function getModelOptionsFor(provider, baseUrl) {
-  const normProv = normalizeProvider(provider);
-  const meta = LLM_PROVIDER_META[normProv] || LLM_PROVIDER_META.ollama;
-  const cleanUrl = normProv === "ollama" ? "" : normalizeBaseUrlForCompare(baseUrl);
-  const cacheKey = `${normProv}|${cleanUrl}`;
-  const cached = store.modelsCache.get(cacheKey);
-  const list = [];
-  const seen = new Set();
-
-  const addItem = (val) => {
-    const s = String(val || "").trim();
-    if (!s || seen.has(s)) return;
-    seen.add(s);
-    list.push(s);
-  };
-
-  if (cached && Array.isArray(cached.models)) {
-    if (cached.models.length > 0) {
-      cached.models.forEach(addItem);
-    } else if (!cached.ok) {
-      meta.suggestedModels.forEach(addItem);
-    }
-  } else {
-    meta.suggestedModels.forEach(addItem);
-  }
-
-  if (normProv === "ollama" && (!cached || !cached.ok || cached.models.length > 0)) {
-    addItem(store.state.health.ollama?.model);
-  }
-
-  return {
-    models: list,
-    fromServer: Boolean(cached && cached.ok),
-    serverCount: cached && Array.isArray(cached.models) ? cached.models.length : 0,
-  };
-}
-
-export function isApparmorMissing(docker = store.state.health.docker) {
-  return Boolean(
-    docker &&
-      docker.ok &&
-      docker.image_exists &&
-      docker.apparmor_enabled !== false &&
-      !docker.apparmor_loaded
-  );
-}
-
-export function getApparmorBannerState() {
-  const docker = store.state.health.docker || {};
-  const dockerReady = Boolean(docker.ok && docker.image_exists);
-  const apparmorEnabled = docker.apparmor_enabled !== false;
-  const apparmorLoaded = apparmorEnabled && Boolean(docker.apparmor_loaded);
-  const restrictUserns = Boolean(docker.apparmor_restrict_userns);
-  const usernsDisabled = Boolean(docker.unprivileged_userns_disabled);
-  const securityMode = normalizeSecurityMode(store.draftFlags.security);
-  const stateTag = `${apparmorEnabled}:${apparmorLoaded}:${restrictUserns}:${usernsDisabled}:${securityMode}`;
-
-  if (!dockerReady) {
-    return { visible: false, variant: "none", securityMode, apparmorLoaded, stateTag };
-  }
-  if (usernsDisabled) {
-    return {
-      visible: true,
-      variant: "warn",
-      securityMode,
-      apparmorLoaded,
-      stateTag,
-      showCmd: false,
-      showRecheck: true,
-      showSwitchUnconfined: false,
-      title:
-        "В ядре хоста отключены unprivileged user namespaces (kernel.unprivileged_userns_clone=0) — встроенный sandbox Chromium не запустится.",
-    };
-  }
-  if (!apparmorEnabled) {
-    if (securityMode === "apparmor") {
-      return {
-        visible: true,
-        variant: "warn",
-        securityMode,
-        apparmorLoaded,
-        stateTag,
-        showCmd: false,
-        showRecheck: false,
-        showSwitchUnconfined: true,
-        title:
-          "На этом хосте AppArmor не активен (например, Fedora/RHEL/Arch). Выбранный режим apparmor может не запуститься — переключитесь на auto или unconfined.",
-      };
-    }
-    if (securityMode === "seccomp") {
-      return {
-        visible: true,
-        variant: "warn",
-        securityMode,
-        apparmorLoaded,
-        stateTag,
-        showCmd: false,
-        showRecheck: false,
-        showSwitchUnconfined: true,
-        title:
-          "Выбран строгий seccomp.json — он блокирует Chromium sandbox в контейнере. Переключитесь на auto или unconfined (browser-seccomp).",
-      };
-    }
-    return { visible: false, variant: "none", securityMode, apparmorLoaded, stateTag };
-  }
-  if (securityMode === "unconfined") {
-    if (restrictUserns && !apparmorLoaded) {
-      return {
-        visible: true,
-        variant: "warn",
-        securityMode,
-        apparmorLoaded,
-        stateTag,
-        showCmd: true,
-        showRecheck: true,
-        showSwitchUnconfined: false,
-        title:
-          "Ядро ограничивает userns через AppArmor (apparmor_restrict_unprivileged_userns=1) — для песочницы Chromium загрузите профиль qwen-browser:",
-      };
-    }
-    return { visible: false, variant: "none", securityMode, apparmorLoaded, stateTag };
-  }
-  if (securityMode === "auto") {
-    if (apparmorLoaded) {
-      return { visible: false, variant: "none", securityMode, apparmorLoaded, stateTag };
-    }
-    if (restrictUserns) {
-      return {
-        visible: true,
-        variant: "warn",
-        securityMode,
-        apparmorLoaded,
-        stateTag,
-        showCmd: true,
-        showRecheck: true,
-        showSwitchUnconfined: false,
-        title:
-          "Ядро ограничивает userns (apparmor_restrict_unprivileged_userns=1) — в отличие от систем без этого ограничения, для Chromium sandbox требуется загрузить профиль AppArmor:",
-      };
-    }
-    return {
-      visible: true,
-      variant: "info",
-      securityMode,
-      apparmorLoaded,
-      stateTag,
-      showCmd: true,
-      showRecheck: true,
-      showSwitchUnconfined: false,
-      title:
-        "Профиль AppArmor qwen-browser не загружен — используется режим без sudo (browser-seccomp). При желании усилить изоляцию:",
-    };
-  }
-  if (securityMode === "apparmor") {
-    if (apparmorLoaded) {
-      return { visible: false, variant: "none", securityMode, apparmorLoaded, stateTag };
-    }
-    return {
-      visible: true,
-      variant: "warn",
-      securityMode,
-      apparmorLoaded,
-      stateTag,
-      showCmd: true,
-      showRecheck: true,
-      showSwitchUnconfined: !restrictUserns,
-      title: restrictUserns
-        ? "Выбран режим apparmor, но профиль qwen-browser не загружен — браузер Playwright в контейнере не запустится. Загрузите профиль на хосте:"
-        : "Выбран режим apparmor, но профиль qwen-browser не загружен — браузер Playwright в контейнере не запустится (блокируется Chromium sandbox). Загрузите профиль или переключитесь на unconfined:",
-    };
-  }
-  return {
-    visible: true,
-    variant: "warn",
-    securityMode,
-    apparmorLoaded,
-    stateTag,
-    showCmd: !apparmorLoaded,
-    showRecheck: !apparmorLoaded,
-    showSwitchUnconfined: !restrictUserns,
-    title: apparmorLoaded
-      ? "Выбран строгий seccomp.json — он блокирует Chromium sandbox в контейнере. Переключитесь на auto или unconfined."
-      : "Выбран строгий seccomp.json — он блокирует Chromium sandbox в контейнере. Переключитесь на unconfined (без sudo) или загрузите AppArmor:",
-  };
-}
-
-export function getSecurityHint(securityMode, dockerHealth) {
-  const mode = normalizeSecurityMode(securityMode);
-  const apparmorEnabled = !dockerHealth || dockerHealth.apparmor_enabled !== false;
-  const apparmorLoaded = apparmorEnabled && Boolean(dockerHealth && dockerHealth.apparmor_loaded);
-  const restrictUserns = Boolean(dockerHealth && dockerHealth.apparmor_restrict_userns);
-  const usernsDisabled = Boolean(dockerHealth && dockerHealth.unprivileged_userns_disabled);
-  const dockerReady = Boolean(dockerHealth && dockerHealth.ok && dockerHealth.image_exists);
-
-  if (usernsDisabled) {
-    return {
-      text: "unprivileged userns отключён в ядре (Chromium sandbox не запустится)",
-      cls: "is-warn",
-    };
-  }
-  if (mode === "auto") {
-    if (apparmorLoaded) {
-      return { text: "активен AppArmor (qwen-browser + browser-seccomp)", cls: "is-ok" };
-    }
-    if (dockerReady && !apparmorEnabled) {
-      return { text: "AppArmor на хосте не активен — используется browser-seccomp", cls: "is-info" };
-    }
-    if (dockerReady && restrictUserns) {
-      return { text: "ядро ограничивает userns — загрузите профиль qwen-browser", cls: "is-warn" };
-    }
-    if (dockerReady) {
-      return { text: "активен browser-seccomp без sudo (AppArmor unconfined)", cls: "is-info" };
-    }
-    return { text: "автовыбор (AppArmor / browser-seccomp)", cls: "" };
-  }
-  if (mode === "unconfined") {
-    if (!apparmorEnabled) {
-      return { text: "browser-seccomp (AppArmor на хосте не активен)", cls: "is-info" };
-    }
-    if (restrictUserns && !apparmorLoaded) {
-      return { text: "browser-seccomp (на этом ядре userns может требовать qwen-browser)", cls: "is-warn" };
-    }
-    return { text: "browser-seccomp без sudo (AppArmor unconfined)", cls: "is-info" };
-  }
-  if (mode === "seccomp") {
-    return { text: "строгий seccomp.json (блокирует Chromium sandbox)", cls: "is-warn" };
-  }
-  if (!apparmorEnabled) {
-    return { text: "профиль AppArmor (AppArmor на хосте не активен)", cls: "is-warn" };
-  }
-  return { text: "профиль AppArmor qwen-browser", cls: apparmorLoaded ? "is-ok" : "is-warn" };
 }

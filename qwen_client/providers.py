@@ -1,12 +1,12 @@
-"""LLM provider HTTP clients, SSE/JSON stream parsers, and tool-call merging."""
+"""LLM provider HTTP clients (sync + AsyncClient), SSE/JSON stream parsers, and tool-call merging."""
 
 from __future__ import annotations
 
-import atexit
+import asyncio
 import json
-import sys
+import os
 import threading
-import time
+import urllib.parse
 import httpx
 
 from qwen_common import (
@@ -18,128 +18,57 @@ from qwen_common import (
     DEFAULT_OLLAMA_URL,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_OPENAI_URL,
-    MODEL,
     openai_chat_url,
     parse_positive_int_env,
     resolve_llm_config,
+    should_send_api_key,
+    validate_base_url,
 )
 from qwen_client.config import (
     OLLAMA_TIMEOUT,
     OPENAI_TIMEOUT,
-    RETRYABLE_HTTP_STATUSES,
+    RuntimeConfig,
 )
 from qwen_client.history import _format_ollama_messages, _format_openai_messages
+from qwen_client.http_transport import (
+    _ORIG_HTTPX_ASYNC_CLIENT,
+    _ORIG_HTTPX_CLIENT,
+    _ORIG_HTTPX_STREAM,
+    _aread_bounded_error_detail,
+    _asleep_retry,
+    _read_bounded_error_detail,
+    _resolve_ssl_verify_key,
+    _sleep_retry,
+    _timeout_key,
+    aclose_http_clients,
+    close_http_clients,
+    run_async_stream_with_retries,
+    run_sync_stream_with_retries,
+)
+from qwen_client import redaction as _redaction
 from qwen_client.redaction import (
-    _extract_error_detail,
     _raise_provider_error,
-    _raise_redacted_http_error,
     _redact_secret,
     _retry_delay_seconds,
 )
 
-_ORIG_HTTPX_STREAM = httpx.stream
-_ORIG_HTTPX_CLIENT = httpx.Client
-_ORIG_TIME_SLEEP = time.sleep
-
-_CLIENT_LOCK = threading.Lock()
-_HTTP_CLIENTS: dict[tuple[str, float, float, float, float], httpx.Client] = {}
+_ORIG_RETRY_DELAY_SECONDS = _retry_delay_seconds
+_get_timeout = RuntimeConfig.resolve_timeout
+_get_default_ollama_model = RuntimeConfig.resolve_default_ollama_model
 
 
-def _timeout_key(label: str, timeout: httpx.Timeout) -> tuple[str, float, float, float, float]:
-    return (
-        label,
-        float(timeout.connect or 0.0),
-        float(timeout.read or 0.0),
-        float(timeout.write or 0.0),
-        float(timeout.pool or 0.0),
-    )
+def _sync_sleep_proxy(delay: float, cancel_event: threading.Event | None = None) -> bool:
+    return _sleep_retry(delay, cancel_event)
 
 
-def _get_timeout(attr: str, default: httpx.Timeout) -> httpx.Timeout:
-    client_mod = sys.modules.get("client")
-    if client_mod is not None:
-        val = getattr(client_mod, attr, None)
-        if isinstance(val, httpx.Timeout):
-            return val
-    return default
+async def _async_sleep_proxy(delay: float, cancel_event: threading.Event | None = None) -> bool:
+    return await _asleep_retry(delay, cancel_event)
 
 
-def _get_default_ollama_model() -> str:
-    client_mod = sys.modules.get("client")
-    if client_mod is not None:
-        val = getattr(client_mod, "model", None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return MODEL
-
-
-def _stream_request(method: str, url: str, *, label: str, timeout: httpx.Timeout, **kwargs):
-    """Open an httpx streaming request, pooling real clients while preserving test mocks."""
-    if httpx.stream is not _ORIG_HTTPX_STREAM:
-        return httpx.stream(method, url, timeout=timeout, **kwargs)
-    if httpx.Client is not _ORIG_HTTPX_CLIENT:
-        trust_env = kwargs.pop("trust_env", False)
-        client = httpx.Client(trust_env=trust_env, timeout=timeout)
-        return _OwnedClientStream(client, method, url, **kwargs)
-
-    trust_env = kwargs.pop("trust_env", False)
-    if trust_env:
-        client = httpx.Client(trust_env=True, timeout=timeout)
-        return _OwnedClientStream(client, method, url, **kwargs)
-
-    key = _timeout_key(label, timeout)
-    with _CLIENT_LOCK:
-        client = _HTTP_CLIENTS.get(key)
-        if client is None or client.is_closed:
-            client = httpx.Client(trust_env=False, timeout=timeout)
-            _HTTP_CLIENTS[key] = client
-    return client.stream(method, url, **kwargs)
-
-
-class _OwnedClientStream:
-    """Context manager wrapping stream() on a one-shot client so it closes on exit."""
-
-    def __init__(self, client: httpx.Client, method: str, url: str, **kwargs) -> None:
-        self._client = client
-        self._ctx = client.stream(method, url, **kwargs)
-
-    def __enter__(self):
-        try:
-            return self._ctx.__enter__()
-        except BaseException:
-            self._client.close()
-            raise
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            return self._ctx.__exit__(exc_type, exc, tb)
-        finally:
-            self._client.close()
-
-
-def close_http_clients() -> None:
-    """Close all pooled httpx.Client instances."""
-    with _CLIENT_LOCK:
-        clients = list(_HTTP_CLIENTS.values())
-        _HTTP_CLIENTS.clear()
-    for client in clients:
-        try:
-            client.close()
-        except Exception:
-            pass
-
-
-atexit.register(close_http_clients)
-
-
-def _sleep_retry(delay: float, cancel_event: threading.Event | None = None) -> bool:
-    """Sleep for retry backoff, waking early if cancel_event is set."""
-    if delay <= 0:
-        return not (cancel_event is not None and cancel_event.is_set())
-    if cancel_event is not None and time.sleep is _ORIG_TIME_SLEEP:
-        return not cancel_event.wait(delay)
-    time.sleep(delay)
-    return not (cancel_event is not None and cancel_event.is_set())
+def _resolve_retry_delay_fn():
+    if _retry_delay_seconds is not _ORIG_RETRY_DELAY_SECONDS:
+        return _retry_delay_seconds
+    return _redaction._retry_delay_seconds
 
 
 def _merge_tool_call(target: dict, src: dict) -> None:
@@ -355,23 +284,40 @@ def _raise_stream_payload_error(r, err, *, label: str, api_key: str = ""):
         raise
 
 
-def _post_chat_ollama(
+def os_getenv_nonempty(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+
+def _is_official_openai_url(url: str) -> bool:
+    """Return True only when url points to https://api.openai.com."""
+    try:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and (parsed.hostname or "").strip().lower().rstrip(".") == "api.openai.com"
+    )
+
+
+def _prepare_ollama_request(
     messages,
     tools,
-    on_delta=None,
     *,
     model_name=None,
     base_url=None,
     num_ctx=None,
     num_predict=None,
-    cancel_event: threading.Event | None = None,
-):
-    """Stream /api/chat from Ollama, invoking on_delta per content chunk."""
+) -> tuple[str, dict, httpx.Timeout]:
     resolved_url = (
         (base_url or os_getenv_nonempty("OLLAMA_URL") or DEFAULT_OLLAMA_URL)
         .strip()
         .rstrip("/")
     )
+    if not validate_base_url(resolved_url):
+        raise ValueError(
+            "Некорректный base_url для Ollama (ожидается http:// или https:// без userinfo)"
+        )
     chat_url = resolved_url + "/api/chat"
     resolved_model = model_name or _get_default_ollama_model()
     resolved_num_ctx = (
@@ -401,116 +347,249 @@ def _post_chat_ollama(
             temperature=0,
         ),
     )
-
-    max_retries = 3
-    role = "assistant"
-    content_parts: list[str] = []
-    tool_calls: list[dict] = []
     timeout = _get_timeout("OLLAMA_TIMEOUT", OLLAMA_TIMEOUT)
+    return chat_url, payload, timeout
 
-    for attempt in range(max_retries + 1):
-        role = "assistant"
-        content_parts = []
-        tool_calls = []
-        indexed_tool_calls: dict = {}
-        streamed_any = False
-        retry_delay: float | None = None
 
-        try:
-            with _stream_request(
-                "POST",
-                chat_url,
-                label="ollama",
-                trust_env=False,
-                timeout=timeout,
-                json=payload,
-            ) as r:
-                if r.is_error:
-                    r.read()
-                    _raise_provider_error(r, _extract_error_detail(r), label="Ollama")
-                if hasattr(r, "raise_for_status"):
-                    r.raise_for_status()
+def _init_ollama_state() -> dict:
+    return {
+        "role": "assistant",
+        "content_parts": [],
+        "tool_calls": [],
+        "indexed_tool_calls": {},
+        "streamed_any": False,
+        "done": False,
+        "done_reason": None,
+        "usage": None,
+    }
 
-                for raw_line in r.iter_lines():
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise httpx.HTTPError("Запрос прерван")
-                    line = (
-                        raw_line.strip()
-                        if isinstance(raw_line, str)
-                        else raw_line.decode("utf-8", errors="replace").strip()
-                    )
-                    if not line:
-                        continue
-                    try:
-                        data = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        raise httpx.HTTPError(
-                            f"Ollama: некорректный JSON в потоке ответа ({exc.msg})"
-                        ) from None
-                    if not isinstance(data, dict):
-                        continue
-                    if data.get("error"):
-                        _raise_stream_payload_error(r, data["error"], label="Ollama")
-                    msg = data.get("message") or {}
-                    if not isinstance(msg, dict):
-                        continue
-                    if msg.get("role"):
-                        role = msg["role"]
-                    delta = _extract_text_parts(msg.get("content"))
-                    if delta:
-                        streamed_any = True
-                        content_parts.append(delta)
-                        if on_delta is not None:
-                            on_delta(delta)
-                    if msg.get("tool_calls"):
-                        _collect_tool_calls(
-                            tool_calls, indexed_tool_calls, msg.get("tool_calls")
-                        )
-            break
-        except httpx.HTTPStatusError as exc:
-            resp = getattr(exc, "response", None)
-            eff_status = getattr(exc, "effective_status", None)
-            status = eff_status if eff_status is not None else getattr(resp, "status_code", None)
-            if (
-                not streamed_any
-                and not tool_calls
-                and attempt < max_retries
-                and status in RETRYABLE_HTTP_STATUSES
-            ):
-                retry_delay = _retry_delay_seconds(resp, float(2 ** (attempt + 1)))
-            else:
-                _raise_redacted_http_error(exc, "")
-        except httpx.TransportError as exc:
-            if not streamed_any and not tool_calls and attempt < max_retries:
-                retry_delay = float(2 ** (attempt + 1))
-            else:
-                _raise_redacted_http_error(exc, "")
-        except httpx.HTTPError as exc:
-            _raise_redacted_http_error(exc, "")
 
-        if retry_delay is not None:
-            if not _sleep_retry(retry_delay, cancel_event):
-                raise httpx.HTTPError("Запрос прерван")
+def _consume_ollama_line(raw_line, r, *, state: dict, on_delta) -> None:
+    line = (
+        raw_line.strip()
+        if isinstance(raw_line, str)
+        else raw_line.decode("utf-8", errors="replace").strip()
+    )
+    if not line:
+        return
+    try:
+        data = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise httpx.HTTPError(
+            f"Ollama: некорректный JSON в потоке ответа ({exc.msg})"
+        ) from None
+    if not isinstance(data, dict):
+        return
+    if data.get("error"):
+        _raise_stream_payload_error(r, data["error"], label="Ollama")
 
-    content = "".join(content_parts)
+    if data.get("done"):
+        state["done"] = True
+        dr = data.get("done_reason")
+        if isinstance(dr, str) and dr.strip():
+            state["done_reason"] = dr.strip()
+        prompt_cnt = data.get("prompt_eval_count")
+        eval_cnt = data.get("eval_count")
+        if isinstance(prompt_cnt, int) or isinstance(eval_cnt, int):
+            p_tok = int(prompt_cnt) if isinstance(prompt_cnt, int) else 0
+            c_tok = int(eval_cnt) if isinstance(eval_cnt, int) else 0
+            state["usage"] = {
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "total_tokens": p_tok + c_tok,
+            }
+
+    msg = data.get("message") or {}
+    if not isinstance(msg, dict):
+        return
+    if msg.get("role"):
+        state["role"] = msg["role"]
+    delta = _extract_text_parts(msg.get("content"))
+    if delta:
+        state["streamed_any"] = True
+        state["content_parts"].append(delta)
+        if on_delta is not None:
+            on_delta(delta)
+    if msg.get("tool_calls"):
+        _collect_tool_calls(
+            state["tool_calls"], state["indexed_tool_calls"], msg.get("tool_calls")
+        )
+
+
+def _finalize_ollama_result(state: dict) -> dict:
+    content = "".join(state["content_parts"])
+    tool_calls = state["tool_calls"]
     if not content and not tool_calls:
         raise httpx.HTTPError("Ollama вернул пустой ответ")
 
-    result: dict = {"role": role, "content": content}
+    result: dict = {"role": state["role"], "content": content}
+    finish_reason = state["done_reason"] or ("stop" if state["done"] else None)
+    if finish_reason:
+        result["finish_reason"] = finish_reason
+        if finish_reason == "length":
+            result["truncated"] = True
+    if state["usage"]:
+        result["usage"] = state["usage"]
     if tool_calls:
         _finalize_tool_calls(tool_calls)
         result["tool_calls"] = tool_calls
     return result
 
 
-def os_getenv_nonempty(name: str) -> str:
-    import os
+def _post_chat_ollama_sync(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    model_name=None,
+    base_url=None,
+    num_ctx=None,
+    num_predict=None,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+) -> dict:
+    chat_url, payload, timeout = _prepare_ollama_request(
+        messages,
+        tools,
+        model_name=model_name,
+        base_url=base_url,
+        num_ctx=num_ctx,
+        num_predict=num_predict,
+    )
 
-    return (os.getenv(name) or "").strip()
+    def _handle_response(r, state: dict) -> None:
+        if r.is_error:
+            detail = _read_bounded_error_detail(r)
+            _raise_provider_error(r, detail, label="Ollama")
+        if hasattr(r, "raise_for_status"):
+            r.raise_for_status()
+        for raw_line in r.iter_lines():
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван")
+            _consume_ollama_line(raw_line, r, state=state, on_delta=on_delta)
+
+    final_state = run_sync_stream_with_retries(
+        "POST",
+        chat_url,
+        label="ollama",
+        timeout=timeout,
+        request_kwargs={"trust_env": False, "json": payload},
+        init_state=_init_ollama_state,
+        handle_response=_handle_response,
+        cancel_event=cancel_event,
+        on_retry=on_retry,
+        sleep_fn=_sync_sleep_proxy,
+        delay_fn=_resolve_retry_delay_fn(),
+    )
+    return _finalize_ollama_result(final_state)
 
 
-def _is_official_openai_url(url: str) -> bool:
-    return url.rstrip("/").startswith("https://api.openai.com")
+async def _apost_chat_ollama(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    model_name=None,
+    base_url=None,
+    num_ctx=None,
+    num_predict=None,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+) -> dict:
+    """Async stream /api/chat from Ollama via httpx.AsyncClient."""
+    chat_url, payload, timeout = _prepare_ollama_request(
+        messages,
+        tools,
+        model_name=model_name,
+        base_url=base_url,
+        num_ctx=num_ctx,
+        num_predict=num_predict,
+    )
+
+    async def _handle_response(r, state: dict) -> None:
+        if r.is_error:
+            detail = await _aread_bounded_error_detail(r)
+            _raise_provider_error(r, detail, label="Ollama")
+        if hasattr(r, "raise_for_status"):
+            r.raise_for_status()
+        async for raw_line in r.aiter_lines():
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван")
+            _consume_ollama_line(raw_line, r, state=state, on_delta=on_delta)
+
+    final_state = await run_async_stream_with_retries(
+        "POST",
+        chat_url,
+        label="ollama",
+        timeout=timeout,
+        request_kwargs={"trust_env": False, "json": payload},
+        init_state=_init_ollama_state,
+        handle_response=_handle_response,
+        cancel_event=cancel_event,
+        on_retry=on_retry,
+        asleep_fn=_async_sleep_proxy,
+        delay_fn=_resolve_retry_delay_fn(),
+    )
+    return _finalize_ollama_result(final_state)
+
+
+def _post_chat_ollama(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    model_name=None,
+    base_url=None,
+    num_ctx=None,
+    num_predict=None,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+):
+    """Stream /api/chat from Ollama, preserving sync httpx.Client mocks and using AsyncClient otherwise."""
+    if httpx.stream is not _ORIG_HTTPX_STREAM or httpx.Client is not _ORIG_HTTPX_CLIENT:
+        return _post_chat_ollama_sync(
+            messages,
+            tools,
+            on_delta=on_delta,
+            model_name=model_name,
+            base_url=base_url,
+            num_ctx=num_ctx,
+            num_predict=num_predict,
+            cancel_event=cancel_event,
+            on_retry=on_retry,
+        )
+
+    async def _run():
+        try:
+            return await _apost_chat_ollama(
+                messages,
+                tools,
+                on_delta=on_delta,
+                model_name=model_name,
+                base_url=base_url,
+                num_ctx=num_ctx,
+                num_predict=num_predict,
+                cancel_event=cancel_event,
+                on_retry=on_retry,
+            )
+        finally:
+            await aclose_http_clients()
+
+    return asyncio.run(_run())
+
+
+def _init_openai_state() -> dict:
+    return {
+        "role": "assistant",
+        "content_parts": [],
+        "reasoning_parts": [],
+        "refusal_parts": [],
+        "tool_calls": [],
+        "indexed_tool_calls": {},
+        "finish_reason": None,
+        "usage": None,
+        "streamed_any": False,
+    }
 
 
 def _consume_openai_chunk(
@@ -527,6 +606,14 @@ def _consume_openai_chunk(
         _raise_stream_payload_error(
             r, data["error"], label=provider_label, api_key=api_key
         )
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        state["usage"] = {
+            k: usage[k]
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if isinstance(usage.get(k), int)
+        } or dict(usage)
+
     choices = data.get("choices")
     choice = (
         choices[0]
@@ -564,22 +651,23 @@ def _consume_openai_chunk(
         )
 
 
-def _post_chat_openai(
+def _prepare_openai_request(
     messages,
     tools,
-    on_delta=None,
     *,
-    provider="aimlapi",
+    provider: str = "aimlapi",
     model_name=None,
     base_url=None,
-    api_key="",
+    api_key: str = "",
     max_tokens=None,
-    cancel_event: threading.Event | None = None,
-):
-    """Stream or parse OpenAI-compatible /chat/completions, invoking on_delta per chunk."""
+) -> tuple[str, str, dict, dict, httpx.Timeout]:
     default_url = DEFAULT_AIMLAPI_URL if provider == "aimlapi" else DEFAULT_OPENAI_URL
     default_model = DEFAULT_AIMLAPI_MODEL if provider == "aimlapi" else DEFAULT_OPENAI_MODEL
     resolved_base = (base_url or "").strip() or default_url
+    if not validate_base_url(resolved_base):
+        raise ValueError(
+            "Некорректный base_url (ожидается http:// или https:// без userinfo)"
+        )
     if provider == "aimlapi" and not api_key:
         raise httpx.HTTPError("Не задан API-ключ AIMLAPI_API_KEY")
     if provider == "openai" and not api_key and _is_official_openai_url(resolved_base):
@@ -596,12 +684,21 @@ def _post_chat_openai(
 
     provider_label = "AI/ML API" if provider == "aimlapi" else "OpenAI API"
     chat_url = _openai_chat_url(resolved_base, default_base=default_url)
+    if not validate_base_url(chat_url):
+        raise ValueError(
+            "Некорректный chat URL (ожидается http:// или https:// без userinfo)"
+        )
     resolved_model = model_name or default_model
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json",
     }
     if api_key:
+        if not should_send_api_key(chat_url):
+            raise httpx.HTTPError(
+                f"{provider_label}: передача API-ключа по незащищённому HTTP запрещена "
+                "(используйте HTTPS или loopback-адрес)"
+            )
         headers["Authorization"] = f"Bearer {api_key}"
 
     payload: dict = {
@@ -614,199 +711,403 @@ def _post_chat_openai(
     if tools:
         payload["tools"] = tools
 
-    max_retries = 3
     timeout = _get_timeout("OPENAI_TIMEOUT", OPENAI_TIMEOUT)
-    final_state: dict = {
-        "role": "assistant",
-        "content_parts": [],
-        "reasoning_parts": [],
-        "refusal_parts": [],
-        "tool_calls": [],
-        "indexed_tool_calls": {},
-        "finish_reason": None,
-        "streamed_any": False,
-    }
+    return provider_label, chat_url, headers, payload, timeout
 
-    for attempt in range(max_retries + 1):
-        state: dict = {
-            "role": "assistant",
-            "content_parts": [],
-            "reasoning_parts": [],
-            "refusal_parts": [],
-            "tool_calls": [],
-            "indexed_tool_calls": {},
-            "finish_reason": None,
-            "streamed_any": False,
-        }
-        retry_delay: float | None = None
 
-        try:
-            with _stream_request(
-                "POST",
-                chat_url,
-                label="openai",
-                headers=headers,
-                trust_env=False,
-                timeout=timeout,
-                json=payload,
-            ) as r:
-                if r.is_error:
-                    r.read()
-                    _raise_provider_error(
-                        r,
-                        _extract_error_detail(r),
-                        label=provider_label,
-                        api_key=api_key,
-                    )
-                if hasattr(r, "raise_for_status"):
-                    r.raise_for_status()
-
-                resp_headers = getattr(r, "headers", None)
-                ctype = ""
-                if resp_headers is not None and hasattr(resp_headers, "get"):
-                    ctype = str(resp_headers.get("content-type") or "").lower()
-
-                if "application/json" in ctype and "text/event-stream" not in ctype:
-                    raw_body = r.read()
-                    body_text = (
-                        raw_body
-                        if isinstance(raw_body, str)
-                        else raw_body.decode("utf-8", errors="replace")
-                    ).strip()
-                    if body_text:
-                        try:
-                            data = json.loads(body_text)
-                        except json.JSONDecodeError as exc:
-                            detail = _redact_secret(exc.msg, api_key)
-                            raise httpx.HTTPError(
-                                f"{provider_label}: некорректный JSON в ответе ({detail})"
-                            ) from None
-                        if isinstance(data, dict):
-                            _consume_openai_chunk(
-                                data,
-                                r,
-                                provider_label=provider_label,
-                                api_key=api_key,
-                                state=state,
-                                on_delta=on_delta,
-                            )
-                else:
-                    saw_sse_data = False
-                    non_sse_lines: list[str] = []
-                    for raw_line in r.iter_lines():
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise httpx.HTTPError("Запрос прерван")
-                        line = (
-                            raw_line.strip()
-                            if isinstance(raw_line, str)
-                            else raw_line.decode("utf-8", errors="replace").strip()
-                        )
-                        if not line or line.startswith(":"):
-                            continue
-                        if line.startswith(("event:", "id:", "retry:")):
-                            continue
-                        if not line.startswith("data:"):
-                            non_sse_lines.append(line)
-                            continue
-                        saw_sse_data = True
-                        payload_str = line[5:].strip()
-                        if not payload_str:
-                            continue
-                        if payload_str == "[DONE]":
-                            break
-                        try:
-                            data = json.loads(payload_str)
-                        except json.JSONDecodeError as exc:
-                            detail = _redact_secret(exc.msg, api_key)
-                            raise httpx.HTTPError(
-                                f"{provider_label}: некорректный JSON в потоке ответа ({detail})"
-                            ) from None
-                        if isinstance(data, dict):
-                            _consume_openai_chunk(
-                                data,
-                                r,
-                                provider_label=provider_label,
-                                api_key=api_key,
-                                state=state,
-                                on_delta=on_delta,
-                            )
-
-                    if not saw_sse_data and non_sse_lines:
-                        body_text = "\n".join(non_sse_lines).strip()
-                        try:
-                            data = json.loads(body_text)
-                        except json.JSONDecodeError as exc:
-                            detail = _redact_secret(exc.msg, api_key)
-                            raise httpx.HTTPError(
-                                f"{provider_label}: некорректный JSON в ответе ({detail})"
-                            ) from None
-                        if isinstance(data, dict):
-                            _consume_openai_chunk(
-                                data,
-                                r,
-                                provider_label=provider_label,
-                                api_key=api_key,
-                                state=state,
-                                on_delta=on_delta,
-                            )
-            final_state = state
-            break
-        except httpx.HTTPStatusError as exc:
-            resp = getattr(exc, "response", None)
-            eff_status = getattr(exc, "effective_status", None)
-            status = (
-                eff_status
-                if eff_status is not None
-                else getattr(resp, "status_code", None)
-            )
-            if (
-                not state["streamed_any"]
-                and not state["tool_calls"]
-                and attempt < max_retries
-                and status in RETRYABLE_HTTP_STATUSES
-            ):
-                retry_delay = _retry_delay_seconds(resp, float(2 ** (attempt + 1)))
-            else:
-                _raise_redacted_http_error(exc, api_key)
-        except httpx.TransportError as exc:
-            if not state["streamed_any"] and not state["tool_calls"] and attempt < max_retries:
-                retry_delay = float(2 ** (attempt + 1))
-            else:
-                _raise_redacted_http_error(exc, api_key)
-        except httpx.HTTPError as exc:
-            _raise_redacted_http_error(exc, api_key)
-
-        if retry_delay is not None:
-            if not _sleep_retry(retry_delay, cancel_event):
-                raise httpx.HTTPError("Запрос прерван")
-
-    content = "".join(final_state["content_parts"])
-    tool_calls = final_state["tool_calls"]
-    if not content and not tool_calls:
-        fallback = "".join(final_state["refusal_parts"]) or "".join(
-            final_state["reasoning_parts"]
+def _process_openai_json_body(
+    raw_body, r, *, provider_label: str, api_key: str, state: dict, on_delta
+) -> None:
+    body_text = (
+        raw_body
+        if isinstance(raw_body, str)
+        else raw_body.decode("utf-8", errors="replace")
+    ).strip()
+    if not body_text:
+        return
+    try:
+        data = json.loads(body_text)
+    except json.JSONDecodeError as exc:
+        detail = _redact_secret(exc.msg, api_key)
+        raise httpx.HTTPError(
+            f"{provider_label}: некорректный JSON в ответе ({detail})"
+        ) from None
+    if isinstance(data, dict):
+        _consume_openai_chunk(
+            data,
+            r,
+            provider_label=provider_label,
+            api_key=api_key,
+            state=state,
+            on_delta=on_delta,
         )
-        if fallback:
-            content = fallback
-            if on_delta is not None and not final_state["streamed_any"]:
+
+
+def _process_openai_sse_line(
+    raw_line,
+    r,
+    *,
+    provider_label: str,
+    api_key: str,
+    state: dict,
+    on_delta,
+    non_sse_lines: list[str],
+    saw_sse_box: list[bool],
+) -> bool:
+    """Process one SSE line; returns True if [DONE] sentinel reached."""
+    line = (
+        raw_line.strip()
+        if isinstance(raw_line, str)
+        else raw_line.decode("utf-8", errors="replace").strip()
+    )
+    if not line or line.startswith(":"):
+        return False
+    if line.startswith(("event:", "id:", "retry:")):
+        return False
+    if not line.startswith("data:"):
+        non_sse_lines.append(line)
+        return False
+    saw_sse_box[0] = True
+    payload_str = line[5:].strip()
+    if not payload_str:
+        return False
+    if payload_str == "[DONE]":
+        return True
+    try:
+        data = json.loads(payload_str)
+    except json.JSONDecodeError as exc:
+        detail = _redact_secret(exc.msg, api_key)
+        raise httpx.HTTPError(
+            f"{provider_label}: некорректный JSON в потоке ответа ({detail})"
+        ) from None
+    if isinstance(data, dict):
+        _consume_openai_chunk(
+            data,
+            r,
+            provider_label=provider_label,
+            api_key=api_key,
+            state=state,
+            on_delta=on_delta,
+        )
+    return False
+
+
+def _finalize_openai_result(state: dict, *, provider_label: str, on_delta) -> dict:
+    content = "".join(state["content_parts"])
+    tool_calls = state["tool_calls"]
+    reasoning = "".join(state["reasoning_parts"])
+    refusal = "".join(state["refusal_parts"])
+    reasoning_fallback = False
+
+    if not content and not tool_calls:
+        if refusal:
+            content = refusal
+            if on_delta is not None and not state["streamed_any"]:
+                on_delta(content)
+        elif reasoning:
+            content = reasoning
+            reasoning_fallback = True
+            if on_delta is not None and not state["streamed_any"]:
                 on_delta(content)
 
     if not content and not tool_calls:
         raise httpx.HTTPError(
             f"{provider_label} вернул пустой ответ "
-            f"(finish_reason={final_state['finish_reason'] or 'unknown'})"
+            f"(finish_reason={state['finish_reason'] or 'unknown'})"
         )
 
-    result: dict = {"role": final_state["role"], "content": content}
-    if final_state["reasoning_parts"]:
-        result["reasoning_content"] = "".join(final_state["reasoning_parts"])
+    result: dict = {"role": state["role"], "content": content}
+    if reasoning:
+        result["reasoning"] = reasoning
+        result["reasoning_content"] = reasoning
+    if reasoning_fallback:
+        result["reasoning_fallback"] = True
+    if state["finish_reason"]:
+        result["finish_reason"] = state["finish_reason"]
+        if state["finish_reason"] in ("length", "max_tokens"):
+            result["truncated"] = True
+    if state["usage"]:
+        result["usage"] = state["usage"]
     if tool_calls:
         _finalize_tool_calls(tool_calls)
         result["tool_calls"] = tool_calls
     return result
 
 
-def _post_chat(messages, tools, on_delta=None, *, config=None, cancel_event=None):
+def _post_chat_openai_sync(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    provider="aimlapi",
+    model_name=None,
+    base_url=None,
+    api_key="",
+    max_tokens=None,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+) -> dict:
+    provider_label, chat_url, headers, payload, timeout = _prepare_openai_request(
+        messages,
+        tools,
+        provider=provider,
+        model_name=model_name,
+        base_url=base_url,
+        api_key=api_key,
+        max_tokens=max_tokens,
+    )
+
+    def _handle_response(r, state: dict) -> None:
+        if r.is_error:
+            detail = _read_bounded_error_detail(r)
+            _raise_provider_error(r, detail, label=provider_label, api_key=api_key)
+        if hasattr(r, "raise_for_status"):
+            r.raise_for_status()
+
+        resp_headers = getattr(r, "headers", None)
+        ctype = ""
+        if resp_headers is not None and hasattr(resp_headers, "get"):
+            ctype = str(resp_headers.get("content-type") or "").lower()
+
+        if "application/json" in ctype and "text/event-stream" not in ctype:
+            _process_openai_json_body(
+                r.read(),
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
+            return
+
+        saw_sse_box = [False]
+        non_sse_lines: list[str] = []
+        for raw_line in r.iter_lines():
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван")
+            if _process_openai_sse_line(
+                raw_line,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+                non_sse_lines=non_sse_lines,
+                saw_sse_box=saw_sse_box,
+            ):
+                break
+        if not saw_sse_box[0] and non_sse_lines:
+            _process_openai_json_body(
+                "\n".join(non_sse_lines),
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
+
+    final_state = run_sync_stream_with_retries(
+        "POST",
+        chat_url,
+        label="openai",
+        timeout=timeout,
+        request_kwargs={"headers": headers, "trust_env": False, "json": payload},
+        init_state=_init_openai_state,
+        handle_response=_handle_response,
+        api_key=api_key,
+        cancel_event=cancel_event,
+        on_retry=on_retry,
+        sleep_fn=_sync_sleep_proxy,
+        delay_fn=_resolve_retry_delay_fn(),
+    )
+    return _finalize_openai_result(final_state, provider_label=provider_label, on_delta=on_delta)
+
+
+async def _apost_chat_openai(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    provider="aimlapi",
+    model_name=None,
+    base_url=None,
+    api_key="",
+    max_tokens=None,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+) -> dict:
+    """Async stream or parse OpenAI-compatible /chat/completions via httpx.AsyncClient."""
+    provider_label, chat_url, headers, payload, timeout = _prepare_openai_request(
+        messages,
+        tools,
+        provider=provider,
+        model_name=model_name,
+        base_url=base_url,
+        api_key=api_key,
+        max_tokens=max_tokens,
+    )
+
+    async def _handle_response(r, state: dict) -> None:
+        if r.is_error:
+            detail = await _aread_bounded_error_detail(r)
+            _raise_provider_error(r, detail, label=provider_label, api_key=api_key)
+        if hasattr(r, "raise_for_status"):
+            r.raise_for_status()
+
+        resp_headers = getattr(r, "headers", None)
+        ctype = ""
+        if resp_headers is not None and hasattr(resp_headers, "get"):
+            ctype = str(resp_headers.get("content-type") or "").lower()
+
+        if "application/json" in ctype and "text/event-stream" not in ctype:
+            raw_body = await r.aread()
+            _process_openai_json_body(
+                raw_body,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
+            return
+
+        saw_sse_box = [False]
+        non_sse_lines: list[str] = []
+        async for raw_line in r.aiter_lines():
+            if cancel_event is not None and cancel_event.is_set():
+                raise httpx.HTTPError("Запрос прерван")
+            if _process_openai_sse_line(
+                raw_line,
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+                non_sse_lines=non_sse_lines,
+                saw_sse_box=saw_sse_box,
+            ):
+                break
+        if not saw_sse_box[0] and non_sse_lines:
+            _process_openai_json_body(
+                "\n".join(non_sse_lines),
+                r,
+                provider_label=provider_label,
+                api_key=api_key,
+                state=state,
+                on_delta=on_delta,
+            )
+
+    final_state = await run_async_stream_with_retries(
+        "POST",
+        chat_url,
+        label="openai",
+        timeout=timeout,
+        request_kwargs={"headers": headers, "trust_env": False, "json": payload},
+        init_state=_init_openai_state,
+        handle_response=_handle_response,
+        api_key=api_key,
+        cancel_event=cancel_event,
+        on_retry=on_retry,
+        asleep_fn=_async_sleep_proxy,
+        delay_fn=_resolve_retry_delay_fn(),
+    )
+    return _finalize_openai_result(final_state, provider_label=provider_label, on_delta=on_delta)
+
+
+def _post_chat_openai(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    provider="aimlapi",
+    model_name=None,
+    base_url=None,
+    api_key="",
+    max_tokens=None,
+    cancel_event: threading.Event | None = None,
+    on_retry=None,
+):
+    """Stream or parse OpenAI-compatible /chat/completions, preserving sync httpx.Client mocks."""
+    if httpx.stream is not _ORIG_HTTPX_STREAM or httpx.Client is not _ORIG_HTTPX_CLIENT:
+        return _post_chat_openai_sync(
+            messages,
+            tools,
+            on_delta=on_delta,
+            provider=provider,
+            model_name=model_name,
+            base_url=base_url,
+            api_key=api_key,
+            max_tokens=max_tokens,
+            cancel_event=cancel_event,
+            on_retry=on_retry,
+        )
+
+    async def _run():
+        try:
+            return await _apost_chat_openai(
+                messages,
+                tools,
+                on_delta=on_delta,
+                provider=provider,
+                model_name=model_name,
+                base_url=base_url,
+                api_key=api_key,
+                max_tokens=max_tokens,
+                cancel_event=cancel_event,
+                on_retry=on_retry,
+            )
+        finally:
+            await aclose_http_clients()
+
+    return asyncio.run(_run())
+
+
+async def _apost_chat(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    config=None,
+    cancel_event=None,
+    on_retry=None,
+):
+    """Async dispatch for streaming chat completion via httpx.AsyncClient."""
+    cfg = dict(config) if config is not None else resolve_llm_config()
+    if cfg["provider"] == "ollama":
+        return await _apost_chat_ollama(
+            messages,
+            tools,
+            on_delta=on_delta,
+            model_name=cfg["model"],
+            base_url=cfg["base_url"],
+            num_ctx=cfg.get("num_ctx"),
+            num_predict=cfg.get("num_predict"),
+            cancel_event=cancel_event,
+            on_retry=on_retry,
+        )
+    return await _apost_chat_openai(
+        messages,
+        tools,
+        on_delta=on_delta,
+        provider=cfg["provider"],
+        model_name=cfg["model"],
+        base_url=cfg["base_url"],
+        api_key=cfg["api_key"],
+        max_tokens=cfg.get("max_tokens"),
+        cancel_event=cancel_event,
+        on_retry=on_retry,
+    )
+
+
+def _post_chat(
+    messages,
+    tools,
+    on_delta=None,
+    *,
+    config=None,
+    cancel_event=None,
+    on_retry=None,
+):
     """Dispatch streaming chat completion to the active provider."""
     cfg = dict(config) if config is not None else resolve_llm_config()
     if cfg["provider"] == "ollama":
@@ -819,6 +1120,7 @@ def _post_chat(messages, tools, on_delta=None, *, config=None, cancel_event=None
             num_ctx=cfg.get("num_ctx"),
             num_predict=cfg.get("num_predict"),
             cancel_event=cancel_event,
+            on_retry=on_retry,
         )
     return _post_chat_openai(
         messages,
@@ -830,10 +1132,19 @@ def _post_chat(messages, tools, on_delta=None, *, config=None, cancel_event=None
         api_key=cfg["api_key"],
         max_tokens=cfg.get("max_tokens"),
         cancel_event=cancel_event,
+        on_retry=on_retry,
     )
 
 
 __all__ = [
+    "_ORIG_HTTPX_ASYNC_CLIENT",
+    "_ORIG_HTTPX_CLIENT",
+    "_ORIG_HTTPX_STREAM",
+    "_apost_chat",
+    "_apost_chat_ollama",
+    "_apost_chat_openai",
+    "_aread_bounded_error_detail",
+    "_asleep_retry",
     "_collect_tool_calls",
     "_finalize_tool_calls",
     "_is_complete_tool_call",
@@ -843,5 +1154,10 @@ __all__ = [
     "_post_chat",
     "_post_chat_ollama",
     "_post_chat_openai",
+    "_read_bounded_error_detail",
+    "_resolve_ssl_verify_key",
+    "_sleep_retry",
+    "_timeout_key",
+    "aclose_http_clients",
     "close_http_clients",
 ]

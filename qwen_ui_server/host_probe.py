@@ -150,6 +150,41 @@ def probe_apparmor_via_docker(image_name: str = IMAGE_NAME) -> bool:
         return False
 
 
+def resolve_apparmor_status(
+    client_img: str,
+    host_caps: dict[str, bool],
+    *,
+    cached_apparmor_ok: bool = False,
+) -> tuple[bool, bool]:
+    """Resolve (apparmor_loaded, updated_cached_ok) via host profiles or Docker fallback."""
+    profile_names = read_apparmor_profile_names()
+    apparmor_loaded = bool(profile_names and "qwen-browser" in profile_names)
+    new_cached_aa = cached_apparmor_ok
+    if not host_caps.get("apparmor_enabled", True):
+        return False, new_cached_aa
+    if not apparmor_loaded and profile_names is None:
+        if new_cached_aa:
+            apparmor_loaded = True
+        elif probe_apparmor_via_docker(client_img):
+            apparmor_loaded = True
+            new_cached_aa = True
+    return apparmor_loaded, new_cached_aa
+
+
+def build_host_cap_fields(
+    host_caps: dict[str, bool], apparmor_loaded: bool
+) -> dict[str, bool]:
+    """Build normalized LSM and userns capability flags for Docker health payloads."""
+    return {
+        "apparmor_loaded": apparmor_loaded,
+        "apparmor_enabled": host_caps["apparmor_enabled"],
+        "apparmor_restrict_userns": host_caps["apparmor_restrict_userns"],
+        "unprivileged_userns_disabled": host_caps["unprivileged_userns_disabled"],
+        "selinux": host_caps["selinux_enforcing"],
+        "rootless": host_caps["rootless"],
+    }
+
+
 def read_scope_safe(scope_path: Path) -> str:
     """Read SCOPE.md safely, returning empty string if missing or unreadable."""
     try:
@@ -165,6 +200,72 @@ def write_scope_inplace(scope_path: Path, content: str) -> None:
     with open(scope_path, "w", encoding="utf-8") as f:
         f.write(content)
     os.chmod(scope_path, 0o644)
+
+
+def _acl_grants_uid_read(path: Path, uid: int = 10001) -> bool:
+    """Return True if POSIX ACL grants read access to uid (considering mask)."""
+    getfacl_bin = shutil.which("getfacl")
+    if not getfacl_bin:
+        return False
+    try:
+        res = subprocess.run(
+            [getfacl_bin, "-p", "-n", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+
+    user_prefix = f"user:{uid}:"
+    group_prefix = f"group:{uid}:"
+    entries: list[tuple[str, str | None]] = []
+    mask_perms: str | None = None
+    for raw_line in (res.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("mask::"):
+            mask_perms = line[len("mask::") :].split("#", 1)[0].strip()
+        elif line.startswith(user_prefix) or line.startswith(group_prefix):
+            rest = (
+                line[len(user_prefix) :]
+                if line.startswith(user_prefix)
+                else line[len(group_prefix) :]
+            )
+            if "#effective:" in rest:
+                perm_part, eff_part = rest.split("#effective:", 1)
+                entries.append((perm_part.strip(), eff_part.strip()))
+            else:
+                entries.append((rest.split("#", 1)[0].strip(), None))
+    for base_perms, eff_perms in entries:
+        if eff_perms is not None:
+            if "r" in eff_perms:
+                return True
+        elif mask_perms is not None:
+            if ("r" in base_perms) and ("r" in mask_perms):
+                return True
+        elif "r" in base_perms:
+            return True
+    return False
+
+
+def is_container_readable(
+    path: Path, *, mode: int | None = None, uid: int = 10001
+) -> tuple[bool, bool]:
+    """Check if path is readable by container UID via o+r or POSIX ACL.
+
+    Returns (is_readable, is_world_readable).
+    """
+    if mode is None:
+        mode = path.stat().st_mode
+    world_read = (mode & 0o004) != 0
+    if world_read:
+        return True, True
+    return _acl_grants_uid_read(path, uid=uid), False
 
 
 def ensure_scope_file(scope_path: Path, example_path: Path | None = None) -> bool:
@@ -185,7 +286,8 @@ def ensure_scope_file(scope_path: Path, example_path: Path | None = None) -> boo
         created = True
     try:
         mode = scope_path.stat().st_mode & 0o777
-        if (mode & 0o004) == 0:
+        readable, _ = is_container_readable(scope_path, mode=mode)
+        if not readable:
             os.chmod(scope_path, mode | 0o644)
     except OSError:
         pass
@@ -249,8 +351,12 @@ def check_caido_cert_readable(cert_path: Path) -> tuple[bool, str]:
         return False, " (caido.crt недоступен для чтения)"
     if not os.access(cert_path, os.R_OK):
         return False, " (caido.crt недоступен для чтения)"
-    if (mode & 0o004) == 0:
-        return False, " (caido.crt недоступен UID 10001 — выполните chmod 644 caido.crt)"
+    readable, _ = is_container_readable(cert_path, mode=mode)
+    if not readable:
+        return (
+            False,
+            " (caido.crt недоступен UID 10001 — выполните setfacl -m u:10001:r caido.crt или chmod 644 caido.crt)",
+        )
     return True, ""
 
 
@@ -304,11 +410,16 @@ def validate_xauth_env(
         )
         return None, None, warnings
 
-    if not os.access(xauth_path, os.R_OK) or (st.st_mode & 0o004) == 0:
+    readable, world_read = is_container_readable(xauth_path, mode=st.st_mode)
+    if not os.access(xauth_path, os.R_OK) or not readable:
         warnings.append(
             f"Файл QWEN_XAUTH ({raw_xauth}) недоступен для чтения UID 10001 — X11 mount пропущен."
         )
         return None, None, warnings
+    if world_read:
+        warnings.append(
+            f"Внимание: QWEN_XAUTH ({raw_xauth}) доступен всем локальным пользователям (o+r); рекомендуется setfacl -m u:10001:r и chmod o-r."
+        )
 
     home_val = home_dir if home_dir is not None else os.environ.get("HOME", "")
     if home_val:

@@ -6,6 +6,8 @@ export const SSE_HEARTBEAT_TIMEOUT_MS = 32000;
 export const POLL_INTERVAL_VISIBLE_MS = 1500;
 export const POLL_INTERVAL_HIDDEN_MS = 10000;
 export const SSE_RETRY_INTERVAL_MS = 12000;
+export const SSE_TRANSIENT_BACKOFF_MS = [800, 2000];
+export const APPROVAL_SHORTCUT_DEBOUNCE_MS = 350;
 
 export const SCOPE_TEMPLATES = {
   local:
@@ -101,7 +103,7 @@ export const DEFAULT_STATE = {
       proxy: false,
       login: false,
       security: "auto",
-      bypass_permissions: true,
+      bypass_permissions: false,
     },
     tools: [],
     mcp_servers: {},

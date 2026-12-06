@@ -11,18 +11,27 @@ import sys
 from pathlib import Path
 import httpx
 
-from qwen_common import normalize_caido_url, redact_secret, validate_base_url
+from qwen_common import (
+    default_auth_home as _common_default_auth_home,
+    normalize_caido_url,
+    redact_secret,
+    validate_base_url,
+)
 
 
 def _resolve_ssl_verify() -> ssl.SSLContext | bool:
     """Honor SSL_CERT_FILE or /ca.crt while keeping trust_env=False."""
-    for candidate in (os.getenv("SSL_CERT_FILE") or "", "/ca.crt"):
-        path = candidate.strip()
-        if path and Path(path).is_file():
-            try:
-                return ssl.create_default_context(cafile=path)
-            except OSError:
-                pass
+    env_cert = (os.getenv("SSL_CERT_FILE") or "").strip()
+    if env_cert:
+        if not Path(env_cert).is_file():
+            raise OSError(f"SSL_CERT_FILE не найден: {env_cert}")
+        return ssl.create_default_context(cafile=env_cert)
+    fallback = Path("/ca.crt")
+    if fallback.is_file():
+        try:
+            return ssl.create_default_context(cafile=str(fallback))
+        except OSError:
+            pass
     return True
 
 
@@ -51,24 +60,31 @@ def diagnose(home: str | Path, url: str | None = None) -> int:
     token = token.strip()
 
     queries = [
-        ("Проект", "{currentProject{project{__typename}}}"),
-        ("История", "{requests(first:1){pageInfo{hasNextPage}}}"),
+        ("Проект", "{currentProject{project{__typename}}}", None),
+        ("История", "{requests(first:1){pageInfo{hasNextPage}}}", None),
         (
             "Фильтр",
-            "{requests(first:1,filter:{code:"
-            + json.dumps('req.host.eq:"mcp-check.invalid"')
-            + "}){pageInfo{hasNextPage}}}",
+            "query($filter: HTTPQLInput){requests(first:1,filter:$filter){pageInfo{hasNextPage}}}",
+            {"filter": {"code": 'req.host.eq:"mcp-check.invalid"'}},
         ),
     ]
 
     all_ok = True
-    verify = _resolve_ssl_verify()
+    try:
+        verify = _resolve_ssl_verify()
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        print("TLS", redact_secret(f"{type(exc).__name__}: {exc}", token))
+        return 1
+
     with httpx.Client(trust_env=False, timeout=15.0, verify=verify) as client:
-        for label, query in queries:
+        for label, query, variables in queries:
             try:
+                payload: dict[str, object] = {"query": query}
+                if variables is not None:
+                    payload["variables"] = variables
                 r = client.post(
                     f"{resolved_url}/graphql",
-                    json={"query": query},
+                    json=payload,
                     headers={"Authorization": f"Bearer {token}"},
                 )
                 if r.status_code != 200:
@@ -130,20 +146,15 @@ def diagnose(home: str | Path, url: str | None = None) -> int:
 
                 print(label, "OK")
             except Exception as exc:
-                safe_type = redact_secret(type(exc).__name__, token)
-                print(label, safe_type)
+                safe_detail = redact_secret(f"{type(exc).__name__}: {exc}", token)
+                print(label, safe_detail)
                 all_ok = False
 
     return 0 if all_ok else 1
 
 
 def _default_auth_home() -> str:
-    env_home = (os.getenv("CAIDO_AUTH_HOME") or "").strip()
-    if env_home:
-        return env_home
-    if Path("/state/auth").exists():
-        return "/state/auth"
-    return str((Path(__file__).resolve().parent / ".auth").resolve())
+    return _common_default_auth_home(app_dir=Path(__file__).resolve().parent)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

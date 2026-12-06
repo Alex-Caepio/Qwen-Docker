@@ -4,17 +4,20 @@ import {
   normalizeSecurityMode,
 } from "./constants.js";
 import { els } from "./dom.js";
-import { formatBytes, formatElapsed, getToolCategory, parseArguments } from "./utils.js";
 import {
   canTriggerNewChat,
   computeFlagsDiffState,
-  getApparmorBannerState,
+  getBaseUrlConfirmationState,
   getLlmKeyMeta,
   getModelOptionsFor,
+} from "./flags.js";
+import {
+  getApparmorBannerState,
   getSecurityHint,
   isApparmorMissing,
-  store,
-} from "./state.js";
+} from "./security_hints.js";
+import { formatBytes, formatElapsed, getToolCategory, parseArguments } from "./utils.js";
+import { store } from "./state.js";
 import { renderMessages } from "./messages.js";
 import {
   renderCaidoLoginModal,
@@ -77,7 +80,7 @@ export function renderLlmKeyControls() {
 export function renderModelDatalist() {
   const provider = normalizeProvider(store.draftFlags.provider);
   const baseUrl = provider === "ollama" ? "" : String(store.draftFlags.base_url || "").trim();
-  const { models, fromServer, serverCount } = getModelOptionsFor(provider, baseUrl);
+  const { models, fromServer, serverCount, error } = getModelOptionsFor(provider, baseUrl);
   const listKey = JSON.stringify([provider, baseUrl, ...models]);
 
   if (listKey !== store.lastRenderedModelListKey && els.llmModelList) {
@@ -96,10 +99,19 @@ export function renderModelDatalist() {
   }
 
   if (els.llmModelHint) {
+    const { isCustomUrl, isConfirmed } = getBaseUrlConfirmationState(provider, baseUrl);
+    els.llmModelHint.classList.remove("is-warn", "is-ok");
     if (store.inFlight.models) {
       els.llmModelHint.textContent = "Обновление списка моделей...";
+    } else if (error) {
+      els.llmModelHint.textContent = `Не удалось загрузить модели: ${error}`;
+      els.llmModelHint.classList.add("is-warn");
     } else if (fromServer) {
       els.llmModelHint.textContent = `Найдено моделей: ${serverCount} (пусто — по умолчанию)`;
+      els.llmModelHint.classList.add("is-ok");
+    } else if (isCustomUrl && !isConfirmed) {
+      els.llmModelHint.textContent =
+        "Нажмите «Обновить список» для подтверждения и загрузки моделей с указанного URL";
     } else {
       els.llmModelHint.textContent = "Оставьте пустым для модели по умолчанию";
     }
@@ -322,6 +334,9 @@ export function renderHealth() {
     els.buildImageBtn.classList.toggle("btn-amber", !building && (!docker.image_exists || docker.image_stale));
     els.buildImageBtn.classList.toggle("btn-secondary", building || (docker.image_exists && !docker.image_stale));
   }
+  if (els.buildNoCache) {
+    els.buildNoCache.disabled = building;
+  }
   if (els.buildImageBtnText) {
     els.buildImageBtnText.textContent = building
       ? "Сборка образа..."
@@ -378,6 +393,9 @@ export function renderFlags() {
     }
     els.flagModel.placeholder = meta.modelPlaceholder;
   }
+  if (els.flagModelClearBtn) {
+    els.flagModelClearBtn.hidden = !modelVal.trim();
+  }
 
   const showCloudFields = provider !== "ollama";
   if (els.llmBaseUrlGroup) els.llmBaseUrlGroup.hidden = !showCloudFields;
@@ -430,6 +448,18 @@ export function renderFlags() {
   renderApparmorBanner();
 }
 
+export function renderEmptyErrorBanner() {
+  const errText = String(store.state.session.last_error || "").trim();
+  if (!errText) {
+    store.mobileErrorDismissedKey = "";
+  }
+  if (els.emptyErrorBanner && els.emptyErrorText) {
+    const visible = Boolean(errText && store.mobileErrorDismissedKey !== errText);
+    els.emptyErrorBanner.hidden = !visible;
+    els.emptyErrorText.textContent = visible ? errText : "";
+  }
+}
+
 export function renderSessionAndBudget() {
   const st = store.state.session.status;
   const isRunning = st === "running";
@@ -461,6 +491,7 @@ export function renderSessionAndBudget() {
       els.sessionLastError.textContent = "";
     }
   }
+  renderEmptyErrorBanner();
 
   const used = Math.max(0, Number(store.state.session.history_bytes) || 0);
   const limit = Math.max(1, Number(store.state.session.history_limit) || 14000);
@@ -468,7 +499,13 @@ export function renderSessionAndBudget() {
 
   if (els.contextBudgetPct) els.contextBudgetPct.textContent = `${pct}%`;
   if (els.contextBudgetText) els.contextBudgetText.textContent = `${formatBytes(used)} / ${formatBytes(limit)} байт`;
-  if (els.contextBudgetBar) els.contextBudgetBar.setAttribute("aria-valuenow", String(pct));
+  if (els.contextBudgetBar) {
+    els.contextBudgetBar.setAttribute("aria-valuenow", String(pct));
+    els.contextBudgetBar.setAttribute(
+      "aria-valuetext",
+      `${formatBytes(used)} из ${formatBytes(limit)} байт (${pct}%)`
+    );
+  }
   if (els.contextBudgetFill) {
     els.contextBudgetFill.style.width = `${pct}%`;
     els.contextBudgetFill.classList.remove("level-ok", "level-warn", "level-danger");
@@ -566,9 +603,17 @@ export function renderMcpTools() {
 }
 
 export function renderScopeCard() {
+  const loaded = Boolean(store.initialStateLoaded);
   const content = store.state.scope.content || "";
   if (els.scopePreview) {
-    els.scopePreview.textContent = content.trim() ? content : "(файл SCOPE.md пуст)";
+    els.scopePreview.textContent = !loaded
+      ? "Загрузка..."
+      : content.trim()
+        ? content
+        : "(файл SCOPE.md пуст)";
+  }
+  if (els.editScopeBtn) {
+    els.editScopeBtn.disabled = !loaded;
   }
   const dirty = Boolean(store.state.scope.dirty_since_session);
   if (els.scopeDirtyBadge) els.scopeDirtyBadge.hidden = !dirty;
@@ -582,9 +627,19 @@ export function renderPhaseBanner() {
   const st = store.state.session.status;
   const ph = store.state.session.phase;
   const active = st === "starting" || (st === "running" && ph !== "idle");
-  if (!els.phaseBanner) return;
-  els.phaseBanner.hidden = !active;
-  if (!active) return;
+  if (els.phaseBanner) {
+    els.phaseBanner.hidden = !active;
+  }
+  if (!active) {
+    if (els.cancelTurnBtn) els.cancelTurnBtn.hidden = true;
+    return;
+  }
+
+  const canCancel = st === "running" && (ph === "thinking" || ph === "streaming" || ph === "running_tool");
+  if (els.cancelTurnBtn) {
+    els.cancelTurnBtn.hidden = !canCancel;
+    els.cancelTurnBtn.disabled = Boolean(store.inFlight.cancel);
+  }
 
   els.phaseBanner.classList.toggle("phase-waiting", ph === "waiting_approval");
   els.phaseBanner.classList.toggle("phase-streaming", ph === "streaming");
@@ -621,7 +676,23 @@ export function renderApprovalDock() {
   const pending = store.state.pending_approval;
   if (!els.approvalDock) return;
   els.approvalDock.hidden = !pending;
-  if (!pending) return;
+  if (!pending) {
+    store.lastRenderedApprovalKey = "";
+    return;
+  }
+
+  const locked = store.approvalSubmittingId === pending.id;
+  if (els.approveYesBtn) els.approveYesBtn.disabled = locked;
+  if (els.approveNoBtn) els.approveNoBtn.disabled = locked;
+
+  const networkEnabled = Boolean(store.state.session.flags.network);
+  const argsObj = parseArguments(pending.arguments);
+  const serializedArgs = JSON.stringify(argsObj, null, 2);
+  const memoKey = JSON.stringify([pending.id || "", pending.name || "", serializedArgs, networkEnabled]);
+  if (memoKey === store.lastRenderedApprovalKey) {
+    return;
+  }
+  store.lastRenderedApprovalKey = memoKey;
 
   const cat = getToolCategory(pending.name);
   if (els.approvalCategoryBadge) {
@@ -630,10 +701,9 @@ export function renderApprovalDock() {
   }
   if (els.approvalToolName) els.approvalToolName.textContent = pending.name || "tool";
   if (els.approvalNetworkWarn) {
-    els.approvalNetworkWarn.hidden = !(cat.id === "shell" && Boolean(store.state.session.flags.network));
+    els.approvalNetworkWarn.hidden = !(cat.id === "shell" && networkEnabled);
   }
 
-  const argsObj = parseArguments(pending.arguments);
   if (els.approvalHighlights) els.approvalHighlights.replaceChildren();
 
   const highlightSpecs = [
@@ -665,14 +735,10 @@ export function renderApprovalDock() {
   }
 
   if (els.approvalHighlights) els.approvalHighlights.hidden = !hasHighlight;
-  if (els.approvalArgsJson) els.approvalArgsJson.textContent = JSON.stringify(argsObj, null, 2);
+  if (els.approvalArgsJson) els.approvalArgsJson.textContent = serializedArgs;
   if (!hasHighlight && els.approvalJsonDetails) {
     els.approvalJsonDetails.open = true;
   }
-
-  const locked = store.approvalSubmittingId === pending.id;
-  if (els.approveYesBtn) els.approveYesBtn.disabled = locked;
-  if (els.approveNoBtn) els.approveNoBtn.disabled = locked;
 }
 
 export function renderComposer() {
@@ -697,7 +763,8 @@ export function renderComposer() {
           ? "Сессия запускается, подождите..."
           : "Запустите сессию в боковой панели, чтобы начать работу";
     } else if (store.state.pending_approval || ph === "waiting_approval") {
-      els.composerInput.placeholder = "Подтвердите или отклоните запуск инструмента выше (Y / N)...";
+      els.composerInput.placeholder =
+        "Подтвердите или отклоните запуск инструмента выше (Y / N / Esc)...";
     } else if (ph === "streaming") {
       els.composerInput.placeholder = "Qwen генерирует ответ... Можно подготовить следующий запрос";
     } else if (ph !== "idle") {
@@ -710,7 +777,13 @@ export function renderComposer() {
   renderBypassControls();
 }
 
+export function renderAuthBanner() {
+  if (!els.authErrorBanner) return;
+  els.authErrorBanner.hidden = !store.authFailed;
+}
+
 export function renderAll() {
+  renderAuthBanner();
   renderHeader();
   renderHealth();
   renderFlags();

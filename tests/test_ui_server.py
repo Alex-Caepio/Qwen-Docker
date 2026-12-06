@@ -22,15 +22,39 @@ import ui_server
 from qwen_ui_server import (
     AppController,
     CLIENT_IMAGE_NAME,
+    CSP_POLICY,
+    CURATED_AIMLAPI_MODELS,
+    DEFAULT_OPENAI_MODEL,
+    EventBus,
+    IMAGE_NAME,
     MAX_LOGS,
+    MAX_MESSAGES,
+    MAX_SSE_SUBSCRIBERS,
+    MAX_TOOL_OUTPUT_CHARS,
     SECURITY_HEADERS,
     SHELL_IMAGE_NAME,
+    TooManySubscribersError,
+    build_arg_parser,
     build_safe_opener,
     create_http_server,
     validate_xauth_env,
 )
-from qwen_ui_server.docker_ops import build_client_container_cmd
-from qwen_ui_server.llm_probe import probe_caido
+from qwen_ui_server.docker_ops import (
+    SessionResources,
+    build_caido_login_cmd,
+    build_child_env,
+    build_client_container_cmd,
+    build_shell_container_cmd,
+    cleanup_session_resources,
+    ensure_profiles_volume,
+)
+from qwen_ui_server.host_probe import (
+    _acl_grants_uid_read,
+    check_caido_cert_readable,
+    ensure_scope_file,
+)
+from qwen_ui_server import docker_probe, llm_probe
+from qwen_ui_server.llm_probe import fetch_llm_models, probe_caido
 
 
 @pytest.fixture
@@ -171,7 +195,7 @@ class TestHttpSecurityAuthAndCsp:
                 raw = sock.recv(1024).decode("utf-8", errors="replace")
             assert "404" in raw.splitlines()[0]
 
-    def test_json_500_handler_and_chunked_rejection(self, running_server, monkeypatch):
+    def test_json_500_handler_and_chunked_rejection(self, running_server, monkeypatch, capsys):
         _, ctrl, base = running_server
         monkeypatch.setattr(ctrl, "set_scope", lambda _c: (_ for _ in ()).throw(OSError("disk full")))
         with httpx.Client(trust_env=False) as client:
@@ -183,6 +207,12 @@ class TestHttpSecurityAuthAndCsp:
             assert r_err.status_code == 500
             assert "error" in r_err.json()
 
+        captured = capsys.readouterr()
+        assert "OSError: disk full" in captured.err
+        err_logs = [entry for entry in ctrl.get_state()["logs"] if entry["source"] == "error"]
+        assert any("HTTP 500 (POST /api/scope)" in entry["text"] and "disk full" in entry["text"] for entry in err_logs)
+
+        with httpx.Client(trust_env=False) as client:
             # Raw socket test for Transfer-Encoding: chunked -> 411
             host, port = "127.0.0.1", ctrl.port
             with socket.create_connection((host, port), timeout=3.0) as sock:
@@ -240,12 +270,12 @@ class TestSsrfRedirectsAndValidation:
             )
             assert r_key.status_code == 200
 
-            # GET /api/llm/models with unconfirmed custom base_url MUST return 403
+            # GET /api/llm/models with unconfirmed custom base_url MUST return 400
             r_get = client.get(
                 f"{base}/api/llm/models?provider=openai&base_url=https://evil.invalid/v1",
                 headers={"X-Qwen-Token": ctrl.token},
             )
-            assert r_get.status_code == 403
+            assert r_get.status_code == 400
             assert r_get.json()["ok"] is False
 
             # POST /api/llm/models without confirm_base_url=true -> 400
@@ -481,9 +511,10 @@ class TestConcurrencyLifecycleAndSse:
         assert state_after_app["pending_approval"]["id"] == "call_1"
         assert state_after_app["session"]["phase"] == "waiting_approval"
 
-        st_byp, _ = isolated_controller.set_bypass_permissions(False)
+        assert isolated_controller.get_state()["session"]["flags"]["bypass_permissions"] is False
+        st_byp, _ = isolated_controller.set_bypass_permissions(True)
         assert st_byp == 500
-        assert isolated_controller.get_state()["session"]["flags"]["bypass_permissions"] is True
+        assert isolated_controller.get_state()["session"]["flags"]["bypass_permissions"] is False
 
     def test_active_provider_only_keys_xauth_caido_crt_and_caido_login_parsing(
         self, isolated_controller, tmp_path, monkeypatch
@@ -500,7 +531,7 @@ class TestConcurrencyLifecycleAndSse:
         os.chmod(cert, 0o600)  # Unreadable by UID 10001
 
         logs = []
-        cmd_aiml = build_client_container_cmd(
+        cmd_aiml_rpc = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
             caido_cert_path=cert,
@@ -513,11 +544,27 @@ class TestConcurrencyLifecycleAndSse:
             client_image=CLIENT_IMAGE_NAME,
             log_fn=lambda s, m: logs.append(m),
         )
-        assert "AIMLAPI_API_KEY" in cmd_aiml
-        assert "OPENAI_API_KEY" not in cmd_aiml
-        assert f"{xauth_file}:/xauth:ro,z" in cmd_aiml
-        assert "/ca.crt" not in " ".join(cmd_aiml)  # 0600 caido.crt skipped with warning
+        assert "AIMLAPI_API_KEY" not in cmd_aiml_rpc
+        assert "OPENAI_API_KEY" not in cmd_aiml_rpc
+        assert f"{xauth_file}:/xauth:ro,z" in cmd_aiml_rpc
+        assert "/ca.crt" not in " ".join(cmd_aiml_rpc)  # 0600 caido.crt skipped with warning
         assert any("caido.crt" in m for m in logs)
+
+        cmd_aiml_env = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=cert,
+            client_name="c1-env",
+            ipc_vol="v1",
+            flags={"provider": "aimlapi", "login": True, "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=True,
+            client_image=CLIENT_IMAGE_NAME,
+            pass_api_key_via_env=True,
+        )
+        assert "AIMLAPI_API_KEY" in cmd_aiml_env
+        assert "OPENAI_API_KEY" not in cmd_aiml_env
 
         cmd_ollama = build_client_container_cmd(
             base_dir=REPO_ROOT,
@@ -604,3 +651,1707 @@ class TestConcurrencyLifecycleAndSse:
         assert ui_server.MAX_LOGS == 1000
         assert ui_server.AppController is AppController
         assert SHELL_IMAGE_NAME == "qwen-caido-shell:1"
+
+
+class TestStage1Hardening:
+    """Regression tests for Stage 1 security, lock, phase, and cleanup fixes."""
+
+    def test_shell_cmd_passes_seccomp_and_cleanup_closes_all_pipes(self, tmp_path):
+        cmd_default = build_shell_container_cmd(
+            shell_name="s1",
+            ipc_vol="v1",
+            net_mode="none",
+            shell_image=SHELL_IMAGE_NAME,
+        )
+        expected_seccomp = f"seccomp={REPO_ROOT / 'seccomp.json'}"
+        assert expected_seccomp in cmd_default
+        assert cmd_default[cmd_default.index(expected_seccomp) - 1] == "--security-opt"
+
+        cmd_no_seccomp = build_shell_container_cmd(
+            shell_name="s2",
+            ipc_vol="v2",
+            net_mode="none",
+            shell_image=SHELL_IMAGE_NAME,
+            base_dir=tmp_path,
+        )
+        assert not any(arg.startswith("seccomp=") for arg in cmd_no_seccomp)
+
+        (tmp_path / "seccomp.json").write_text("{}", encoding="utf-8")
+        cmd_with_seccomp = build_shell_container_cmd(
+            shell_name="s3",
+            ipc_vol="v3",
+            net_mode="none",
+            shell_image=SHELL_IMAGE_NAME,
+            base_dir=tmp_path,
+        )
+        expected_tmp_seccomp = f"seccomp={tmp_path / 'seccomp.json'}"
+        assert expected_tmp_seccomp in cmd_with_seccomp
+        assert cmd_with_seccomp[cmd_with_seccomp.index(expected_tmp_seccomp) - 1] == "--security-opt"
+
+        class _BrokenCloseStream:
+            closed = False
+
+            def close(self):
+                raise ValueError("already detached")
+
+        fake_proc = types.SimpleNamespace(
+            stdin=io.StringIO(),
+            stdout=_BrokenCloseStream(),
+            stderr=io.StringIO("err"),
+            wait=lambda timeout=None: 0,
+            terminate=lambda: None,
+            kill=lambda: None,
+        )
+        cleanup_session_resources(fake_proc, None, None, None)
+        assert fake_proc.stdin.closed
+        assert fake_proc.stderr.closed
+
+    def test_caido_login_abort_releases_lock_before_docker_rm_and_caps_buffer(
+        self, isolated_controller, monkeypatch
+    ):
+        lock_acquirable = []
+        popen_entered = threading.Event()
+        release_popen = threading.Event()
+
+        def fake_rm(name, timeout=5.0):
+            acquired = False
+            done = threading.Event()
+
+            def _probe():
+                nonlocal acquired
+                acquired = isolated_controller._lock.acquire(blocking=False)
+                if acquired:
+                    isolated_controller._lock.release()
+                done.set()
+
+            th = threading.Thread(target=_probe)
+            th.start()
+            done.wait(timeout=1.0)
+            lock_acquirable.append(acquired)
+            return True, ""
+
+        class _FakeStdout:
+            def __init__(self):
+                self.closed = False
+                self._chunks = [b"A" * 70000, b"\nOpen https://dashboard.caido.io/oauth?user_code=TEST-9999\n"]
+
+            def read(self, _n):
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return b""
+
+            def close(self):
+                self.closed = True
+
+        class _FakeLoginProc:
+            def __init__(self, *a, **kw):
+                self.stdout = _FakeStdout()
+                self.terminated = False
+                self.waited = False
+                popen_entered.set()
+                release_popen.wait(timeout=2.0)
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return 0
+
+            def kill(self):
+                pass
+
+        created_procs = []
+
+        def fake_popen(*a, **kw):
+            p = _FakeLoginProc(*a, **kw)
+            created_procs.append(p)
+            return p
+
+        monkeypatch.setattr("qwen_ui_server.controller.docker_rm_force", fake_rm)
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(isolated_controller, "refresh_health", lambda: {})
+
+        st, _ = isolated_controller.start_caido_login()
+        assert st == 200
+        assert popen_entered.wait(timeout=2.0)
+        # Advance _login_gen before Popen returns so _run_caido_login_thread aborts early.
+        isolated_controller.stop_caido_login()
+        release_popen.set()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (
+            not created_procs or not created_procs[0].stdout.closed
+        ):
+            time.sleep(0.01)
+
+        assert len(lock_acquirable) == 2 and all(lock_acquirable)
+        assert created_procs and created_procs[0].terminated
+        assert created_procs[0].waited
+        assert created_procs[0].stdout.closed
+
+        # Also test bounded line buffering on long output without newlines.
+        release_popen.set()
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeLoginProc(*a, **kw))
+        st2, _ = isolated_controller.start_caido_login()
+        assert st2 == 200
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            state = isolated_controller.get_state()
+            if not state["caido_login"]["running"] and state["caido_login"]["code"] == "TEST-9999":
+                break
+            time.sleep(0.01)
+        state = isolated_controller.get_state()
+        assert state["caido_login"]["code"] == "TEST-9999"
+        assert any("...[truncated]" in entry["text"] for entry in state["logs"])
+
+        isolated_controller.shutdown()
+        st_after_shutdown, _ = isolated_controller.start_caido_login()
+        assert st_after_shutdown == 503
+
+    def test_approval_deny_and_error_clear_waiting_approval_phase(self, isolated_controller):
+        class _RecordingPipe:
+            closed = False
+
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.append(data)
+                return len(data)
+
+            def flush(self):
+                pass
+
+        pipe = _RecordingPipe()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+            isolated_controller._session["phase"] = "waiting_approval"
+            isolated_controller._pending_approval = {
+                "id": "call_deny",
+                "name": "bash",
+                "arguments": {"command": "id"},
+            }
+            isolated_controller._client_proc = types.SimpleNamespace(stdin=pipe)
+
+        st, _ = isolated_controller.send_approval("call_deny", False)
+        assert st == 200
+        state = isolated_controller.get_state()
+        assert state["pending_approval"] is None
+        assert state["session"]["phase"] == "thinking"
+        assert json.loads(pipe.lines[0]) == {
+            "cmd": "approval",
+            "id": "call_deny",
+            "allow": False,
+        }
+
+        # Error while waiting_approval must clear pending_approval and return to idle.
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "approval_request",
+                "id": "call_err",
+                "name": "bash",
+                "arguments": {"command": "ls"},
+            },
+        )
+        assert isolated_controller.get_state()["session"]["phase"] == "waiting_approval"
+        isolated_controller._handle_rpc_event(
+            1, {"event": "error", "message": "provider crashed"}
+        )
+        state_err = isolated_controller.get_state()
+        assert state_err["session"]["phase"] == "idle"
+        assert state_err["pending_approval"] is None
+
+    def test_set_bypass_during_starting_reconciled_on_ready(self, isolated_controller):
+        class _RecordingPipe:
+            closed = False
+
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.append(data)
+                return len(data)
+
+            def flush(self):
+                pass
+
+        pipe = _RecordingPipe()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "starting"
+            isolated_controller._session["flags"]["bypass_permissions"] = True
+            isolated_controller._client_proc = types.SimpleNamespace(stdin=pipe)
+
+        st, payload = isolated_controller.set_bypass_permissions(False)
+        assert st == 200
+        assert payload["session"]["flags"]["bypass_permissions"] is False
+        assert pipe.lines == []
+
+        isolated_controller._handle_rpc_event(
+            1,
+            {"event": "ready", "bypass_permissions": True, "tools": ["bash"]},
+        )
+        state = isolated_controller.get_state()
+        assert state["session"]["status"] == "running"
+        assert state["session"]["flags"]["bypass_permissions"] is False
+        assert json.loads(pipe.lines[0]) == {"cmd": "set_bypass", "enabled": False}
+
+    def test_api_key_overrides_scoped_per_provider_and_ollama_clean(
+        self, isolated_controller, monkeypatch
+    ):
+        monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+        with isolated_controller._lock:
+            isolated_controller._session["flags"]["provider"] = "aimlapi"
+
+        st1, _ = isolated_controller.set_api_key("aiml-secret-1")
+        assert st1 == 200
+        assert isolated_controller._effective_api_key("aimlapi") == ("aiml-secret-1", "session")
+        assert isolated_controller._effective_api_key("openai") == ("", "none")
+        assert isolated_controller._effective_api_key("ollama") == ("", "none")
+
+        st2, _ = isolated_controller.set_api_key("openai-secret-2", provider="openai")
+        assert st2 == 200
+        assert isolated_controller._effective_api_key("aimlapi") == ("aiml-secret-1", "session")
+        assert isolated_controller._effective_api_key("openai") == ("openai-secret-2", "session")
+        assert isolated_controller._effective_api_key("ollama") == ("", "none")
+
+        st_ol, _ = isolated_controller.set_api_key("not-allowed", provider="ollama")
+        assert st_ol == 400
+
+        st_clr, _ = isolated_controller.set_api_key("", provider="openai")
+        assert st_clr == 200
+        assert isolated_controller._effective_api_key("openai") == ("", "none")
+        assert isolated_controller._effective_api_key("aimlapi") == ("aiml-secret-1", "session")
+
+    def test_per_provider_key_visibility_staged_from_ollama_and_refresh(
+        self, isolated_controller, monkeypatch
+    ):
+        monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+        init_llm = isolated_controller.get_state()["health"]["llm"]
+        assert init_llm["provider"] == "ollama"
+        assert init_llm["api_keys_set"] == {"aimlapi": False, "openai": False}
+        assert init_llm["key_sources"] == {"aimlapi": "none", "openai": "none"}
+
+        # Stage keys independently for openai & aimlapi while active provider is ollama.
+        st1, p1 = isolated_controller.set_api_key("sk-openai-1", provider="openai")
+        assert st1 == 200
+        llm1 = p1["state"]["health"]["llm"]
+        assert llm1["api_key_set"] is False
+        assert llm1["key_source"] == "none"
+        assert llm1["api_keys_set"] == {"aimlapi": False, "openai": True}
+        assert llm1["key_sources"] == {"aimlapi": "none", "openai": "session"}
+
+        st2, p2 = isolated_controller.set_api_key("sk-aiml-1", provider="aimlapi")
+        assert st2 == 200
+        llm2 = p2["state"]["health"]["llm"]
+        assert llm2["api_keys_set"] == {"aimlapi": True, "openai": True}
+        assert llm2["key_sources"] == {"aimlapi": "session", "openai": "session"}
+
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_ollama",
+            lambda: {"ok": False, "url": "http://127.0.0.1:11434", "model": "m", "model_installed": False, "model_loaded": False, "detail": "off"},
+        )
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_docker",
+            lambda: {"ok": False, "detail": "skip"},
+        )
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_caido",
+            lambda _d: {"ok": False, "detail": "skip"},
+        )
+        refreshed = isolated_controller.refresh_health()["llm"]
+        assert refreshed["api_keys_set"] == {"aimlapi": True, "openai": True}
+        assert refreshed["key_sources"] == {"aimlapi": "session", "openai": "session"}
+
+        st3, p3 = isolated_controller.set_api_key("", provider="openai")
+        assert st3 == 200
+        llm3 = p3["state"]["health"]["llm"]
+        assert llm3["api_keys_set"] == {"aimlapi": True, "openai": False}
+        assert llm3["key_sources"] == {"aimlapi": "session", "openai": "none"}
+
+    def test_closed_pipe_during_stop_session_emits_no_thread_warning(
+        self, isolated_controller, monkeypatch
+    ):
+        class _BlockingStream:
+            def __init__(self):
+                self.closed = False
+                self._gate = threading.Event()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self._gate.wait(timeout=2.0)
+                if self.closed:
+                    raise ValueError("I/O operation on closed file")
+                raise StopIteration
+
+            def close(self):
+                self.closed = True
+                self._gate.set()
+
+        fake_proc = types.SimpleNamespace(
+            stdin=io.StringIO(),
+            stdout=_BlockingStream(),
+            stderr=_BlockingStream(),
+            wait=lambda timeout=None: 0,
+            terminate=lambda: None,
+            kill=lambda: None,
+        )
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **kw: types.SimpleNamespace(
+                returncode=0,
+                stdout="vol-close\n" if cmd[:3] == ["docker", "volume", "create"] else "cid-1\n",
+                stderr="",
+            ),
+        )
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: fake_proc)
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_docker",
+            lambda: {"ok": True, "client_image": CLIENT_IMAGE_NAME, "shell_image": SHELL_IMAGE_NAME},
+        )
+
+        ok, err = isolated_controller.start_session({"provider": "ollama"})
+        assert ok and err is None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and isolated_controller._client_proc is None:
+            time.sleep(0.01)
+        assert isolated_controller._client_proc is fake_proc
+
+        state = isolated_controller.stop_session()
+        assert state["session"]["status"] == "stopped"
+        assert fake_proc.stdout.closed and fake_proc.stderr.closed
+
+    def test_rpc_warning_event_logged_and_redacted(self, isolated_controller):
+        isolated_controller.set_api_key("sk-warn-secret-999", provider="openai")
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            with isolated_controller._lock:
+                isolated_controller._session_gen = 1
+            isolated_controller._handle_rpc_event(
+                1,
+                {
+                    "event": "warning",
+                    "message": "SCOPE.md truncated near sk-warn-secret-999",
+                },
+            )
+            ev_name, payload_json = q.get(timeout=1.0)
+            assert ev_name == "log"
+            payload = json.loads(payload_json)
+            assert payload["source"] == "warning"
+            assert "SCOPE.md truncated" in payload["text"]
+            assert "sk-warn-secret-999" not in payload["text"]
+            assert any(
+                entry["source"] == "warning" and "SCOPE.md truncated" in entry["text"]
+                for entry in isolated_controller.get_state()["logs"]
+            )
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_probe_caido_redacts_url_credentials_from_errors(
+        self, isolated_controller, monkeypatch
+    ):
+        monkeypatch.setenv(
+            "CAIDO_URL",
+            "http://alice:supersecretpass@127.0.0.1:1/?token=secretquery",
+        )
+
+        class _BoomOpener:
+            def open(self, req, timeout=2.0):
+                raise OSError(
+                    "connect failed for http://alice:supersecretpass@127.0.0.1:1/?token=secretquery pass=supersecretpass"
+                )
+
+        monkeypatch.setattr(
+            "qwen_ui_server.llm_probe.build_safe_opener",
+            lambda *args: _BoomOpener(),
+        )
+        res = probe_caido(isolated_controller.caido_cert_path, {"ok": False})
+        assert not res["ok"]
+        assert "supersecretpass" not in res["url"]
+        assert "secretquery" not in res["url"]
+        assert "supersecretpass" not in res["detail"]
+        assert "secretquery" not in res["detail"]
+
+    def test_http_get_500_logs_traceback_without_leaking_query_token(
+        self, running_server, monkeypatch, capsys
+    ):
+        _, ctrl, base = running_server
+        monkeypatch.setattr(
+            ctrl,
+            "get_state",
+            lambda: (_ for _ in ()).throw(RuntimeError("boom state")),
+        )
+        with httpx.Client(trust_env=False) as client:
+            r_err = client.get(f"{base}/api/state?token={ctrl.token}")
+            assert r_err.status_code == 500
+            assert "error" in r_err.json()
+
+        captured = capsys.readouterr()
+        assert "RuntimeError: boom state" in captured.err
+        err_logs = [entry for entry in ctrl._logs if entry["source"] == "error"]
+        assert any("HTTP 500 (GET /api/state)" in entry["text"] and "boom state" in entry["text"] for entry in err_logs)
+        assert all(ctrl.token not in entry["text"] for entry in err_logs)
+
+
+class TestStage2SecurityHardening:
+    """Regression tests for Stage 2 security hardening across server, docker_ops, probes, and CLI."""
+
+    def test_bypass_default_false_in_cli_controller_and_docker_cmd(self, tmp_path):
+        parser = build_arg_parser()
+        assert parser.parse_args([]).bypass_permissions is False
+        assert parser.parse_args(["--bypass-permissions"]).bypass_permissions is True
+        assert parser.parse_args(["--bypass-permissions", "--no-bypass"]).bypass_permissions is False
+        assert parser.parse_args(["--no-bypass", "--bypass-permissions"]).bypass_permissions is True
+
+        ctrl = AppController(base_dir=tmp_path, token="tok")
+        try:
+            assert ctrl.get_state()["session"]["flags"]["bypass_permissions"] is False
+        finally:
+            ctrl.shutdown()
+
+        cmd = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-def",
+            ipc_vol="v-def",
+            flags={"provider": "ollama", "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert "--no-bypass" in cmd
+        assert "--bypass-permissions" not in cmd
+
+    def test_start_session_requires_confirm_base_url_and_sanitizes_cli_url(
+        self, running_server, monkeypatch, tmp_path
+    ):
+        _, ctrl, base = running_server
+        monkeypatch.setattr(ctrl, "_stop_session_under_lifecycle_lock", lambda **kw: None)
+        started = []
+        monkeypatch.setattr(ctrl, "_run_session_thread", lambda gen, res: started.append(gen))
+
+        with httpx.Client(trust_env=False) as client:
+            r_unconf = client.post(
+                f"{base}/api/session/start",
+                json={"provider": "openai", "base_url": "https://custom.invalid/v1"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_unconf.status_code == 400
+            assert "confirm_base_url" in r_unconf.json()["error"]
+            assert started == []
+
+            r_default = client.post(
+                f"{base}/api/session/start",
+                json={"provider": "openai", "base_url": "https://api.openai.com/v1"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_default.status_code == 200
+
+            r_conf = client.post(
+                f"{base}/api/session/start",
+                json={
+                    "provider": "openai",
+                    "base_url": "https://custom.invalid/v1?token=secret#frag",
+                    "confirm_base_url": True,
+                },
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_conf.status_code == 200
+            assert "confirm_base_url" not in r_conf.json()["state"]["session"]["flags"]
+
+        cmd = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-url",
+            ipc_vol="v-url",
+            flags={
+                "provider": "openai",
+                "base_url": "https://user:pass@custom.invalid:8443/v1?api_key=leak#frag",
+                "security": "seccomp",
+            },
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        url_idx = cmd.index("--base-url")
+        assert cmd[url_idx + 1] == "https://custom.invalid:8443/v1"
+
+    def test_conditional_state_mounts_and_qwen_profiles_init(self, tmp_path, monkeypatch):
+        # Neither caido nor login -> tmpfs /state only
+        cmd_anon = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-anon",
+            ipc_vol="v1",
+            flags={"provider": "ollama", "caido": False, "login": False, "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert "qwen-state:/state" not in cmd_anon
+        assert "qwen-profiles:/state/profiles" not in cmd_anon
+        assert "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m" in cmd_anon
+
+        # login without caido -> tmpfs /state + qwen-profiles:/state/profiles
+        cmd_login = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-login",
+            ipc_vol="v2",
+            flags={"provider": "ollama", "caido": False, "login": True, "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert "qwen-state:/state" not in cmd_login
+        assert "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m" in cmd_login
+        assert "qwen-profiles:/state/profiles" in cmd_login
+
+        # caido enabled -> qwen-state:/state
+        cmd_caido = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-caido",
+            ipc_vol="v3",
+            flags={"provider": "ollama", "caido": True, "login": False, "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert "qwen-state:/state" in cmd_caido
+
+        # build_caido_login_cmd preserves qwen-state:/state
+        cmd_cl = build_caido_login_cmd(
+            base_dir=REPO_ROOT,
+            caido_cert_path=tmp_path / "caido.crt",
+            name="cl-1",
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert "qwen-state:/state" in cmd_cl
+
+        # ensure_profiles_volume creates and chowns 10001:10001 when missing
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "volume", "inspect"]:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="no such volume")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        ok, err = ensure_profiles_volume(CLIENT_IMAGE_NAME)
+        assert ok and err == ""
+        assert calls[0][:4] == ["docker", "volume", "inspect", "qwen-profiles"]
+        assert calls[1][:4] == ["docker", "volume", "create", "qwen-profiles"]
+        assert "--entrypoint" in calls[2] and "10001:10001" in calls[2]
+
+    def test_require_apparmor_fail_closed_and_fallback_warnings(
+        self, isolated_controller, tmp_path, monkeypatch
+    ):
+        with pytest.raises(RuntimeError):
+            build_client_container_cmd(
+                base_dir=REPO_ROOT,
+                scope_path=tmp_path / "SCOPE.md",
+                caido_cert_path=tmp_path / "caido.crt",
+                client_name="c-aa",
+                ipc_vol="v-aa",
+                flags={"provider": "ollama", "security": "auto", "require_apparmor": True},
+                apparmor_loaded=False,
+                apparmor_enabled=True,
+                selinux_enforcing=False,
+                client_image=CLIENT_IMAGE_NAME,
+            )
+
+        monkeypatch.setenv("QWEN_REQUIRE_APPARMOR", "1")
+        monkeypatch.setattr(
+            isolated_controller,
+            "_probe_docker",
+            lambda: {
+                "ok": True,
+                "apparmor_loaded": False,
+                "apparmor_enabled": True,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+            },
+        )
+        ok, err = isolated_controller.start_session({"provider": "ollama"})
+        assert ok and err is None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st = isolated_controller.get_state()["session"]
+            if st["status"] == "error":
+                break
+            time.sleep(0.01)
+        st = isolated_controller.get_state()["session"]
+        assert st["status"] == "error"
+        assert "require_apparmor" in (st["last_error"] or "")
+
+        monkeypatch.delenv("QWEN_REQUIRE_APPARMOR", raising=False)
+        warn_logs = []
+        build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            caido_cert_path=tmp_path / "caido.crt",
+            client_name="c-warn",
+            ipc_vol="v-w",
+            flags={"provider": "ollama", "security": "auto", "require_apparmor": False},
+            apparmor_loaded=False,
+            apparmor_enabled=True,
+            selinux_enforcing=False,
+            client_image=IMAGE_NAME,
+            log_fn=lambda s, m: warn_logs.append(m),
+        )
+        assert any("apparmor=unconfined" in m for m in warn_logs)
+        assert any(IMAGE_NAME in m for m in warn_logs)
+
+    def test_rpc_api_key_delivery_and_env_stripping(
+        self, isolated_controller, monkeypatch
+    ):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+        monkeypatch.setenv("AIMLAPI_API_KEY", "sk-env-aiml")
+        monkeypatch.setenv("LLM_API_KEY", "sk-env-llm")
+
+        env_rpc = build_child_env(
+            provider="openai",
+            model="",
+            base_url="",
+            api_key_override="sk-ovr-openai",
+        )
+        assert "OPENAI_API_KEY" not in env_rpc
+        assert "AIMLAPI_API_KEY" not in env_rpc
+        assert "LLM_API_KEY" not in env_rpc
+
+        env_legacy = build_child_env(
+            provider="openai",
+            model="",
+            base_url="",
+            api_key_override="sk-ovr-openai",
+            pass_api_key_via_env=True,
+        )
+        assert env_legacy["OPENAI_API_KEY"] == "sk-ovr-openai"
+        assert "AIMLAPI_API_KEY" not in env_legacy
+
+        class _RecordingPipe:
+            closed = False
+
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.append(data)
+                return len(data)
+
+            def flush(self):
+                pass
+
+        pipe = _RecordingPipe()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "starting"
+            isolated_controller._session["flags"]["provider"] = "openai"
+            isolated_controller._client_proc = types.SimpleNamespace(stdin=pipe)
+
+        isolated_controller._handle_rpc_event(1, {"event": "ready", "tools": ["bash"]})
+        assert isolated_controller.get_state()["session"]["status"] == "running"
+        assert json.loads(pipe.lines[0]) == {
+            "cmd": "set_api_key",
+            "provider": "openai",
+            "api_key": "sk-env-openai",
+        }
+
+        st, _ = isolated_controller.set_api_key("sk-rotated-openai", provider="openai")
+        assert st == 200
+        assert json.loads(pipe.lines[1]) == {
+            "cmd": "set_api_key",
+            "provider": "openai",
+            "api_key": "sk-rotated-openai",
+        }
+
+        isolated_controller._handle_rpc_event(
+            1, {"event": "api_key_status", "api_key_set": True}
+        )
+        state = isolated_controller.get_state()
+        assert state["health"]["llm"]["api_key_set"] is True
+        assert any("API-ключ передан контейнеру сессии" in e["text"] for e in state["logs"])
+
+    def test_posix_acl_readability_and_world_readable_xauth_warning(
+        self, tmp_path, monkeypatch
+    ):
+        xauth_file = tmp_path / "xauth"
+        xauth_file.write_text("cookie", encoding="utf-8")
+        os.chmod(xauth_file, 0o600)
+
+        cert_file = tmp_path / "caido.crt"
+        cert_file.write_text("CERT", encoding="utf-8")
+        os.chmod(cert_file, 0o600)
+
+        scope_file = tmp_path / "SCOPE.md"
+        scope_file.write_text("scope", encoding="utf-8")
+        os.chmod(scope_file, 0o600)
+
+        monkeypatch.setattr("qwen_ui_server.host_probe.shutil.which", lambda name: "/usr/bin/getfacl")
+        monkeypatch.setattr(
+            "qwen_ui_server.host_probe.subprocess.run",
+            lambda cmd, **kw: types.SimpleNamespace(
+                returncode=0,
+                stdout="# file: f\nuser::rw-\nuser:10001:r--\nmask::r--\nother::---\n",
+                stderr="",
+            ),
+        )
+
+        xp, _, warns = validate_xauth_env(str(xauth_file), ":99")
+        assert xp == str(xauth_file)
+        assert not any("o+r" in w for w in warns)
+
+        cert_ok, cert_msg = check_caido_cert_readable(cert_file)
+        assert cert_ok and cert_msg == ""
+
+        ensure_scope_file(scope_file)
+        assert (scope_file.stat().st_mode & 0o777) == 0o600
+
+        # Masked-out ACL effective permission must be rejected
+        monkeypatch.setattr(
+            "qwen_ui_server.host_probe.subprocess.run",
+            lambda cmd, **kw: types.SimpleNamespace(
+                returncode=0,
+                stdout="user:10001:rwx\t\t#effective:---\nmask::---\n",
+                stderr="",
+            ),
+        )
+        xp_masked, _, _ = validate_xauth_env(str(xauth_file), ":99")
+        assert xp_masked is None
+
+        # World-readable o+r xauth works but emits warning
+        os.chmod(xauth_file, 0o644)
+        xp_world, _, world_warns = validate_xauth_env(str(xauth_file), ":99")
+        assert xp_world == str(xauth_file)
+        assert any("o+r" in w for w in world_warns)
+
+    def test_http_host_validation_security_headers_send_error_content_length_and_bootstrap_code(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        port = ctrl.port
+
+        # Verify CSP form-action + CORP + COOP
+        assert "form-action 'self'" in CSP_POLICY
+        assert SECURITY_HEADERS["Cross-Origin-Resource-Policy"] == "same-origin"
+        assert SECURITY_HEADERS["Cross-Origin-Opener-Policy"] == "same-origin"
+
+        # Untrusted Host header rejected with 403 JSON on GET and POST
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.sendall(b"GET /styles.css HTTP/1.1\r\nHost: evil.invalid:8765\r\nConnection: close\r\n\r\n")
+            raw_host_get = sock.recv(4096).decode("utf-8", errors="replace")
+        assert "403" in raw_host_get.splitlines()[0]
+
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.sendall(
+                f"POST /api/scope HTTP/1.1\r\nHost: evil.invalid:{port}\r\nX-Qwen-Token: {ctrl.token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+            )
+            raw_host_post = sock.recv(4096).decode("utf-8", errors="replace")
+        assert "403" in raw_host_post.splitlines()[0]
+
+        # Unsupported HTTP method -> JSON send_error with SECURITY_HEADERS
+        with httpx.Client(trust_env=False) as client:
+            r_put = client.put(f"{base}/api/state")
+            assert r_put.status_code == 501
+            assert "application/json" in r_put.headers.get("Content-Type", "")
+            assert "error" in r_put.json()
+            for hdr_name, hdr_val in SECURITY_HEADERS.items():
+                assert r_put.headers.get(hdr_name) == hdr_val
+
+            r_head = client.head(f"{base}/styles.css")
+            assert r_head.status_code == 200
+            assert r_head.content == b""
+            assert int(r_head.headers.get("Content-Length", "0")) > 0
+            for hdr_name, hdr_val in SECURITY_HEADERS.items():
+                assert r_head.headers.get(hdr_name) == hdr_val
+
+            r_head_sse = client.head(f"{base}/api/events", headers={"X-Qwen-Token": ctrl.token})
+            assert r_head_sse.status_code == 405
+
+            r_opt = client.options(f"{base}/")
+            assert r_opt.status_code == 204
+            for hdr_name, hdr_val in SECURITY_HEADERS.items():
+                assert r_opt.headers.get(hdr_name) == hdr_val
+
+        # Duplicate or non-ASCII-digit Content-Length rejected with 400
+        for bad_hdrs in (
+            "Content-Length: 2\r\nContent-Length: 2",
+            "Content-Length: 1_0",
+            "Content-Length: +2",
+        ):
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+                sock.sendall(
+                    f"POST /api/scope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Qwen-Token: {ctrl.token}\r\n{bad_hdrs}\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+                )
+                resp_line = sock.recv(1024).decode("utf-8", errors="replace").splitlines()[0]
+            assert "400" in resp_line
+
+        # Single-use bootstrap code authenticates once, sets cookie, then expires/rejects replay
+        code = ctrl.issue_bootstrap_code()
+        with httpx.Client(trust_env=False) as client:
+            r_code1 = client.get(f"{base}/?code={code}")
+            assert r_code1.status_code == 200
+            assert client.cookies.get("qwen_ui_token") == ctrl.cookie_token
+        with httpx.Client(trust_env=False) as client2:
+            r_code2 = client2.get(f"{base}/?code={code}")
+            assert r_code2.status_code == 403
+
+        expired_code = ctrl.issue_bootstrap_code(ttl_seconds=1.0)
+        with ctrl._lock:
+            ctrl._bootstrap_codes[expired_code] = time.monotonic() - 1.0
+        assert ctrl.consume_bootstrap_code(expired_code) is False
+
+        # CLI main browser launch uses ?code= instead of ?token=
+        import signal
+
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        opened_urls = []
+        monkeypatch.setattr("qwen_ui_server.cli._open_browser_async", lambda u: opened_urls.append(u))
+        monkeypatch.setattr("qwen_ui_server.cli.create_http_server", lambda c, p: types.SimpleNamespace(
+            serve_forever=lambda: None,
+            server_close=lambda: None,
+            shutdown=lambda: None,
+        ))
+        monkeypatch.setattr("qwen_ui_server.cli.AppController.refresh_health", lambda self: {})
+        from qwen_ui_server.cli import main as cli_main
+
+        try:
+            rc = cli_main(["--no-start", "--port", "0"])
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        assert rc == 0
+        assert len(opened_urls) == 1
+        assert "?code=" in opened_urls[0]
+        assert "?token=" not in opened_urls[0]
+
+
+class TestStage3ReliabilityAndPerf:
+    """Tests for Stage 3 SSE atomicity, domain events, caps, RPC safety, and health coalescing."""
+
+    def test_atomic_sse_snapshot_no_duplicate_delta_and_monotonic_seq(
+        self, isolated_controller
+    ):
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_start", "id": "m-stream"}
+        )
+
+        stop_flag = threading.Event()
+        snapshots = []
+
+        def producer():
+            for idx in range(120):
+                isolated_controller._handle_rpc_event(
+                    1,
+                    {
+                        "event": "assistant_delta",
+                        "id": "m-stream",
+                        "delta": f"[{idx}]",
+                    },
+                )
+                time.sleep(0.0005)
+            stop_flag.set()
+
+        t = threading.Thread(target=producer, daemon=True)
+        t.start()
+        try:
+            while not stop_flag.is_set() and len(snapshots) < 25:
+                q, snap = isolated_controller.subscribe_with_snapshot()
+                snapshots.append((q, snap))
+                time.sleep(0.001)
+        finally:
+            t.join(timeout=5.0)
+
+        expected = "".join(f"[{idx}]" for idx in range(120))
+        try:
+            for q, snap in snapshots:
+                snap_text = ""
+                for msg in snap["messages"]:
+                    if msg.get("id") == "m-stream":
+                        snap_text = msg.get("content") or ""
+                        break
+                prev_seq = snap["state_seq"]
+                queued_text = []
+                while True:
+                    try:
+                        ev_name, payload_json = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    payload = json.loads(payload_json)
+                    assert payload["state_seq"] > prev_seq
+                    prev_seq = payload["state_seq"]
+                    if ev_name == "assistant_delta":
+                        queued_text.append(payload["delta"])
+                assert snap_text + "".join(queued_text) == expected
+        finally:
+            for q, _ in snapshots:
+                isolated_controller.remove_subscriber(q)
+
+    def test_incremental_domain_events_caps_and_sse_subscriber_limit(
+        self, running_server, monkeypatch
+    ):
+        srv, ctrl, base = running_server
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+
+        q, _ = ctrl.subscribe_with_snapshot()
+        try:
+            ctrl.set_scope("## target.example\n")
+            scope_events = []
+            while not q.empty():
+                scope_events.append(q.get_nowait())
+            assert [e[0] for e in scope_events if e[0] != "log"] == ["scope"]
+
+            ctrl.set_api_key("sk-openai-stage3", provider="openai")
+            key_events = []
+            while not q.empty():
+                key_events.append(q.get_nowait())
+            assert [e[0] for e in key_events if e[0] != "log"] == ["health"]
+
+            ctrl._handle_rpc_event(1, {"event": "status", "state": "thinking"})
+            ev_name, ev_json = q.get(timeout=1.0)
+            assert ev_name == "session_status"
+            assert json.loads(ev_json)["session"]["phase"] == "thinking"
+
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "assistant_start",
+                    "id": "m-usage",
+                },
+            )
+            ev_name, _ = q.get(timeout=1.0)
+            assert ev_name == "message"
+
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "assistant",
+                    "id": "m-usage",
+                    "content": "done",
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+                    "finish_reason": "stop",
+                },
+            )
+            ev_name, ev_json = q.get(timeout=1.0)
+            assert ev_name == "message"
+            msg_payload = json.loads(ev_json)["message"]
+            assert msg_payload["usage"] == {"prompt_tokens": 11, "completion_tokens": 7}
+            assert msg_payload["finish_reason"] == "stop"
+            assert ctrl._streaming_msg_by_id == {}
+
+            huge_output = "A" * (MAX_TOOL_OUTPUT_CHARS + 5000)
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "tool_result",
+                    "id": "call-big",
+                    "name": "bash",
+                    "approved": True,
+                    "output": huge_output,
+                },
+            )
+            ev_name, ev_json = q.get(timeout=1.0)
+            assert ev_name == "message"
+            stored_tool = json.loads(ev_json)["message"]
+            assert len(stored_tool["content"]) == MAX_TOOL_OUTPUT_CHARS
+            assert stored_tool["content"].endswith("...[вывод инструмента обрезан]")
+
+            ctrl._parse_caido_login_text("Visit https://auth.caido.io/?user_code=XYZZ-1234")
+            ev_name, ev_json = q.get(timeout=1.0)
+            assert ev_name == "caido_login"
+            assert json.loads(ev_json)["caido_login"]["code"] == "XYZZ-1234"
+        finally:
+            ctrl.remove_subscriber(q)
+
+        # Verify MAX_MESSAGES retention bound
+        for idx in range(MAX_MESSAGES + 20):
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "assistant",
+                    "id": f"cap-{idx}",
+                    "content": f"msg-{idx}",
+                },
+            )
+        msgs = ctrl.get_state()["messages"]
+        assert len(msgs) == MAX_MESSAGES
+        assert msgs[0]["id"] == "cap-20"
+        assert msgs[-1]["id"] == f"cap-{MAX_MESSAGES + 19}"
+
+        # Verify MAX_SSE_SUBSCRIBERS cap -> TooManySubscribersError & HTTP 503
+        assert MAX_SSE_SUBSCRIBERS == 32
+        monkeypatch.setattr(srv, "max_sse_subscribers", 2)
+        q1, _ = ctrl.subscribe_with_snapshot(max_subscribers=2)
+        q2, _ = ctrl.subscribe_with_snapshot(max_subscribers=2)
+        try:
+            with pytest.raises(TooManySubscribersError):
+                ctrl.subscribe_with_snapshot(max_subscribers=2)
+            with httpx.Client(trust_env=False) as client:
+                r503 = client.get(
+                    f"{base}/api/events", headers={"X-Qwen-Token": ctrl.token}
+                )
+            assert r503.status_code == 503
+        finally:
+            ctrl.remove_subscriber(q1)
+            ctrl.remove_subscriber(q2)
+
+    def test_head_with_bootstrap_code_does_not_consume_single_use_code(
+        self, running_server
+    ):
+        _, ctrl, base = running_server
+        code = ctrl.issue_bootstrap_code()
+        with httpx.Client(trust_env=False) as client:
+            r_head = client.head(f"{base}/?code={code}")
+            assert r_head.status_code == 200
+            assert r_head.content == b""
+            assert "Set-Cookie" not in r_head.headers
+            assert ctrl.has_bootstrap_code(code) is True
+
+            r_get = client.get(f"{base}/?code={code}")
+            assert r_get.status_code == 200
+            assert client.cookies.get("qwen_ui_token") == ctrl.cookie_token
+            assert ctrl.has_bootstrap_code(code) is False
+
+        with httpx.Client(trust_env=False) as replay_client:
+            r_replay = replay_client.get(f"{base}/?code={code}")
+            assert r_replay.status_code == 403
+
+    def test_generation_safe_rpc_cancel_turn_ready_handoff_rotation_and_redaction(
+        self, running_server
+    ):
+        _, ctrl, base = running_server
+
+        # 1. Stale generation failure during send_prompt must not roll back newer session gen
+        class _SwitchGenOnWritePipe:
+            closed = False
+
+            def write(self, _data):
+                with ctrl._lock:
+                    ctrl._session_gen = 2
+                    ctrl._session["status"] = "running"
+                    ctrl._session["phase"] = "streaming"
+                    ctrl._session["last_error"] = None
+                    ctrl._messages = [{"id": "new-msg", "role": "user", "content": "new", "ts": "now"}]
+                raise BrokenPipeError("stale pipe died")
+
+            def flush(self):
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+            ctrl._session["phase"] = "idle"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_SwitchGenOnWritePipe())
+
+        st_stale, _ = ctrl.send_prompt("old prompt")
+        assert st_stale == 409
+        new_state = ctrl.get_state()
+        assert new_state["session"]["phase"] == "streaming"
+        assert new_state["session"]["last_error"] is None
+        assert [m["id"] for m in new_state["messages"]] == ["new-msg"]
+
+        # 2. POST /api/chat/cancel routes to cancel_turn()
+        written_cmds = []
+
+        class _RecordingPipe:
+            closed = False
+
+            def write(self, data):
+                written_cmds.append(json.loads(data))
+                return len(data)
+
+            def flush(self):
+                pass
+
+        with ctrl._lock:
+            ctrl._client_proc = types.SimpleNamespace(stdin=_RecordingPipe())
+            ctrl._session["phase"] = "streaming"
+
+        with httpx.Client(trust_env=False) as client:
+            r_cancel = client.post(
+                f"{base}/api/chat/cancel",
+                json={},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_cancel.status_code == 200
+            assert r_cancel.json()["ok"] is True
+
+            with ctrl._lock:
+                ctrl._session["phase"] = "idle"
+            r_idle = client.post(
+                f"{base}/api/chat/cancel",
+                json={},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_idle.status_code == 409
+
+        assert written_cmds == [{"cmd": "cancel"}]
+
+        # Cancelled RPC event clears pending approval and finalizes streaming messages
+        ctrl._handle_rpc_event(2, {"event": "assistant_start", "id": "m-cancel"})
+        ctrl._handle_rpc_event(2, {"event": "cancelled"})
+        cancel_state = ctrl.get_state()
+        assert cancel_state["session"]["phase"] == "idle"
+        assert ctrl._streaming_msg_by_id == {}
+        assert all(not m.get("streaming") for m in cancel_state["messages"])
+
+        # 3. API key rotation during 'ready' handoff is synced before status='running'
+        ctrl.set_api_key("sk-old-handoff", provider="openai")
+        handoff_cmds = []
+
+        class _RotateOnFirstKeyPipe:
+            closed = False
+
+            def write(self, data):
+                cmd = json.loads(data)
+                handoff_cmds.append(cmd)
+                if len(handoff_cmds) == 1:
+                    ctrl.set_api_key("sk-rotated-handoff", provider="openai")
+                return len(data)
+
+            def flush(self):
+                pass
+
+        with ctrl._lock:
+            ctrl._session_gen = 3
+            ctrl._session["status"] = "starting"
+            ctrl._session["flags"]["provider"] = "openai"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_RotateOnFirstKeyPipe())
+
+        ctrl._handle_rpc_event(3, {"event": "ready", "tools": ["bash"]})
+        assert [c["api_key"] for c in handoff_cmds] == [
+            "sk-old-handoff",
+            "sk-rotated-handoff",
+        ]
+        assert ctrl.get_state()["session"]["status"] == "running"
+
+        # 4. Mid-session key added via set_api_key is scrubbed by _redact_session_line
+        scrubbed = ctrl._redact_session_line(
+            "leak old=sk-old-handoff mid=sk-rotated-handoff startup=sk-boot-999",
+            "sk-boot-999",
+            (),
+        )
+        assert "sk-old-handoff" not in scrubbed
+        assert "sk-rotated-handoff" not in scrubbed
+        assert "sk-boot-999" not in scrubbed
+
+    def test_refresh_health_coalescing_parallel_caido_cached_token_and_build_guards(
+        self, isolated_controller, monkeypatch
+    ):
+        probe_calls = {"ollama": 0, "docker": 0, "llm": 0, "token": 0, "caido_http": 0}
+        entered_probe = threading.Event()
+        release_probe = threading.Event()
+
+        def slow_ollama():
+            probe_calls["ollama"] += 1
+            entered_probe.set()
+            release_probe.wait(timeout=2.0)
+            return {
+                "ok": True,
+                "url": "http://127.0.0.1:11434",
+                "model": "qwen3",
+                "model_installed": True,
+                "model_loaded": True,
+                "detail": "ok",
+            }
+
+        def fake_docker():
+            probe_calls["docker"] += 1
+            return {
+                "ok": True,
+                "image": CLIENT_IMAGE_NAME,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+                "image_exists": True,
+                "image_stale": False,
+                "apparmor_loaded": False,
+                "apparmor_enabled": False,
+                "apparmor_restrict_userns": False,
+                "unprivileged_userns_disabled": False,
+                "selinux": False,
+                "rootless": False,
+                "building": False,
+                "detail": "ok",
+            }
+
+        def fake_llm(**_kw):
+            probe_calls["llm"] += 1
+            return {
+                "ok": True,
+                "provider": "ollama",
+                "url": "http://127.0.0.1:11434",
+                "model": "qwen3",
+                "api_key_set": False,
+                "key_source": "none",
+                "detail": "ok",
+            }
+
+        def fake_caido_http(_cert_path):
+            probe_calls["caido_http"] += 1
+            return {
+                "valid": True,
+                "reachable": True,
+                "reach_err": "",
+                "url": "http://127.0.0.1:8080",
+                "cert_exists": False,
+                "cert_warn": "",
+            }
+
+        def fake_check_token(_docker_info):
+            probe_calls["token"] += 1
+            return True
+
+        monkeypatch.setattr(isolated_controller, "_probe_ollama", slow_ollama)
+        monkeypatch.setattr(isolated_controller, "_probe_docker", fake_docker)
+        monkeypatch.setattr(isolated_controller, "_probe_llm", fake_llm)
+        monkeypatch.setattr("qwen_ui_server.controller.probe_caido_http", fake_caido_http)
+        monkeypatch.setattr(isolated_controller, "check_caido_token_exists", fake_check_token)
+
+        results = []
+
+        def run_refresh():
+            results.append(isolated_controller.refresh_health())
+
+        threads = [threading.Thread(target=run_refresh, daemon=True) for _ in range(3)]
+        threads[0].start()
+        assert entered_probe.wait(timeout=2.0)
+        threads[1].start()
+        threads[2].start()
+        time.sleep(0.05)
+        release_probe.set()
+        for t in threads:
+            t.join(timeout=3.0)
+
+        assert len(results) == 3
+        assert probe_calls["ollama"] == 1
+        assert probe_calls["docker"] == 1
+        assert probe_calls["llm"] == 1
+        assert probe_calls["caido_http"] == 1
+        assert probe_calls["token"] == 1
+        assert results[0]["caido"]["token_exists"] is True
+
+        # Second refresh reuses cached Caido token within TTL
+        isolated_controller.refresh_health()
+        assert probe_calls["ollama"] == 2
+        assert probe_calls["caido_http"] == 2
+        assert probe_calls["token"] == 1
+
+        # Cache invalidated once caido_token_cache cleared
+        with isolated_controller._lock:
+            isolated_controller._caido_token_cache = None
+        isolated_controller.refresh_health()
+        assert probe_calls["token"] == 2
+
+        # start_build blocked during active session or shutdown
+        with isolated_controller._lock:
+            isolated_controller._session["status"] = "running"
+        st_run, _ = isolated_controller.start_build()
+        assert st_run == 409
+
+        with isolated_controller._lock:
+            isolated_controller._session["status"] = "stopped"
+        isolated_controller._shutdown_event.set()
+        st_shut, _ = isolated_controller.start_build()
+        assert st_shut == 503
+        isolated_controller._shutdown_event.clear()
+
+        # Aborted SessionResources skips volume/container creation in _run_session_thread
+        aborted_vol_calls = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: aborted_vol_calls.append(a[0])
+            or types.SimpleNamespace(returncode=0, stdout="vol-1", stderr=""),
+        )
+        res = SessionResources(99)
+        res.aborted = True
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 99
+        monkeypatch.setattr(
+            isolated_controller, "_probe_docker", fake_docker
+        )
+        isolated_controller._run_session_thread(99, res)
+        assert aborted_vol_calls == []
+
+    def test_acl_group_uid_read_and_profiles_cap_drop_flags(self, tmp_path, monkeypatch):
+        acl_file = tmp_path / "acl_target"
+        acl_file.write_text("x", encoding="utf-8")
+        monkeypatch.setattr(
+            "qwen_ui_server.host_probe.shutil.which", lambda _name: "/usr/bin/getfacl"
+        )
+        acl_outputs = iter(
+            [
+                "group:10001:r-x\nother::---\n",
+                "group:10001:r-x\t#effective:---\nmask::---\n",
+                "group:10002:r-x\nother::---\n",
+            ]
+        )
+        monkeypatch.setattr(
+            "qwen_ui_server.host_probe.subprocess.run",
+            lambda cmd, **kw: types.SimpleNamespace(
+                returncode=0, stdout=next(acl_outputs), stderr=""
+            ),
+        )
+        assert _acl_grants_uid_read(acl_file, 10001) is True
+        assert _acl_grants_uid_read(acl_file, 10001) is False
+        assert _acl_grants_uid_read(acl_file, 10001) is False
+
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "volume", "inspect"]:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="missing")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        ok, err = ensure_profiles_volume(CLIENT_IMAGE_NAME)
+        assert ok and err == ""
+        chown_cmd = calls[2]
+        assert "--cap-drop" in chown_cmd and chown_cmd[chown_cmd.index("--cap-drop") + 1] == "ALL"
+        assert "--cap-add" in chown_cmd and chown_cmd[chown_cmd.index("--cap-add") + 1] == "CHOWN"
+        assert "no-new-privileges" in chown_cmd
+
+
+class TestStage4DecompositionAndApiPolish:
+    """Tests for Stage 4 modular decomposition, /styles/*.css, build no_cache, and API polish."""
+
+    def test_module_reexports_and_dead_subscriber_removal(self, isolated_controller):
+        assert not hasattr(AppController, "add_subscriber")
+        assert isinstance(isolated_controller._event_bus, EventBus)
+        assert ui_server.probe_docker is docker_probe.probe_docker
+        assert ui_server.probe_caido is docker_probe.probe_caido
+        assert llm_probe.probe_caido is docker_probe.probe_caido
+        assert llm_probe.probe_docker is docker_probe.probe_docker
+        assert "requirements-shell.txt" in ui_server.WATCH_FILES
+
+    def test_build_shell_and_caido_login_container_commands(self, tmp_path):
+        (tmp_path / "seccomp.json").write_text("{}", encoding="utf-8")
+        shell_cmd = build_shell_container_cmd(
+            shell_name="sh-1",
+            ipc_vol="ipc-vol-1",
+            net_mode="bridge",
+            shell_image=SHELL_IMAGE_NAME,
+            base_dir=tmp_path,
+        )
+        assert "serve-shell" in shell_cmd
+        assert shell_cmd[shell_cmd.index("--network") + 1] == "bridge"
+        assert "ipc-vol-1:/ipc" in shell_cmd
+        assert "qwen-data:/data" in shell_cmd
+        assert "--read-only" in shell_cmd
+        assert shell_cmd[shell_cmd.index("--cap-drop") + 1] == "ALL"
+        assert "no-new-privileges" in shell_cmd
+        assert f"seccomp={tmp_path / 'seccomp.json'}" in shell_cmd
+
+        # Without seccomp.json -> no --security-opt seccomp= flag
+        (tmp_path / "seccomp.json").unlink()
+        shell_cmd_plain = build_shell_container_cmd(
+            shell_name="sh-2",
+            ipc_vol="ipc-vol-2",
+            net_mode="none",
+            shell_image=SHELL_IMAGE_NAME,
+            base_dir=tmp_path,
+        )
+        assert not any(str(a).startswith("seccomp=") for a in shell_cmd_plain)
+
+        cert = tmp_path / "caido.crt"
+        cert.write_text("CERT", encoding="utf-8")
+        os.chmod(cert, 0o644)
+        login_cmd = build_caido_login_cmd(
+            base_dir=tmp_path,
+            caido_cert_path=cert,
+            name="cl-test",
+            selinux_enforcing=True,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        assert "--caido-login" in login_cmd
+        assert "qwen-state:/state" in login_cmd
+        assert f"{cert}:/ca.crt:ro,z" in login_cmd
+        assert login_cmd[login_cmd.index("--network") + 1] == "host"
+        assert login_cmd[login_cmd.index("--cap-drop") + 1] == "ALL"
+        assert f"seccomp={tmp_path / 'seccomp.json'}" in login_cmd
+
+    def test_styles_static_routing_and_traversal_rejection(
+        self, running_server, tmp_path, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        (tmp_path / "styles").mkdir()
+        (tmp_path / "styles" / "tokens.css").write_text(":root { --x: 1; }\n", encoding="utf-8")
+        (tmp_path / "styles" / "Upper.css").write_text("body{}\n", encoding="utf-8")
+        (tmp_path / "styles.css").write_text("/* legacy */\n", encoding="utf-8")
+        (tmp_path / "secret.css").write_text("/* outside styles */\n", encoding="utf-8")
+        monkeypatch.setattr(ctrl, "web_dir", tmp_path)
+
+        with httpx.Client(trust_env=False) as client:
+            r_tok = client.get(f"{base}/styles/tokens.css")
+            assert r_tok.status_code == 200
+            assert r_tok.headers.get("Content-Type") == "text/css; charset=utf-8"
+            assert "--x: 1" in r_tok.text
+            for hdr_name, hdr_val in SECURITY_HEADERS.items():
+                assert r_tok.headers.get(hdr_name) == hdr_val
+
+            r_legacy = client.get(f"{base}/styles.css")
+            assert r_legacy.status_code == 200
+
+            for bad_path in (
+                "/styles/../secret.css",
+                "/styles/Upper.css",
+                "/styles/bad-name.css",
+                "/styles/sub/tokens.css",
+                "/styles/missing.css",
+            ):
+                r_bad = client.get(f"{base}{bad_path}")
+                assert r_bad.status_code == 404
+
+    def test_start_build_no_cache_conflicts_and_session_start_status_codes(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        build_cmds = []
+        build_done = threading.Event()
+
+        class _FakeStdout:
+            def __init__(self):
+                self.closed = False
+                self._lines = ["Step 1/1\n"]
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def close(self):
+                self.closed = True
+
+        class _FakeBuildProc:
+            def __init__(self, cmd, **_kw):
+                build_cmds.append(cmd)
+                self.stdout = _FakeStdout()
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        monkeypatch.setattr("qwen_ui_server.runners.subprocess.Popen", _FakeBuildProc)
+        monkeypatch.setattr(
+            "qwen_ui_server.runners.resolve_runtime_images",
+            lambda: (CLIENT_IMAGE_NAME, SHELL_IMAGE_NAME),
+        )
+        orig_refresh = ctrl.refresh_health
+
+        def _fake_refresh():
+            build_done.set()
+            return {}
+
+        monkeypatch.setattr(ctrl, "refresh_health", _fake_refresh)
+
+        with httpx.Client(trust_env=False) as client:
+            # Invalid no_cache type -> 400
+            r_bad = client.post(
+                f"{base}/api/build",
+                json={"no_cache": "yes"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_bad.status_code == 400
+
+            # Valid POST /api/build with no_cache=true -> 200 and passes --no-cache
+            r_ok = client.post(
+                f"{base}/api/build",
+                json={"no_cache": True},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["no_cache"] is True
+            assert build_done.wait(timeout=2.0)
+            assert len(build_cmds) == 2
+            assert all("--no-cache" in cmd for cmd in build_cmds)
+
+            # Session start during active build -> 409; build during active session -> 409
+            with ctrl._lock:
+                ctrl._health["docker"]["building"] = True
+            r_conflict_start = client.post(
+                f"{base}/api/session/start",
+                json={"provider": "ollama"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_conflict_start.status_code == 409
+
+            r_conflict_build = client.post(
+                f"{base}/api/build",
+                json={},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_conflict_build.status_code == 409
+
+            with ctrl._lock:
+                ctrl._health["docker"]["building"] = False
+
+            # Session start during shutdown -> 503
+            ctrl._shutdown_event.set()
+            r_shut_start = client.post(
+                f"{base}/api/session/start",
+                json={"provider": "ollama"},
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_shut_start.status_code == 503
+            ctrl._shutdown_event.clear()
+        monkeypatch.setattr(ctrl, "refresh_health", orig_refresh)
+
+    def test_curated_aimlapi_sorting_scope_and_provider_switch_flag_reset(
+        self, isolated_controller, monkeypatch
+    ):
+        models_payload = {
+            "data": [
+                {"id": "zeta-custom", "type": "openai/chat-completions"},
+                {"id": CURATED_AIMLAPI_MODELS[-1], "type": "openai/chat-completions"},
+                {"id": "alpha-custom", "type": "openai/chat-completions"},
+                {"id": CURATED_AIMLAPI_MODELS[0], "type": "openai/chat-completions"},
+            ]
+        }
+        monkeypatch.setattr(
+            "qwen_ui_server.llm_probe.http_get_json",
+            lambda *_a, **_kw: models_payload,
+        )
+        opener = build_safe_opener()
+        st_aiml, res_aiml = fetch_llm_models(
+            opener,
+            provider="aimlapi",
+            resolved_url="https://api.aimlapi.com/v1",
+            api_key="sk-aiml-1",
+        )
+        assert st_aiml == 200
+        assert res_aiml["models"] == [
+            CURATED_AIMLAPI_MODELS[0],
+            CURATED_AIMLAPI_MODELS[-1],
+            "zeta-custom",
+            "alpha-custom",
+        ]
+
+        st_oai, res_oai = fetch_llm_models(
+            opener,
+            provider="openai",
+            resolved_url="https://api.openai.com/v1",
+            api_key="sk-oai-1",
+        )
+        assert st_oai == 200
+        assert res_oai["models"] == [
+            "zeta-custom",
+            CURATED_AIMLAPI_MODELS[-1],
+            "alpha-custom",
+            CURATED_AIMLAPI_MODELS[0],
+        ]
+
+        # Partial provider switch clears inherited stale model and base_url
+        cur = {
+            "provider": "ollama",
+            "model": "qwen3:32b",
+            "base_url": "http://127.0.0.1:11434",
+            "security": "auto",
+            "bypass_permissions": False,
+        }
+        switched, err = isolated_controller._validate_session_flags(
+            cur, {"provider": "openai"}
+        )
+        assert err is None and switched is not None
+        assert switched["provider"] == "openai"
+        assert switched["model"] == ""
+        assert switched["base_url"] == ""
+
+        # Explicit model/base_url in same request is preserved
+        explicit, err2 = isolated_controller._validate_session_flags(
+            cur,
+            {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": "https://proxy.example/v1",
+            },
+        )
+        assert err2 is None and explicit is not None
+        assert explicit["model"] == "gpt-4o-mini"
+        assert explicit["base_url"] == "https://proxy.example/v1"
+
+        # Switching away from openai resets DEFAULT_OPENAI_MODEL when unspecified
+        cur_oai = dict(cur, provider="openai", model=DEFAULT_OPENAI_MODEL, base_url="")
+        to_aiml, err3 = isolated_controller._validate_session_flags(
+            cur_oai, {"provider": "aimlapi"}
+        )
+        assert err3 is None and to_aiml is not None
+        assert to_aiml["model"] == ""
+
+    def test_retry_rpc_event_logged_redacted_and_watch_files_complete(
+        self, isolated_controller
+    ):
+        isolated_controller.set_api_key("sk-retry-secret-777", provider="openai")
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            with isolated_controller._lock:
+                isolated_controller._session_gen = 1
+            isolated_controller._handle_rpc_event(
+                1,
+                {
+                    "event": "retry",
+                    "attempt": 2,
+                    "max_retries": 3,
+                    "delay": 4.0,
+                    "reason": "HTTP 429 key=sk-retry-secret-777",
+                },
+            )
+            ev_name, payload_json = q.get(timeout=1.0)
+            assert ev_name == "log"
+            payload = json.loads(payload_json)
+            assert payload["source"] == "warning"
+            assert "попытка 2/3" in payload["text"]
+            assert "ожидание 4.0с" in payload["text"]
+            assert "HTTP 429" in payload["text"]
+            assert "sk-retry-secret-777" not in payload["text"]
+
+            isolated_controller._handle_rpc_event(1, {"event": "retry"})
+            ev2_name, payload2_json = q.get(timeout=1.0)
+            assert ev2_name == "log"
+            assert json.loads(payload2_json)["text"] == "Повторный запрос LLM."
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+        qwen_client_files = {
+            f"qwen_client/{p.name}"
+            for p in (REPO_ROOT / "qwen_client").glob("*.py")
+        }
+        assert qwen_client_files.issubset(set(ui_server.WATCH_FILES))
+        assert "requirements-shell.txt" in ui_server.WATCH_FILES
+
+

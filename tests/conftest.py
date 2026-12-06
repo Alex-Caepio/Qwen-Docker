@@ -17,8 +17,9 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def make_fake_mcp_modules():
-    """Return lightweight stub modules for ``mcp`` when not installed."""
+    """Return lightweight stub modules for ``mcp`` when not installed in CI/local env."""
     mcp_mod = types.ModuleType("mcp")
+    mcp_mod.__path__ = []  # mark as package for submodule imports
 
     class _FakeStdioServerParameters:
         def __init__(self, command: str, args=None, env=None, cwd=None):
@@ -51,6 +52,7 @@ def make_fake_mcp_modules():
     mcp_mod.StdioServerParameters = _FakeStdioServerParameters
 
     client_pkg = types.ModuleType("mcp.client")
+    client_pkg.__path__ = []
     stdio_mod = types.ModuleType("mcp.client.stdio")
 
     class _FakeStdioCtx:
@@ -64,8 +66,11 @@ def make_fake_mcp_modules():
         return _FakeStdioCtx()
 
     stdio_mod.stdio_client = _fake_stdio_client
+    client_pkg.stdio = stdio_mod
+    mcp_mod.client = client_pkg
 
     server_pkg = types.ModuleType("mcp.server")
+    server_pkg.__path__ = []
     fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
 
     class _FakeFastMCP:
@@ -84,6 +89,8 @@ def make_fake_mcp_modules():
             return None
 
     fastmcp_mod.FastMCP = _FakeFastMCP
+    server_pkg.fastmcp = fastmcp_mod
+    mcp_mod.server = server_pkg
 
     types_mod = types.ModuleType("mcp.types")
 
@@ -93,6 +100,7 @@ def make_fake_mcp_modules():
             self.type = type
 
     types_mod.TextContent = _FakeTextContent
+    mcp_mod.types = types_mod
 
     return {
         "mcp": mcp_mod,
@@ -105,12 +113,17 @@ def make_fake_mcp_modules():
 
 
 def ensure_mcp_available(monkeypatch=None, force_stub: bool = False):
-    """Ensure ``mcp`` submodules are importable, installing stubs if missing or forced."""
+    """Ensure ``mcp`` submodules are importable without shadowing real ``mcp`` when installed.
+
+    In CI environments with ``mcp`` installed (e.g., ``mcp==1.30.0``), this returns
+    ``False`` and leaves ``sys.modules['mcp']`` untouched unless ``force_stub=True``.
+    """
     if not force_stub:
         try:
             import mcp  # noqa: F401
             import mcp.client.stdio  # noqa: F401
             import mcp.server.fastmcp  # noqa: F401
+            import mcp.types  # noqa: F401
             return False
         except ImportError:
             pass
@@ -132,6 +145,15 @@ def load_module_from_path(name: str, path: Path):
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+@pytest.fixture
+def mcp_stubs(monkeypatch):
+    """Install lightweight ``mcp`` module stubs scoped to a single test via monkeypatch."""
+    stubs = make_fake_mcp_modules()
+    for name, mod in stubs.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    return stubs
 
 
 @pytest.fixture

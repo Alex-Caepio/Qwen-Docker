@@ -80,6 +80,51 @@ class TestCaidoCheck:
         assert "История OK" in out
         assert "Фильтр OK" in out
 
+    def test_graphql_filter_uses_httpql_input_variables(self, caido_check, tmp_path, monkeypatch):
+        """Filter diagnostic uses parameterized GraphQL variables ($filter: HTTPQLInput)."""
+        _write_token(tmp_path, {"accessToken": "tok-12345"})
+        captured_bodies = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_bodies.append(body)
+            if "currentProject" in body["query"]:
+                return httpx.Response(200, json={"data": {"currentProject": {"project": {"__typename": "Project"}}}})
+            return httpx.Response(200, json={"data": {"requests": {"pageInfo": {"hasNextPage": False}}}})
+
+        real_client_cls = httpx.Client
+
+        class CapturingClient(real_client_cls):
+            def __init__(self, *args, **kwargs):
+                kwargs["transport"] = httpx.MockTransport(handler)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(caido_check.httpx, "Client", CapturingClient)
+        assert caido_check.diagnose(tmp_path, "http://127.0.0.1:8080") == 0
+        filter_body = captured_bodies[2]
+        assert "$filter: HTTPQLInput" in filter_body["query"]
+        assert filter_body["variables"] == {"filter": {"code": 'req.host.eq:"mcp-check.invalid"'}}
+
+    def test_explicit_ssl_cert_file_missing_or_invalid_fails_explicitly(
+        self, caido_check, tmp_path, monkeypatch, capsys
+    ):
+        """Explicitly set SSL_CERT_FILE that is missing or invalid fails instead of silent fallback."""
+        _write_token(tmp_path, {"accessToken": "tok-secret"})
+        missing = tmp_path / "missing.crt"
+        monkeypatch.setenv("SSL_CERT_FILE", str(missing))
+        with pytest.raises(OSError):
+            caido_check._resolve_ssl_verify()
+        assert caido_check.diagnose(tmp_path, "https://127.0.0.1:8080") == 1
+        assert "TLS" in capsys.readouterr().out
+
+        bad_pem = tmp_path / "bad.crt"
+        bad_pem.write_text("NOT A PEM CERT", encoding="utf-8")
+        monkeypatch.setenv("SSL_CERT_FILE", str(bad_pem))
+        with pytest.raises(OSError):
+            caido_check._resolve_ssl_verify()
+        assert caido_check.diagnose(tmp_path, "https://127.0.0.1:8080") == 1
+        assert "TLS" in capsys.readouterr().out
+
     @pytest.mark.parametrize(
         "responses",
         [
@@ -131,3 +176,4 @@ class TestCaidoCheck:
         captured = capsys.readouterr()
         assert secret not in captured.out
         assert secret not in captured.err
+        assert "ConnectError: failed with ***" in captured.out

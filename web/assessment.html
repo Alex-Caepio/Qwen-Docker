@@ -3,15 +3,26 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+  />
   <title>Защитный аудит — Qwen + Caido</title>
-  <link rel="stylesheet" href="/styles.css" />
-  <script src="/assessment_checks.js" defer></script>
-  <script src="/assessment.js" defer></script>
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/base.css" />
+  <link rel="stylesheet" href="/styles/assessment.css" />
+  <script type="module" src="/assessment.js"></script>
 </head>
 <body class="assessment-page">
   <main class="assessment-shell">
     <header class="assessment-header">
-      <a class="btn btn-ghost btn-sm" href="/">← Рабочая область</a>
+      <div class="assessment-header-top">
+        <a class="btn btn-ghost btn-sm" href="/">← Рабочая область</a>
+        <button id="assessment-theme-toggle" class="icon-btn" type="button" aria-label="Переключить тему" title="Переключить тему">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 14.5A8.5 8.5 0 019.5 3.8a8.5 8.5 0 1010.7 10.7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
       <h1>Защитный аудит</h1>
       <p>Проверяйте сохранённые материалы и запускайте выбранные HTTP-сценарии для согласованных целей.</p>
     </header>
@@ -22,6 +33,7 @@
         <button id="assessment-open-report" class="btn btn-secondary btn-sm" type="button">Открыть отчёт JSON</button>
         <input id="assessment-report-file" type="file" accept=".json,application/json" hidden />
         <button id="assessment-export" class="btn btn-primary btn-sm" type="button" disabled>Скачать отчёт JSON</button>
+        <button id="assessment-reset-draft" class="btn btn-danger-outline btn-sm" type="button" disabled>Сбросить черновик</button>
       </div>
     </div>
     <p id="assessment-report-message" class="assessment-message" role="status"></p>
@@ -38,6 +50,10 @@
         </form>
         <label for="assessment-asset">Актив для проверки</label>
         <select id="assessment-asset" class="select-input" disabled></select>
+        <div class="assessment-actions assessment-asset-actions">
+          <button id="assessment-rename-asset" class="btn btn-secondary btn-xs" type="button" disabled>Переименовать актив</button>
+          <button id="assessment-delete-asset" class="btn btn-danger-outline btn-xs" type="button" disabled>Удалить актив</button>
+        </div>
         <p id="assessment-scope-note" hidden></p>
         <p id="assessment-scope-message" class="assessment-message" role="status"></p>
       </section>
@@ -116,6 +132,20 @@
           </form>
           <p id="assessment-manual-message" class="assessment-message" role="status"></p>
         </details>
+        <div id="assessment-severity-bar" class="assessment-severity-bar" hidden>
+          <div id="assessment-severity-summary" class="assessment-severity-summary" aria-label="Сводка по критичности"></div>
+          <label class="assessment-severity-filter">
+            <span>Критичность</span>
+            <select id="assessment-severity-filter" class="select-input">
+              <option value="all">Все</option>
+              <option value="critical">Критический</option>
+              <option value="high">Высокий</option>
+              <option value="medium">Средний</option>
+              <option value="low">Низкий</option>
+              <option value="info">Информация</option>
+            </select>
+          </label>
+        </div>
         <p id="assessment-findings-empty">Сначала добавьте актив.</p>
         <ol id="assessment-findings" class="assessment-findings"></ol>
       </section>

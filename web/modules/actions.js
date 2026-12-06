@@ -1,10 +1,16 @@
 import {
+  APPROVAL_SHORTCUT_DEBOUNCE_MS,
   SCOPE_TEMPLATES,
-  normalizeBaseUrlForCompare,
   normalizeProvider,
   normalizeSecurityMode,
 } from "./constants.js";
 import { els } from "./dom.js";
+import {
+  clearCloudModelsCache,
+  dedupeModelList,
+  getBaseUrlConfirmationState,
+  reconcileSubmittedFlags,
+} from "./flags.js";
 import {
   copyText,
   isEditableTarget,
@@ -12,13 +18,13 @@ import {
   showToast,
   toggleTheme,
 } from "./utils.js";
+import { store } from "./state.js";
 import {
-  clearCloudModelsCache,
-  dedupeModelList,
-  reconcileSubmittedFlags,
-  store,
-} from "./state.js";
-import { apiGet, apiPost, handleSseIndicatorClick } from "./transport.js";
+  apiGet,
+  apiPost,
+  handleSseIndicatorClick,
+  submitReauthToken,
+} from "./transport.js";
 import { scrollChatToBottom, updateJumpToBottomVisibility } from "./messages.js";
 import {
   bindModalBackdropGuards,
@@ -34,10 +40,13 @@ import {
   updateScopeStats,
 } from "./modals.js";
 import {
+  renderApprovalDock,
   renderComposer,
+  renderEmptyErrorBanner,
   renderFlags,
   renderHealth,
   renderModelDatalist,
+  renderPhaseBanner,
   renderSessionAndBudget,
 } from "./views.js";
 
@@ -65,7 +74,17 @@ export async function handleRefreshModels({ quiet = false } = {}) {
   const provider = normalizeProvider(store.draftFlags.provider);
   const baseUrl =
     provider === "ollama" ? "" : String(store.draftFlags.base_url || "").trim();
-  const cacheKey = `${provider}|${normalizeBaseUrlForCompare(baseUrl)}`;
+  const { cacheKey, serverUrl, isDefaultUrl, isServerUrl, isCustomUrl, isConfirmed } =
+    getBaseUrlConfirmationState(provider, baseUrl);
+  if (quiet && isCustomUrl && !isConfirmed) {
+    renderModelDatalist();
+    return;
+  }
+  if (quiet && isDefaultUrl && serverUrl && !isServerUrl) {
+    renderModelDatalist();
+    return;
+  }
+
   const reqSeq = ++store.modelsFetchSeq;
 
   store.inFlight.models = true;
@@ -74,11 +93,17 @@ export async function handleRefreshModels({ quiet = false } = {}) {
   try {
     let data;
     if (baseUrl) {
-      data = await apiPost("/api/llm/models", {
+      const payload = {
         provider,
         base_url: baseUrl,
-        confirm_base_url: true,
-      });
+      };
+      if (!quiet || (isCustomUrl && isConfirmed)) {
+        payload.confirm_base_url = true;
+      }
+      data = await apiPost("/api/llm/models", payload);
+      if (!quiet && isCustomUrl && data?.ok) {
+        store.confirmedBaseUrls.add(cacheKey);
+      }
     } else {
       const qs = new URLSearchParams({ provider });
       data = await apiGet(`/api/llm/models?${qs.toString()}`);
@@ -86,8 +111,13 @@ export async function handleRefreshModels({ quiet = false } = {}) {
     if (reqSeq !== store.modelsFetchSeq) return;
 
     const deduped = dedupeModelList(data?.models);
-    if (deduped.length > 0 || data?.ok) {
-      store.modelsCache.set(cacheKey, { models: deduped, ok: Boolean(data?.ok) });
+    if (data?.ok) {
+      store.modelsCache.set(cacheKey, { models: deduped, ok: true, error: "" });
+    } else {
+      const prev = store.modelsCache.get(cacheKey);
+      const errMsg = String(data?.error || "ошибка сервера").trim();
+      const modelsToKeep = deduped.length > 0 ? deduped : (prev?.models || []);
+      store.modelsCache.set(cacheKey, { models: modelsToKeep, ok: false, error: errMsg });
     }
     if (!quiet) {
       if (data && data.ok === false) {
@@ -101,10 +131,11 @@ export async function handleRefreshModels({ quiet = false } = {}) {
     }
   } catch (err) {
     if (reqSeq !== store.modelsFetchSeq) return;
+    const prev = store.modelsCache.get(cacheKey);
     const fallback = dedupeModelList(err?.data?.models);
-    if (fallback.length > 0 && !store.modelsCache.has(cacheKey)) {
-      store.modelsCache.set(cacheKey, { models: fallback, ok: false });
-    }
+    const errMsg = String(err?.data?.error || err?.message || "ошибка запроса").trim();
+    const modelsToKeep = fallback.length > 0 ? fallback : (prev?.models || []);
+    store.modelsCache.set(cacheKey, { models: modelsToKeep, ok: false, error: errMsg });
     if (!quiet) {
       showToast(`Ошибка загрузки списка моделей: ${err.message}`, "error");
     }
@@ -126,13 +157,14 @@ export async function handleLlmKeySave() {
     return;
   }
 
+  const provider = normalizeProvider(store.draftFlags.provider);
   store.inFlight.llmKey = true;
   renderFlags();
   try {
-    await apiPost("/api/llm/key", { api_key: key });
+    await apiPost("/api/llm/key", { provider, api_key: key });
     clearCloudModelsCache();
     showToast("API-ключ сохранён в памяти сервера.", "ok");
-    if (normalizeProvider(store.draftFlags.provider) !== "ollama") {
+    if (provider !== "ollama") {
       handleRefreshModels({ quiet: true });
     }
   } catch (err) {
@@ -146,10 +178,11 @@ export async function handleLlmKeySave() {
 export async function handleLlmKeyClear() {
   if (store.inFlight.llmKey) return;
   if (els.llmApiKeyInput) els.llmApiKeyInput.value = "";
+  const provider = normalizeProvider(store.draftFlags.provider);
   store.inFlight.llmKey = true;
   renderFlags();
   try {
-    await apiPost("/api/llm/key", { api_key: "" });
+    await apiPost("/api/llm/key", { provider, api_key: "" });
     clearCloudModelsCache();
     renderModelDatalist();
     showToast("API-ключ сессии сброшен.", "ok");
@@ -199,10 +232,33 @@ export async function handleBypassToggle(nextEnabled) {
 export async function handleSessionStart() {
   if (store.inFlight.start) return;
   const submitted = collectFlagsPayload();
+  const requestPayload = { ...submitted };
+  let isCustomUrl = false;
+  let customCacheKey = "";
+
+  if (submitted.base_url) {
+    const info = getBaseUrlConfirmationState(submitted.provider, submitted.base_url);
+    isCustomUrl = info.isCustomUrl;
+    customCacheKey = info.cacheKey;
+    if (info.isCustomUrl && !info.isConfirmed) {
+      const ok =
+        typeof window !== "undefined" && typeof window.confirm === "function"
+          ? window.confirm(
+              `Подтвердить отправку запросов и API-ключа на пользовательский Base URL?\n\n${submitted.base_url}`
+            )
+          : true;
+      if (!ok) return;
+    }
+    requestPayload.confirm_base_url = true;
+  }
+
   store.inFlight.start = true;
   renderSessionAndBudget();
   try {
-    await apiPost("/api/session/start", submitted);
+    await apiPost("/api/session/start", requestPayload);
+    if (isCustomUrl && customCacheKey) {
+      store.confirmedBaseUrls.add(customCacheKey);
+    }
     reconcileSubmittedFlags(submitted);
     renderFlags();
     closeMobileSidebar({ restoreFocus: false });
@@ -236,13 +292,31 @@ export async function handleNewChat() {
   try {
     await apiPost("/api/chat/new", {});
     store.toolOpenState.clear();
-    showToast("История чата очищена, SCOPE.md перечитан.", "ok");
+    showToast("История чата очищена.", "ok");
   } catch (err) {
     showToast(`Ошибка сброса чата: ${err.message}`, "error");
   } finally {
     store.inFlight.newChat = false;
     renderSessionAndBudget();
     renderComposer();
+  }
+}
+
+export async function handleCancelTurn() {
+  if (store.inFlight.cancel) return;
+  const st = store.state.session.status;
+  const ph = store.state.session.phase;
+  if (st !== "running" || ph === "idle" || ph === "waiting_approval") return;
+
+  store.inFlight.cancel = true;
+  renderPhaseBanner();
+  try {
+    await apiPost("/api/chat/cancel", {});
+  } catch (err) {
+    showToast(`Не удалось остановить ход: ${err.message}`, "error");
+  } finally {
+    store.inFlight.cancel = false;
+    renderPhaseBanner();
   }
 }
 
@@ -274,12 +348,16 @@ export async function handleRefreshHealth() {
 
 export async function handleBuildImage() {
   if (store.inFlight.build || store.state.health.docker.building) return;
+  const noCache = Boolean(els.buildNoCache?.checked);
   store.inFlight.build = true;
   renderHealth();
   try {
-    await apiPost("/api/build", {});
+    await apiPost("/api/build", noCache ? { no_cache: true } : {});
     openModal(els.logsModal);
-    showToast("Запущена сборка Docker-образа qwen-caido:1", "ok");
+    showToast(
+      `Запущена сборка Docker-образа qwen-caido:1${noCache ? " (без кэша)" : ""}`,
+      "ok"
+    );
   } catch (err) {
     showToast(`Ошибка запуска сборки: ${err.message}`, "error");
   } finally {
@@ -368,7 +446,7 @@ export async function handleScopeSave() {
     showToast(`Не удалось сохранить SCOPE.md: ${err.message}`, "error");
   } finally {
     store.inFlight.scopeSave = false;
-    if (els.scopeSaveBtn) els.scopeSaveBtn.disabled = false;
+    updateScopeStats();
   }
 }
 
@@ -421,6 +499,8 @@ export function switchDraftProvider(nextProviderRaw) {
 export function handleGlobalKeydown(ev) {
   if (ev.isComposing) return;
 
+  const hasPendingApproval = Boolean(store.state.pending_approval);
+
   if (ev.key === "Escape") {
     if (els.logsModal && !els.logsModal.hidden) {
       ev.preventDefault();
@@ -442,6 +522,20 @@ export function handleGlobalKeydown(ev) {
       closeMobileSidebar();
       return;
     }
+    if (hasPendingApproval && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.repeat) {
+      if (ev.target?.tagName === "SELECT") {
+        return;
+      }
+      if (Date.now() - store.approvalAppearedAt < APPROVAL_SHORTCUT_DEBOUNCE_MS) {
+        return;
+      }
+      if (isEditableTarget(ev.target) && typeof ev.target.blur === "function") {
+        ev.target.blur();
+      }
+      ev.preventDefault();
+      submitApproval(false);
+      return;
+    }
     if (ev.target && typeof ev.target.blur === "function" && isEditableTarget(ev.target)) {
       ev.target.blur();
       return;
@@ -449,12 +543,13 @@ export function handleGlobalKeydown(ev) {
   }
 
   if (hasOpenModal() || isMobileSidebarOpen()) return;
-  if (!store.state.pending_approval) return;
+  if (!hasPendingApproval) return;
   if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.repeat) return;
 
   if (
     isInteractiveTarget(ev.target, {
       allowButtons: [els.approveYesBtn, els.approveNoBtn].filter(Boolean),
+      allowContainers: [els.approvalJsonDetails].filter(Boolean),
     })
   ) {
     return;
@@ -462,12 +557,12 @@ export function handleGlobalKeydown(ev) {
 
   const key = String(ev.key || "").toLowerCase();
   const isApproveKey = key === "y" || key === "н";
-  const isDenyKey = key === "n" || key === "т" || ev.key === "Escape";
+  const isDenyKey = key === "n" || key === "т";
 
   if (!isApproveKey && !isDenyKey) return;
 
   const sinceAppeared = Date.now() - store.approvalAppearedAt;
-  if (sinceAppeared < 180) return;
+  if (sinceAppeared < APPROVAL_SHORTCUT_DEBOUNCE_MS) return;
 
   ev.preventDefault();
   submitApproval(isApproveKey);
@@ -476,6 +571,12 @@ export function handleGlobalKeydown(ev) {
 export function bindEvents() {
   els.themeToggleBtn?.addEventListener("click", toggleTheme);
   els.sseIndicator?.addEventListener("click", handleSseIndicatorClick);
+  els.reauthForm?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const raw = els.reauthTokenInput ? els.reauthTokenInput.value : "";
+    if (els.reauthTokenInput) els.reauthTokenInput.value = "";
+    submitReauthToken(raw);
+  });
 
   els.sidebarToggleBtn?.addEventListener("click", openMobileSidebar);
   els.sidebarCloseBtn?.addEventListener("click", () => closeMobileSidebar());
@@ -534,6 +635,12 @@ export function bindEvents() {
   });
   els.flagModel?.addEventListener("input", onFlagChange);
   els.flagModel?.addEventListener("change", onFlagChange);
+  els.flagModelClearBtn?.addEventListener("click", () => {
+    if (!els.flagModel) return;
+    els.flagModel.value = "";
+    onFlagChange();
+    els.flagModel.focus();
+  });
   els.flagBaseUrl?.addEventListener("input", onFlagChange);
   els.flagBaseUrl?.addEventListener("change", onFlagChange);
   els.refreshModelsBtn?.addEventListener("click", () => handleRefreshModels({ quiet: false }));
@@ -559,23 +666,41 @@ export function bindEvents() {
   els.sessionStartBtn?.addEventListener("click", handleSessionStart);
   els.emptyStartBtn?.addEventListener("click", handleSessionStart);
   els.sessionStopBtn?.addEventListener("click", handleSessionStop);
+  els.cancelTurnBtn?.addEventListener("click", handleCancelTurn);
   els.chatNewBtn?.addEventListener("click", handleNewChat);
   els.composerNewBtn?.addEventListener("click", handleNewChat);
   els.scopeApplyNewBtn?.addEventListener("click", handleNewChat);
 
   els.editScopeBtn?.addEventListener("click", openScopeModal);
   els.emptyScopeBtn?.addEventListener("click", openScopeModal);
+  els.emptyErrorDismiss?.addEventListener("click", () => {
+    store.mobileErrorDismissedKey = String(store.state.session.last_error || "").trim();
+    renderEmptyErrorBanner();
+  });
   els.scopeEditorTextarea?.addEventListener("input", updateScopeStats);
   els.scopeSaveBtn?.addEventListener("click", handleScopeSave);
 
   document.querySelectorAll(".scope-template-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.template;
-      if (SCOPE_TEMPLATES[key] !== undefined && els.scopeEditorTextarea) {
-        els.scopeEditorTextarea.value = SCOPE_TEMPLATES[key];
+      const nextTemplate = SCOPE_TEMPLATES[key];
+      if (nextTemplate === undefined || !els.scopeEditorTextarea) return;
+      const currentVal = els.scopeEditorTextarea.value;
+      if (currentVal !== nextTemplate) {
+        const isCustomNonEmpty =
+          currentVal.trim() !== "" && !Object.values(SCOPE_TEMPLATES).includes(currentVal);
+        if (
+          isCustomNonEmpty &&
+          typeof window !== "undefined" &&
+          typeof window.confirm === "function" &&
+          !window.confirm("Перезаписать текущее содержимое SCOPE.md выбранным шаблоном?")
+        ) {
+          return;
+        }
+        els.scopeEditorTextarea.value = nextTemplate;
         updateScopeStats();
-        els.scopeEditorTextarea.focus();
       }
+      els.scopeEditorTextarea.focus();
     });
   });
 

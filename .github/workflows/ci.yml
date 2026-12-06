@@ -17,37 +17,49 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements*.txt"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Install Python test dependencies
+      - name: Install Python test and lint dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest httpx
+          pip install -r requirements-dev.txt
 
       - name: Compile-check all Python sources
         run: |
           mapfile -t py_files < <(find . -maxdepth 3 -name '*.py' -not -path './.git/*' | sort)
           python3 -m py_compile "${py_files[@]}"
 
-      - name: Syntax-check shell scripts
+      - name: Lint Python with ruff and check types with mypy
+        run: |
+          ruff check .
+          mypy --follow-imports=silent qwen_common.py
+
+      - name: Syntax-check and lint shell scripts
         run: |
           bash -n qwen-ui run run-aa start
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S warning qwen-ui run run-aa start
-          fi
+          command -v shellcheck >/dev/null 2>&1 || { echo "shellcheck is required in CI" >&2; exit 1; }
+          shellcheck -S warning qwen-ui run run-aa start
 
-      - name: Syntax-check frontend JavaScript
+      - name: Syntax-check and unit-test frontend JavaScript
         run: |
-          if command -v node >/dev/null 2>&1; then
-            mapfile -t js_files < <(find web -name '*.js' | sort)
-            for f in "${js_files[@]}"; do
-              node --check "$f"
-            done
-          fi
+          command -v node >/dev/null 2>&1 || { echo "node is required in CI" >&2; exit 1; }
+          npm run check
+          npm test
 
       - name: Run pytest test suite
-        run: pytest -v
+        run: pytest -W error::pytest.PytestUnhandledThreadExceptionWarning -v
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Smoke-build shell container stage
+        run: docker build --target shell -t qwen-caido-shell:ci .

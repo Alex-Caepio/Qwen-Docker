@@ -1,0 +1,186 @@
+.assessment-page {
+  height: auto;
+  min-height: 100vh;
+}
+
+.assessment-shell {
+  width: min(100% - 32px, 1080px);
+  margin: 0 auto;
+  padding: 24px 0 40px;
+}
+
+.assessment-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.assessment-header a {
+  text-decoration: none;
+  padding-left: 0;
+}
+
+.assessment-header h1 {
+  margin: 8px 0 4px;
+  font-size: clamp(24px, 4vw, 36px);
+}
+
+.assessment-shell p {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.assessment-toolbar,
+.assessment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.assessment-toolbar {
+  justify-content: space-between;
+  margin: 16px 0 8px;
+}
+
+.assessment-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr);
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.assessment-panel {
+  padding: 16px;
+  min-width: 0;
+  align-self: start;
+}
+
+.assessment-panel h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.assessment-panel form,
+.assessment-panel fieldset {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin: 0;
+}
+
+.assessment-panel fieldset {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+
+.assessment-panel :is(input, select, textarea) {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.assessment-panel textarea {
+  resize: vertical;
+}
+
+.assessment-panel details form {
+  margin-top: 12px;
+}
+
+.assessment-panel summary {
+  cursor: pointer;
+}
+
+.assessment-message:empty,
+.assessment-findings:empty,
+.assessment-history:empty {
+  display: none;
+}
+
+.assessment-message[data-error="true"] {
+  color: var(--danger-text);
+}
+
+.assessment-results {
+  grid-column: 1 / -1;
+}
+
+.assessment-findings,
+.assessment-history {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.assessment-findings > li,
+.assessment-history > li {
+  border-top: 1px solid var(--border-subtle);
+  padding: 12px 0;
+}
+
+.assessment-findings h3 {
+  margin: 4px 0;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.assessment-finding-evidence {
+  white-space: pre-wrap;
+}
+
+.assessment-finding-status {
+  margin-top: 0;
+}
+
+.assessment-finding-status select {
+  width: auto;
+}
+
+.assessment-finding-controls {
+  margin-top: 10px;
+  justify-content: space-between;
+}
+
+.assessment-asset-actions {
+  margin-top: 2px;
+}
+
+.assessment-severity-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+}
+
+.assessment-severity-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.assessment-severity-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.assessment-severity-filter select {
+  width: auto;
+}
+
+@media (max-width: 720px) {
+  .assessment-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

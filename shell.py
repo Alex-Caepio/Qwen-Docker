@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import atexit
+import math
 import os
 import signal
 import subprocess
 import threading
 from mcp.server.fastmcp import FastMCP
+
+from qwen_common import decode_utf8_bounded
 
 app = FastMCP("shell")
 
@@ -18,44 +21,47 @@ SHELL_CWD = "/data"
 
 _ACTIVE_PGIDS_LOCK = threading.Lock()
 _ACTIVE_PGIDS: set[int] = set()
+_ACTIVE_PGIDS_SNAPSHOT: tuple[int, ...] = ()
+
+_SAFE_SHELL_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+)
 
 
-def decode_utf8_bounded(data: bytes, *, truncated: bool = False) -> str:
-    """Decode UTF-8 bytes without splitting an incomplete trailing multi-byte char."""
-    if not data:
-        return ""
-    buf = data
-    if truncated:
-        n = len(buf)
-        idx = n - 1
-        cont = 0
-        while idx >= 0 and cont < 3 and (buf[idx] & 0xC0) == 0x80:
-            idx -= 1
-            cont += 1
-        if idx >= 0:
-            lead = buf[idx]
-            expected = 1
-            if 0xC2 <= lead <= 0xDF:
-                expected = 2
-            elif 0xE0 <= lead <= 0xEF:
-                expected = 3
-            elif 0xF0 <= lead <= 0xF4:
-                expected = 4
-            if expected > 1 and (n - idx) < expected:
-                buf = buf[:idx]
-    return buf.decode("utf-8", errors="replace")
+def _build_shell_env() -> dict[str, str]:
+    """Return a strict minimal environment allowlist for child bash processes."""
+    env = {
+        key: os.environ[key]
+        for key in _SAFE_SHELL_ENV_KEYS
+        if key in os.environ
+    }
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    return env
 
 
 def _register_pgid(pgid: int | None) -> None:
+    global _ACTIVE_PGIDS_SNAPSHOT
     if pgid is not None and pgid > 0:
         with _ACTIVE_PGIDS_LOCK:
             _ACTIVE_PGIDS.add(pgid)
+            _ACTIVE_PGIDS_SNAPSHOT = tuple(_ACTIVE_PGIDS)
 
 
 def _unregister_pgid(pgid: int | None) -> None:
+    global _ACTIVE_PGIDS_SNAPSHOT
     if pgid is not None and pgid > 0:
         with _ACTIVE_PGIDS_LOCK:
             _ACTIVE_PGIDS.discard(pgid)
+            _ACTIVE_PGIDS_SNAPSHOT = tuple(_ACTIVE_PGIDS)
 
 
 def _kill_pgid(pgid: int, sig: int) -> None:
@@ -66,9 +72,9 @@ def _kill_pgid(pgid: int, sig: int) -> None:
 
 
 def _kill_all_active_pgids() -> None:
-    with _ACTIVE_PGIDS_LOCK:
-        pgids = list(_ACTIVE_PGIDS)
-    for pgid in pgids:
+    # Read immutable tuple snapshot without acquiring _ACTIVE_PGIDS_LOCK so
+    # invocation inside a POSIX signal handler cannot self-deadlock.
+    for pgid in _ACTIVE_PGIDS_SNAPSHOT:
         _kill_pgid(pgid, signal.SIGKILL)
 
 
@@ -144,7 +150,7 @@ def bash(command: str) -> str:
     if raw_timeout:
         try:
             parsed_timeout = float(raw_timeout)
-            if parsed_timeout > 0:
+            if math.isfinite(parsed_timeout) and parsed_timeout > 0:
                 timeout = parsed_timeout
         except ValueError:
             pass
@@ -153,6 +159,7 @@ def bash(command: str) -> str:
         proc = subprocess.Popen(
             ["bash", "-c", command],
             cwd=cwd,
+            env=_build_shell_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -168,14 +175,30 @@ def bash(command: str) -> str:
         pgid = None
     _register_pgid(pgid)
 
-    captured_box: list[bytes] = [b""]
-    total_box: list[int] = [0]
+    buf_lock = threading.Lock()
+    chunks: list[bytes] = []
+    captured = 0
+    total_bytes = 0
 
     def _reader() -> None:
+        nonlocal captured, total_bytes
+        stream = proc.stdout
+        if stream is None:
+            return
+        read_fn = getattr(stream, "read1", None) or stream.read
         try:
-            data, total = _read_bounded(proc.stdout, MAX_OUTPUT_BYTES)
-            captured_box[0] = data
-            total_box[0] = total
+            while True:
+                chunk = read_fn(4096)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+                with buf_lock:
+                    total_bytes += len(chunk)
+                    if captured < MAX_OUTPUT_BYTES:
+                        take = chunk[: MAX_OUTPUT_BYTES - captured]
+                        chunks.append(take)
+                        captured += len(take)
         except Exception:
             pass
 
@@ -194,23 +217,24 @@ def bash(command: str) -> str:
         raise
     finally:
         reader_thread.join(timeout=1.0)
-        if proc.stdout is not None:
+        if proc.stdout is not None and not reader_thread.is_alive():
             try:
                 proc.stdout.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
         if proc.poll() is None:
             _terminate_process_group(proc, pgid, grace=1.0)
         _unregister_pgid(pgid)
 
-    raw_bytes = captured_box[0]
-    total_bytes = total_box[0]
-    truncated = total_bytes > len(raw_bytes)
+    with buf_lock:
+        raw_bytes = b"".join(chunks)
+        observed_total = total_bytes
+    truncated = observed_total > len(raw_bytes)
     text = decode_utf8_bounded(raw_bytes, truncated=truncated)
 
     suffix_parts: list[str] = []
     if truncated:
-        suffix_parts.append(f"[truncated: shown {len(raw_bytes)}/{total_bytes} bytes]")
+        suffix_parts.append(f"[truncated: shown {len(raw_bytes)}/{observed_total} bytes]")
     if timed_out:
         suffix_parts.append(f"[timeout after {int(timeout)}s]")
 
