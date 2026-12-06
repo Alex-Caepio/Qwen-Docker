@@ -248,8 +248,8 @@ if [[ -n "${QWEN_XAUTH:-}" ]]; then
 fi
 
 common=(--init --cap-drop ALL --security-opt no-new-privileges --read-only --pids-limit 512)
-shell_caps=(--tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=512m --memory "${QWEN_SHELL_MEMORY:-2g}" --cpus "${QWEN_SHELL_CPUS:-2}")
-client_caps=(--tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=1g --memory "${QWEN_CLIENT_MEMORY:-4g}" --cpus "${QWEN_CLIENT_CPUS:-2}" --shm-size 1g)
+shell_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=512m" --memory "${QWEN_SHELL_MEMORY:-2g}" --cpus "${QWEN_SHELL_CPUS:-2}")
+client_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=1g" --memory "${QWEN_CLIENT_MEMORY:-4g}" --cpus "${QWEN_CLIENT_CPUS:-2}" --shm-size 1g)
 
 env_args=(
     -e OLLAMA_URL -e CAIDO_URL
