@@ -11,9 +11,19 @@ import uuid
 
 import httpx
 
-from qwen_common import _SENSITIVE_HEADER_NAMES, _SENSITIVE_QUERY_KEYS, redact_url_credentials
+from qwen_common import redact_secret, redact_url_credentials
 from qwen_client.config import TOOL_OUTPUT_MAX_CHARS
-from qwen_client.rpc_protocol import _rpc_emit, get_assessment_dispatcher
+from qwen_client.redaction import (
+    extract_assessment_secrets,
+    is_secret_header_name,
+    is_secret_query_param,
+    redact_payload_strings,
+)
+from qwen_client.rpc_protocol import (
+    _rpc_emit,
+    get_assessment_dispatcher,
+    get_assessment_secrets,
+)
 
 ASSESSMENT_RPC_TIMEOUT = 90.0
 ASSESSMENT_CATALOG_RPC_TIMEOUT = 5.0
@@ -245,30 +255,6 @@ TOOL_DEFINITIONS = {
     },
 }
 
-_QUERY_KEY_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
-_SECRET_QUERY_WORDS = frozenset(
-    {
-        "token",
-        "key",
-        "secret",
-        "auth",
-        "authorization",
-        "password",
-        "passwd",
-        "pwd",
-        "sig",
-        "signature",
-        "jwt",
-        "session",
-        "apikey",
-        "csrf",
-        "xsrf",
-        "cred",
-        "creds",
-        "credential",
-        "credentials",
-    }
-)
 _STANDARD_RAW_HEADERS = frozenset(
     {
         "host",
@@ -301,12 +287,7 @@ def load_assessment_runtime() -> tuple[str, int] | None:
 
 
 def _is_secret_query_param(raw_key: str) -> bool:
-    unquoted = urllib.parse.unquote_plus(raw_key).strip()
-    lowered = unquoted.lower()
-    if lowered in _SENSITIVE_QUERY_KEYS:
-        return True
-    words = [w.lower() for w in _QUERY_KEY_WORD_RE.findall(unquoted)]
-    return any(w in _SECRET_QUERY_WORDS for w in words)
+    return is_secret_query_param(raw_key)
 
 
 def _sanitize_assessment_query(query: str) -> str:
@@ -366,10 +347,13 @@ def _extract_body_keys(raw_value: object) -> list[str]:
     if raw_value.lstrip().startswith(("<", "{", "[")):
         return []
     keys: list[str] = []
-    for segment in raw_value.split("&"):
+    segments = raw_value.split("&")
+    for segment in segments:
         if "=" not in segment:
             continue
-        k_raw, _ = segment.split("=", 1)
+        k_raw, v_raw = segment.split("=", 1)
+        if len(segments) == 1 and v_raw.startswith("="):
+            continue
         k_dec = urllib.parse.unquote_plus(k_raw).strip()
         if k_dec and len(k_dec) <= 128:
             keys.append(k_dec)
@@ -473,7 +457,7 @@ def _account_has_creds(acct: object) -> bool:
     ):
         return True
     raw_hdrs = _raw_http_header_names(acct.get("raw_request"))
-    if raw_hdrs & _SENSITIVE_HEADER_NAMES:
+    if any(is_secret_header_name(h) for h in raw_hdrs):
         return True
     non_secret_keys = {
         "url",
@@ -607,7 +591,12 @@ def public_assessment_args(raw_args) -> dict:
     return public
 
 
-def public_assessment_tool_calls(tool_calls: list) -> list:
+def public_assessment_tool_calls(
+    tool_calls: list,
+    *,
+    preserve_dict_args: bool = True,
+) -> list:
+    """Return a copy of tool_calls with assessment_run arguments scrubbed of credentials."""
     sanitized = []
     for call in tool_calls:
         if not isinstance(call, dict):
@@ -617,11 +606,14 @@ def public_assessment_tool_calls(tool_calls: list) -> list:
         if not isinstance(fn, dict) or fn.get("name") != "assessment_run":
             sanitized.append(call)
             continue
+        raw_fn_args = fn.get("arguments")
+        pub_args = public_assessment_args(raw_fn_args)
+        use_dict = preserve_dict_args and isinstance(raw_fn_args, dict)
         clean = dict(call)
         clean["function"] = {
             **fn,
-            "arguments": json.dumps(
-                public_assessment_args(fn.get("arguments")), ensure_ascii=False
+            "arguments": (
+                pub_args if use_dict else json.dumps(pub_args, ensure_ascii=False)
             ),
         }
         sanitized.append(clean)
@@ -803,9 +795,16 @@ def _compact_assessment_items(
 
 
 def _bounded_assessment_json(
-    payload: dict, *, max_chars: int = TOOL_OUTPUT_MAX_CHARS
+    payload: dict,
+    *,
+    max_chars: int = TOOL_OUTPUT_MAX_CHARS,
+    extra_secrets=(),
 ) -> str:
-    """Serialize payload cleanly at JSON boundaries without ever exceeding max_chars."""
+    """Redact secrets and serialize payload cleanly at JSON boundaries within max_chars."""
+    secret_tuple = tuple(
+        dict.fromkeys(s for s in (extra_secrets or ()) if isinstance(s, str) and s)
+    )
+    payload = redact_payload_strings(payload, extra_secrets=secret_tuple)
     limit = max(64, int(max_chars))
     default_json = json.dumps(payload, ensure_ascii=False)
     if len(default_json) <= limit:
@@ -912,9 +911,19 @@ def _bounded_assessment_json(
         minimal["findings"] = []
         minimal["findings_total"] = orig_findings_total
     if isinstance(payload.get("error"), str) and payload["error"]:
-        overhead = len(_dump({**minimal, "error": ""}))
-        avail = max(0, limit - overhead)
-        minimal["error"] = _clip_str(payload["error"], avail)
+        err_text = payload["error"]
+        lo, hi = 0, len(err_text)
+        best_err = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand_err = _clip_str(err_text, mid)
+            cand_obj = {**minimal, "error": cand_err}
+            if len(_dump(cand_obj)) <= limit:
+                best_err = cand_err
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        minimal["error"] = best_err
     out = _dump(minimal)
     if len(out) <= limit:
         return out
@@ -928,9 +937,15 @@ async def call_assessment_tool(
     *,
     dispatcher=None,
     timeout: float | None = None,
+    extra_secrets=(),
 ) -> tuple[str, bool]:
     """Execute assessment_catalog (via live RPC with local fallback) or dispatch assessment_run."""
     token, port = runtime
+    bound_secrets = get_assessment_secrets()
+    arg_secrets = extract_assessment_secrets(args) if name == "assessment_run" else ()
+    all_secrets = tuple(
+        dict.fromkeys((*tuple(extra_secrets or ()), *bound_secrets, *arg_secrets))
+    )
     if name == "assessment_catalog":
         if token == "rpc" and port == 0:
             active_dispatcher = (
@@ -954,14 +969,19 @@ async def call_assessment_tool(
                         }
                     )
                     status, payload = await asyncio.wait_for(fut, timeout=cat_timeout)
-                    if status == 200 and isinstance(payload, dict):
-                        return _bounded_assessment_json(payload), False
+                    if status == 200 and isinstance(payload, dict) and payload:
+                        return (
+                            _bounded_assessment_json(
+                                payload, extra_secrets=all_secrets
+                            ),
+                            False,
+                        )
                 except asyncio.TimeoutError:
                     pass
                 finally:
                     if hasattr(active_dispatcher, "discard_assessment"):
                         active_dispatcher.discard_assessment(req_id, fut)
-        return _bounded_assessment_json(CATALOG), False
+        return _bounded_assessment_json(CATALOG, extra_secrets=all_secrets), False
 
     if name != "assessment_run":
         return "Неизвестный инструмент проверки", True
@@ -995,7 +1015,7 @@ async def call_assessment_tool(
             if status != 200:
                 return f"Сервер проверок вернул HTTP {status}", True
             return "Сервер проверок вернул некорректный ответ", True
-        return _bounded_assessment_json(payload), status != 200
+        return _bounded_assessment_json(payload, extra_secrets=all_secrets), status != 200
 
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=eff_timeout) as client:
@@ -1011,7 +1031,11 @@ async def call_assessment_tool(
     try:
         payload = response.json()
     except ValueError:
-        snippet = " ".join(str(getattr(response, "text", "") or "").split())[:200]
+        raw_text = redact_secret(
+            " ".join(str(getattr(response, "text", "") or "").split()),
+            extra_secrets=all_secrets,
+        )
+        snippet = raw_text[:200]
         if status_code and status_code != 200:
             msg = f"Сервер проверок вернул HTTP {status_code}"
             return (f"{msg}: {snippet}" if snippet else msg), True
@@ -1021,7 +1045,10 @@ async def call_assessment_tool(
         if status_code and status_code != 200:
             return f"Сервер проверок вернул HTTP {status_code}", True
         return "Сервер проверок вернул некорректный ответ", True
-    return _bounded_assessment_json(payload), status_code != 200
+    return (
+        _bounded_assessment_json(payload, extra_secrets=all_secrets),
+        status_code != 200,
+    )
 
 
 __all__ = [

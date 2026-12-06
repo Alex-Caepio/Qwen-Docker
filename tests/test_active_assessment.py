@@ -1031,6 +1031,7 @@ def test_real_threading_http_server_loopback_and_localhost_pass():
         thread.join(timeout=2)
 
 
+
 @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
 def test_put_patch_delete_require_mutation_grant_and_work_with_body_or_query(monkeypatch, method):
     calls = []
@@ -1764,4 +1765,118 @@ def test_live_threading_server_multi_csp_and_mutating_methods():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "ip_str",
+    ["fec0::1", "192.0.2.1", "198.51.100.1", "203.0.113.1", "2001:db8::1"],
+)
+def test_p0_ipv6_site_local_and_non_global_ips_blocked_by_classifier_and_ssrf(
+    monkeypatch, ip_str
+):
+    import socket
+    from urllib.error import URLError
+    from urllib.request import Request
+
+    from qwen_ui_server.http_client import build_safe_opener, classify_ip_address
+
+    assert classify_ip_address(ip_str)[0] == "reserved"
+
+    connected: list = []
+
+    class ForbiddenSocket:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError(f"socket should not connect for {ip_str}")
+
+        def connect(self, addr):
+            connected.append(addr)
+
+    family = socket.AF_INET6 if ":" in ip_str else socket.AF_INET
+    addr_tuple = (ip_str, 80, 0, 0) if family == socket.AF_INET6 else (ip_str, 80)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(family, socket.SOCK_STREAM, 6, "", addr_tuple)])
+    monkeypatch.setattr(socket, "socket", ForbiddenSocket)
+
+    opener = build_safe_opener(enforce_ssrf=True)
+    with pytest.raises((URLError, ValueError)):
+        opener.open(Request("http://app.example.com/status"), timeout=2.0)
+    assert connected == []
+
+    res = run_assessment(
+        {"url": "http://app.example.com/search?q=1", "scenarios": ["headers"]},
+        "## Разрешённые цели\n- http://app.example.com/search\n",
+    )
+    assert res["results"][0]["status"] == "error"
+    assert connected == []
+
+
+def test_p0_unified_sensitive_headers_blocked_on_http_and_stripped_in_unauth_access(
+    monkeypatch,
+):
+    from qwen_ui_server.http_client import is_sensitive_header_name
+
+    for hdr in ("X-Session-Id", "X-User-Token", "X-CSRF-Token", "Proxy-Authorization"):
+        assert is_sensitive_header_name(hdr) is True
+    assert is_sensitive_header_name("Accept") is False
+
+    scope = "## Разрешённые цели\n- http://app.example.org/items\n- https://app.example.org/items\n"
+    for bad_hdr in ("X-Session-Id", "X-User-Token"):
+        with pytest.raises(AssessmentInputError, match="HTTPS"):
+            run_assessment(
+                {
+                    "url": "http://app.example.org/items",
+                    "scenarios": ["headers"],
+                    "custom_headers": {bad_hdr: "secret-hdr-val"},
+                },
+                scope,
+            )
+
+    seen_calls: list[dict[str, str]] = []
+
+    class Client:
+        def open(self, request, timeout):
+            hdrs = {k.lower(): v for k, v in request.header_items()}
+            seen_calls.append(hdrs)
+            if hdrs.get("authorization") == "Bearer owner-tok-123":
+                return FakeResponse(200, {"Content-Type": "application/json"}, b'{"ok":true}')
+            if hdrs.get("authorization") == "Bearer other-tok-456":
+                return FakeResponse(403, {"Content-Type": "application/json"}, b'{"error":"forbidden"}')
+            if "x-session-id" in hdrs or "x-user-token" in hdrs or "authorization" in hdrs:
+                return FakeResponse(200, {"Content-Type": "application/json"}, b'{"ok":true}')
+            return FakeResponse(401, {"Content-Type": "application/json"}, b'{"error":"unauthorized"}')
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    res = run_access_comparison(
+        {
+            "url": "https://app.example.org/items",
+            "owner": {
+                "authorization": "Bearer owner-tok-123",
+                "custom_headers": {
+                    "X-Session-Id": "sess-secret-111",
+                    "X-User-Token": "usr-secret-222",
+                    "X-View": "compact",
+                },
+            },
+            "other": {
+                "authorization": "Bearer other-tok-456",
+            },
+            "verb_tampering": False,
+            "include_unauth": True,
+        },
+        scope,
+    )
+    assert len(seen_calls) == 3
+    assert seen_calls[0]["x-session-id"] == "sess-secret-111"
+    assert seen_calls[0]["x-user-token"] == "usr-secret-222"
+    assert seen_calls[0]["x-view"] == "compact"
+    unauth_call = seen_calls[2]
+    assert "x-session-id" not in unauth_call
+    assert "x-user-token" not in unauth_call
+    assert "authorization" not in unauth_call
+    assert unauth_call["x-view"] == "compact"
+    assert all(r["status"] == "clear" for r in res["results"])
+
 

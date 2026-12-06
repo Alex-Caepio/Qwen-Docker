@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import sys
 import threading
 import uuid
@@ -30,7 +31,7 @@ from qwen_client.config import (
     format_system_prompt,
     show,
 )
-from qwen_client.assessment_tools import public_assessment_tool_calls
+from qwen_client.assessment_tools import public_assessment_args, public_assessment_tool_calls
 from qwen_client.history import (
     _compact_history_if_needed,
     _effective_limits,
@@ -38,6 +39,7 @@ from qwen_client.history import (
     _history_over_budget,
     ensure_valid_history_tail,
 )
+from qwen_client.redaction import extract_assessment_secrets
 from qwen_client.rpc_protocol import (
     _AsyncLineReader,
     _AsyncStdinDispatcher,
@@ -53,10 +55,73 @@ from qwen_client.tool_guardrails import (
     _handle_tool_call,
     _invoke_call_fn,
     _read_caido_access_token,
+    _redact_arg_value,
     _tool_start_args,
     _validate_tool_args,
     _validate_tool_target_url,
 )
+
+
+def _redact_tool_call_arguments(raw_args, secrets: tuple[str, ...]):
+    """Redact credentials in non-assessment tool_call arguments without changing dict/str shape."""
+    if isinstance(raw_args, dict):
+        return _redact_arg_value(raw_args, secrets)
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if stripped:
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return json.dumps(
+                        _redact_arg_value(parsed, secrets), ensure_ascii=False
+                    )
+            except ValueError:
+                pass
+        return redact_secret(raw_args, extra_secrets=secrets)
+    return raw_args
+
+
+def _prepare_visible_tool_calls(
+    tool_calls: list, secrets: tuple[str, ...]
+) -> tuple[list, list]:
+    """Return (event_tool_calls, history_tool_calls) with secrets redacted and dict args preserved in history."""
+    base_calls = public_assessment_tool_calls(tool_calls, preserve_dict_args=True)
+    event_calls: list = []
+    history_calls: list = []
+    for orig_call, clean_call in zip(tool_calls, base_calls):
+        if not isinstance(clean_call, dict):
+            event_calls.append(clean_call)
+            history_calls.append(clean_call)
+            continue
+        fn = clean_call.get("function")
+        if not isinstance(fn, dict):
+            event_calls.append(clean_call)
+            history_calls.append(clean_call)
+            continue
+        if fn.get("name") == "assessment_run":
+            orig_fn = orig_call.get("function") if isinstance(orig_call, dict) else {}
+            raw_orig_args = orig_fn.get("arguments") if isinstance(orig_fn, dict) else None
+            pub_dict = (
+                fn["arguments"]
+                if isinstance(fn.get("arguments"), dict)
+                else public_assessment_args(raw_orig_args)
+            )
+            ev_call = dict(clean_call)
+            ev_call["function"] = dict(fn)
+            event_calls.append(ev_call)
+            hist_call = dict(clean_call)
+            hist_call["function"] = {**fn, "arguments": pub_dict}
+            history_calls.append(hist_call)
+            continue
+
+        redacted_args = _redact_tool_call_arguments(fn.get("arguments"), secrets)
+        redacted_call = dict(clean_call)
+        redacted_call["function"] = {**fn, "arguments": redacted_args}
+        event_calls.append(redacted_call)
+        history_calls.append(
+            {**redacted_call, "function": dict(redacted_call["function"])}
+        )
+    return event_calls, history_calls
 
 
 def _call_chat_fn(
@@ -162,11 +227,7 @@ async def _run_turn(
     """Run one conversation turn (up to max_steps iterations) for CLI or RPC."""
     if bypass_state is None:
         bypass_state = {"enabled": False}
-    turn_secrets: set[str] = (
-        redact_secrets
-        if isinstance(redact_secrets, set)
-        else set(redact_secrets or ())
-    )
+    turn_secrets: set[str] = set(redact_secrets or ())
     active_max_steps = MAX_TOOL_STEPS if max_steps is None else max_steps
     prev_len = len(h)
 
@@ -316,17 +377,24 @@ async def _run_turn(
 
         content = m.get("content") or ""
         tool_calls = m.get("tool_calls") or []
+        step_call_secrets: list[str] = list(turn_secrets)
         for idx, call in enumerate(tool_calls):
-            if (isinstance(call, dict) and isinstance(call.get("function"), dict)
-                    and call["function"].get("name") == "assessment_run"):
-                call.setdefault("id", f"call_{step}_{idx}")
-        visible_tool_calls = public_assessment_tool_calls(tool_calls)
+            if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                if call["function"].get("name") == "assessment_run":
+                    call.setdefault("id", f"call_{step}_{idx}")
+                    step_call_secrets.extend(
+                        extract_assessment_secrets(call["function"].get("arguments"))
+                    )
+        step_secrets = _build_redaction_secrets(step_call_secrets)
+        visible_tool_calls, history_tool_calls = _prepare_visible_tool_calls(
+            tool_calls, step_secrets
+        )
         hist_msg: dict = {
             "role": m.get("role") or "assistant",
             "content": content,
         }
         if tool_calls:
-            hist_msg["tool_calls"] = visible_tool_calls
+            hist_msg["tool_calls"] = history_tool_calls
         h.append(hist_msg)
 
         if turn_state is not None:

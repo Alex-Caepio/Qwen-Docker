@@ -1468,3 +1468,403 @@ def test_live_threading_server_api_assessment_all_checks():
         thread.join(timeout=2)
 
 
+def test_p0_ssrf_probe_json_and_form_require_mutation_grant(fake_http):
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_api_assessment(
+            {
+                "url": URL,
+                "request_method": "POST",
+                "parameter_location": "json",
+                "field": "webhook",
+                "json_body": '{"webhook":"https://example.com"}',
+                "checks": ["ssrf_probe"],
+            },
+            SCOPE,
+        )
+
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_api_assessment(
+            {
+                "url": URL,
+                "request_method": "POST",
+                "json_body": '{"webhook":"https://example.com"}',
+                "checks": ["ssrf_probe"],
+            },
+            SCOPE,
+        )
+
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_api_assessment(
+            {
+                "url": URL,
+                "request_method": "POST",
+                "parameter_location": "form",
+                "parameter": "callback",
+                "body": "callback=https://example.com",
+                "checks": ["ssrf_probe"],
+            },
+            SCOPE,
+        )
+
+    assert fake_http == []
+
+    res_query = run_api_assessment(
+        {
+            "url": f"{URL}?url=https://example.com/cb",
+            "parameter_location": "query",
+            "json_body": '{"webhook":"https://example.com"}',
+            "checks": ["ssrf_probe"],
+        },
+        SCOPE,
+    )
+    assert res_query["requests"] == 1
+    assert all(req.get_method() == "GET" for req in fake_http)
+
+
+def test_p0_mass_assignment_marker_path_and_cleanup_fixes(monkeypatch):
+    calls = []
+    mode = {"case": "existing_scalar"}
+
+    class Client:
+        def open(self, request, timeout):
+            assert timeout == 5.0
+            calls.append(request)
+            method = request.get_method()
+            full_url = request.full_url
+            payload = json.loads(request.data) if request.data else {}
+
+            if mode["case"] == "existing_scalar":
+                if method == "POST":
+                    return Response(status=200, body=b'{"id":1,"name":"orig"}')
+                return Response(status=200, body=b'{"items":[]}')
+
+            if mode["case"] == "put_readback_restore":
+                if method == "PUT" and full_url == URL:
+                    return Response(status=200, body=json.dumps(payload).encode())
+                if method == "GET" and full_url == READBACK:
+                    return Response(status=200, body=b'{"id":1,"name":"orig","qwen_audit_marker":"persisted"}')
+                raise AssertionError(f"Unexpected call {method} {full_url}")
+
+            if mode["case"] == "post_no_location":
+                if method == "POST":
+                    return Response(status=201, body=b'{"id":9,"name":"orig"}')
+                if method == "GET" and full_url == READBACK:
+                    return Response(status=200, body=b'{"id":9,"name":"orig"}')
+                raise AssertionError(f"Unexpected call {method} {full_url}")
+
+            if mode["case"] == "post_created_location":
+                if method == "POST" and full_url == URL:
+                    resp = Response(status=201, body=json.dumps({"id": 99, **payload}).encode())
+                    resp.headers["Location"] = f"{URL}/created-99"
+                    return resp
+                if method == "GET" and full_url == f"{URL}/created-99":
+                    return Response(status=200, body=b'{"id":99,"qwen_audit_marker":"persisted"}')
+                if method == "DELETE" and full_url == f"{URL}/created-99":
+                    return Response(status=204, body=b"")
+                raise AssertionError(f"Unexpected call {method} {full_url}")
+
+            if mode["case"] == "budget_reserve":
+                if method == "GET":
+                    return Response(status=200, body=b'{"ok":true}')
+                if method == "PUT" and full_url == URL:
+                    return Response(status=200, body=json.dumps(payload).encode())
+                raise AssertionError(f"Unexpected call {method} {full_url}")
+
+            raise AssertionError(f"Unknown mode {mode['case']}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    # 1. Existing scalar field="name" without nosql_operator injects qwen_audit_marker instead of flagging "name"
+    res1 = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "field": "name",
+            "json_body": '{"name":"orig"}',
+            "checks": ["mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    sent1 = json.loads(calls[0].data)
+    assert sent1["name"] == "orig"
+    assert "qwen_audit_marker" in sent1
+    assert res1["results"][0]["status"] == "clear"
+    assert res1["findings"] == []
+
+    # 2. readback_url != url: PUT restores original URL (never readback_url) even if readback_url not in mutating scope
+    calls.clear()
+    mode["case"] = "put_readback_restore"
+    res2 = run_api_assessment(
+        {
+            "url": URL,
+            "readback_url": READBACK,
+            "request_method": "PUT",
+            "json_body": '{"name":"orig"}',
+            "cleanup": True,
+            "checks": ["mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert [(c.get_method(), c.full_url) for c in calls] == [
+        ("PUT", URL),
+        ("GET", READBACK),
+        ("PUT", URL),
+    ]
+    assert json.loads(calls[2].data) == {"name": "orig"}
+    assert res2["findings"][0]["rule"] == "api.mass-assignment"
+    assert "cleanup PUT HTTP 200" in res2["results"][0]["detail"]
+
+    # 3. POST + readback_url without Location never sends DELETE to readback_url
+    calls.clear()
+    mode["case"] = "post_no_location"
+    res3 = run_api_assessment(
+        {
+            "url": URL,
+            "readback_url": READBACK,
+            "request_method": "POST",
+            "json_body": '{"name":"orig"}',
+            "cleanup": True,
+            "checks": ["mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert [(c.get_method(), c.full_url) for c in calls] == [
+        ("POST", URL),
+        ("GET", READBACK),
+    ]
+    assert res3["results"][0]["status"] == "clear"
+
+    # 4. POST 201 + child Location cleans up created resource when base URL is in mutating scope
+    calls.clear()
+    mode["case"] = "post_created_location"
+    res4 = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "json_body": '{"name":"orig"}',
+            "cleanup": True,
+            "checks": ["mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert [(c.get_method(), c.full_url) for c in calls] == [
+        ("POST", URL),
+        ("GET", f"{URL}/created-99"),
+        ("DELETE", f"{URL}/created-99"),
+    ]
+    assert res4["findings"][0]["rule"] == "api.mass-assignment"
+    assert "cleanup DELETE HTTP 204" in res4["results"][0]["detail"]
+
+    # 5. Cleanup budget reservation: skips GET readback at MAX_API_REQUESTS-1 so PUT restore still executes;
+    # rejects mutation altogether if count >= MAX_API_REQUESTS - 1 beforehand
+    monkeypatch.setattr(api_assessment, "MAX_API_REQUESTS", 3)
+    calls.clear()
+    mode["case"] = "budget_reserve"
+    res5 = run_api_assessment(
+        {
+            "url": URL,
+            "readback_url": READBACK,
+            "request_method": "PUT",
+            "json_body": '{"name":"orig"}',
+            "cleanup": True,
+            "checks": ["json_exposure", "mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert [(c.get_method(), c.full_url) for c in calls] == [
+        ("PUT", URL),
+        ("PUT", URL),
+        ("PUT", URL),
+    ]
+    assert "qwen_audit_marker" in json.loads(calls[1].data)
+    assert json.loads(calls[2].data) == {"name": "orig"}
+    ma_res5 = [r for r in res5["results"] if r["scenario"] == "mass_assignment"][0]
+    assert ma_res5["status"] == "finding"
+    assert "резерв cleanup" in ma_res5["detail"]
+    assert "cleanup PUT HTTP 200" in ma_res5["detail"]
+
+    monkeypatch.setattr(api_assessment, "MAX_API_REQUESTS", 2)
+    calls.clear()
+    res6 = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "PUT",
+            "json_body": '{"name":"orig"}',
+            "cleanup": True,
+            "checks": ["json_exposure", "mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert [(c.get_method(), c.full_url) for c in calls] == [("PUT", URL)]
+    ma_res6 = [r for r in res6["results"] if r["scenario"] == "mass_assignment"][0]
+    assert ma_res6["status"] == "inconclusive"
+    assert "cleanup" in ma_res6["detail"]
+
+
+def test_p0_openapi_yaml_int_statuses_2xx_union_large_schema_and_direct_fetch(monkeypatch):
+    from qwen_ui_server.openapi_assessment import compare_response_against_schema, parse_openapi_spec
+
+    many_props_yaml = "\n".join(f"{' ' * 18}f{i:03d}:\n{' ' * 20}type: string" for i in range(95))
+    yaml_spec = f"""openapi: 3.0.3
+info:
+  title: Sample API
+  version: 2.0.0
+servers:
+  - url: https://staging.example.org
+paths:
+  /api/items:
+    get:
+      responses:
+        200:
+          description: Ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+{many_props_yaml}
+        201:
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  created_id:
+                    type: integer
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error_code:
+                    type: string
+"""
+    parsed = parse_openapi_spec(yaml_spec)
+    op = parsed["endpoints"][0]
+    assert op["path"] == "/api/items"
+    assert len(op["response_fields"]) == 96
+    assert "f094" in op["response_fields"]
+    assert "created_id" in op["response_fields"]
+    assert "error_code" not in op["response_fields"]
+    assert "200" in op["response_fields_by_status"]
+    assert "201" in op["response_fields_by_status"]
+    assert op["response_fields_by_status"]["default"] == ["error_code"]
+
+    diff_200 = compare_response_against_schema(op, {"f094": "ok"}, status_code=200)
+    assert diff_200 == {"documented": True, "undocumented_fields": []}
+    diff_200_err = compare_response_against_schema(op, {"error_code": "E1"}, status_code=200)
+    assert diff_200_err["undocumented_fields"] == ["error_code"]
+    diff_201 = compare_response_against_schema(op, {"created_id": 7}, status_code=201)
+    assert diff_201 == {"documented": True, "undocumented_fields": []}
+
+    huge_spec = {
+        "openapi": "3.0.3",
+        "info": {"title": "Huge", "version": "1.0"},
+        "paths": {
+            "/api/huge": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "Huge",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {f"k{i:04d}": {"type": "string"} for i in range(2050)},
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }
+    huge_op = parse_openapi_spec(json.dumps(huge_spec))["endpoints"][0]
+    assert huge_op["response_fields_truncated"] is True
+    assert compare_response_against_schema(huge_op, {"extra": "v"}, status_code=200) == {
+        "documented": False,
+        "undocumented_fields": [],
+        "truncated": True,
+    }
+
+    # Direct spec URL (>128 KiB <= 512 KiB) succeeds and does not emit false api.openapi-drift
+    large_desc = "d" * (200 * 1024)
+    direct_spec_bytes = json.dumps(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Direct", "version": "1.0", "description": large_desc},
+            "servers": [{"url": "https://staging.example.org"}],
+            "paths": {
+                "/api/items": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "OK",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {"f094": {"type": "string"}},
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    ).encode("utf-8")
+    assert 128 * 1024 < len(direct_spec_bytes) < 512 * 1024
+
+    spec_url = "https://staging.example.org/openapi.json"
+    yaml_url = "https://staging.example.org/openapi.yaml"
+
+    requested_urls: list[str] = []
+
+    class Client:
+        def open(self, request, timeout):
+            assert timeout == 5.0
+            requested_urls.append(request.full_url)
+            if request.full_url == spec_url:
+                return Response(status=200, body=direct_spec_bytes)
+            if request.full_url == yaml_url:
+                return Response(status=200, body=yaml_spec.encode("utf-8"), content_type="application/yaml")
+            if request.full_url == URL:
+                return Response(status=200, body=b'{"f094":"ok"}')
+            raise AssertionError(f"Unexpected URL {request.full_url}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    scope_all = SCOPE + f"- {spec_url}\n- {yaml_url}\n"
+    res_direct = run_api_assessment(
+        {"url": spec_url, "checks": ["openapi_inventory"]},
+        scope_all,
+    )
+    assert requested_urls == [spec_url]
+    assert res_direct["results"][0]["status"] == "finding"
+    assert [f["rule"] for f in res_direct["findings"]] == ["api.openapi-exposed"]
+
+    requested_urls.clear()
+    res_yaml = run_api_assessment(
+        {"url": URL, "openapi_url": yaml_url, "checks": ["openapi_inventory"]},
+        scope_all,
+    )
+    assert requested_urls == [yaml_url, URL]
+    assert res_yaml["results"][0]["status"] == "finding"
+    assert [f["rule"] for f in res_yaml["findings"]] == ["api.openapi-exposed"]
+
+
+

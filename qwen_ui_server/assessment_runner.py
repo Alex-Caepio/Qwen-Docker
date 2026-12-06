@@ -1218,6 +1218,7 @@ def _execute_setup_request(
             text_val, raw_val = _extract_json_dot_value(decoded, dot_path)
             extracted_text[var_name] = text_val
             extracted_raw[var_name] = raw_val
+    _record_setup_secrets({}, setup_spec["extract"], extracted_text)
     return extracted_text, extracted_raw
 
 
@@ -1236,10 +1237,17 @@ def _substitute_json_text(raw_json: str, text_vars: dict[str, str], raw_vars: di
     return _PLACEHOLDER_RE.sub(_repl, raw_json)
 
 
-def _apply_setup_vars(data: dict, text_vars: dict[str, str], raw_vars: dict[str, object]) -> dict:
+def _apply_setup_vars(
+    data: dict,
+    text_vars: dict[str, str],
+    raw_vars: dict[str, object],
+    *,
+    extract_map: dict[str, str] | None = None,
+) -> dict:
     """Substitute extracted {{var}} placeholders into URL, headers, and request body."""
     if not text_vars:
         return dict(data)
+    _record_setup_secrets(data, extract_map or {}, text_vars)
     updated = dict(data)
     for url_key in ("url", "readback_url", "other_url"):
         val = updated.get(url_key)
@@ -1266,6 +1274,24 @@ def _apply_setup_vars(data: dict, text_vars: dict[str, str], raw_vars: dict[str,
                     val,
                 )
     return updated
+
+
+def _scrub_setup_secrets_output(output: dict, extra_secrets: tuple[str, ...]) -> dict:
+    if not extra_secrets:
+        return output
+    for item in output.get("results") or []:
+        if isinstance(item, dict):
+            if isinstance(item.get("detail"), str):
+                item["detail"] = redact_secret(item["detail"], extra_secrets=extra_secrets)
+            diag = item.get("diagnostics")
+            if isinstance(diag, dict) and isinstance(diag.get("path"), str):
+                diag["path"] = redact_secret(diag["path"], extra_secrets=extra_secrets)
+    for finding in output.get("findings") or []:
+        if isinstance(finding, dict):
+            for fkey in ("title", "evidence", "recommendation"):
+                if isinstance(finding.get(fkey), str):
+                    finding[fkey] = redact_secret(finding[fkey], extra_secrets=extra_secrets)
+    return output
 
 
 def get_assessment_catalog() -> dict:
@@ -1381,6 +1407,7 @@ def run_assessment(
     probe_id = secrets.token_hex(8)
     aborted_detail = ""
     scope_targets = (parsed, setup_spec["parsed"]) if setup_spec is not None else (parsed,)
+    setup_secrets: tuple[str, ...] = ()
     with _scoped_ip_policy(scope_text, *scope_targets), _opener() as client:
         if setup_spec is not None:
             requests += 1
@@ -1392,7 +1419,10 @@ def run_assessment(
                     overall_deadline=overall_deadline,
                     cancel_event=cancel_event,
                 )
-                effective_data = _apply_setup_vars(data, text_vars, raw_vars)
+                setup_secrets = _record_setup_secrets(data, setup_spec["extract"], text_vars)
+                effective_data = _apply_setup_vars(
+                    data, text_vars, raw_vars, extract_map=setup_spec["extract"]
+                )
                 url = effective_data.get("url")
                 parsed = _url(url)
                 if not _in_scope(parsed, scope_text):
@@ -1796,7 +1826,10 @@ def run_assessment(
                         cwe=sc_cwe,
                     ),
                 })
-    return {"results": results, "findings": findings, "requests": requests, "method": method}
+    return _scrub_setup_secrets_output(
+        {"results": results, "findings": findings, "requests": requests, "method": method},
+        setup_secrets,
+    )
 
 
 def _access_cred_signature(tmpl: dict) -> tuple[str, str, tuple[tuple[str, str], ...]]:

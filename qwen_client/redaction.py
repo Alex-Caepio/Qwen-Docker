@@ -7,16 +7,72 @@ import email.utils
 import json
 import math
 import random
+import re
+import urllib.parse
 import httpx
 
 from qwen_common import (
     _SENSITIVE_HEADER_NAMES,
+    _SENSITIVE_QUERY_KEYS,
     redact_secret,
     redact_url_credentials,
     sanitize_headers,
 )
 
 _SENSITIVE_HEADER_LOWER = _SENSITIVE_HEADER_NAMES
+_ASSESSMENT_NON_SECRET_ACCOUNT_KEYS = frozenset(
+    {"url", "request_method", "parameter_location", "content_type", "body", "raw_request"}
+)
+_QUERY_KEY_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
+_CUSTOM_HEADER_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_SECRET_QUERY_WORDS = frozenset(
+    {
+        "token",
+        "key",
+        "secret",
+        "auth",
+        "authorization",
+        "password",
+        "passwd",
+        "pwd",
+        "sig",
+        "signature",
+        "jwt",
+        "session",
+        "apikey",
+        "csrf",
+        "xsrf",
+        "cred",
+        "creds",
+        "credential",
+        "credentials",
+    }
+)
+_SECRET_HEADER_WORDS = frozenset(
+    {
+        "auth",
+        "authorization",
+        "token",
+        "key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "cookie",
+        "session",
+        "jwt",
+        "csrf",
+        "xsrf",
+        "bearer",
+        "signature",
+    }
+)
+_SECRET_COOKIE_WORDS = frozenset(
+    _SECRET_HEADER_WORDS | {"sid", "sess", "sessid", "jsessionid", "phpsessid"}
+)
+_TRIVIAL_NON_SECRET_WORDS = frozenset({"true", "false", "null", "none"})
+_GENERIC_USERNAMES = frozenset({"user", "root", "test", "demo", "guest"})
 
 
 def _redact_secret(text, secret=None) -> str:
@@ -213,6 +269,236 @@ def _retry_delay_seconds(resp, default_delay: float) -> float:
     return min(30.0, base * random.uniform(0.8, 1.2))
 
 
+def is_secret_query_param(raw_key: str) -> bool:
+    """Return True if a query parameter name appears to carry credentials or tokens."""
+    unquoted = urllib.parse.unquote_plus(str(raw_key or "")).strip()
+    lowered = unquoted.lower()
+    if lowered in _SENSITIVE_QUERY_KEYS:
+        return True
+    words = [w.lower() for w in _QUERY_KEY_WORD_RE.findall(unquoted)]
+    return any(w in _SECRET_QUERY_WORDS for w in words)
+
+
+def is_secret_header_name(raw_name: str) -> bool:
+    """Return True if an HTTP header name is sensitive or contains secret keywords."""
+    kl = str(raw_name or "").strip().lower()
+    if not kl:
+        return False
+    return kl in _SENSITIVE_HEADER_NAMES or any(
+        w in _SECRET_HEADER_WORDS for w in _CUSTOM_HEADER_WORD_RE.findall(kl)
+    )
+
+
+def _should_extract_bare_secret(val: str, *, min_len: int = 6, allow_alpha_word: bool = False) -> bool:
+    cleaned = val.strip()
+    if len(cleaned) < min_len:
+        return False
+    if cleaned.lower() in _TRIVIAL_NON_SECRET_WORDS:
+        return False
+    if not allow_alpha_word and len(cleaned) < 8 and cleaned.isalpha():
+        return False
+    return True
+
+
+def collect_auth_value_secrets(out: list[str], value: object) -> None:
+    """Collect authorization header value and credential payload without trivial literals."""
+    if not isinstance(value, str):
+        return
+    cleaned = value.strip()
+    if not cleaned:
+        return
+    out.append(cleaned)
+    parts = cleaned.split(None, 1)
+    if len(parts) == 2 and parts[1].strip():
+        token = parts[1].strip()
+        if token.lower() not in _TRIVIAL_NON_SECRET_WORDS:
+            out.append(token)
+
+
+def collect_cookie_value_secrets(out: list[str], value: object) -> None:
+    """Collect cookie header, name=value pairs, and sufficiently strong/credential cookie values."""
+    if not isinstance(value, str):
+        return
+    cleaned = value.strip()
+    if not cleaned:
+        return
+    out.append(cleaned)
+    for segment in cleaned.split(";"):
+        part = segment.strip()
+        if not part:
+            continue
+        out.append(part)
+        if "=" in part:
+            cname, cval = part.split("=", 1)
+            cval_clean = cval.strip()
+            if not cval_clean or cval_clean.lower() in _TRIVIAL_NON_SECRET_WORDS:
+                continue
+            cname_words = _CUSTOM_HEADER_WORD_RE.findall(cname.strip().lower())
+            is_cred_cookie = is_secret_query_param(cname) or any(
+                w in _SECRET_COOKIE_WORDS for w in cname_words
+            )
+            if len(cval_clean) >= 8 or (
+                is_cred_cookie and _should_extract_bare_secret(cval_clean, min_len=4, allow_alpha_word=len(cval_clean) >= 6)
+            ):
+                out.append(cval_clean)
+
+
+def collect_query_secrets(out: list[str], query: str) -> None:
+    """Collect raw and decoded values of sensitive query parameters."""
+    if not query:
+        return
+    for item in query.split("&"):
+        if "=" not in item:
+            continue
+        k_raw, v_raw = item.split("=", 1)
+        if not is_secret_query_param(k_raw):
+            continue
+        for candidate in (v_raw.strip(), urllib.parse.unquote_plus(v_raw).strip()):
+            if _should_extract_bare_secret(candidate, min_len=4, allow_alpha_word=len(candidate) >= 6):
+                out.append(candidate)
+
+
+def collect_url_secrets(out: list[str], url_val: object) -> None:
+    """Collect userinfo (username/password) and sensitive query values from a URL string."""
+    if not isinstance(url_val, str) or not url_val.strip():
+        return
+    try:
+        parsed = urllib.parse.urlsplit(url_val.strip())
+    except ValueError:
+        return
+    if parsed.password:
+        out.append(parsed.password)
+        unq_pw = urllib.parse.unquote(parsed.password)
+        if unq_pw:
+            out.append(unq_pw)
+    if parsed.username:
+        for cand_user in (parsed.username, urllib.parse.unquote(parsed.username)):
+            cleaned_u = cand_user.strip()
+            if not cleaned_u:
+                continue
+            if (
+                not parsed.password
+                or (
+                    len(cleaned_u) >= 6
+                    and cleaned_u.lower() not in _GENERIC_USERNAMES
+                    and cleaned_u.lower() not in _TRIVIAL_NON_SECRET_WORDS
+                )
+            ):
+                out.append(cleaned_u)
+    if parsed.query:
+        collect_query_secrets(out, parsed.query)
+
+
+def collect_raw_request_secrets(out: list[str], raw_http: object) -> None:
+    """Collect sensitive headers and request-line query secrets from a raw HTTP request."""
+    if not isinstance(raw_http, str) or not raw_http:
+        return
+    lines = raw_http.lstrip("\r\n").splitlines()
+    if lines:
+        req_parts = lines[0].strip().split()
+        if len(req_parts) >= 2:
+            target = req_parts[1]
+            try:
+                q_str = urllib.parse.urlsplit(target).query
+            except ValueError:
+                q_str = target.split("?", 1)[1].split("#", 1)[0] if "?" in target else ""
+            if q_str:
+                collect_query_secrets(out, q_str)
+    for line in lines[1:]:
+        if line == "":
+            break
+        if ":" not in line:
+            continue
+        hdr_name, hdr_val = line.split(":", 1)
+        hdr_lower = hdr_name.strip().lower()
+        if not is_secret_header_name(hdr_lower):
+            continue
+        if hdr_lower == "cookie":
+            collect_cookie_value_secrets(out, hdr_val)
+        else:
+            collect_auth_value_secrets(out, hdr_val)
+
+
+def collect_custom_header_secrets(out: list[str], hdrs: object) -> None:
+    """Collect secrets from a custom_headers mapping."""
+    if not isinstance(hdrs, dict):
+        return
+    for key, val in hdrs.items():
+        if not isinstance(key, str) or not isinstance(val, str):
+            continue
+        kl = key.strip().lower()
+        if kl == "cookie":
+            collect_cookie_value_secrets(out, val)
+        elif is_secret_header_name(kl):
+            collect_auth_value_secrets(out, val)
+
+
+def extract_assessment_secrets(raw_args) -> tuple[str, ...]:
+    """Extract target credentials from assessment_run args so echoed tokens are masked."""
+    args = raw_args
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return ()
+        try:
+            args = json.loads(stripped)
+        except ValueError:
+            return ()
+    if not isinstance(args, dict):
+        return ()
+    found: list[str] = []
+    collect_auth_value_secrets(found, args.get("authorization"))
+    collect_cookie_value_secrets(found, args.get("cookie"))
+    collect_raw_request_secrets(found, args.get("raw_request"))
+    collect_custom_header_secrets(found, args.get("custom_headers"))
+    for acct_key in ("owner", "other"):
+        acct = args.get(acct_key)
+        if not isinstance(acct, dict):
+            continue
+        for key, val in acct.items():
+            if key == "authorization":
+                collect_auth_value_secrets(found, val)
+            elif key == "cookie":
+                collect_cookie_value_secrets(found, val)
+            elif key == "raw_request":
+                collect_raw_request_secrets(found, val)
+            elif key == "custom_headers":
+                collect_custom_header_secrets(found, val)
+            elif key == "url":
+                collect_url_secrets(found, val)
+            elif key not in _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS and isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned and cleaned.lower() not in _TRIVIAL_NON_SECRET_WORDS:
+                    found.append(cleaned)
+    setup = args.get("setup_request")
+    if isinstance(setup, dict):
+        collect_auth_value_secrets(found, setup.get("authorization"))
+        collect_cookie_value_secrets(found, setup.get("cookie"))
+        collect_raw_request_secrets(found, setup.get("raw_request"))
+        collect_custom_header_secrets(found, setup.get("custom_headers"))
+        collect_custom_header_secrets(found, setup.get("headers"))
+        collect_url_secrets(found, setup.get("url"))
+    for url_key in ("url", "readback_url", "other_url", "openapi_url"):
+        collect_url_secrets(found, args.get(url_key))
+    return tuple(dict.fromkeys(found))
+
+
+def redact_payload_strings(val, *, extra_secrets=()):
+    """Recursively redact secrets in nested dict/list/tuple payloads without mutating inputs."""
+    if isinstance(val, str):
+        return redact_secret(val, extra_secrets=extra_secrets)
+    if isinstance(val, dict):
+        return {
+            k: redact_payload_strings(v, extra_secrets=extra_secrets)
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [redact_payload_strings(item, extra_secrets=extra_secrets) for item in val]
+    if isinstance(val, tuple):
+        return [redact_payload_strings(item, extra_secrets=extra_secrets) for item in val]
+    return val
+
+
 __all__ = [
     "_extract_error_detail",
     "_raise_provider_error",
@@ -222,4 +508,14 @@ __all__ = [
     "_safe_request_for_error",
     "_sanitize_request",
     "_sanitize_response_request",
+    "collect_auth_value_secrets",
+    "collect_cookie_value_secrets",
+    "collect_custom_header_secrets",
+    "collect_query_secrets",
+    "collect_raw_request_secrets",
+    "collect_url_secrets",
+    "extract_assessment_secrets",
+    "is_secret_header_name",
+    "is_secret_query_param",
+    "redact_payload_strings",
 ]

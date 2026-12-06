@@ -1167,9 +1167,9 @@ class TestMcpToolsAndAsyncRpc:
             )
             assert msg_blank["content"] == "ok"
 
-            # Explicit mention in SCOPE.md permits the metadata host
-            msg_scoped, _ = await qrpc._handle_tool_call(
-                {"id": "ok_meta", "function": {"name": "browser_navigate", "arguments": {"url": "http://169.254.169.254/latest/meta-data/"}}},
+            # Free-text mention in SCOPE.md never unblocks metadata hosts; normal/localhost/about:blank remain allowed
+            msg_meta_scoped, _ = await qrpc._handle_tool_call(
+                {"id": "blk_meta_scope", "function": {"name": "browser_navigate", "arguments": {"url": "http://169.254.169.254/latest/meta-data/"}}},
                 1,
                 1,
                 registry,
@@ -1180,12 +1180,27 @@ class TestMcpToolsAndAsyncRpc:
                 bypass_state={"enabled": True},
                 scope_text="In-Scope lab endpoint: http://169.254.169.254/latest/meta-data/",
             )
-            assert msg_scoped["content"] == "ok"
+            assert not q
+            assert "Ошибка безопасности" in msg_meta_scoped["content"]
+
+            msg_local, _ = await qrpc._handle_tool_call(
+                {"id": "ok_local_browser", "function": {"name": "browser_navigate", "arguments": {"url": "http://localhost:3000/app"}}},
+                1,
+                2,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": True},
+                scope_text="",
+            )
+            assert msg_local["content"] == "ok"
 
         asyncio.run(_run_cases())
         assert len(called) == 2
         assert called[0][1] == {"url": "about:blank"}
-        assert called[1][1] == {"url": "http://169.254.169.254/latest/meta-data/"}
+        assert called[1][1] == {"url": "http://localhost:3000/app"}
 
     def test_set_api_key_rpc_updates_live_config_and_scrubs_tool_outputs_and_caido_token(
         self, tmp_path, monkeypatch
@@ -3145,3 +3160,100 @@ class TestWave3Cleanup:
         assert ready_ev["provider"] == "aimlapi"
         assert ready_ev["api_key_set"] is False
         assert any(e.get("event") == "api_key_status" and e.get("api_key_set") is True for e in emitted)
+
+    def test_ssrf_p0_hardening_scope_negative_clauses_ipv6_headers_and_raw_whitespace(
+        self, monkeypatch
+    ):
+        """Reject negative-clause/blank-line scope bypasses, IPv6/non-global ranges, XFH lists, CONNECT schemes, leading WS, and //targets."""
+        from qwen_client import tool_guardrails as qtg
+        import socket as _socket
+
+        monkeypatch.setattr(qrpc, "_emit", lambda _p: None)
+        monkeypatch.setattr(qtg, "_rpc_emit", lambda _p: None)
+        monkeypatch.setattr(
+            qtg.socket,
+            "getaddrinfo",
+            lambda *_a, **_kw: (_ for _ in ()).throw(_socket.gaierror("offline")),
+        )
+
+        # Negative clauses & blank lines after excluded list headers never leak into allowed scope text
+        assert not qtg._scope_allows_host(
+            "# Targets\n- https://example.com\n- 169.254.169.254 (out of scope)\n- 169.254.169.253 — запрещено\n",
+            "169.254.169.254",
+        )
+        assert not qtg._scope_allows_host(
+            "# Targets\n- https://example.com\n\nExcluded hosts:\n\n- 169.254.169.254\n",
+            "169.254.169.254",
+        )
+
+        # _strip_host_port handles scheme prefixes cleanly
+        assert qtg._strip_host_port("http://169.254.169.254:80") == "169.254.169.254"
+
+        registry = {
+            "browser_navigate": (None, {"type": "function", "function": {"name": "browser_navigate"}}),
+            "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+        }
+        called = []
+
+        async def call_fn(name, args):
+            called.append((name, args))
+            return "ok", False
+
+        blocked_cases = [
+            ("browser_navigate", {"url": "http://[64:ff9b::169.254.169.254]/latest/meta-data/"}),
+            ("browser_navigate", {"url": "http://[::169.254.169.254]/latest/meta-data/"}),
+            ("browser_navigate", {"url": "http://[::ffff:0:169.254.169.254]/latest/meta-data/"}),
+            ("browser_navigate", {"url": "http://[fec0::1]/"}),
+            ("browser_navigate", {"url": "http://0.0.0.0:8080/"}),
+            ("browser_navigate", {"url": "http://100.64.0.1/"}),
+            ("browser_navigate", {"url": "http://2852039166/latest/meta-data/"}),
+            ("browser_navigate", {"url": "http://0251.0376.0251.0376/latest/meta-data/"}),
+            ("browser_navigate", {"url": "http://0177.0.0.1/"}),
+            ("browser_navigate", {"url": "http://0/"}),
+            ("browser_navigate", {"url": "https://user:secret@example.com/"}),
+            ("browser_navigate", {"url": "https://example.com/#frag"}),
+            ("caido_send_request", {"url": "http://[fec0::1]/admin"}),
+            ("caido_send_request", {"url": "https://user:secret@example.com/api"}),
+            ("caido_send_request", {"url": "https://example.com/api#frag"}),
+            ("caido_send_request", {"raw": " \nGET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n"}),
+            ("caido_send_request", {"raw": "\tGET / HTTP/1.1\r\nHost: example.com\r\n\r\n"}),
+            ("caido_send_request", {"raw": "GET //169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n"}),
+            ("caido_send_request", {"raw": "CONNECT http://169.254.169.254:80 HTTP/1.1\r\n\r\n"}),
+            ("caido_send_request", {"raw": "GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Host: example.com, 169.254.169.254\r\n\r\n"}),
+            ("caido_send_request", {"raw": "GET / HTTP/1.1\r\nHost: example.com, 169.254.169.254\r\n\r\n"}),
+        ]
+
+        async def _run():
+            for idx, (tool_name, args) in enumerate(blocked_cases):
+                msg, quit_flag = await qrpc._handle_tool_call(
+                    {"id": f"p0_blk_{idx}", "function": {"name": tool_name, "arguments": args}},
+                    0,
+                    idx,
+                    registry,
+                    call_fn,
+                    is_rpc=True,
+                    reader=None,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text="Allow: 169.254.169.254 metadata.google.internal",
+                )
+                assert not quit_flag
+                assert "Ошибка безопасности" in msg["content"], (tool_name, args, msg)
+
+            # Localhost / canonical 127.0.0.1 remain allowed for browser/caido when policy permits
+            ok_local, _ = await qrpc._handle_tool_call(
+                {"id": "p0_ok_loc", "function": {"name": "browser_navigate", "arguments": {"url": "http://127.0.0.1:3000/"}}},
+                1,
+                0,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": True},
+                scope_text="",
+            )
+            assert ok_local["content"] == "ok"
+
+        asyncio.run(_run())
+        assert called == [("browser_navigate", {"url": "http://127.0.0.1:3000/"})]

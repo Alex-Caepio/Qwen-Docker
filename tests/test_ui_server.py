@@ -5330,7 +5330,375 @@ class TestApiKeyOnlyProviders:
         assert "OLLAMA_URL" not in info["detail"]
 
 
+class TestP0ServerAssessmentSecurityAndCancelFixes:
+    """Regression tests for P0 cancellation, session-stop, and sanitization fixes."""
 
+    def test_p0_cancel_race_post_completion_and_cancelled_payload(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com\n", encoding="utf-8"
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            def drain_events():
+                out: list[tuple[str, dict]] = []
+                while True:
+                    try:
+                        ev_name, raw = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    out.append((ev_name, json.loads(raw)))
+                return out
 
+            # A. Pre-registration cancel race: _assessment_lock acquired before _lock
+            observed_cancelled: list[bool] = []
 
+            def fake_runner_pre(_body, _scope, *, cancel_event=None):
+                observed_cancelled.append(bool(cancel_event and cancel_event.is_set()))
+                return {
+                    "results": [{"scenario": "headers", "status": "cancelled", "detail": "Отменено"}],
+                    "findings": [],
+                    "requests": 0,
+                }
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_assessment", fake_runner_pre)
+
+            res_a: list[tuple[int, dict]] = []
+            with isolated_controller._lock:
+                worker_a = threading.Thread(
+                    target=lambda: res_a.append(
+                        isolated_controller.run_http_assessment(
+                            {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                            source="ui",
+                        )
+                    ),
+                    daemon=True,
+                )
+                worker_a.start()
+                deadline = time.monotonic() + 2.0
+                while not isolated_controller._assessment_lock.locked():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+                assert isolated_controller._cancel_active_assessment_unlocked() is True
+            worker_a.join(timeout=2.0)
+
+            assert observed_cancelled == [True]
+            assert res_a and res_a[0][0] == 200
+            assert res_a[0][1]["status"] == "cancelled"
+            assert res_a[0][1]["cancelled"] is True
+            assert not isolated_controller._assessment_lock.locked()
+            fin_a = [d for n, d in drain_events() if n == "assessment_finished"]
+            assert fin_a and fin_a[-1]["status"] == "cancelled"
+
+            # B. Late cancel after runner returns (completed=True before assessment_finished)
+            import qwen_ui_server.controller as ctrl_mod
+
+            orig_sanitize = ctrl_mod._sanitize_assessment_output
+            entered_sanitize = threading.Event()
+            release_sanitize = threading.Event()
+
+            def paused_sanitize(*args, **kwargs):
+                entered_sanitize.set()
+                assert release_sanitize.wait(timeout=2.0)
+                return orig_sanitize(*args, **kwargs)
+
+            monkeypatch.setattr(ctrl_mod, "_sanitize_assessment_output", paused_sanitize)
+            monkeypatch.setattr(
+                ctrl_mod,
+                "run_assessment",
+                lambda _b, _s, *, cancel_event=None: {
+                    "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+                    "findings": [],
+                    "requests": 1,
+                },
+            )
+
+            res_b: list[tuple[int, dict]] = []
+            worker_b = threading.Thread(
+                target=lambda: res_b.append(
+                    isolated_controller.run_http_assessment(
+                        {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                        source="ui",
+                    )
+                ),
+                daemon=True,
+            )
+            worker_b.start()
+            assert entered_sanitize.wait(timeout=2.0)
+            late_cancel = isolated_controller.cancel_http_assessment()
+            assert late_cancel == {"ok": True, "cancelling": False}
+            release_sanitize.set()
+            worker_b.join(timeout=2.0)
+            monkeypatch.setattr(ctrl_mod, "_sanitize_assessment_output", orig_sanitize)
+
+            assert res_b and res_b[0][0] == 200
+            assert "cancelled" not in res_b[0][1]
+            assert res_b[0][1].get("status") != "cancelled"
+            fin_b = [d for n, d in drain_events() if n == "assessment_finished"]
+            assert fin_b and fin_b[-1]["status"] == "completed"
+
+            # C. Chat RPC cancelled assessment includes status="cancelled" and cancelled=True
+            written: list[dict] = []
+            write_done = threading.Event()
+
+            class _Pipe:
+                closed = False
+
+                def write(self, data):
+                    written.append(json.loads(data))
+                    write_done.set()
+                    return len(data)
+
+                def flush(self):
+                    pass
+
+            with isolated_controller._lock:
+                isolated_controller._session_gen = 5
+                isolated_controller._session["status"] = "running"
+                isolated_controller._client_proc = types.SimpleNamespace(stdin=_Pipe())
+
+            entered_c = threading.Event()
+
+            def fake_runner_c(_b, _s, *, cancel_event=None):
+                entered_c.set()
+                assert cancel_event is not None and cancel_event.wait(timeout=2.0)
+                return {
+                    "results": [{"scenario": "headers", "status": "cancelled", "detail": "Отменено"}],
+                    "findings": [],
+                    "requests": 0,
+                }
+
+            monkeypatch.setattr(ctrl_mod, "run_assessment", fake_runner_c)
+            isolated_controller._handle_rpc_event(
+                5,
+                {
+                    "event": "assessment_request",
+                    "request_id": "req-cancel-1",
+                    "args": {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                },
+            )
+            assert entered_c.wait(timeout=2.0)
+            assert isolated_controller.cancel_http_assessment() == {"ok": True, "cancelling": True}
+            assert write_done.wait(timeout=2.0)
+            assert written[-1]["cmd"] == "assessment_result"
+            assert written[-1]["request_id"] == "req-cancel-1"
+            assert written[-1]["status"] == 200
+            assert written[-1]["payload"]["status"] == "cancelled"
+            assert written[-1]["payload"]["cancelled"] is True
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_p0_session_stop_and_fail_cancel_only_chat_assessment(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com\n", encoding="utf-8"
+        )
+        entered = threading.Event()
+        cancelled_flags: list[bool] = []
+        release_ui = threading.Event()
+
+        def blocking_runner(_b, _s, *, cancel_event=None):
+            entered.set()
+            if _b.get("_is_ui_run"):
+                release_ui.wait(timeout=2.0)
+                cancelled_flags.append(bool(cancel_event and cancel_event.is_set()))
+            else:
+                was_set = bool(cancel_event and cancel_event.wait(timeout=2.0))
+                cancelled_flags.append(was_set)
+            return {"results": [], "findings": [], "requests": 0}
+
+        monkeypatch.setattr("qwen_ui_server.controller.run_assessment", blocking_runner)
+
+        # 1. stop_session cancels active chat assessment
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+
+        chat_out: list[tuple[int, dict]] = []
+        t_chat = threading.Thread(
+            target=lambda: chat_out.append(
+                isolated_controller.run_http_assessment(
+                    {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                    source="chat",
+                )
+            ),
+            daemon=True,
+        )
+        t_chat.start()
+        assert entered.wait(timeout=2.0)
+        isolated_controller.stop_session()
+        t_chat.join(timeout=2.0)
+        assert cancelled_flags == [True]
+        assert chat_out and chat_out[0][1].get("cancelled") is True
+        assert not isolated_controller._assessment_lock.locked()
+
+        # 2. _fail_session cancels active chat assessment for matching session_gen
+        entered.clear()
+        cancelled_flags.clear()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 2
+            isolated_controller._session["status"] = "running"
+
+        t_chat2 = threading.Thread(
+            target=lambda: isolated_controller.run_http_assessment(
+                {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                source="chat",
+            ),
+            daemon=True,
+        )
+        t_chat2.start()
+        assert entered.wait(timeout=2.0)
+        isolated_controller._fail_session(2, "unexpected exit")
+        t_chat2.join(timeout=2.0)
+        assert cancelled_flags == [True]
+        assert not isolated_controller._assessment_lock.locked()
+
+        # 3. stop_session must NOT cancel a UI-triggered assessment
+        entered.clear()
+        cancelled_flags.clear()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 3
+            isolated_controller._session["status"] = "running"
+
+        ui_out: list[tuple[int, dict]] = []
+        t_ui = threading.Thread(
+            target=lambda: ui_out.append(
+                isolated_controller.run_http_assessment(
+                    {
+                        "mode": "http",
+                        "url": "https://app.example.com/",
+                        "scenarios": ["headers"],
+                        "_is_ui_run": True,
+                    },
+                    source="ui",
+                )
+            ),
+            daemon=True,
+        )
+        t_ui.start()
+        assert entered.wait(timeout=2.0)
+        isolated_controller.stop_session()
+        release_ui.set()
+        t_ui.join(timeout=2.0)
+        assert cancelled_flags == [False]
+        assert ui_out and ui_out[0][0] == 200
+        assert "cancelled" not in ui_out[0][1]
+
+    def test_p0_run_http_assessment_sanitizes_http_return_error_and_setup_secrets(
+        self, isolated_controller, monkeypatch
+    ):
+        from qwen_ui_server.assessment_runner import AssessmentInputError, _record_setup_secrets
+
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com\n", encoding="utf-8"
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            def fake_api_runner(_body, _scope, *, cancel_event=None):
+                _record_setup_secrets(
+                    {"authorization": "Bearer {{tok}}"},
+                    {"tok": "token", "flag": "ok"},
+                    {"tok": "setup-tok-zzz", "flag": "true"},
+                )
+                return {
+                    "results": [
+                        {
+                            "scenario": "jwt_none",
+                            "status": "finding",
+                            "detail": (
+                                "user saw true token=raw-bearer-token-abc ck=ck-val-987654 "
+                                "rk=rawreq-key-555 up=urlpw-111 qp=qsec-222 st=setup-tok-zzz"
+                            ),
+                        }
+                    ],
+                    "findings": [
+                        {
+                            "rule": "api.jwt-none",
+                            "severity": "high",
+                            "title": "Leak test",
+                            "evidence": (
+                                "hdr raw-bearer-token-abc cookie ck-val-987654 "
+                                "setup-tok-zzz rawreq-key-555"
+                            ),
+                            "recommendation": "Keep user=true safe while redacting qsec-222",
+                        }
+                    ],
+                    "requests": 2,
+                    "raw_headers": {"Authorization": "raw-bearer-token-abc"},
+                    "raw_body": "body-secret",
+                    "raw_payload": {"nested": "secret"},
+                }
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", fake_api_runner)
+
+            long_view = "v" * 2400
+            st, resp = isolated_controller.run_http_assessment(
+                {
+                    "mode": "api",
+                    "url": (
+                        f"https://bob:urlpw-111@app.example.com/v1/items"
+                        f"?api_key=qsec-222&ok=user&pad={long_view}"
+                    ),
+                    "checks": ["jwt_none"],
+                    "authorization": "Bearer raw-bearer-token-abc",
+                    "cookie": "sid=ck-val-987654; theme=light",
+                    "raw_request": "POST /v1/items HTTP/1.1\r\nX-Api-Key: rawreq-key-555\r\n\r\n{}",
+                },
+                source="ui",
+            )
+            assert st == 200
+            assert "raw_headers" not in resp
+            assert "raw_body" not in resp
+            assert "raw_payload" not in resp
+            serialized = json.dumps(resp)
+            for secret_val in (
+                "raw-bearer-token-abc",
+                "ck-val-987654",
+                "rawreq-key-555",
+                "urlpw-111",
+                "qsec-222",
+                "setup-tok-zzz",
+            ):
+                assert secret_val not in serialized
+            assert "user" in serialized
+            assert "true" in serialized
+
+            events = []
+            while True:
+                try:
+                    ev_name, raw = q.get_nowait()
+                except queue.Empty:
+                    break
+                events.append((ev_name, json.loads(raw)))
+            started_ev = [d for n, d in events if n == "assessment_started"][-1]
+            assert len(started_ev["url"]) <= 2048
+
+            def failing_runner(_body, _scope, *, cancel_event=None):
+                _record_setup_secrets(
+                    {"authorization": "Bearer {{tok}}"},
+                    {"tok": "token"},
+                    {"tok": "err-setup-tok-444"},
+                )
+                raise AssessmentInputError(
+                    "Invalid response token=err-setup-tok-444 auth=raw-bearer-token-abc ck=ck-val-987654"
+                )
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", failing_runner)
+            st_err, err_resp = isolated_controller.run_http_assessment(
+                {
+                    "mode": "api",
+                    "url": "https://app.example.com/v1/items",
+                    "checks": ["jwt_none"],
+                    "authorization": "Bearer raw-bearer-token-abc",
+                    "cookie": "sid=ck-val-987654",
+                },
+                source="ui",
+            )
+            assert st_err == 400
+            for secret_val in ("err-setup-tok-444", "raw-bearer-token-abc", "ck-val-987654"):
+                assert secret_val not in err_resp["error"]
+        finally:
+            isolated_controller.remove_subscriber(q)
 

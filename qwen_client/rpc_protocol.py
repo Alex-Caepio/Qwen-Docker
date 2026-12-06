@@ -28,6 +28,9 @@ def _rpc_emit(payload: dict) -> None:
 _ACTIVE_ASSESSMENT_DISPATCHER: contextvars.ContextVar[_AsyncStdinDispatcher | None] = (
     contextvars.ContextVar("_active_assessment_dispatcher", default=None)
 )
+_ACTIVE_ASSESSMENT_SECRETS: contextvars.ContextVar[tuple[str, ...]] = (
+    contextvars.ContextVar("_active_assessment_secrets", default=())
+)
 
 
 def get_assessment_dispatcher() -> _AsyncStdinDispatcher | None:
@@ -45,6 +48,21 @@ def set_assessment_dispatcher(
 def reset_assessment_dispatcher(token: contextvars.Token) -> None:
     """Restore the active _AsyncStdinDispatcher binding using a ContextVar token."""
     _ACTIVE_ASSESSMENT_DISPATCHER.reset(token)
+
+
+def get_assessment_secrets() -> tuple[str, ...]:
+    """Return extra redaction secrets bound for the current async tool call, if any."""
+    return _ACTIVE_ASSESSMENT_SECRETS.get()
+
+
+def set_assessment_secrets(secrets: tuple[str, ...]) -> contextvars.Token:
+    """Bind extra redaction secrets in contextvars and return a reset token."""
+    return _ACTIVE_ASSESSMENT_SECRETS.set(tuple(secrets or ()))
+
+
+def reset_assessment_secrets(token: contextvars.Token) -> None:
+    """Restore active assessment redaction secrets binding using a ContextVar token."""
+    _ACTIVE_ASSESSMENT_SECRETS.reset(token)
 
 
 class _AsyncLineReader:
@@ -458,6 +476,9 @@ __all__ = [
     "_rpc_emit",
     "_wait_for_approval",
     "get_assessment_dispatcher",
+    "get_assessment_secrets",
     "reset_assessment_dispatcher",
+    "reset_assessment_secrets",
     "set_assessment_dispatcher",
+    "set_assessment_secrets",
 ]

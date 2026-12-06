@@ -19,7 +19,9 @@ from .assessment_runner import (
     DEFAULT_ASSESSMENT_DEADLINE_SECONDS,
     DEFAULT_REQUEST_DEADLINE_SECONDS,
     MAX_API_REQUESTS,
+    MAX_OPENAPI_BYTES,
     MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
     MUTATING_METHOD_SET,
     ResponseTooLarge,
     _apply_setup_vars,
@@ -34,9 +36,11 @@ from .assessment_runner import (
     _mutation_allowed,
     _opener,
     _origin,
+    _record_setup_secrets,
     _request_template,
     _responses_equivalent,
     _scoped_ip_policy,
+    _scrub_setup_secrets_output,
     _sleep_bounded,
     _url,
     _validate_setup_request,
@@ -444,7 +448,9 @@ def _resolve_ssrf_target(
     """Resolve (mode, param_or_path) for ssrf_probe, or raise AssessmentInputError."""
     raw_param = data.get("parameter") or ""
     raw_field = data.get("field") or ""
-    use_body = location in ("json", "form") or (method in MUTATING_METHOD_SET and json_body is not None)
+    use_body = location in ("json", "form") or (
+        method in MUTATING_METHOD_SET and json_body is not None and location != "query"
+    )
     if use_body:
         if location == "form" and not json_body:
             candidate = raw_param or raw_field
@@ -497,13 +503,11 @@ def _count_json_items(decoded) -> int:
 def _resolve_mass_assignment_path(json_body: dict, field: str, checks: list[str]) -> str:
     if not field:
         return MARKER_FIELD
-    if "nosql_operator" in checks:
-        val, ok = _nested_get(json_body, field)
-        if ok and isinstance(val, str):
-            return MARKER_FIELD
     val, ok = _nested_get(json_body, field)
-    if ok and isinstance(val, dict):
-        return f"{field}.{MARKER_FIELD}"
+    if ok:
+        if isinstance(val, dict):
+            return f"{field}.{MARKER_FIELD}"
+        return MARKER_FIELD
     return field
 
 
@@ -556,10 +560,19 @@ def run_api_assessment(
             or (isinstance(cur_data.get("request_method"), str) and cur_data.get("request_method").strip().upper() == "GET")
         )
         gql_get = "graphql_schema" in checks and explicit_get
+        ssrf_mut = "ssrf_probe" in checks and (
+            loc in ("json", "form")
+            or m in MUTATING_METHOD_SET
+            or (
+                bool(cur_data.get("json_body"))
+                and str(cur_data.get("parameter_location") or "").strip().lower() != "query"
+            )
+        )
         needs_mut = (
             m in MUTATING_METHOD_SET
             or any(item in checks for item in API_MUTATING_CHECKS)
             or ("graphql_schema" in checks and not gql_get)
+            or ssrf_mut
         )
         cur_url_str = str(cur_data.get("url") or "")
         if needs_mut and not (deferred and "{{" in cur_url_str) and not _mutation_allowed(cur_parsed, scope_text):
@@ -626,12 +639,18 @@ def run_api_assessment(
                 if not _in_scope(rb_parsed, scope_text) or _origin(rb_parsed) != _origin(cur_parsed):
                     raise AssessmentInputError("URL чтения должен быть в scope и на том же origin.")
                 _validate_target_ip_literal(rb_parsed, scope_text)
-                if cleanup_flag and not (deferred and "{{" in rb_url) and not _mutation_allowed(rb_parsed, scope_text):
-                    raise AssessmentInputError("Для cleanup по readback_url добавьте его в «Разрешённые изменения» SCOPE.md.")
 
         ssrf_target = None
         if "ssrf_probe" in checks and not (deferred and j_body is None and loc == "json"):
             ssrf_target = _resolve_ssrf_target(cur_data, cur_parsed, loc, m, j_body, t_body)
+            if (
+                ssrf_target[0] in ("json", "form")
+                and not (deferred and "{{" in cur_url_str)
+                and not _mutation_allowed(cur_parsed, scope_text)
+            ):
+                raise AssessmentInputError(
+                    f"Для {m if m in MUTATING_METHOD_SET else 'POST'}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+                )
 
         parsed_spec_obj = None
         spec_url_str = ""
@@ -699,6 +718,7 @@ def run_api_assessment(
     probe_id = secrets.token_hex(8)
     aborted_detail = ""
     budget_detail = ""
+    setup_secrets: tuple[str, ...] = ()
     spec_summary = state["parsed_spec"]["spec_summary"] if state["parsed_spec"] else None
 
     with _scoped_ip_policy(scope_text, *scope_targets_list), _opener() as client:
@@ -712,7 +732,12 @@ def run_api_assessment(
                     overall_deadline=overall_deadline,
                     cancel_event=cancel_event,
                 )
-                eff_data = _apply_setup_vars(data, text_vars, raw_vars)
+                setup_secrets = _record_setup_secrets(
+                    data, setup_spec["extract"], text_vars
+                )
+                eff_data = _apply_setup_vars(
+                    data, text_vars, raw_vars, extract_map=setup_spec["extract"]
+                )
                 eff_url = eff_data.get("url")
                 eff_parsed = _url(eff_url)
                 if not _in_scope(eff_parsed, scope_text):
@@ -741,6 +766,7 @@ def run_api_assessment(
             *,
             no_delay: bool = False,
             read_body: bool = True,
+            max_bytes: int = MAX_RESPONSE_BYTES,
         ):
             nonlocal count
             if count >= MAX_API_REQUESTS:
@@ -771,6 +797,7 @@ def run_api_assessment(
                 request_deadline=request_deadline_seconds,
                 overall_deadline=overall_deadline,
                 cancel_event=cancel_event,
+                max_bytes=max_bytes,
             )
 
         url = state["url"]
@@ -1273,6 +1300,11 @@ def run_api_assessment(
                                 _nested_set(changed, ek, ev)
                                 extra_injected[ek] = ev
 
+                    if state["cleanup"] and write_method in ("PUT", "PATCH") and count >= MAX_API_REQUESTS - 1:
+                        raise _ApiBudgetExhausted(
+                            f"Достигнут лимит {MAX_API_REQUESTS} запросов (нет резерва для cleanup)."
+                        )
+
                     write_resp = fetch(
                         url, write_method, json.dumps(changed, ensure_ascii=False).encode("utf-8"), req_content_type="application/json"
                     )
@@ -1282,7 +1314,20 @@ def run_api_assessment(
                     inconclusive = write_status in INCONCLUSIVE_STATUSES
                     detail = f"{write_method} HTTP {write_status}; чтение не выполнено"
                     persisted_fields: list[str] = []
-                    cleanup_target = ""
+
+                    def _can_cleanup_created(c_parsed) -> bool:
+                        if _mutation_allowed(c_parsed, scope_text):
+                            return True
+                        base_p = parsed.path or "/"
+                        if not base_p.strip("/"):
+                            return False
+                        c_p = c_parsed.path or "/"
+                        return (
+                            _mutation_allowed(parsed, scope_text)
+                            and _origin(c_parsed) == _origin(parsed)
+                            and _in_scope(c_parsed, scope_text)
+                            and c_p.startswith(base_p.rstrip("/") + "/")
+                        )
 
                     if 200 <= write_status < 300:
                         write_decoded = _json_response(write_headers, write_body)
@@ -1300,9 +1345,21 @@ def run_api_assessment(
                             except AssessmentInputError:
                                 resolved_loc = ""
 
+                        post_cleanup_target = ""
+                        post_cleanup_skipped_scope = False
+                        if state["cleanup"] and write_method == "POST" and resolved_loc and resolved_loc != url:
+                            loc_c_parsed = _url(resolved_loc)
+                            if _can_cleanup_created(loc_c_parsed):
+                                post_cleanup_target = resolved_loc
+                            else:
+                                post_cleanup_skipped_scope = True
+
+                        will_run_cleanup = state["cleanup"] and (
+                            write_method in ("PUT", "PATCH") or bool(post_cleanup_target)
+                        )
                         explicit_rb = state["readback_url"]
                         effective_rb = explicit_rb or resolved_loc or (url if (not persisted_fields and write_method in ("PUT", "PATCH")) else "")
-                        if effective_rb:
+                        if effective_rb and (not will_run_cleanup or count + 1 < MAX_API_REQUESTS):
                             read_resp = fetch(effective_rb)
                             read_status, response_headers, response_body = read_resp
                             last_resp = read_resp
@@ -1314,11 +1371,13 @@ def run_api_assessment(
                                 for f_name in _extract_persisted_fields(decoded_rb, ma_target_path, marker, extra_injected):
                                     if f_name not in persisted_fields:
                                         persisted_fields.append(f_name)
+                        elif effective_rb:
+                            detail = f"{write_method} HTTP {write_status}; чтение пропущено (резерв cleanup)"
                         else:
                             detail = f"{write_method} HTTP {write_status}; проверка ответа записи"
 
                         if persisted_fields:
-                            rb_note = f", затем GET {urlsplit(effective_rb).path or '/'}" if effective_rb else " в ответе записи"
+                            rb_note = f", затем GET {urlsplit(effective_rb).path or '/'}" if (effective_rb and "GET HTTP" in detail) else " в ответе записи"
                             findings.append(_finding(
                                 "api.mass-assignment",
                                 "low",
@@ -1328,24 +1387,21 @@ def run_api_assessment(
                             ))
 
                         if state["cleanup"]:
-                            cleanup_target = resolved_loc or explicit_rb or (url if write_method in ("PUT", "PATCH") else "")
-                            if cleanup_target:
-                                c_parsed = _url(cleanup_target)
-                                if _mutation_allowed(c_parsed, scope_text):
-                                    if write_method == "POST" and cleanup_target != url:
-                                        c_st, _, _ = fetch(cleanup_target, "DELETE", read_body=False)
-                                        detail += f"; cleanup DELETE HTTP {c_st}"
-                                    elif write_method in ("PUT", "PATCH"):
-                                        c_st, _, _ = fetch(
-                                            cleanup_target,
-                                            write_method,
-                                            json.dumps(j_body, ensure_ascii=False).encode("utf-8"),
-                                            req_content_type="application/json",
-                                            read_body=False,
-                                        )
-                                        detail += f"; cleanup {write_method} HTTP {c_st}"
-                                else:
+                            if write_method == "POST":
+                                if post_cleanup_target and count < MAX_API_REQUESTS:
+                                    c_st, _, _ = fetch(post_cleanup_target, "DELETE", read_body=False)
+                                    detail += f"; cleanup DELETE HTTP {c_st}"
+                                elif post_cleanup_skipped_scope:
                                     detail += "; cleanup пропущен (URL вне «Разрешённые изменения»)"
+                            elif write_method in ("PUT", "PATCH") and count < MAX_API_REQUESTS:
+                                c_st, _, _ = fetch(
+                                    url,
+                                    write_method,
+                                    json.dumps(j_body, ensure_ascii=False).encode("utf-8"),
+                                    req_content_type="application/json",
+                                    read_body=False,
+                                )
+                                detail += f"; cleanup {write_method} HTTP {c_st}"
 
                 elif check == "rate_limit":
                     diag_method = "GET"
@@ -1514,7 +1570,9 @@ def run_api_assessment(
                         else:
                             last_spec_status = 0
                             for cand_url in candidates[:3]:
-                                resp_spec = fetch(cand_url, "GET")
+                                resp_spec = fetch(
+                                    cand_url, "GET", max_bytes=MAX_OPENAPI_BYTES
+                                )
                                 last_resp = resp_spec
                                 s_st, s_rh, s_rb = resp_spec
                                 last_spec_status = s_st
@@ -1562,7 +1620,7 @@ def run_api_assessment(
                             target_status, target_headers, target_body = resp_t
                         http_error = target_status >= 500
 
-                        if not http_error:
+                        if not http_error and not fetched_url_directly:
                             match_info = match_openapi_operation(parsed_spec, url, req_method)
                             drift_reasons = list(match_info["drift_reasons"])
                             resp_ver = (
@@ -1585,7 +1643,11 @@ def run_api_assessment(
                             if 200 <= target_status < 300:
                                 target_json = _json_response(target_headers, target_body)
                                 if target_json is not None and match_info["operation"] is not None:
-                                    diff = compare_response_against_schema(match_info["operation"], target_json)
+                                    diff = compare_response_against_schema(
+                                        match_info["operation"],
+                                        target_json,
+                                        status_code=target_status,
+                                    )
                                     undoc = diff.get("undocumented_fields") or []
                                     if undoc:
                                         findings.append(_finding(
@@ -1623,11 +1685,17 @@ def run_api_assessment(
                 })
             except _ApiBudgetExhausted as exc:
                 budget_detail = str(exc)
-                status_label = "finding" if len(findings) > before else "inconclusive"
+                has_new_finding = len(findings) > before
+                status_label = "finding" if has_new_finding else "inconclusive"
+                err_detail = (
+                    f"{detail}; {budget_detail}"
+                    if (has_new_finding and detail)
+                    else budget_detail
+                )
                 results.append({
                     "scenario": check,
                     "status": status_label,
-                    "detail": budget_detail,
+                    "detail": err_detail,
                     "diagnostics": _make_api_diag(
                         check,
                         req_m=diag_method,
@@ -1672,4 +1740,4 @@ def run_api_assessment(
     }
     if spec_summary is not None:
         output["spec_summary"] = spec_summary
-    return output
+    return _scrub_setup_secrets_output(output, setup_secrets)

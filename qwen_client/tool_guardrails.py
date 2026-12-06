@@ -25,12 +25,24 @@ from qwen_client.config import (
     get_client_override,
     show as _default_show,
 )
+from qwen_client.redaction import (
+    _CUSTOM_HEADER_WORD_RE,
+    _SECRET_HEADER_WORDS,
+    collect_auth_value_secrets as _collect_auth_value_secrets,
+    collect_cookie_value_secrets as _collect_cookie_value_secrets,
+    collect_custom_header_secrets as _collect_custom_header_secrets,
+    collect_raw_request_secrets as _collect_raw_request_secrets,
+    collect_url_secrets as _collect_url_password_secrets,
+    extract_assessment_secrets as _extract_assessment_secrets,
+)
 from qwen_client.rpc_protocol import (
     _rpc_emit,
     _wait_for_approval as _default_wait_for_approval,
     get_assessment_dispatcher,
     reset_assessment_dispatcher,
+    reset_assessment_secrets,
     set_assessment_dispatcher,
+    set_assessment_secrets,
 )
 
 _ORIG_READ_SCOPE = _default_read_scope
@@ -61,27 +73,6 @@ _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS = frozenset(
     {"url", "request_method", "parameter_location", "content_type", "body", "raw_request"}
 )
 _ASSESSMENT_RAW_SECRET_HEADERS = _SENSITIVE_HEADER_NAMES
-_CUSTOM_HEADER_WORD_RE = re.compile(r"[A-Za-z0-9]+")
-_SECRET_HEADER_WORDS = frozenset(
-    {
-        "auth",
-        "authorization",
-        "token",
-        "key",
-        "apikey",
-        "secret",
-        "password",
-        "passwd",
-        "pwd",
-        "cookie",
-        "session",
-        "jwt",
-        "csrf",
-        "xsrf",
-        "bearer",
-        "signature",
-    }
-)
 MAX_ASSESSMENT_RUNS_PER_TURN = 6
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READ_ONLY_RAW_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -261,23 +252,17 @@ def _resolve_host_ips(host: str) -> set[str]:
 
 
 def _is_blocked_metadata_candidate(candidate: str) -> bool:
-    """Return True if candidate is a blocked metadata host or link-local/metadata IP."""
+    """Return True if candidate is a blocked metadata host or non-global/link-local/reserved IP."""
     if not candidate:
         return False
-    if candidate in _BLOCKED_METADATA_HOSTS:
+    norm = _strip_host_brackets_and_zone(candidate)
+    if norm in _BLOCKED_METADATA_HOSTS:
         return True
-    if candidate.endswith(".metadata.google.internal") or candidate.endswith(".metadata.goog"):
+    if norm.endswith(".metadata.google.internal") or norm.endswith(".metadata.goog"):
         return True
-    try:
-        ip_obj = ipaddress.ip_address(candidate)
-    except ValueError:
-        return False
-    if ip_obj.is_link_local or str(ip_obj) in _BLOCKED_METADATA_HOSTS:
-        return True
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        mapped = ip_obj.ipv4_mapped
-        if mapped.is_link_local or str(mapped) in _BLOCKED_METADATA_HOSTS:
-            return True
+    classified = _classify_assessment_ip(norm)
+    if classified is not None:
+        return classified[0] in _ASSESSMENT_BLOCKED_CATEGORIES
     return False
 
 
@@ -309,7 +294,6 @@ def _extract_allowed_scope_text(scope_text: str) -> str:
 
         stripped = line.strip()
         if not stripped:
-            in_neg_list = False
             continue
 
         if in_neg_list:
@@ -321,11 +305,7 @@ def _extract_allowed_scope_text(scope_text: str) -> str:
             in_neg_list = True
             continue
 
-        neg_match = _NEG_CLAUSE_RE.search(line)
-        if neg_match:
-            prefix = line[: neg_match.start()].strip()
-            if prefix:
-                kept.append(prefix)
+        if _NEG_CLAUSE_RE.search(line):
             continue
 
         kept.append(line)
@@ -345,6 +325,13 @@ def _strip_host_port(raw_host: str) -> str:
     cleaned = raw_host.strip()
     if not cleaned:
         return ""
+    if "://" in cleaned:
+        try:
+            parsed = urllib.parse.urlsplit(cleaned)
+            if parsed.hostname:
+                return parsed.hostname
+        except ValueError:
+            pass
     try:
         parsed = urllib.parse.urlsplit(f"//{cleaned}")
         if parsed.hostname:
@@ -447,7 +434,12 @@ def _classify_assessment_ip(
         return "loopback", ip_obj
     if any(ip_obj in net for net in _ASSESSMENT_PRIVATE_NETWORKS):
         return "private", ip_obj
-    if ip_obj.is_reserved or any(ip_obj in net for net in _ASSESSMENT_RESERVED_NETWORKS):
+    if (
+        getattr(ip_obj, "is_site_local", False)
+        or ip_obj.is_reserved
+        or any(ip_obj in net for net in _ASSESSMENT_RESERVED_NETWORKS)
+        or not ip_obj.is_global
+    ):
         return "reserved", ip_obj
     return "public", ip_obj
 
@@ -706,8 +698,14 @@ def _check_assessment_host(
                 )
         return ip_validator(tool_name, norm_host, str(ip_obj))
 
-    is_localhost = norm_host == "localhost" or norm_host.endswith(".localhost")
-    if is_localhost and not (explicit_localhost or norm_host in optin_hosts):
+    is_exact_localhost = norm_host == "localhost"
+    is_sub_localhost = norm_host.endswith(".localhost")
+    if is_exact_localhost and not (explicit_localhost or "localhost" in optin_hosts):
+        return (
+            f"Ошибка безопасности: обращение к локальному хосту {norm_host} "
+            f"заблокировано для {tool_name} (не указан в SCOPE.md)."
+        )
+    if is_sub_localhost and norm_host not in optin_hosts:
         return (
             f"Ошибка безопасности: обращение к локальному хосту {norm_host} "
             f"заблокировано для {tool_name} (не указан в SCOPE.md)."
@@ -735,26 +733,85 @@ def _check_metadata_host(
             optin_hosts=optin_hosts,
             explicit_localhost=explicit_localhost,
         )
-    candidates, is_ip = _parse_ip_candidates(raw_host)
-    for candidate in candidates:
-        if _is_blocked_metadata_candidate(candidate) and not _scope_allows_host(
-            scope_text, candidate
-        ):
-            return (
-                f"Ошибка безопасности: обращение к metadata/link-local хосту {candidate} "
-                f"заблокировано для {tool_name} (не указан в SCOPE.md)."
-            )
-    if not is_ip and raw_host.strip():
-        host = raw_host.strip().lower().rstrip(".")
-        for resolved_ip in _resolve_host_ips(host):
-            if _is_blocked_metadata_candidate(resolved_ip) and not _scope_allows_host(
-                scope_text, resolved_ip
-            ):
+    norm_host = _strip_host_brackets_and_zone(raw_host)
+    if not norm_host:
+        return f"Ошибка безопасности: пустой хост в {tool_name}."
+    if norm_host in _BLOCKED_METADATA_HOSTS or norm_host.endswith(
+        (".metadata.google.internal", ".metadata.goog")
+    ):
+        return (
+            f"Ошибка безопасности: обращение к metadata хосту {norm_host} "
+            f"заблокировано для {tool_name}."
+        )
+    lit = _parse_ip_literal(raw_host)
+    if lit is not None:
+        ip_obj = _unwrap_ip_address(lit[0])
+        classified = _classify_assessment_ip(str(ip_obj))
+        if classified is not None:
+            category, norm_ip = classified
+            if category in _ASSESSMENT_BLOCKED_CATEGORIES:
                 return (
-                    f"Ошибка безопасности: хост {host} разрешается в заблокированный адрес "
-                    f"{resolved_ip} для {tool_name} (не указан в SCOPE.md)."
+                    f"Ошибка безопасности: запрос к запрещённому адресу ({category}) "
+                    f"{norm_ip} заблокирован для {tool_name}."
                 )
+            if not lit[1] and category != "public":
+                return (
+                    f"Ошибка безопасности: некорректный/обфусцированный IP-литерал "
+                    f"{raw_host} заблокирован для {tool_name}."
+                )
+        return None
+    for resolved_ip in _resolve_host_ips(norm_host):
+        if _is_blocked_metadata_candidate(resolved_ip):
+            return (
+                f"Ошибка безопасности: хост {norm_host} разрешается в заблокированный адрес "
+                f"{resolved_ip} для {tool_name}."
+            )
     return None
+
+
+def _split_http_url(
+    tool_name: str,
+    raw_url: str,
+    *,
+    allow_about_blank: bool = False,
+    require_safe_path: bool = True,
+) -> tuple[urllib.parse.SplitResult | None, str | None, bool]:
+    """Parse and validate HTTP(S) URL syntax, rejecting userinfo, fragments, control chars, and bad paths."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None, f"Ошибка безопасности: пустой URL в {tool_name}.", False
+    if allow_about_blank and cleaned.lower() == "about:blank":
+        return None, None, True
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None, f"Ошибка безопасности: недопустимый URL в {tool_name}.", False
+    if "#" in cleaned:
+        return None, f"Ошибка безопасности: фрагмент URL (#) запрещён в {tool_name}.", False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None, f"Ошибка безопасности: некорректный URL в {tool_name}.", False
+    scheme = (parsed.scheme or "").lower()
+    if scheme in _BLOCKED_URL_SCHEMES or scheme not in _ALLOWED_URL_SCHEMES:
+        return (
+            None,
+            (
+                f"Ошибка безопасности: запрещённая схема URL {scheme!r} для инструмента {tool_name} "
+                "(разрешены только http:// и https://)."
+            ),
+            False,
+        )
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or (port is not None and port < 1)
+    ):
+        return None, f"Ошибка безопасности: некорректный URL в {tool_name}.", False
+    if require_safe_path and not _safe_url_path(parsed.path):
+        return None, f"Ошибка безопасности: недопустимый путь URL в {tool_name}.", False
+    return parsed, None, False
 
 
 def _check_single_url_value(
@@ -765,31 +822,19 @@ def _check_single_url_value(
     allow_about_blank: bool,
     assessment_policy: tuple | None = None,
 ) -> str | None:
-    cleaned = raw_url.strip()
-    if not cleaned:
-        return f"Ошибка безопасности: пустой URL в {tool_name}."
-    if allow_about_blank and cleaned.lower() == "about:blank":
+    parsed, err, is_blank = _split_http_url(
+        tool_name,
+        raw_url,
+        allow_about_blank=allow_about_blank,
+        require_safe_path=(assessment_policy is not None),
+    )
+    if is_blank:
         return None
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        return f"Ошибка безопасности: недопустимый URL в {tool_name}."
-    try:
-        parsed = urllib.parse.urlsplit(cleaned)
-        port = parsed.port
-    except ValueError:
-        return f"Ошибка безопасности: некорректный URL в {tool_name}."
-    scheme = (parsed.scheme or "").lower()
-    if scheme in _BLOCKED_URL_SCHEMES or scheme not in _ALLOWED_URL_SCHEMES:
-        return (
-            f"Ошибка безопасности: запрещённая схема URL {scheme!r} для инструмента {tool_name} "
-            "(разрешены только http:// и https://)."
-        )
-    if not parsed.hostname or (port is not None and port < 1):
-        return f"Ошибка безопасности: некорректный URL в {tool_name}."
-    if assessment_policy is not None and not _safe_url_path(parsed.path):
-        return f"Ошибка безопасности: недопустимый путь URL в {tool_name}."
+    if err is not None or parsed is None:
+        return err
     return _check_metadata_host(
         tool_name,
-        parsed.hostname,
+        parsed.hostname or "",
         scope_text=scope_text,
         assessment_policy=assessment_policy,
     )
@@ -801,6 +846,107 @@ def _hosts_match(raw_host: str, expected_host: str) -> bool:
     return bool(cand_a & cand_b)
 
 
+def _validate_single_authority_token(
+    tool_name: str,
+    raw_token: str,
+    *,
+    header_name: str,
+    scope_text: str,
+    assessment_policy: tuple | None = None,
+    expected_host: str | None = None,
+    source_label: str = "raw_request",
+) -> str | None:
+    token = raw_token.strip()
+    if (
+        not token
+        or "://" in token
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in token)
+        or any(ch in token for ch in ("/", "?", "#", "@", ","))
+    ):
+        return (
+            f"Ошибка безопасности: некорректный заголовок {header_name} в "
+            f"{source_label} для {tool_name}."
+        )
+    try:
+        parsed_auth = urllib.parse.urlsplit(f"//{token}")
+        _ = parsed_auth.port
+    except ValueError:
+        return (
+            f"Ошибка безопасности: некорректный порт в {header_name} для {tool_name}."
+        )
+    hdr_host = _strip_host_port(token)
+    err = _check_metadata_host(
+        tool_name,
+        hdr_host,
+        scope_text=scope_text,
+        assessment_policy=assessment_policy,
+    )
+    if err is not None:
+        return err
+    if (
+        expected_host
+        and hdr_host
+        and not _hosts_match(hdr_host, expected_host)
+    ):
+        return (
+            f"Ошибка безопасности: Host в {source_label} не совпадает с URL цели в {tool_name}."
+        )
+    return None
+
+
+def _validate_host_header_field(
+    tool_name: str,
+    hdr_lower: str,
+    hdr_val: str,
+    *,
+    scope_text: str,
+    assessment_policy: tuple | None = None,
+    expected_host: str | None = None,
+    source_label: str = "raw_request",
+) -> str | None:
+    if hdr_lower == "host":
+        return _validate_single_authority_token(
+            tool_name,
+            hdr_val,
+            header_name="Host",
+            scope_text=scope_text,
+            assessment_policy=assessment_policy,
+            expected_host=expected_host,
+            source_label=source_label,
+        )
+    if hdr_lower == "x-forwarded-host":
+        parts = hdr_val.split(",")
+        for part in parts:
+            err = _validate_single_authority_token(
+                tool_name,
+                part,
+                header_name="X-Forwarded-Host",
+                scope_text=scope_text,
+                assessment_policy=assessment_policy,
+                expected_host=None,
+                source_label=source_label,
+            )
+            if err is not None:
+                return err
+        return None
+    if hdr_lower == "forwarded":
+        for match in _FORWARDED_HOST_RE.finditer(hdr_val):
+            fwd_host = match.group(1) or match.group(2) or ""
+            if fwd_host:
+                err = _validate_single_authority_token(
+                    tool_name,
+                    fwd_host,
+                    header_name="Forwarded",
+                    scope_text=scope_text,
+                    assessment_policy=assessment_policy,
+                    expected_host=None,
+                    source_label=source_label,
+                )
+                if err is not None:
+                    return err
+    return None
+
+
 def _validate_raw_http_request(
     tool_name: str,
     raw_http: str,
@@ -810,54 +956,65 @@ def _validate_raw_http_request(
     expected_host: str | None = None,
 ) -> str | None:
     """Inspect HTTP request-line target and all headers up to the header/body boundary."""
-    lines = raw_http.lstrip("\r\n").splitlines()
-    if not lines:
+    if not raw_http:
         return None
+    if raw_http[0] in (" ", "\t"):
+        return f"Ошибка безопасности: недопустимые пробельные символы в начале raw_request для {tool_name}."
+    lines = raw_http.splitlines()
+    if not lines or not lines[0].strip() or lines[0][0] in (" ", "\t"):
+        return f"Ошибка безопасности: некорректная строка запроса raw_request в {tool_name}."
 
     req_parts = lines[0].split()
-    if len(req_parts) >= 2:
-        method = req_parts[0].upper()
-        req_target = req_parts[1]
-        if method == "CONNECT":
-            target_host = _strip_host_port(req_target)
-            err = _check_metadata_host(
-                tool_name,
-                target_host,
-                scope_text=scope_text,
-                assessment_policy=assessment_policy,
+    if len(req_parts) < 2:
+        return f"Ошибка безопасности: некорректная строка запроса raw_request в {tool_name}."
+    method = req_parts[0].upper()
+    req_target = req_parts[1]
+    if method == "CONNECT":
+        if (
+            "://" in req_target
+            or any(ch in req_target for ch in ("/", "?", "#", "@", "\\", "\x00"))
+        ):
+            return f"Ошибка безопасности: некорректная цель CONNECT в {tool_name}."
+        target_host = _strip_host_port(req_target)
+        err = _check_metadata_host(
+            tool_name,
+            target_host,
+            scope_text=scope_text,
+            assessment_policy=assessment_policy,
+        )
+        if err is not None:
+            return err
+        if expected_host and not _hosts_match(target_host, expected_host):
+            return (
+                f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
             )
-            if err is not None:
-                return err
-            if expected_host and not _hosts_match(target_host, expected_host):
+    elif req_target.startswith("//") or "\\" in req_target or "\x00" in req_target:
+        return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
+    elif "://" in req_target or (
+        ":" in req_target and not req_target.startswith("/")
+    ):
+        err = _check_single_url_value(
+            tool_name,
+            req_target,
+            scope_text=scope_text,
+            allow_about_blank=False,
+            assessment_policy=assessment_policy,
+        )
+        if err is not None:
+            return err
+        if expected_host:
+            try:
+                req_host = urllib.parse.urlsplit(req_target.strip()).hostname or ""
+            except ValueError:
+                req_host = ""
+            if not req_host or not _hosts_match(req_host, expected_host):
                 return (
                     f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
                 )
-        elif "://" in req_target or (
-            ":" in req_target
-            and req_target.split(":", 1)[0].lower() in _BLOCKED_URL_SCHEMES
-        ):
-            err = _check_single_url_value(
-                tool_name,
-                req_target,
-                scope_text=scope_text,
-                allow_about_blank=False,
-                assessment_policy=assessment_policy,
-            )
-            if err is not None:
-                return err
-            if expected_host:
-                try:
-                    req_host = urllib.parse.urlsplit(req_target.strip()).hostname or ""
-                except ValueError:
-                    req_host = ""
-                if not req_host or not _hosts_match(req_host, expected_host):
-                    return (
-                        f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
-                    )
-        elif assessment_policy is not None:
-            path_part = req_target.split("?", 1)[0]
-            if not _safe_url_path(path_part):
-                return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
+    elif assessment_policy is not None:
+        path_part = req_target.split("?", 1)[0]
+        if not _safe_url_path(path_part):
+            return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
 
     for line in lines[1:]:
         if line == "":
@@ -866,37 +1023,17 @@ def _validate_raw_http_request(
             continue
         hdr_name, hdr_val = line.split(":", 1)
         hdr_lower = hdr_name.strip().lower()
-        if hdr_lower in ("host", "x-forwarded-host"):
-            hdr_host = _strip_host_port(hdr_val)
-            err = _check_metadata_host(
-                tool_name,
-                hdr_host,
-                scope_text=scope_text,
-                assessment_policy=assessment_policy,
-            )
-            if err is not None:
-                return err
-            if (
-                hdr_lower == "host"
-                and expected_host
-                and hdr_host
-                and not _hosts_match(hdr_host, expected_host)
-            ):
-                return (
-                    f"Ошибка безопасности: Host в raw_request не совпадает с URL цели в {tool_name}."
-                )
-        elif hdr_lower == "forwarded":
-            for match in _FORWARDED_HOST_RE.finditer(hdr_val):
-                fwd_host = match.group(1) or match.group(2) or ""
-                if fwd_host:
-                    err = _check_metadata_host(
-                        tool_name,
-                        _strip_host_port(fwd_host),
-                        scope_text=scope_text,
-                        assessment_policy=assessment_policy,
-                    )
-                    if err is not None:
-                        return err
+        err = _validate_host_header_field(
+            tool_name,
+            hdr_lower,
+            hdr_val,
+            scope_text=scope_text,
+            assessment_policy=assessment_policy,
+            expected_host=expected_host,
+            source_label="raw_request",
+        )
+        if err is not None:
+            return err
     return None
 
 
@@ -957,6 +1094,16 @@ def _is_mutating_assessment(args: dict) -> bool:
         explicit_get = (raw_method == "GET") if raw_method else (norm_req_method == "GET")
         if not explicit_get:
             return True
+    if isinstance(checks, list) and "ssrf_probe" in checks:
+        param_loc = str(args.get("parameter_location") or "").strip().lower()
+        if param_loc in ("json", "form") or bool(args.get("json_body")) or bool(args.get("body")):
+            return True
+    if (
+        str(args.get("mode") or "").strip().lower() == "access"
+        and str(args.get("access_kind") or "").strip().lower() == "function"
+        and args.get("verb_tampering", True) is not False
+    ):
+        return True
     for acct_key in ("owner", "other"):
         acct = args.get(acct_key)
         if not isinstance(acct, dict):
@@ -1007,64 +1154,30 @@ def _validate_custom_headers(
         hdr_lower = k.strip().lower()
         if hdr_lower in ("transfer-encoding", "content-length"):
             return f"Ошибка безопасности: заголовок {k.strip()} запрещён в custom_headers для {tool_name}."
-        if hdr_lower in ("host", "x-forwarded-host"):
-            hdr_host = _strip_host_port(v)
-            err = _check_metadata_host(
-                tool_name,
-                hdr_host,
-                scope_text=scope_text,
-                assessment_policy=assessment_policy,
-            )
-            if err is not None:
-                return err
-            if (
-                hdr_lower == "host"
-                and expected_host
-                and hdr_host
-                and not _hosts_match(hdr_host, expected_host)
-            ):
-                return (
-                    f"Ошибка безопасности: Host в custom_headers не совпадает с URL цели в {tool_name}."
-                )
-        elif hdr_lower == "forwarded":
-            for match in _FORWARDED_HOST_RE.finditer(v):
-                fwd_host = match.group(1) or match.group(2) or ""
-                if fwd_host:
-                    err = _check_metadata_host(
-                        tool_name,
-                        _strip_host_port(fwd_host),
-                        scope_text=scope_text,
-                        assessment_policy=assessment_policy,
-                    )
-                    if err is not None:
-                        return err
+        err = _validate_host_header_field(
+            tool_name,
+            hdr_lower,
+            v,
+            scope_text=scope_text,
+            assessment_policy=assessment_policy,
+            expected_host=expected_host,
+            source_label="custom_headers",
+        )
+        if err is not None:
+            return err
     return None
 
 
 def _parse_valid_http_url(
     tool_name: str, raw_url: str
 ) -> tuple[urllib.parse.SplitResult | None, str | None]:
-    cleaned = raw_url.strip()
-    if not cleaned:
-        return None, f"Ошибка безопасности: пустой URL в {tool_name}."
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        return None, f"Ошибка безопасности: недопустимый URL в {tool_name}."
-    try:
-        parsed = urllib.parse.urlsplit(cleaned)
-        port = parsed.port
-    except ValueError:
-        return None, f"Ошибка безопасности: некорректный URL в {tool_name}."
-    scheme = (parsed.scheme or "").lower()
-    if scheme in _BLOCKED_URL_SCHEMES or scheme not in _ALLOWED_URL_SCHEMES:
-        return None, (
-            f"Ошибка безопасности: запрещённая схема URL {scheme!r} для инструмента {tool_name} "
-            "(разрешены только http:// и https://)."
-        )
-    if not parsed.hostname or (port is not None and port < 1):
-        return None, f"Ошибка безопасности: некорректный URL в {tool_name}."
-    if not _safe_url_path(parsed.path):
-        return None, f"Ошибка безопасности: недопустимый путь URL в {tool_name}."
-    return parsed, None
+    parsed, err, _ = _split_http_url(
+        tool_name,
+        raw_url,
+        allow_about_blank=False,
+        require_safe_path=True,
+    )
+    return parsed, err
 
 
 def _validate_scoped_optional_url(
@@ -1373,134 +1486,6 @@ def _read_caido_access_token() -> str:
     return tokens[0] if tokens else ""
 
 
-def _collect_auth_value_secrets(out: list[str], value: object) -> None:
-    if not isinstance(value, str):
-        return
-    cleaned = value.strip()
-    if not cleaned:
-        return
-    out.append(cleaned)
-    parts = cleaned.split(None, 1)
-    if len(parts) == 2 and parts[1].strip():
-        out.append(parts[1].strip())
-
-
-def _collect_cookie_value_secrets(out: list[str], value: object) -> None:
-    if not isinstance(value, str):
-        return
-    cleaned = value.strip()
-    if not cleaned:
-        return
-    out.append(cleaned)
-    for segment in cleaned.split(";"):
-        part = segment.strip()
-        if not part:
-            continue
-        out.append(part)
-        if "=" in part:
-            _, cval = part.split("=", 1)
-            cval_clean = cval.strip()
-            if cval_clean:
-                out.append(cval_clean)
-
-
-def _collect_raw_request_secrets(out: list[str], raw_http: object) -> None:
-    if not isinstance(raw_http, str) or not raw_http:
-        return
-    lines = raw_http.lstrip("\r\n").splitlines()
-    for line in lines[1:]:
-        if line == "":
-            break
-        if ":" not in line:
-            continue
-        hdr_name, hdr_val = line.split(":", 1)
-        hdr_lower = hdr_name.strip().lower()
-        if hdr_lower not in _ASSESSMENT_RAW_SECRET_HEADERS:
-            continue
-        if hdr_lower == "cookie":
-            _collect_cookie_value_secrets(out, hdr_val)
-        else:
-            _collect_auth_value_secrets(out, hdr_val)
-
-
-def _collect_custom_header_secrets(out: list[str], hdrs: object) -> None:
-    if not isinstance(hdrs, dict):
-        return
-    for key, val in hdrs.items():
-        if not isinstance(key, str) or not isinstance(val, str):
-            continue
-        kl = key.strip().lower()
-        if kl == "cookie":
-            _collect_cookie_value_secrets(out, val)
-        elif kl in _ASSESSMENT_RAW_SECRET_HEADERS or any(
-            w in _SECRET_HEADER_WORDS for w in _CUSTOM_HEADER_WORD_RE.findall(kl)
-        ):
-            _collect_auth_value_secrets(out, val)
-
-
-def _collect_url_password_secrets(out: list[str], url_val: object) -> None:
-    if isinstance(url_val, str) and url_val.strip():
-        try:
-            parsed = urllib.parse.urlsplit(url_val.strip())
-        except ValueError:
-            parsed = None
-        if parsed is not None and parsed.password:
-            out.append(parsed.password)
-            unq = urllib.parse.unquote(parsed.password)
-            if unq:
-                out.append(unq)
-
-
-def _extract_assessment_secrets(raw_args) -> tuple[str, ...]:
-    """Extract target credentials from assessment_run args so echoed tokens are masked."""
-    args = raw_args
-    if isinstance(raw_args, str):
-        stripped = raw_args.strip()
-        if not stripped:
-            return ()
-        try:
-            args = json.loads(stripped)
-        except ValueError:
-            return ()
-    if not isinstance(args, dict):
-        return ()
-    found: list[str] = []
-    _collect_auth_value_secrets(found, args.get("authorization"))
-    _collect_cookie_value_secrets(found, args.get("cookie"))
-    _collect_raw_request_secrets(found, args.get("raw_request"))
-    _collect_custom_header_secrets(found, args.get("custom_headers"))
-    for acct_key in ("owner", "other"):
-        acct = args.get(acct_key)
-        if not isinstance(acct, dict):
-            continue
-        for key, val in acct.items():
-            if key == "authorization":
-                _collect_auth_value_secrets(found, val)
-            elif key == "cookie":
-                _collect_cookie_value_secrets(found, val)
-            elif key == "raw_request":
-                _collect_raw_request_secrets(found, val)
-            elif key == "custom_headers":
-                _collect_custom_header_secrets(found, val)
-            elif key == "url":
-                _collect_url_password_secrets(found, val)
-            elif key not in _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS and isinstance(val, str):
-                cleaned = val.strip()
-                if cleaned:
-                    found.append(cleaned)
-    setup = args.get("setup_request")
-    if isinstance(setup, dict):
-        _collect_auth_value_secrets(found, setup.get("authorization"))
-        _collect_cookie_value_secrets(found, setup.get("cookie"))
-        _collect_raw_request_secrets(found, setup.get("raw_request"))
-        _collect_custom_header_secrets(found, setup.get("custom_headers"))
-        _collect_custom_header_secrets(found, setup.get("headers"))
-        _collect_url_password_secrets(found, setup.get("url"))
-    for url_key in ("url", "readback_url", "other_url", "openapi_url"):
-        _collect_url_password_secrets(found, args.get(url_key))
-    return tuple(dict.fromkeys(found))
-
-
 def _build_redaction_secrets(extra_secrets=()) -> tuple[str, ...]:
     items: list[str] = []
     for item in extra_secrets or ():
@@ -1669,7 +1654,7 @@ async def _handle_tool_call(
     if (
         isinstance(redact_secrets, set)
         and assessment_secrets
-        and len(redact_secrets) < 256
+        and len(redact_secrets) < 512
     ):
         redact_secrets.update(assessment_secrets)
     secrets = _build_redaction_secrets((*tuple(redact_secrets or ()), *assessment_secrets))
@@ -1790,7 +1775,9 @@ async def _handle_tool_call(
                     if allow is None:
                         return None, True
                     auto_approved = (
-                        bool(bypass_state.get("enabled")) if allow_bypass else False
+                        bool(allow and bypass_state.get("enabled"))
+                        if allow_bypass
+                        else False
                     )
                     _emit_tool_start(
                         call_id,
@@ -1824,6 +1811,7 @@ async def _handle_tool_call(
                         and get_assessment_dispatcher() is None
                     ):
                         disp_token = set_assessment_dispatcher(reader)
+                    sec_token = set_assessment_secrets(secrets)
                     try:
                         out, is_error = await _invoke_call_fn(call_fn, n, args)
                     except asyncio.CancelledError:
@@ -1832,6 +1820,7 @@ async def _handle_tool_call(
                         out = str(exc) or type(exc).__name__
                         is_error = True
                     finally:
+                        reset_assessment_secrets(sec_token)
                         if disp_token is not None:
                             reset_assessment_dispatcher(disp_token)
                 else:

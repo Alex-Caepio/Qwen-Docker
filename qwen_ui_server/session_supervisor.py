@@ -128,6 +128,9 @@ class SessionSupervisor:
             prev_gen = ctrl._session_gen
             ctrl._session_gen += 1
             ctrl._assessment_tool_token = secrets.token_urlsafe(24)
+            cancel_chat = getattr(ctrl, "_cancel_active_assessment_unlocked", None)
+            if callable(cancel_chat):
+                cancel_chat(source="chat", session_gen=prev_gen)
             res = ctrl._active_resources.pop(prev_gen, None)
             prev_thread = ctrl._session_threads.pop(prev_gen, None)
             client_proc = ctrl._client_proc
@@ -409,6 +412,9 @@ class SessionSupervisor:
             if gen != ctrl._session_gen:
                 return
             ctrl._assessment_tool_token = secrets.token_urlsafe(24)
+            cancel_chat = getattr(ctrl, "_cancel_active_assessment_unlocked", None)
+            if callable(cancel_chat):
+                cancel_chat(source="chat", session_gen=gen)
             ctrl._session["status"] = "error"
             ctrl._session["phase"] = "idle"
             ctrl._session["last_error"] = message
@@ -835,6 +841,11 @@ class SessionSupervisor:
                     with ctrl._lock:
                         if gen == ctrl._session_gen:
                             ctrl._assessment_tool_token = secrets.token_urlsafe(24)
+                            cancel_chat = getattr(
+                                ctrl, "_cancel_active_assessment_unlocked", None
+                            )
+                            if callable(cancel_chat):
+                                cancel_chat(source="chat", session_gen=gen)
                             ctrl._session["status"] = "stopped"
                             ctrl._session["phase"] = "idle"
                             ctrl._session["effective_security"] = None

@@ -35,6 +35,7 @@ _MAX_YAML_DEPTH = 32
 _MAX_YAML_ANCHORS = 32
 _MAX_YAML_ALIASES = 64
 _MAX_ENDPOINTS = 200
+_MAX_RESPONSE_FIELDS = 2000
 _HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _VERSION_SEGMENT_RE = re.compile(r"/(v\d+(?:\.\d+)?)(?=/|$)", re.IGNORECASE)
@@ -599,7 +600,7 @@ def _schema_field_paths(
     for combo in ("allOf", "oneOf", "anyOf"):
         branches = schema.get(combo)
         if isinstance(branches, list):
-            for branch in branches[:8]:
+            for branch in branches[:64]:
                 b_paths, b_has = _schema_field_paths(
                     doc, branch, prefix=prefix, depth=depth + 1, seen=seen
                 )
@@ -859,13 +860,32 @@ def parse_openapi_spec(spec_text: str, *, base_url: str = "") -> dict[str, Any]:
                 elif isinstance(consumes, list) and consumes:
                     request_content_type = str(consumes[0])
 
-            # Extract documented 2xx response schema properties
-            response_fields: set[str] = set()
-            has_response_schema = False
+            # Extract documented 2xx / default response schema properties
+            two_xx_fields: set[str] = set()
+            default_fields: set[str] = set()
+            has_two_xx_schema = False
+            has_default_schema = False
+            response_fields_by_status: dict[str, list[str]] = {}
+            response_fields_truncated_by_status: dict[str, bool] = {}
             responses_obj = op.get("responses")
             if isinstance(responses_obj, dict):
-                for code in ("200", "201", "202", "default"):
-                    raw_resp = responses_obj.get(code)
+                norm_responses = {str(k): v for k, v in responses_obj.items()}
+                ordered_codes: list[str] = []
+                for preferred in ("200", "201", "202", "203", "206"):
+                    if preferred in norm_responses:
+                        ordered_codes.append(preferred)
+                for raw_code in sorted(norm_responses):
+                    if (
+                        raw_code not in ordered_codes
+                        and raw_code.isdigit()
+                        and 200 <= int(raw_code) < 300
+                    ):
+                        ordered_codes.append(raw_code)
+                if "default" in norm_responses:
+                    ordered_codes.append("default")
+
+                for code in ordered_codes:
+                    raw_resp = norm_responses.get(code)
                     resp_obj = _resolve_ref(doc, raw_resp)
                     if not isinstance(resp_obj, dict):
                         continue
@@ -882,9 +902,39 @@ def parse_openapi_spec(spec_text: str, *, base_url: str = "") -> dict[str, Any]:
                     if isinstance(resp_schema, dict):
                         fields, has_props = _schema_field_paths(doc, resp_schema)
                         if has_props:
-                            has_response_schema = True
-                            response_fields.update(fields)
-                            break
+                            sorted_code_fields = sorted(fields)
+                            code_trunc = len(sorted_code_fields) > _MAX_RESPONSE_FIELDS
+                            response_fields_by_status[code] = sorted_code_fields[
+                                :_MAX_RESPONSE_FIELDS
+                            ]
+                            if code_trunc:
+                                response_fields_truncated_by_status[code] = True
+                            if code == "default":
+                                has_default_schema = True
+                                default_fields.update(fields)
+                            else:
+                                has_two_xx_schema = True
+                                two_xx_fields.update(fields)
+
+            has_response_schema = has_two_xx_schema or has_default_schema
+            combined_response_fields = (
+                two_xx_fields if has_two_xx_schema else default_fields
+            )
+            sorted_response_fields = (
+                sorted(combined_response_fields) if has_response_schema else []
+            )
+            response_fields_truncated = (
+                len(sorted_response_fields) > _MAX_RESPONSE_FIELDS
+                or (
+                    any(
+                        response_fields_truncated_by_status.get(c)
+                        for c in response_fields_by_status
+                        if c != "default"
+                    )
+                    if has_two_xx_schema
+                    else bool(response_fields_truncated_by_status.get("default"))
+                )
+            )
 
             if "security" in op:
                 op_sec = op.get("security")
@@ -917,7 +967,10 @@ def parse_openapi_spec(spec_text: str, *, base_url: str = "") -> dict[str, Any]:
                     "request_content_type": request_content_type,
                     "sample_body": sample_body,
                     "request_fields": request_fields,
-                    "response_fields": sorted(response_fields)[:80] if has_response_schema else [],
+                    "response_fields": sorted_response_fields[:_MAX_RESPONSE_FIELDS],
+                    "response_fields_truncated": response_fields_truncated,
+                    "response_fields_by_status": response_fields_by_status,
+                    "response_fields_truncated_by_status": response_fields_truncated_by_status,
                 }
             )
             if len(endpoints) >= _MAX_ENDPOINTS:
@@ -1071,12 +1124,25 @@ def _collect_actual_paths(
 
 
 def compare_response_against_schema(
-    operation: dict[str, Any] | None, response_json: Any
+    operation: dict[str, Any] | None,
+    response_json: Any,
+    *,
+    status_code: int | None = None,
 ) -> dict[str, Any]:
     """Compare live JSON response property paths against documented OpenAPI response_fields."""
     if not isinstance(operation, dict):
         return {"documented": False, "undocumented_fields": []}
-    raw_documented = operation.get("response_fields") or []
+    code_key = str(status_code) if status_code is not None else ""
+    by_status = operation.get("response_fields_by_status") or {}
+    trunc_by_status = operation.get("response_fields_truncated_by_status") or {}
+    if code_key and (code_key in by_status or code_key in trunc_by_status):
+        if trunc_by_status.get(code_key):
+            return {"documented": False, "undocumented_fields": [], "truncated": True}
+        raw_documented = by_status.get(code_key) or []
+    else:
+        if operation.get("response_fields_truncated"):
+            return {"documented": False, "undocumented_fields": [], "truncated": True}
+        raw_documented = operation.get("response_fields") or []
     if not raw_documented:
         return {"documented": False, "undocumented_fields": []}
     documented = set(raw_documented)
@@ -1092,10 +1158,13 @@ def compare_response_against_schema(
                 break
 
     actual_paths = _collect_actual_paths(target_payload)
+    ancestor_prefixes: set[str] = set()
+    for d in documented:
+        parts = d.split(".")
+        for i in range(1, len(parts)):
+            ancestor_prefixes.add(".".join(parts[:i]))
     # Identify untyped object containers (key is in documented, and no documented subkey "key.*")
-    untyped_containers = {
-        d for d in documented if not any(other.startswith(f"{d}.") for other in documented)
-    }
+    untyped_containers = documented - ancestor_prefixes
 
     undocumented: list[str] = []
     for path in sorted(actual_paths):
@@ -1106,7 +1175,7 @@ def compare_response_against_schema(
         if any(".".join(parts[:i]) in untyped_containers for i in range(1, len(parts))):
             continue
         # Also skip intermediate container if a deeper documented child exists (handled normally)
-        if any(d.startswith(f"{path}.") for d in documented):
+        if path in ancestor_prefixes:
             continue
         undocumented.append(path)
 

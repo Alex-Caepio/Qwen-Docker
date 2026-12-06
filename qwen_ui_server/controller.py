@@ -16,12 +16,13 @@ import time
 import urllib.parse
 import uuid
 
-from qwen_common import _SENSITIVE_HEADER_NAMES
+from qwen_common import _SENSITIVE_QUERY_KEYS
 
 from .assessment_runner import (
     AssessmentInputError,
     AssessmentTimedOut,
     ResponseTooLarge,
+    _collect_setup_secrets,
     get_assessment_catalog,
     run_access_comparison,
     run_assessment,
@@ -68,7 +69,7 @@ from .host_probe import (
     read_scope_safe,
     write_scope_inplace,
 )
-from .http_client import SSRFBlockedError, build_safe_opener
+from .http_client import SSRFBlockedError, build_safe_opener, is_sensitive_header_name
 from .llm_probe import fallback_models_for, fetch_llm_models
 from .openapi_assessment import fetch_and_parse_openapi_spec, parse_openapi_spec
 from .rpc_reducer import RpcEventReducer, new_assistant_message, truncate_tool_output
@@ -76,26 +77,77 @@ from .runners import BuildRunner, CaidoLoginRunner
 from .session_supervisor import SessionSupervisor
 
 
-def _is_sensitive_header_name(name: str) -> bool:
-    low = name.strip().lower()
-    if low in _SENSITIVE_HEADER_NAMES:
-        return True
-    return any(
-        marker in low
-        for marker in (
-            "api-key",
-            "apikey",
-            "api_key",
-            "auth",
-            "token",
-            "secret",
-            "cookie",
-            "session",
-            "pass",
-            "csrf",
-            "xsrf",
-        )
-    )
+_is_sensitive_header_name = is_sensitive_header_name
+_AUTH_SCHEME_PREFIXES = ("bearer", "basic", "token", "apikey", "api-key", "oauth")
+
+
+def _is_trackable_secret_token(val: str) -> bool:
+    s = val.strip()
+    if len(s) < 6:
+        return False
+    low = s.lower()
+    if low in ("true", "false", "null", "none", "undefined"):
+        return False
+    if s.isalpha() and len(s) < 10:
+        return False
+    return True
+
+
+def _append_header_secret_variants(hdr_name: str, hdr_val: str, out: list[str]) -> None:
+    cleaned = hdr_val.strip()
+    if not cleaned:
+        return
+    out.append(cleaned)
+    low_name = hdr_name.strip().lower()
+    if low_name in ("cookie", "set-cookie"):
+        for part in cleaned.split(";"):
+            if "=" not in part:
+                continue
+            _, raw_v = part.split("=", 1)
+            val = raw_v.strip().strip('"')
+            if _is_trackable_secret_token(val):
+                out.append(val)
+        return
+    parts = cleaned.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() in _AUTH_SCHEME_PREFIXES:
+        bare = parts[1].strip()
+        if _is_trackable_secret_token(bare):
+            out.append(bare)
+
+
+def _extract_raw_request_secrets(raw_request: str, out: list[str]) -> None:
+    if not isinstance(raw_request, str) or not raw_request.strip():
+        return
+    idx_crlf = raw_request.find("\r\n\r\n")
+    idx_lf = raw_request.find("\n\n")
+    if idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf):
+        head = raw_request[:idx_crlf]
+    elif idx_lf != -1:
+        head = raw_request[:idx_lf]
+    else:
+        head = raw_request
+    lines = head.replace("\r\n", "\n").split("\n")
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        hdr_name, hdr_val = line.split(":", 1)
+        if _is_sensitive_header_name(hdr_name):
+            _append_header_secret_variants(hdr_name, hdr_val, out)
+
+
+def _extract_url_secrets(raw_url: str, out: list[str]) -> None:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return
+    try:
+        sp = urllib.parse.urlsplit(raw_url.strip())
+    except ValueError:
+        return
+    if sp.password and _is_trackable_secret_token(sp.password):
+        out.append(sp.password)
+    if sp.query:
+        for k, v in urllib.parse.parse_qsl(sp.query, keep_blank_values=True):
+            if k.strip().lower() in _SENSITIVE_QUERY_KEYS and _is_trackable_secret_token(v):
+                out.append(v.strip())
 
 
 def _extract_dict_secrets(obj: object, out: list[str]) -> None:
@@ -104,7 +156,7 @@ def _extract_dict_secrets(obj: object, out: list[str]) -> None:
     for key in ("authorization", "cookie"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
-            out.append(val.strip())
+            _append_header_secret_variants(key, val, out)
     for hdr_map_key in ("custom_headers", "headers"):
         hdr_map = obj.get(hdr_map_key)
         if isinstance(hdr_map, dict):
@@ -115,7 +167,14 @@ def _extract_dict_secrets(obj: object, out: list[str]) -> None:
                     and hdr_val.strip()
                     and _is_sensitive_header_name(hdr_name)
                 ):
-                    out.append(hdr_val.strip())
+                    _append_header_secret_variants(hdr_name, hdr_val, out)
+    raw_req = obj.get("raw_request")
+    if isinstance(raw_req, str) and raw_req.strip():
+        _extract_raw_request_secrets(raw_req, out)
+    for url_key in ("url", "other_url", "readback_url", "openapi_url"):
+        url_val = obj.get(url_key)
+        if isinstance(url_val, str) and url_val.strip():
+            _extract_url_secrets(url_val, out)
 
 
 def _assessment_body_secrets(body: dict) -> tuple[str, ...]:
@@ -304,7 +363,7 @@ def _build_assessment_meta(
     """Build the strictly allowlisted, credential-free assessment metadata for SSE."""
     raw_url = body.get("url")
     safe_url = redact_url_credentials(raw_url.strip()) if isinstance(raw_url, str) else ""
-    safe_url = _sanitize_assessment_text(safe_url, extra_secrets)
+    safe_url = _sanitize_assessment_text(safe_url, extra_secrets)[:2048]
     raw_access_kind = body.get("access_kind")
     access_kind = (
         raw_access_kind[:32]
@@ -475,6 +534,9 @@ class AppController:
         self._scope_io_lock = threading.Lock()
         self._assessment_lock = threading.Lock()
         self._assessment_cancel_event = threading.Event()
+        self._active_assessment: dict | None = None
+        self._pending_assessment_cancel: str | None = None
+        self._assessment_rpc_ctx = threading.local()
         self._assessment_tool_token = secrets.token_urlsafe(24)
         self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
@@ -759,6 +821,38 @@ class AppController:
             extra = self._all_known_secrets_unlocked()
         return redact_secret(text, extra_secrets=extra)
 
+    def _cancel_active_assessment_unlocked(
+        self,
+        *,
+        source: str | None = None,
+        session_gen: int | None = None,
+    ) -> bool:
+        """Cancel an in-flight (not yet completed) assessment under self._lock."""
+        active = self._active_assessment
+        if active is not None:
+            if active.get("completed"):
+                return False
+            if source is not None and active.get("source") != source:
+                return False
+            if session_gen is not None:
+                act_gen = active.get("session_gen")
+                if act_gen is None or act_gen != session_gen:
+                    return False
+            active["cancel_event"].set()
+            self._assessment_cancel_event.set()
+            return True
+        if self._assessment_lock.locked():
+            if source is None:
+                self._pending_assessment_cancel = "all"
+                return True
+            if source == "chat":
+                if session_gen is not None:
+                    self._pending_assessment_cancel = f"chat:{session_gen}"
+                elif self._pending_assessment_cancel != "all":
+                    self._pending_assessment_cancel = "chat"
+                return True
+        return False
+
     def run_http_assessment(
         self, body: dict, *, source: str = "ui"
     ) -> tuple[int, dict]:
@@ -775,11 +869,15 @@ class AppController:
         if not self._assessment_lock.acquire(blocking=False):
             return 409, {"error": "Другая проверка уже выполняется."}
         try:
-            if self._shutdown_event.is_set():
-                return 503, {"error": "Сервер завершает работу"}
-            if norm_source == "chat":
-                now_ts = time.monotonic()
-                with self._lock:
+            run_id = uuid.uuid4().hex
+            run_cancel_event = threading.Event()
+            rpc_gen = getattr(self._assessment_rpc_ctx, "session_gen", None)
+            with self._lock:
+                if self._shutdown_event.is_set():
+                    self._pending_assessment_cancel = None
+                    return 503, {"error": "Сервер завершает работу"}
+                if norm_source == "chat":
+                    now_ts = time.monotonic()
                     window_s = max(0.001, float(self._chat_assessment_window_seconds))
                     rpm_limit = int(self.chat_assessment_rpm)
                     while (
@@ -791,6 +889,7 @@ class AppController:
                         rpm_limit <= 0
                         or len(self._chat_assessment_timestamps) >= rpm_limit
                     ):
+                        self._pending_assessment_cancel = None
                         self._append_log_unlocked(
                             "assessment",
                             f"Отклонён запуск проверки из чата: превышен лимит {max(0, rpm_limit)}/мин.",
@@ -802,16 +901,57 @@ class AppController:
                             )
                         }
                     self._chat_assessment_timestamps.append(now_ts)
-            self._assessment_cancel_event.clear()
-            if self._shutdown_event.is_set():
-                self._assessment_cancel_event.set()
 
-            with self._lock:
+                eff_gen = (
+                    rpc_gen
+                    if rpc_gen is not None
+                    else (
+                        self._session_gen
+                        if norm_source == "chat"
+                        and self._session.get("status") in ("starting", "running")
+                        else None
+                    )
+                )
+                pending = self._pending_assessment_cancel
+                self._pending_assessment_cancel = None
+                pre_cancelled = False
+                if pending == "all":
+                    pre_cancelled = True
+                elif pending == "chat" and norm_source == "chat":
+                    pre_cancelled = True
+                elif (
+                    pending is not None
+                    and pending.startswith("chat:")
+                    and norm_source == "chat"
+                    and eff_gen is not None
+                    and pending == f"chat:{eff_gen}"
+                ):
+                    pre_cancelled = True
+                if (
+                    norm_source == "chat"
+                    and rpc_gen is not None
+                    and rpc_gen != self._session_gen
+                ):
+                    pre_cancelled = True
+                if pre_cancelled:
+                    run_cancel_event.set()
+                    self._assessment_cancel_event.set()
+                else:
+                    self._assessment_cancel_event.clear()
+
+                self._active_assessment = {
+                    "run_id": run_id,
+                    "source": norm_source,
+                    "session_gen": eff_gen,
+                    "cancel_event": run_cancel_event,
+                    "completed": False,
+                }
                 known_secrets = self._all_known_secrets_unlocked()
+
             all_secrets = known_secrets + _assessment_body_secrets(body)
             base_meta = _build_assessment_meta(
                 body,
-                run_id=uuid.uuid4().hex,
+                run_id=run_id,
                 source=norm_source,
                 mode=mode,
                 extra_secrets=all_secrets,
@@ -829,6 +969,7 @@ class AppController:
                 )
                 self._emit_event_unlocked("assessment_started", started_payload)
 
+            setup_secrets: list[str] = []
             try:
                 with self._scope_io_lock:
                     scope_text = read_scope_safe(self.scope_path)
@@ -836,13 +977,18 @@ class AppController:
                     "access": run_access_comparison,
                     "api": run_api_assessment,
                 }.get(mode, run_assessment)
-                result = runner(
-                    body,
-                    scope_text,
-                    cancel_event=self._assessment_cancel_event,
-                )
+                with _collect_setup_secrets() as collected_setup_secrets:
+                    setup_secrets = collected_setup_secrets
+                    result = runner(
+                        body,
+                        scope_text,
+                        cancel_event=run_cancel_event,
+                    )
             except AssessmentInputError as exc:
-                safe_err = _sanitize_assessment_text(str(exc), all_secrets)
+                combined_secrets = tuple(
+                    dict.fromkeys(all_secrets + tuple(setup_secrets))
+                )
+                safe_err = _sanitize_assessment_text(str(exc), combined_secrets)
                 finished_payload = {
                     **base_meta,
                     "results": [],
@@ -853,16 +999,21 @@ class AppController:
                     "timestamp": now_utc_iso(),
                 }
                 with self._lock:
+                    if self._active_assessment is not None:
+                        self._active_assessment["completed"] = True
                     self._append_log_unlocked(
                         "assessment",
                         f"Проверка отклонена ({norm_source}, режим={mode}, цель={safe_url}): {safe_err}",
                     )
                     self._emit_event_unlocked("assessment_finished", finished_payload)
-                return 400, {"error": str(exc)}
+                return 400, {"error": safe_err}
             except Exception as exc:
+                combined_secrets = tuple(
+                    dict.fromkeys(all_secrets + tuple(setup_secrets))
+                )
                 safe_err = _sanitize_assessment_text(
                     f"Внутренняя ошибка проверки: {type(exc).__name__}",
-                    all_secrets,
+                    combined_secrets,
                 )
                 finished_payload = {
                     **base_meta,
@@ -874,6 +1025,8 @@ class AppController:
                     "timestamp": now_utc_iso(),
                 }
                 with self._lock:
+                    if self._active_assessment is not None:
+                        self._active_assessment["completed"] = True
                     self._append_log_unlocked(
                         "assessment",
                         f"Сбой проверки ({norm_source}, режим={mode}, цель={safe_url}): {safe_err}",
@@ -881,15 +1034,34 @@ class AppController:
                     self._emit_event_unlocked("assessment_finished", finished_payload)
                 raise
 
-            safe_results, safe_findings = _sanitize_assessment_output(
-                result, all_secrets
+            with self._lock:
+                if self._active_assessment is not None:
+                    self._active_assessment["completed"] = True
+                cancelled = run_cancel_event.is_set()
+                if cancelled:
+                    self._assessment_cancel_event.set()
+
+            combined_secrets = tuple(
+                dict.fromkeys(all_secrets + tuple(setup_secrets))
             )
-            p1_meta = _extract_safe_assessment_p1_meta(result, all_secrets)
+            safe_results, safe_findings = _sanitize_assessment_output(
+                result, combined_secrets
+            )
+            p1_meta = _extract_safe_assessment_p1_meta(result, combined_secrets)
             requests_count = (
                 int(result.get("requests") or 0) if isinstance(result, dict) else 0
             )
-            cancelled = self._assessment_cancel_event.is_set()
             fin_status = "cancelled" if cancelled else "completed"
+            sanitized_result: dict = {
+                "results": safe_results,
+                "findings": safe_findings,
+                "requests": requests_count,
+                **p1_meta,
+            }
+            if cancelled:
+                sanitized_result["status"] = "cancelled"
+                sanitized_result["cancelled"] = True
+
             finished_payload = {
                 **base_meta,
                 **p1_meta,
@@ -907,14 +1079,18 @@ class AppController:
                     f"Проверка {verb} ({norm_source}, режим={mode}, цель={safe_url}, запросов={requests_count}, находок={len(safe_findings)})",
                 )
                 self._emit_event_unlocked("assessment_finished", finished_payload)
-            return 200, result
+            return 200, sanitized_result
         finally:
+            with self._lock:
+                self._active_assessment = None
+                self._pending_assessment_cancel = None
             self._assessment_lock.release()
 
     def cancel_http_assessment(self) -> dict:
         """Signal cancellation for any active host-side HTTP/API assessment."""
-        cancelling = self._assessment_lock.locked()
-        self._assessment_cancel_event.set()
+        with self._lock:
+            cancelling = self._cancel_active_assessment_unlocked()
+            self._assessment_cancel_event.set()
         if cancelling:
             self.append_log("assessment", "Запрошена отмена активной проверки.")
         return {"ok": True, "cancelling": cancelling}
@@ -1694,6 +1870,7 @@ class AppController:
             with self._lock:
                 if gen != self._session_gen or self._shutdown_event.is_set():
                     return
+            self._assessment_rpc_ctx.session_gen = gen
             try:
                 status, payload = self.run_http_assessment(args, source="chat")
             except Exception as exc:
@@ -1701,6 +1878,8 @@ class AppController:
                 payload = {
                     "error": f"Ошибка выполнения проверки: {type(exc).__name__}"
                 }
+            finally:
+                self._assessment_rpc_ctx.session_gen = None
             self._send_rpc_cmd(
                 {
                     "cmd": "assessment_result",
@@ -1821,8 +2000,10 @@ class AppController:
                 return 409, {"error": "Нет активного шага для отмены"}
             snap_gen = self._session_gen
             snap_proc = self._client_proc
-
-        self._assessment_cancel_event.set()
+            self._cancel_active_assessment_unlocked(
+                source="chat", session_gen=snap_gen
+            )
+            self._assessment_cancel_event.set()
         ok, err = self._send_rpc_cmd(
             {"cmd": "cancel"},
             expected_gen=snap_gen,
@@ -2010,7 +2191,9 @@ class AppController:
         if self._shutdown_event.is_set():
             return
         self._shutdown_event.set()
-        self._assessment_cancel_event.set()
+        with self._lock:
+            self._cancel_active_assessment_unlocked()
+            self._assessment_cancel_event.set()
         self._caido_login_runner.stop()
         self._build_runner.shutdown()
         with self._lifecycle_lock:

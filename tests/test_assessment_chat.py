@@ -136,7 +136,7 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
     body = '{"password":"private-body-789","q":"x"}'
     args = {
         "mode": "http",
-        "url": "https://alice:private-password@example.org/search?q=books&api_key=private-query-key#frag",
+        "url": "https://example.org/search?q=books&api_key=private-query-key",
         "scenarios": ["reflection"],
         "parameter": "q",
         "authorization": secret,
@@ -176,7 +176,7 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
     assert len(approval_prompts) == 1
     assert executed == [("assessment_run", args)]
     public = json.dumps({"events": events, "history": history}, ensure_ascii=False)
-    for private in (secret, cookie, "private-body-789", "private-password", "private-query-key", "frag"):
+    for private in (secret, cookie, "private-body-789", "private-query-key"):
         assert private not in public
     assert "https://example.org/search?q=books&api_key=***" in public
     ts = next(event for event in events if event.get("event") == "tool_start")
@@ -186,6 +186,18 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
     assert ts["arguments"]["has_authorization"] is True
     assert ts["arguments"]["has_cookie"] is True
     assert ts["arguments"]["has_custom_headers"] is False
+
+    # URLs containing userinfo or #fragment are rejected before approval/execution
+    for bad_url in (
+        "https://alice:private-password@example.org/search?q=books",
+        "https://example.org/search?q=books#frag",
+    ):
+        err_msg = tool_guardrails._validate_tool_target_url(
+            "assessment_run",
+            {**args, "url": bad_url},
+            scope_text="## Разрешённые цели\n- https://example.org\n",
+        )
+        assert err_msg is not None and "Ошибка безопасности" in err_msg
 
 
 def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
@@ -2169,5 +2181,297 @@ def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
             await disp.close()
 
     asyncio.run(_rpc_malformed())
+
+
+def test_p0_mutating_gating_ollama_history_and_redaction_isolation(monkeypatch):
+    """P0 regressions: access/ssrf_probe gating, Ollama dict arguments, pre-clip redaction, and turn isolation."""
+    from qwen_client import history as qhistory
+
+    events: list[dict] = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc_protocol, "_rpc_emit", events.append)
+    monkeypatch.setattr(
+        rpc,
+        "_read_scope",
+        lambda: "## Разрешённые цели\n- https://example.org\n## Разрешённые изменения\n- https://example.org/api\n",
+    )
+
+    # 1) _is_mutating_assessment gates ssrf_probe with json/form/body and access function verb_tampering
+    assert tool_guardrails._is_mutating_assessment(
+        {"mode": "api", "url": "https://example.org/api", "checks": ["ssrf_probe"], "json_body": '{"url":"https://a.test"}'}
+    ) is True
+    assert tool_guardrails._is_mutating_assessment(
+        {"mode": "api", "url": "https://example.org/api", "checks": ["ssrf_probe"], "parameter_location": "form", "body": "url=https://a.test"}
+    ) is True
+    assert tool_guardrails._is_mutating_assessment(
+        {"mode": "api", "url": "https://example.org/fetch?url=https://a.test", "checks": ["ssrf_probe"]}
+    ) is False
+    assert tool_guardrails._is_mutating_assessment(
+        {"mode": "access", "access_kind": "function", "url": "https://example.org/admin"}
+    ) is True
+    assert tool_guardrails._is_mutating_assessment(
+        {"mode": "access", "access_kind": "function", "verb_tampering": False, "url": "https://example.org/admin"}
+    ) is False
+
+    # 2) Pre-clip redaction prevents mid-secret truncation leaks and handles JSON-escaped errors
+    long_secret = "SECRET_TOKEN_LONG_1234567890ABCDEF"
+    payload = {
+        "results": [],
+        "findings": [
+            {
+                "rule": "api.sensitive-fields",
+                "severity": "info",
+                "title": "Leak",
+                "evidence": ("A" * 265) + long_secret,
+                "recommendation": "R" * 100,
+            }
+        ],
+        "extra": "x" * 3900,
+    }
+    bounded = assessment_tools._bounded_assessment_json(payload, extra_secrets=(long_secret,))
+    assert "SECRET_TOKEN_" not in bounded
+    assert "***" in bounded
+
+    escaped_err = assessment_tools._bounded_assessment_json(
+        {"error": "\n" * 40, "requests": 2}, max_chars=64
+    )
+    parsed_escaped = json.loads(escaped_err)
+    assert len(escaped_err) <= 64
+    assert parsed_escaped["requests"] == 2
+    assert "error" in parsed_escaped
+
+    # 3) _extract_assessment_secrets extracts URL username, query secrets, and custom raw_request headers;
+    #    short/trivial cookie values like theme=light or debug=true do not become standalone secrets
+    extracted = tool_guardrails._extract_assessment_secrets(
+        {
+            "url": "https://sk_live_usersecret99@example.org/api?api_key=query_secret_999",
+            "cookie": "sid=real_cookie_secret_123; theme=light; debug=true",
+            "raw_request": "GET /api?token=raw_q_secret_777 HTTP/1.1\r\nHost: example.org\r\nX-Session-Token: raw_hdr_secret_888\r\n\r\n",
+        }
+    )
+    for expected in (
+        "sk_live_usersecret99",
+        "query_secret_999",
+        "real_cookie_secret_123",
+        "raw_q_secret_777",
+        "raw_hdr_secret_888",
+    ):
+        assert expected in extracted
+    for trivial in ("light", "true"):
+        assert trivial not in extracted
+
+    # 4) Multi-step tool_calls preserve dict arguments in history, format cleanly for OpenAI,
+    #    redact non-assessment calls, and keep session-wide active_secrets isolated across turns
+    non_assess_secret = "Bearer caido-req-secret-444"
+    turn_args = {
+        "mode": "http",
+        "url": "https://example.org/api",
+        "scenarios": ["headers"],
+        "cookie": "sid=turn_cookie_secret_555; theme=light",
+        "custom_headers": {"X-Session-Token": "turn_hdr_secret_666"},
+    }
+    session_secrets = {"sk-session-llm-key"}
+    recorded_histories: list[list[dict]] = []
+    executed_calls: list[tuple[str, dict]] = []
+
+    def chat_fn(h, registry, on_delta=None):
+        recorded_histories.append([dict(m) for m in h])
+        if any(m.get("role") == "tool" for m in h):
+            return {"role": "assistant", "content": "done"}
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tc_assess", "function": {"name": "assessment_run", "arguments": turn_args}},
+                {
+                    "id": "tc_caido",
+                    "function": {
+                        "name": "caido_send_request",
+                        "arguments": {
+                            "raw": f"GET / HTTP/1.1\r\nHost: example.org\r\nAuthorization: {non_assess_secret}\r\n\r\n"
+                        },
+                    },
+                },
+            ],
+        }
+
+    async def call_fn(name, args):
+        executed_calls.append((name, args))
+        if name == "assessment_run":
+            # Simulate response containing cookie/header secrets and literal words "light" / "true"
+            return json.dumps(
+                {
+                    "results": [{"scenario": "headers", "status": "clear", "detail": "light true turn_cookie_secret_555"}],
+                    "findings": [],
+                    "requests": 1,
+                }
+            ), False
+        return f"caido saw {non_assess_secret}", False
+
+    registry = {
+        "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
+        "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+    }
+
+    hist_turn1, _ = asyncio.run(
+        rpc._run_turn(
+            [],
+            "turn 1",
+            registry,
+            chat_fn,
+            call_fn,
+            is_rpc=True,
+            bypass_state={"enabled": True},
+            redact_secrets=session_secrets,
+            max_steps=4,
+        )
+    )
+    # History retains dict arguments for assessment_run and formats cleanly via _format_openai_messages
+    assert len(recorded_histories) == 2
+    step2_asst = next(m for m in recorded_histories[1] if m.get("role") == "assistant")
+    assert isinstance(step2_asst["tool_calls"][0]["function"]["arguments"], dict)
+    formatted_openai = qhistory._format_openai_messages(recorded_histories[1])
+    formatted_asst = next(m for m in formatted_openai if m.get("role") == "assistant")
+    assert isinstance(formatted_asst["tool_calls"][0]["function"]["arguments"], str)
+    # Non-assessment tool_calls in assistant event and history are redacted while execution receives raw args
+    asst_ev = next(e for e in events if e.get("event") == "assistant" and e.get("tool_calls"))
+    assert "caido-req-secret-444" not in json.dumps(asst_ev["tool_calls"])
+    assert "caido-req-secret-444" in executed_calls[1][1]["raw"]
+    # "light" and "true" were NOT corrupted while turn_cookie_secret_555 WAS redacted
+    assess_tool_msg = next(m for m in hist_turn1 if m.get("tool_name") == "assessment_run")
+    assert "light true ***" in assess_tool_msg["content"]
+    assert "turn_cookie_secret_555" not in assess_tool_msg["content"]
+    # Session-wide active_secrets was NOT mutated by turn 1's assessment secrets
+    assert session_secrets == {"sk-session-llm-key"}
+    assert "turn_hdr_secret_666" not in session_secrets
+
+    # End-to-end ContextVar secret propagation through _handle_tool_call -> call_assessment_tool -> _bounded_assessment_json
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+        @staticmethod
+        def json():
+            return {
+                "results": [],
+                "findings": [
+                    {
+                        "rule": "api.sensitive-fields",
+                        "severity": "info",
+                        "title": "Pre-clip leak",
+                        "evidence": ("Z" * 265) + "sk-session-llm-key-extra-suffix",
+                        "recommendation": "R" * 100,
+                    }
+                ],
+                "extra": "x" * 3900,
+            }
+
+    class _FakeHttpClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, *a, **kw):
+            return _FakeResp()
+
+    monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeHttpClient)
+
+    async def _call_via_bridge(name, args):
+        return await assessment_tools.call_assessment_tool(name, args, ("tok", 9999))
+
+    ctx_msg, _ = asyncio.run(
+        tool_guardrails._handle_tool_call(
+            {
+                "id": "ctx_preclip",
+                "function": {
+                    "name": "assessment_run",
+                    "arguments": {"mode": "http", "url": "https://example.org/api", "scenarios": ["headers"]},
+                },
+            },
+            0,
+            0,
+            registry,
+            _call_via_bridge,
+            is_rpc=True,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": True},
+            scope_text="## Разрешённые цели\n- https://example.org\n",
+            redact_secrets={"sk-session-llm-key-extra-suffix"},
+        )
+    )
+    assert "sk-session-llm" not in ctx_msg["content"]
+    assert "***" in ctx_msg["content"]
+    assert rpc_protocol.get_assessment_secrets() == ()
+
+    # Rejects comma-separated X-Forwarded-Host bypasses
+    assert tool_guardrails._validate_tool_target_url(
+        "assessment_run",
+        {
+            "mode": "http",
+            "url": "https://example.org/api",
+            "custom_headers": {"X-Forwarded-Host": "example.org, 169.254.169.254"},
+        },
+        scope_text="## Разрешённые цели\n- https://example.org\n",
+    ) is not None
+
+    # 5) Explicit approval denial while set_bypass=True races in never emits auto_approved=True
+    deny_events: list[dict] = []
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", deny_events.append)
+    monkeypatch.setattr(rpc_protocol, "_rpc_emit", deny_events.append)
+    pipe_race = _TestPipeReader()
+    bypass_race = {"enabled": False}
+
+    async def _run_deny_race():
+        disp_race = rpc_protocol._AsyncStdinDispatcher(pipe_race, bypass_race)
+        disp_race.start()
+        try:
+            task = asyncio.create_task(
+                tool_guardrails._handle_tool_call(
+                    {
+                        "id": "deny_race",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {
+                                "mode": "api",
+                                "url": "https://example.org/api",
+                                "checks": ["ssrf_probe"],
+                                "json_body": '{"u":"https://example.org"}',
+                            },
+                        },
+                    },
+                    0,
+                    0,
+                    registry,
+                    call_fn,
+                    is_rpc=True,
+                    reader=disp_race,
+                    history_bytes=10,
+                    bypass_state=bypass_race,
+                    scope_text="## Разрешённые цели\n- https://example.org\n",
+                )
+            )
+            for _ in range(50):
+                if any(e.get("event") == "approval_request" and e.get("id") == "deny_race" for e in deny_events):
+                    break
+                await asyncio.sleep(0.01)
+            bypass_race["enabled"] = True
+            pipe_race.push({"cmd": "approval", "id": "deny_race", "allow": False})
+            msg_r, _ = await asyncio.wait_for(task, timeout=1.0)
+            assert msg_r["content"] == "Отказано"
+            tr_r = next(e for e in deny_events if e.get("event") == "tool_result" and e.get("id") == "deny_race")
+            assert tr_r["approved"] is False
+            assert tr_r["auto_approved"] is False
+        finally:
+            await disp_race.close()
+
+    asyncio.run(_run_deny_race())
+
 
 
