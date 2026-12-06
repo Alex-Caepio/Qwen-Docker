@@ -46,6 +46,8 @@ function initAssessmentPage() {
     redirect: "Открытый редирект", sql_error: "Ошибка SQL",
     header_injection: "Инъекция заголовка", template: "Шаблонное выражение", trace: "TRACE",
     access: "Сравнение доступа",
+    json_exposure: "Чувствительные поля JSON", graphql_schema: "GraphQL introspection", jwt_none: "JWT alg=none",
+    nosql_operator: "NoSQL-оператор", mass_assignment: "Массовое назначение",
   };
   const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 
@@ -171,11 +173,19 @@ function initAssessmentPage() {
     el("active-raw").value = "";
     el("active-body").value = "";
     el("access-url").value = el("active-url").value;
+    el("api-url").value = el("active-url").value;
+    el("api-json-body").value = "";
+    el("api-field").value = "";
+    el("api-readback-url").value = "";
+    el("api-authorization").value = "";
+    el("api-cookie").value = "";
     for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
     el("finding-form").reset();
     el("manual").open = false;
     el("active-results").replaceChildren();
-    for (const target of ["check", "manual", "import", "active"]) message(target);
+    el("access-results").replaceChildren();
+    el("api-results").replaceChildren();
+    for (const target of ["check", "manual", "import", "active", "access", "api"]) message(target);
   }
 
   function render() {
@@ -191,6 +201,7 @@ function initAssessmentPage() {
     el("check-fields").disabled = !asset;
     el("active-fields").disabled = !asset;
     el("access-fields").disabled = !asset;
+    el("api-fields").disabled = !asset;
     el("manual").hidden = !asset;
     el("import").disabled = !asset;
     el("export").disabled = !hasReportData();
@@ -305,17 +316,23 @@ function initAssessmentPage() {
         "active.cors": "cors", "active.reflection": "reflection", "active.redirect": "redirect",
         "active.sql-error": "sql_error", "active.header-injection": "header_injection",
         "active.template": "template", "active.trace": "trace",
+        "api.sensitive-fields": "json_exposure", "api.graphql-introspection": "graphql_schema",
+        "api.jwt-none": "jwt_none",
+        "api.nosql-operator": "nosql_operator", "api.mass-assignment": "mass_assignment",
       }[finding.rule];
       if (scenario) {
+        const api = finding.rule.startsWith("api.");
+        const formName = api ? "api" : "active";
         const retest = document.createElement("button");
         retest.type = "button";
         retest.className = "btn btn-secondary btn-xs";
         retest.textContent = "Повторить на текущем URL";
         retest.addEventListener("click", () => {
-          if (!el("active-url").value) return message("active", "Укажите URL для повторной проверки.", true);
-          for (const input of el("active-form").querySelectorAll('input[name="scenario"]')) input.checked = input.value === scenario;
+          if (!el(`${formName}-url`).value) return message(formName, "Укажите URL для повторной проверки.", true);
+          const selector = api ? 'input[name="api-check"]' : 'input[name="scenario"]';
+          for (const input of el(`${formName}-form`).querySelectorAll(selector)) input.checked = input.value === scenario;
           retestFindingId = finding.id;
-          el("active-form").requestSubmit();
+          el(`${formName}-form`).requestSubmit();
         });
         controls.append(retest);
       }
@@ -530,7 +547,8 @@ function initAssessmentPage() {
     if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) return;
     const added = addFindings(result.findings, targetAssetId, "active");
     const target = new URL(payload.url);
-    const names = payload.mode === "access" ? ["Сравнение доступа"] : payload.scenarios.map((item) => ACTIVE_SCENARIOS[item]);
+    const names = payload.mode === "access" ? ["Сравнение доступа"] :
+      (payload.mode === "api" ? payload.checks : payload.scenarios).map((item) => ACTIVE_SCENARIOS[item]);
     const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
       `; ${names.join(", ").slice(0, 100)}; запросов: ${result.requests}`;
     report.checks.push({
@@ -545,14 +563,15 @@ function initAssessmentPage() {
       }
     }
     if (targetAssetId === assetId) {
-      const output = payload.mode === "access" ? el("access-results") : el("active-results");
+      const target = payload.mode === "access" ? "access" : payload.mode === "api" ? "api" : "active";
+      const output = el(`${target}-results`);
       output.replaceChildren(...result.results.map(({ scenario, status, detail }) => {
         const row = document.createElement("li");
         const statusText = { finding: "находка", clear: "без срабатываний", error: "ошибка" }[status] || status;
         row.textContent = `${ACTIVE_SCENARIOS[scenario]}: ${statusText}. ${detail}`;
         return row;
       }));
-      message(payload.mode === "access" ? "access" : "active",
+      message(target,
         `Запросов: ${result.requests}. Срабатываний: ${result.findings.length}. Новых находок: ${added}.`);
     }
     save();
@@ -667,7 +686,8 @@ function initAssessmentPage() {
     const targetAssetId = assetId;
     const targetReport = report;
     const payload = {
-      mode: "access", url: el("access-url").value.trim(), delay_ms: Number(el("active-delay").value),
+      mode: "access", access_kind: el("access-kind").value,
+      url: el("access-url").value.trim(), delay_ms: Number(el("active-delay").value),
       owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
       other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
     };
@@ -682,6 +702,39 @@ function initAssessmentPage() {
       if (targetReport === report) message("access", error.message, true);
     } finally {
       for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
+      assessmentBusy = false;
+      button.disabled = false;
+    }
+  });
+  el("api-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!assetId || assessmentBusy || report.checks.length >= MAX_CHECKS) return;
+    const targetAssetId = assetId;
+    const targetReport = report;
+    const payload = {
+      mode: "api", url: el("api-url").value.trim(),
+      checks: [...el("api-form").querySelectorAll('input[name="api-check"]:checked')].map((node) => node.value),
+      authorization: el("api-authorization").value, cookie: el("api-cookie").value,
+      json_body: el("api-json-body").value, field: el("api-field").value.trim(),
+      readback_url: el("api-readback-url").value.trim(),
+      delay_ms: Number(el("active-delay").value),
+    };
+    const retestId = retestFindingId;
+    retestFindingId = "";
+    if (!payload.checks.length) return message("api", "Выберите хотя бы один API-сценарий.", true);
+    const button = event.currentTarget.querySelector('button[type="submit"]');
+    assessmentBusy = true;
+    button.disabled = true;
+    message("api", "API-проверки выполняются…");
+    try {
+      const result = await sendAssessment(payload);
+      recordActive(payload, result, targetAssetId, targetReport, retestId);
+    } catch (error) {
+      if (targetReport === report) message("api", error.message, true);
+    } finally {
+      el("api-authorization").value = "";
+      el("api-cookie").value = "";
+      el("api-json-body").value = "";
       assessmentBusy = false;
       button.disabled = false;
     }
