@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Защитный аудит — Qwen + Caido</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/assessment_checks.js" defer></script>
+  <script src="/assessment.js" defer></script>
+</head>
+<body class="assessment-page">
+  <main class="assessment-shell">
+    <header class="assessment-header">
+      <a class="btn btn-ghost btn-sm" href="/">← Рабочая область</a>
+      <h1>Защитный аудит</h1>
+      <p>Проверяйте материалы по согласованным активам. Анализ выполняется в браузере без запросов к целям.</p>
+    </header>
+
+    <div class="assessment-toolbar">
+      <p>Черновик хранится в текущей вкладке. Скачайте отчёт, чтобы продолжить позже.</p>
+      <div class="assessment-actions">
+        <button id="assessment-open-report" class="btn btn-secondary btn-sm" type="button">Открыть отчёт JSON</button>
+        <input id="assessment-report-file" type="file" accept=".json,application/json" hidden />
+        <button id="assessment-export" class="btn btn-primary btn-sm" type="button" disabled>Скачать отчёт JSON</button>
+      </div>
+    </div>
+    <p id="assessment-report-message" class="assessment-message" role="status"></p>
+
+    <div class="assessment-grid">
+      <section class="panel assessment-panel" aria-labelledby="assessment-scope-title">
+        <h2 id="assessment-scope-title">Область проверки</h2>
+        <form id="assessment-asset-form">
+          <label for="assessment-asset-name">Название или адрес актива</label>
+          <input id="assessment-asset-name" class="text-input" required maxlength="160" placeholder="Например, staging.example.org" />
+          <label for="assessment-asset-scope">Границы проверки (необязательно)</label>
+          <textarea id="assessment-asset-scope" class="text-input" maxlength="600" rows="2"></textarea>
+          <button class="btn btn-secondary" type="submit">Добавить актив</button>
+        </form>
+        <label for="assessment-asset">Актив для проверки</label>
+        <select id="assessment-asset" class="select-input" disabled></select>
+        <p id="assessment-scope-note" hidden></p>
+        <p id="assessment-scope-message" class="assessment-message" role="status"></p>
+      </section>
+
+      <section class="panel assessment-panel" aria-labelledby="assessment-check-title">
+        <h2 id="assessment-check-title">Локальная проверка</h2>
+        <form id="assessment-check-form">
+          <fieldset id="assessment-check-fields" disabled>
+            <label for="assessment-kind">Тип проверки</label>
+            <select id="assessment-kind" class="select-input">
+              <option value="http">Сохранённый HTTP-ответ</option>
+              <option value="docker">Конфигурация контейнера</option>
+              <option value="dependencies">Зависимости Node.js</option>
+              <option value="source">Исходный код Python</option>
+            </select>
+            <label for="assessment-artifact">Материал для проверки</label>
+            <p id="assessment-format"></p>
+            <textarea id="assessment-artifact" class="text-input mono" rows="6" aria-describedby="assessment-format" required></textarea>
+            <label for="assessment-artifact-file">Или откройте файл</label>
+            <input id="assessment-artifact-file" type="file" />
+            <button type="submit" class="btn btn-primary">Проверить</button>
+          </fieldset>
+        </form>
+        <p id="assessment-check-message" class="assessment-message" role="status"></p>
+      </section>
+
+      <section class="panel assessment-panel assessment-results" aria-labelledby="assessment-results-title">
+        <h2 id="assessment-results-title">Находки выбранного актива</h2>
+        <div class="assessment-actions">
+          <button id="assessment-import" class="btn btn-secondary btn-sm" type="button" disabled>Импортировать SARIF</button>
+          <input id="assessment-sarif-file" type="file" accept=".sarif,.json,application/json" hidden />
+        </div>
+        <p id="assessment-import-message" class="assessment-message" role="status"></p>
+        <details id="assessment-manual" hidden>
+          <summary>Добавить находку вручную</summary>
+          <form id="assessment-finding-form">
+            <label for="assessment-finding-title">Название</label>
+            <input id="assessment-finding-title" class="text-input" required maxlength="180" />
+            <label for="assessment-finding-severity">Приоритет</label>
+            <select id="assessment-finding-severity" class="select-input">
+              <option value="info">Информация</option>
+              <option value="low">Низкий</option>
+              <option value="medium" selected>Средний</option>
+              <option value="high">Высокий</option>
+              <option value="critical">Критический</option>
+            </select>
+            <label for="assessment-finding-evidence">Доказательство без секретов</label>
+            <textarea id="assessment-finding-evidence" class="text-input" rows="2" required maxlength="1400"></textarea>
+            <label for="assessment-finding-recommendation">Как исправить (необязательно)</label>
+            <textarea id="assessment-finding-recommendation" class="text-input" rows="2" maxlength="800"></textarea>
+            <button type="submit" class="btn btn-secondary">Сохранить находку</button>
+          </form>
+          <p id="assessment-manual-message" class="assessment-message" role="status"></p>
+        </details>
+        <p id="assessment-findings-empty">Сначала добавьте актив.</p>
+        <ol id="assessment-findings" class="assessment-findings"></ol>
+      </section>
+
+      <section class="panel assessment-panel assessment-results" aria-labelledby="assessment-history-title">
+        <h2 id="assessment-history-title">История проверок выбранного актива</h2>
+        <p id="assessment-history-empty">Проверок пока нет.</p>
+        <ol id="assessment-history" class="assessment-history"></ol>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

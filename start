@@ -1,17 +1,73 @@
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 umask 077
+
 mkdir -p "$HOME" /tmp/snapshots
 if [[ ${1:-} == serve-shell ]]; then
     exec socat UNIX-LISTEN:/ipc/mcp,mode=600 EXEC:"/venv/bin/python /app/shell.py"
 fi
+
 mkdir -p /state/profiles /state/auth
-rm -f /state/profiles/*/SingletonLock /state/profiles/*/SingletonSocket /state/profiles/*/SingletonCookie
-if [[ -f /ca.crt ]]; then
+
+has_login=0
+has_caido_login=0
+for arg in "$@"; do
+    case "$arg" in
+        --login) has_login=1 ;;
+        --caido-login) has_caido_login=1 ;;
+    esac
+done
+
+if [[ $has_login -eq 1 && $has_caido_login -eq 0 ]]; then
+    mkdir -p /state/profiles/logged-in
+    exec 9>"/state/profiles/logged-in.lock"
+    if ! flock -n 9; then
+        echo "Ошибка: профиль браузера 'logged-in' уже используется другим запущенным контейнером." >&2
+        exit 1
+    fi
+    rm -f /state/profiles/logged-in/SingletonLock \
+          /state/profiles/logged-in/SingletonSocket \
+          /state/profiles/logged-in/SingletonCookie
+elif [[ $has_caido_login -eq 0 ]]; then
+    for prof_dir in /state/profiles/*/; do
+        [[ -d "$prof_dir" ]] || continue
+        prof_dir="${prof_dir%/}"
+        (
+            exec 8>"${prof_dir}.lock"
+            if flock -n 8; then
+                rm -f "${prof_dir}/SingletonLock" \
+                      "${prof_dir}/SingletonSocket" \
+                      "${prof_dir}/SingletonCookie"
+            fi
+        ) 2>/dev/null || true
+    done
+fi
+
+if [[ -e /ca.crt ]]; then
+    if [[ ! -r /ca.crt ]]; then
+        echo "Ошибка: файл /ca.crt смонтирован, но недоступен для чтения UID $(id -u). Сделайте caido.crt читаемым для всех (chmod a+r caido.crt)." >&2
+        exit 1
+    fi
     db="$HOME/.pki/nssdb"
     mkdir -p "$db"
-    certutil -N --empty-password -d "sql:$db"
+    if [[ ! -f "$db/cert9.db" ]]; then
+        certutil -N --empty-password -d "sql:$db"
+    fi
     certutil -A -d "sql:$db" -n Caido -t 'C,,' -i /ca.crt
     mkdir -p "$HOME/.local/share/pki"
-    ln -s "$db" "$HOME/.local/share/pki/nssdb"
+    ln -sfn "$db" "$HOME/.local/share/pki/nssdb"
+
+    bundle="/tmp/ca-bundle.crt"
+    if [[ -r /etc/ssl/certs/ca-certificates.crt ]]; then
+        cat /etc/ssl/certs/ca-certificates.crt > "$bundle"
+        printf '\n' >> "$bundle"
+        cat /ca.crt >> "$bundle"
+    else
+        cat /ca.crt > "$bundle"
+    fi
+    chmod 0644 "$bundle"
+    export SSL_CERT_FILE="$bundle"
+    export NODE_EXTRA_CA_CERTS="/ca.crt"
 fi
-exec python client.py "$@"
+
+exec /venv/bin/python /app/client.py "$@"

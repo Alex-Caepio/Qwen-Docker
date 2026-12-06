@@ -1,0 +1,387 @@
+(() => {
+  "use strict";
+
+  const STORAGE_KEY = "qwen-ui-assessment-v1";
+  const MAX_ARTIFACT_BYTES = 512 * 1024;
+  const MAX_REPORT_BYTES = 4 * 1024 * 1024;
+  const MAX_ASSETS = 40;
+  const MAX_FINDINGS = 400;
+  const MAX_CHECKS = 300;
+  const SEVERITIES = {
+    critical: "Критический",
+    high: "Высокий",
+    medium: "Средний",
+    low: "Низкий",
+    info: "Информация",
+  };
+  const STATUSES = {
+    open: "Открыта",
+    fixed: "Исправлена, ждёт проверки",
+    verified: "Исправление подтверждено",
+    reopened: "Открыта повторно",
+  };
+  const CHECKS = {
+    http: ["Сохранённый HTTP-ответ", "Вставьте ответ, начиная со строки HTTP со статусом. Проверка читает блок заголовков."],
+    docker: ["Конфигурация контейнера", "Вставьте JSON с информацией о контейнере из docker inspect."],
+    dependencies: ["Зависимости Node.js", "Вставьте package.json. Проверка оценивает настройки зависимостей без сверки с базой CVE."],
+    source: ["Исходный код Python", "Вставьте содержимое .py. Совпадения по шаблонам требуют ручной проверки."],
+  };
+  const SOURCES = { ...Object.fromEntries(Object.entries(CHECKS).map(([kind, [label]]) => [kind, label])),
+    sarif: "SARIF", manual: "Ручная проверка" };
+  const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
+
+  const el = (name) => document.getElementById(`assessment-${name}`);
+  const assetSelect = el("asset");
+  const kindSelect = el("kind");
+  const artifact = el("artifact");
+  const reportFile = el("report-file");
+  const sarifFile = el("sarif-file");
+  const artifactFile = el("artifact-file");
+  let report = { version: 1, assets: [], findings: [], checks: [] };
+  let assetId = "";
+  let artifactRevision = 0;
+  let reportRevision = 0;
+
+  const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
+  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const validText = (value, limit, required = false) =>
+    typeof value === "string" && value.length <= limit && (!required || Boolean(value.trim()));
+  const validDate = (value) => typeof value === "string" && value.length === 24 &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
+
+  function message(target, text = "", error = false) {
+    const node = el(`${target}-message`);
+    node.textContent = text;
+    node.dataset.error = String(error);
+  }
+
+  function checkedReport(data) {
+    const invalid = () => { throw new Error("Повреждённый или неподдерживаемый отчёт аудита версии 1."); };
+    if (!object(data) || data.version !== 1 || !Array.isArray(data.assets) ||
+      !Array.isArray(data.findings) || !Array.isArray(data.checks) ||
+      data.assets.length > MAX_ASSETS || data.findings.length > MAX_FINDINGS || data.checks.length > MAX_CHECKS) invalid();
+
+    const assetIds = new Set();
+    const assets = data.assets.map((item) => {
+      if (!object(item)) invalid();
+      const { id, name, scope } = item;
+      if (!validText(id, 64, true) || assetIds.has(id) || !validText(name, 160, true) || !validText(scope, 600)) invalid();
+      assetIds.add(id);
+      return { id, name, scope };
+    });
+    const findingIds = new Set();
+    const findings = data.findings.map((item) => {
+      if (!object(item)) invalid();
+      const { id, assetId, source, rule, severity, title, evidence, recommendation, status, updatedAt } = item;
+      if (!validText(id, 64, true) || findingIds.has(id) || !assetIds.has(assetId) ||
+        !has(SOURCES, source) || !validText(rule, 160, true) || !has(SEVERITIES, severity) ||
+        !validText(title, 180, true) || !validText(evidence, 1400, true) ||
+        !validText(recommendation, 800) || !has(STATUSES, status) || !validDate(updatedAt)) invalid();
+      findingIds.add(id);
+      return { id, assetId, source, rule, severity, title, evidence, recommendation, status, updatedAt };
+    });
+    const checks = data.checks.map((item) => {
+      if (!object(item)) invalid();
+      const { assetId, kind, at, count } = item;
+      if (!assetIds.has(assetId) || !has(CHECKS, kind) || !validDate(at) ||
+        !Number.isInteger(count) || count < 0 || count > MAX_FINDINGS) invalid();
+      return { assetId, kind, at, count };
+    });
+    return { version: 1, assets, findings, checks };
+  }
+
+  function save() {
+    reportRevision += 1;
+    try {
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ report, assetId }));
+    } catch {
+      message("report", "Не удалось сохранить черновик в браузере. Скачайте отчёт перед уходом со страницы.", true);
+      return false;
+    }
+    return true;
+  }
+
+  function selectAsset(next) {
+    assetId = next;
+    artifactRevision += 1;
+    artifact.value = "";
+    artifactFile.value = "";
+    el("finding-form").reset();
+    el("manual").open = false;
+    for (const target of ["check", "manual", "import"]) message(target);
+  }
+
+  function render() {
+    const asset = report.assets.find((item) => item.id === assetId);
+    assetSelect.replaceChildren(...report.assets.map(({ name, id }) => new Option(name, id)));
+    if (!asset) assetSelect.append(new Option("Нет активов", ""));
+    assetSelect.value = assetId;
+    assetSelect.disabled = !asset;
+    el("scope-note").hidden = !asset?.scope;
+    el("scope-note").textContent = asset?.scope || "";
+    el("check-fields").disabled = !asset;
+    el("manual").hidden = !asset;
+    el("import").disabled = !asset;
+    el("export").disabled = report.assets.length === 0;
+    el("format").textContent = CHECKS[kindSelect.value][1];
+
+    const findings = report.findings.filter((item) => item.assetId === assetId);
+    findings.sort((a, b) => Object.keys(SEVERITIES).indexOf(a.severity) - Object.keys(SEVERITIES).indexOf(b.severity));
+    el("findings").replaceChildren(...findings.map(findingRow));
+    el("findings-empty").hidden = findings.length > 0;
+    el("findings-empty").textContent = asset ? "Находок пока нет." : "Сначала добавьте актив.";
+
+    const checks = report.checks.filter((item) => item.assetId === assetId).reverse();
+    el("history").replaceChildren(...checks.map(({ kind, count, at }) => {
+      const row = document.createElement("li");
+      row.textContent = `${dateFormat.format(new Date(at))} · ${CHECKS[kind][0]} · Срабатываний: ${count}`;
+      return row;
+    }));
+    el("history-empty").hidden = checks.length > 0;
+  }
+
+  function findingRow(finding) {
+    const row = document.createElement("li");
+    const title = document.createElement("h3");
+    title.textContent = finding.title;
+    const metadata = document.createElement("p");
+    metadata.textContent = `${SEVERITIES[finding.severity]} · ${SOURCES[finding.source]} · ${finding.rule}`;
+    const evidence = document.createElement("p");
+    evidence.className = "assessment-finding-evidence";
+    evidence.textContent = finding.evidence;
+    const recommendation = document.createElement("p");
+    recommendation.textContent = finding.recommendation;
+    recommendation.hidden = !finding.recommendation;
+    const label = document.createElement("label");
+    label.className = "assessment-actions assessment-finding-status";
+    label.textContent = "Повторная проверка";
+    const status = document.createElement("select");
+    status.className = "select-input";
+    status.setAttribute("aria-label", `Повторная проверка: ${finding.title}`);
+    status.append(...Object.entries(STATUSES).map(([value, name]) => new Option(name, value)));
+    status.value = finding.status;
+    status.addEventListener("change", () => {
+      finding.status = status.value;
+      finding.updatedAt = new Date().toISOString();
+      save();
+    });
+    label.append(status);
+    row.append(title, metadata, evidence, recommendation, label);
+    return row;
+  }
+
+  function addFindings(items, targetAssetId, source) {
+    const identity = ({ source, rule, title, evidence }) => JSON.stringify([source, rule, title, evidence]);
+    const known = new Set(report.findings.filter((item) => item.assetId === targetAssetId).map(identity));
+    const additions = [];
+    for (const item of items) {
+      const record = { ...item, assetId: targetAssetId, source };
+      const key = identity(record);
+      if (known.has(key)) continue;
+      known.add(key);
+      additions.push({ ...record, id: crypto.randomUUID(), status: "open", updatedAt: new Date().toISOString() });
+    }
+    if (report.findings.length + additions.length > MAX_FINDINGS) {
+      throw new Error(`Отчёт вмещает до ${MAX_FINDINGS} находок.`);
+    }
+    report.findings.push(...additions);
+    return additions.length;
+  }
+
+  function sarifFindings(data) {
+    if (!object(data) || data.version !== "2.1.0" || !Array.isArray(data.runs)) {
+      throw new Error("Ожидается отчёт SARIF версии 2.1.0.");
+    }
+    const levels = { error: "high", warning: "medium", note: "low", none: "info" };
+    const findings = [];
+    for (const run of data.runs) {
+      if (!object(run) || (run.results !== undefined && !Array.isArray(run.results))) {
+        throw new Error("Некорректный список результатов SARIF.");
+      }
+      for (const result of run.results || []) {
+        if (["pass", "notApplicable"].includes(result?.kind)) continue;
+        const description = result?.message?.text || result?.message?.markdown;
+        if (typeof description !== "string" || !description.trim()) {
+          throw new Error("В результате SARIF отсутствует текст находки.");
+        }
+        const rule = typeof result.ruleId === "string" ? result.ruleId.trim().slice(0, 160) || "SARIF" : "SARIF";
+        const region = result.locations?.[0]?.physicalLocation?.region;
+        const line = Number.isSafeInteger(region?.startLine) && region.startLine > 0 ? `Строка ${region.startLine}. ` : "";
+        findings.push({
+          rule,
+          title: description.trim().split(/\r?\n/, 1)[0].slice(0, 180),
+          severity: has(levels, result.level) ? levels[result.level] : "medium",
+          evidence: (line + description.trim()).slice(0, 1400),
+          recommendation: "",
+        });
+        if (findings.length > MAX_FINDINGS) throw new Error(`Импорт ограничен ${MAX_FINDINGS} находками.`);
+      }
+    }
+    return findings;
+  }
+
+  async function readFile(file, limit) {
+    if (file.size > limit) throw new Error(`Выберите файл размером до ${limit / 1024} КиБ.`);
+    return file.text();
+  }
+
+  async function readJSON(file) {
+    const content = await readFile(file, MAX_REPORT_BYTES);
+    try {
+      return JSON.parse(content.replace(/^\uFEFF/, ""));
+    } catch {
+      throw new Error("Файл должен содержать корректный JSON.");
+    }
+  }
+
+  try {
+    document.documentElement.dataset.theme = localStorage.getItem("qwen-ui-theme") === "light" ? "light" : "dark";
+  } catch {
+    // The audit still works when browser storage is disabled.
+  }
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY));
+    if (saved) {
+      report = checkedReport(saved.report);
+      assetId = report.assets.find(({ id }) => id === saved.assetId)?.id || report.assets[0]?.id || "";
+    }
+  } catch {
+    message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
+  }
+  render();
+
+  el("asset-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const name = el("asset-name").value.trim();
+    const scope = el("asset-scope").value.trim();
+    if (!name) return message("scope", "Укажите название актива.", true);
+    if (report.assets.some((asset) => asset.name === name)) return message("scope", "Актив с таким названием уже есть.", true);
+    if (report.assets.length >= MAX_ASSETS) return message("scope", `Отчёт вмещает до ${MAX_ASSETS} активов.`, true);
+    const id = crypto.randomUUID();
+    report.assets.push({ id, name, scope });
+    selectAsset(id);
+    event.currentTarget.reset();
+    message("scope", "Актив добавлен и выбран.");
+    save();
+    render();
+  });
+
+  assetSelect.addEventListener("change", () => {
+    selectAsset(assetSelect.value);
+    message("scope");
+    save();
+    render();
+  });
+  kindSelect.addEventListener("change", () => {
+    artifactRevision += 1;
+    artifactFile.value = "";
+    message("check");
+    render();
+  });
+  artifact.addEventListener("input", () => { artifactRevision += 1; });
+
+  artifactFile.addEventListener("change", async () => {
+    const file = artifactFile.files[0];
+    artifactFile.value = "";
+    if (!file) return;
+    const revision = ++artifactRevision;
+    try {
+      const content = await readFile(file, MAX_ARTIFACT_BYTES);
+      if (revision !== artifactRevision) return;
+      artifact.value = content;
+      message("check", "Файл загружен. Нажмите «Проверить».");
+    } catch (error) {
+      if (revision === artifactRevision) message("check", error.message, true);
+    }
+  });
+
+  el("check-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!assetId) return;
+    const kind = kindSelect.value;
+    try {
+      if (new Blob([artifact.value]).size > MAX_ARTIFACT_BYTES) throw new Error("Максимальный размер материала — 512 КиБ.");
+      if (report.checks.length >= MAX_CHECKS) throw new Error(`Отчёт вмещает до ${MAX_CHECKS} проверок.`);
+      const items = globalThis.QwenAssessmentChecks.run(kind, artifact.value);
+      if (items.length > MAX_FINDINGS) throw new Error(`Одна проверка может добавить до ${MAX_FINDINGS} находок.`);
+      const added = addFindings(items, assetId, kind);
+      report.checks.push({ assetId, kind, at: new Date().toISOString(), count: items.length });
+      message("check", `Срабатываний: ${items.length}. Новых находок: ${added}.`);
+      save();
+      render();
+    } catch (error) {
+      message("check", error.message, true);
+    }
+  });
+
+  el("finding-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!assetId) return;
+    const title = el("finding-title").value.trim();
+    const evidence = el("finding-evidence").value.trim();
+    if (!title || !evidence) return message("manual", "Укажите название и доказательство.", true);
+    try {
+      const added = addFindings([{
+        rule: "MANUAL", title, evidence, severity: el("finding-severity").value,
+        recommendation: el("finding-recommendation").value.trim(),
+      }], assetId, "manual");
+      if (added) event.currentTarget.reset();
+      message("manual", added ? "Находка сохранена." : "Такая находка уже есть.");
+      save();
+      render();
+    } catch (error) {
+      message("manual", error.message, true);
+    }
+  });
+
+  el("import").addEventListener("click", () => sarifFile.click());
+  sarifFile.addEventListener("change", async () => {
+    const file = sarifFile.files[0];
+    sarifFile.value = "";
+    if (!file || !assetId) return;
+    const targetAssetId = assetId;
+    const targetReport = report;
+    try {
+      const data = await readJSON(file);
+      if (targetReport !== report) return;
+      const findings = sarifFindings(data);
+      const added = addFindings(findings, targetAssetId, "sarif");
+      const name = report.assets.find(({ id }) => id === targetAssetId).name;
+      message("import", `${name} · Импортировано находок: ${added}.`);
+      save();
+      render();
+    } catch (error) {
+      if (targetReport === report) message("import", error.message, true);
+    }
+  });
+
+  el("open-report").addEventListener("click", () => reportFile.click());
+  reportFile.addEventListener("change", async () => {
+    const file = reportFile.files[0];
+    reportFile.value = "";
+    if (!file) return;
+    const revision = reportRevision;
+    try {
+      const imported = checkedReport(await readJSON(file));
+      if (revision !== reportRevision) throw new Error("Черновик изменился во время загрузки. Откройте файл ещё раз.");
+      if (report.assets.length && !window.confirm("Заменить текущий черновик? Чтобы сохранить его, сначала скачайте отчёт.")) return;
+      report = imported;
+      selectAsset(report.assets[0]?.id || "");
+      message("scope");
+      if (save()) message("report", "Отчёт открыт.");
+      render();
+    } catch (error) {
+      message("report", error.message, true);
+    }
+  });
+
+  el("export").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `qwen-assessment-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+})();

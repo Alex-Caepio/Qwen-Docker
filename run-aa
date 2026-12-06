@@ -2,4 +2,10 @@
 set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-exec env QWEN_SECURITY=apparmor "$(dirname "$SCRIPT_PATH")/run" "$@"
+dir="$(dirname "$SCRIPT_PATH")"
+
+if [[ ! -f /etc/apparmor.d/abi/4.0 ]]; then
+    echo "Примечание: qwen-browser.apparmor требует AppArmor 4.0+ (/etc/apparmor.d/abi/4.0 не найден)." >&2
+fi
+
+exec env QWEN_SECURITY=apparmor "$dir/run" "$@"

@@ -1,7 +1,14 @@
 *
 !Dockerfile
+!requirements.txt
+!qwen_common.py
+!qwen_client
+!qwen_client/**
+**/__pycache__
+**/*.py[cod]
 !client.py
 !shell.py
+!caido-check.py
 !start
 !package.json
 !package-lock.json

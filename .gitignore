@@ -14,3 +14,10 @@ caido.crt
 *.swp
 *.swo
 *~
+node_modules/
+.venv/
+venv/
+*xauth*
+.Xauthority
+.pytest_cache/
+.ruff_cache/
