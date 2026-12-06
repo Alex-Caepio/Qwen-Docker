@@ -363,3 +363,84 @@ class TestUrlAndRedaction:
         assert "state=ok" in redacted
         assert ", done" in redacted
         assert '"}' in redacted
+
+
+class TestSharedSecurityPrimitives:
+    def test_sensitive_key_and_header_classifiers(self):
+        """Identifies secret query parameters and HTTP headers while ignoring benign ones."""
+        assert qwen_common.is_sensitive_query_key("access_token") is True
+        assert qwen_common.is_sensitive_query_key("user%5FapiKey") is True
+        assert qwen_common.is_sensitive_query_key("page") is False
+        assert qwen_common.is_sensitive_header_name("Authorization") is True
+        assert qwen_common.is_sensitive_header_name("X-Session-Token") is True
+        assert qwen_common.is_sensitive_header_name("Accept") is False
+
+    def test_ip_literal_classification_and_metadata_checks(self):
+        """Classifies canonical, IPv4-mapped, obfuscated, and cloud metadata addresses."""
+        ip_obj, canonical = qwen_common.parse_ip_literal("[::ffff:127.0.0.1%eth0]")
+        assert canonical is True and str(ip_obj) == "::ffff:127.0.0.1"
+        obf_obj, obf_canonical = qwen_common.parse_ip_literal("0x7f000001")
+        assert obf_canonical is False and str(obf_obj) == "127.0.0.1"
+
+        cands, is_lit = qwen_common.parse_ip_candidates("[::ffff:10.0.0.1]")
+        assert is_lit is True and "10.0.0.1" in cands
+
+        assert qwen_common.classify_ip_address("169.254.169.254")[0] == "link_local"
+        assert qwen_common.classify_ip_address("10.0.0.5")[0] == "private"
+        assert qwen_common.classify_ip_address("127.0.0.1")[0] == "loopback"
+        assert qwen_common.classify_ip_address("198.18.0.1")[0] == "reserved"
+        assert qwen_common.classify_ip_address("8.8.8.8")[0] == "public"
+        assert qwen_common.try_classify_ip_address("not-an-ip") is None
+        assert qwen_common.is_metadata_host_or_ip("metadata.google.internal") is True
+        assert qwen_common.is_metadata_host_or_ip("100.100.100.200") is True
+        assert qwen_common.is_metadata_host_or_ip("8.8.8.8") is False
+
+    def test_split_http_url_and_safe_url_path(self):
+        """Validates schemes, fragments, userinfo, control chars, and encoded path traversal."""
+        parsed, err, _ = qwen_common.split_http_url("https://example.org/api/v1?x=1")
+        assert err is None and parsed is not None
+        assert qwen_common.split_http_url("about:blank", allow_about_blank=True)[1] == "about_blank"
+        assert qwen_common.split_http_url("https://u:p@example.org/")[1] == "invalid"
+        assert qwen_common.split_http_url("https://example.org/a#frag")[1] == "fragment"
+        assert qwen_common.split_http_url("javascript:alert(1)")[1] == "scheme"
+        assert qwen_common.split_http_url("https://example.org/%2e%2e/etc")[1] == "unsafe_path"
+        assert qwen_common.safe_url_path("/api/items/1") is True
+        assert qwen_common.safe_url_path("/api/%252e%252e/secret") is False
+
+    def test_scope_parsing_and_raw_http_head(self):
+        """Parses allowed scope, private IP opt-ins, target prefixes, and raw HTTP heads."""
+        scope = (
+            "## Разрешённые цели\n"
+            "- https://app.example.test/api?tenant=acme\n"
+            "## Allow Private IPs\n"
+            "- 10.20.0.0/16\n"
+            "- https://internal.local:8443/app\n"
+            "## Out of Scope\n"
+            "- https://excluded.example.test\n"
+        )
+        assert qwen_common.scope_allows_host(scope, "app.example.test") is True
+        assert qwen_common.scope_allows_host(scope, "excluded.example.test") is False
+        assert qwen_common.scope_has_section(scope, ("## разрешённые цели",)) is True
+
+        hosts, nets = qwen_common.parse_scope_private_ip_opt_ins(scope)
+        assert "internal.local" in hosts
+        assert any(str(n) == "10.20.0.0/16" for n in nets)
+
+        entries = qwen_common.parse_scope_target_entries(scope)
+        ok_parsed, _, _ = qwen_common.split_http_url("https://app.example.test/api/users?tenant=acme&page=2")
+        bad_parsed, _, _ = qwen_common.split_http_url("https://app.example.test/api/users?tenant=other")
+        assert ok_parsed is not None and bad_parsed is not None
+        assert qwen_common.url_in_scope_targets(ok_parsed, entries) is True
+        assert qwen_common.url_in_scope_targets(bad_parsed, entries) is False
+
+        head = qwen_common.parse_raw_http_head(
+            "\r\nPOST /login HTTP/1.1\r\nHost: app.example.test\r\nAuthorization: Bearer sec\r\n\r\n{\"u\":1}"
+        )
+        assert head is not None
+        req_line, method, target, headers, body = head
+        assert req_line == "POST /login HTTP/1.1"
+        assert method == "POST"
+        assert target == "/login"
+        assert headers == [("Host", " app.example.test"), ("Authorization", " Bearer sec")]
+        assert body == '{"u":1}'
+        assert qwen_common.parse_raw_http_head("\nGET / HTTP/1.1\n\n", allow_leading_empty_lines=False) is None

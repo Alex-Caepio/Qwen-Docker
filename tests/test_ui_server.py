@@ -57,6 +57,47 @@ from qwen_ui_server import docker_probe, llm_probe
 from qwen_ui_server.llm_probe import fetch_llm_models, probe_caido, probe_llm
 
 
+class _FakeProc:
+    """Configurable subprocess.Popen double for session supervisor tests."""
+
+    def __init__(
+        self,
+        cmd=None,
+        *,
+        stdout_lines: list[str] | tuple[str, ...] = (),
+        stderr_lines: list[str] | tuple[str, ...] = (),
+        rc: int | dict[str, int] = 0,
+        poll_none_until_stopped: bool = False,
+        on_spawn=None,
+        **kwargs,
+    ) -> None:
+        if on_spawn is not None:
+            on_spawn(cmd, kwargs)
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO("".join(stdout_lines))
+        self.stderr = io.StringIO("".join(stderr_lines))
+        self._rc = rc
+        self._poll_none_until_stopped = poll_none_until_stopped
+        self._done = False
+
+    def _current_rc(self) -> int:
+        return int(self._rc["rc"]) if isinstance(self._rc, dict) else int(self._rc)
+
+    def wait(self, timeout=None) -> int:
+        return self._current_rc()
+
+    def poll(self) -> int | None:
+        if self._poll_none_until_stopped and not self._done:
+            return None
+        return self._current_rc()
+
+    def terminate(self) -> None:
+        self._done = True
+
+    def kill(self) -> None:
+        self._done = True
+
+
 @pytest.fixture
 def isolated_controller(tmp_path):
     """Create an AppController isolated from repo SCOPE.md/caido.crt, serving real web/."""
@@ -342,27 +383,15 @@ class TestConcurrencyLifecycleAndSse:
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
             return types.SimpleNamespace(returncode=0, stdout="cid-1\n", stderr="")
 
-        class _FakeProc:
-            def __init__(self, *a, **kw):
-                self.stdin = io.StringIO()
-                self.stdout = io.StringIO('{"event":"ready","tools":["bash"]}\n')
-                self.stderr = io.StringIO("")
-                self._done = False
-
-            def wait(self, timeout=None):
-                return 0
-
-            def poll(self):
-                return 0 if self._done else None
-
-            def terminate(self):
-                self._done = True
-
-            def kill(self):
-                self._done = True
-
         monkeypatch.setattr(subprocess, "run", fake_run)
-        monkeypatch.setattr(subprocess, "Popen", _FakeProc)
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *a, **kw: _FakeProc(
+                stdout_lines=['{"event":"ready","tools":["bash"]}\n'],
+                poll_none_until_stopped=True,
+            ),
+        )
         monkeypatch.setattr(
             isolated_controller,
             "_probe_docker",
@@ -1969,6 +1998,18 @@ class TestStage3ReliabilityAndPerf:
         monkeypatch.setattr("qwen_ui_server.controller.probe_caido_http", fake_caido_http)
         monkeypatch.setattr(isolated_controller, "check_caido_token_exists", fake_check_token)
 
+        waiters_ready = threading.Event()
+        waiter_count = {"n": 0}
+        orig_cv_wait = isolated_controller._health_cv.wait
+
+        def tracked_cv_wait(*args, **kwargs):
+            waiter_count["n"] += 1
+            if waiter_count["n"] >= 2:
+                waiters_ready.set()
+            return orig_cv_wait(*args, **kwargs)
+
+        monkeypatch.setattr(isolated_controller._health_cv, "wait", tracked_cv_wait)
+
         results = []
 
         def run_refresh():
@@ -1979,7 +2020,7 @@ class TestStage3ReliabilityAndPerf:
         assert entered_probe.wait(timeout=2.0)
         threads[1].start()
         threads[2].start()
-        time.sleep(0.05)
+        assert waiters_ready.wait(timeout=2.0)
         release_probe.set()
         for t in threads:
             t.join(timeout=3.0)
@@ -3591,25 +3632,6 @@ class TestAssessmentRpcCancelAndSseSync:
         stdout_lines: list[str] = ['{"event":"ready","tools":["bash"]}\n']
         rc_holder = {"rc": 0}
 
-        class _FakeProc:
-            def __init__(self, cmd, **kwargs):
-                captured.append((list(cmd), dict(kwargs.get("env") or {})))
-                self.stdin = io.StringIO()
-                self.stdout = iter(list(stdout_lines))
-                self.stderr = iter([])
-
-            def wait(self, timeout=None):
-                return rc_holder["rc"]
-
-            def poll(self):
-                return rc_holder["rc"]
-
-            def terminate(self):
-                pass
-
-            def kill(self):
-                pass
-
         monkeypatch.setattr(
             isolated_controller,
             "_probe_docker",
@@ -3637,7 +3659,16 @@ class TestAssessmentRpcCancelAndSseSync:
                 stderr="",
             ),
         )
-        monkeypatch.setattr("qwen_ui_server.controller.subprocess.Popen", _FakeProc)
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.Popen",
+            lambda cmd, **kw: _FakeProc(
+                cmd,
+                stdout_lines=stdout_lines,
+                rc=rc_holder,
+                on_spawn=lambda c, k: captured.append((list(c), dict(k.get("env") or {}))),
+                **kw,
+            ),
+        )
 
         # 1. Natural exit (rc=0) rotates _assessment_tool_token and never leaks it in Popen args/env
         tok_before = isolated_controller._assessment_tool_token
@@ -3755,6 +3786,16 @@ class TestAssessmentRpcCancelAndSseSync:
         write_event.clear()
         entered_assessment.clear()
         release_assessment.clear()
+        send_attempted = threading.Event()
+        orig_send_rpc = isolated_controller._send_rpc_cmd
+
+        def tracked_send_rpc(*a, **kw):
+            try:
+                return orig_send_rpc(*a, **kw)
+            finally:
+                send_attempted.set()
+
+        monkeypatch.setattr(isolated_controller, "_send_rpc_cmd", tracked_send_rpc)
         isolated_controller._handle_rpc_event(
             1,
             {
@@ -3767,7 +3808,7 @@ class TestAssessmentRpcCancelAndSseSync:
         with isolated_controller._lock:
             isolated_controller._session_gen = 2
         release_assessment.set()
-        time.sleep(0.05)
+        assert send_attempted.wait(timeout=2.0)
         assert written == []
 
     def test_assessment_cancel_endpoint_and_cancel_turn_abort_active_assessment(
@@ -4799,24 +4840,6 @@ class TestP2BridgeDiagnosticsAndIntegrationGaps:
         )
         rc_holder = {"rc": 0}
 
-        class _FakeProc:
-            def __init__(self, cmd, **kwargs):
-                self.stdin = io.StringIO()
-                self.stdout = iter(['{"event":"ready","tools":["assessment_run"]}\n'])
-                self.stderr = iter([])
-
-            def wait(self, timeout=None):
-                return rc_holder["rc"]
-
-            def poll(self):
-                return rc_holder["rc"]
-
-            def terminate(self):
-                pass
-
-            def kill(self):
-                pass
-
         monkeypatch.setattr(
             ctrl,
             "_probe_docker",
@@ -4839,7 +4862,15 @@ class TestP2BridgeDiagnosticsAndIntegrationGaps:
                 stderr="",
             ),
         )
-        monkeypatch.setattr("qwen_ui_server.controller.subprocess.Popen", _FakeProc)
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.Popen",
+            lambda cmd, **kw: _FakeProc(
+                cmd,
+                stdout_lines=['{"event":"ready","tools":["assessment_run"]}\n'],
+                rc=rc_holder,
+                **kw,
+            ),
+        )
 
         payload = {"mode": "http", "url": "http://127.0.0.1:9999/", "scenarios": ["headers"]}
         with httpx.Client(trust_env=False, timeout=2.0) as client:
@@ -5330,7 +5361,736 @@ class TestApiKeyOnlyProviders:
         assert "OLLAMA_URL" not in info["detail"]
 
 
+class TestP0ServerAssessmentSecurityAndCancelFixes:
+    """Regression tests for P0 cancellation, session-stop, and sanitization fixes."""
 
+    def test_p0_cancel_race_post_completion_and_cancelled_payload(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com\n", encoding="utf-8"
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            def drain_events():
+                out: list[tuple[str, dict]] = []
+                while True:
+                    try:
+                        ev_name, raw = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    out.append((ev_name, json.loads(raw)))
+                return out
+
+            # A. Pre-registration cancel race: _assessment_lock acquired before _lock
+            observed_cancelled: list[bool] = []
+
+            def fake_runner_pre(_body, _scope, *, cancel_event=None):
+                observed_cancelled.append(bool(cancel_event and cancel_event.is_set()))
+                return {
+                    "results": [{"scenario": "headers", "status": "cancelled", "detail": "Отменено"}],
+                    "findings": [],
+                    "requests": 0,
+                }
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_assessment", fake_runner_pre)
+
+            res_a: list[tuple[int, dict]] = []
+            with isolated_controller._lock:
+                worker_a = threading.Thread(
+                    target=lambda: res_a.append(
+                        isolated_controller.run_http_assessment(
+                            {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                            source="ui",
+                        )
+                    ),
+                    daemon=True,
+                )
+                worker_a.start()
+                deadline = time.monotonic() + 2.0
+                while not isolated_controller._assessment_lock.locked():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+                assert isolated_controller._cancel_active_assessment_unlocked() is True
+            worker_a.join(timeout=2.0)
+
+            assert observed_cancelled == [True]
+            assert res_a and res_a[0][0] == 200
+            assert res_a[0][1]["status"] == "cancelled"
+            assert res_a[0][1]["cancelled"] is True
+            assert not isolated_controller._assessment_lock.locked()
+            fin_a = [d for n, d in drain_events() if n == "assessment_finished"]
+            assert fin_a and fin_a[-1]["status"] == "cancelled"
+
+            # B. Late cancel after runner returns (completed=True before assessment_finished)
+            import qwen_ui_server.controller as ctrl_mod
+
+            orig_sanitize = ctrl_mod._sanitize_assessment_output
+            entered_sanitize = threading.Event()
+            release_sanitize = threading.Event()
+
+            def paused_sanitize(*args, **kwargs):
+                entered_sanitize.set()
+                assert release_sanitize.wait(timeout=2.0)
+                return orig_sanitize(*args, **kwargs)
+
+            monkeypatch.setattr(ctrl_mod, "_sanitize_assessment_output", paused_sanitize)
+            monkeypatch.setattr(
+                ctrl_mod,
+                "run_assessment",
+                lambda _b, _s, *, cancel_event=None: {
+                    "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+                    "findings": [],
+                    "requests": 1,
+                },
+            )
+
+            res_b: list[tuple[int, dict]] = []
+            worker_b = threading.Thread(
+                target=lambda: res_b.append(
+                    isolated_controller.run_http_assessment(
+                        {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                        source="ui",
+                    )
+                ),
+                daemon=True,
+            )
+            worker_b.start()
+            assert entered_sanitize.wait(timeout=2.0)
+            late_cancel = isolated_controller.cancel_http_assessment()
+            assert late_cancel == {"ok": True, "cancelling": False}
+            release_sanitize.set()
+            worker_b.join(timeout=2.0)
+            monkeypatch.setattr(ctrl_mod, "_sanitize_assessment_output", orig_sanitize)
+
+            assert res_b and res_b[0][0] == 200
+            assert "cancelled" not in res_b[0][1]
+            assert res_b[0][1].get("status") != "cancelled"
+            fin_b = [d for n, d in drain_events() if n == "assessment_finished"]
+            assert fin_b and fin_b[-1]["status"] == "completed"
+
+            # C. Chat RPC cancelled assessment includes status="cancelled" and cancelled=True
+            written: list[dict] = []
+            write_done = threading.Event()
+
+            class _Pipe:
+                closed = False
+
+                def write(self, data):
+                    written.append(json.loads(data))
+                    write_done.set()
+                    return len(data)
+
+                def flush(self):
+                    pass
+
+            with isolated_controller._lock:
+                isolated_controller._session_gen = 5
+                isolated_controller._session["status"] = "running"
+                isolated_controller._client_proc = types.SimpleNamespace(stdin=_Pipe())
+
+            entered_c = threading.Event()
+
+            def fake_runner_c(_b, _s, *, cancel_event=None):
+                entered_c.set()
+                assert cancel_event is not None and cancel_event.wait(timeout=2.0)
+                return {
+                    "results": [{"scenario": "headers", "status": "cancelled", "detail": "Отменено"}],
+                    "findings": [],
+                    "requests": 0,
+                }
+
+            monkeypatch.setattr(ctrl_mod, "run_assessment", fake_runner_c)
+            isolated_controller._handle_rpc_event(
+                5,
+                {
+                    "event": "assessment_request",
+                    "request_id": "req-cancel-1",
+                    "args": {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                },
+            )
+            assert entered_c.wait(timeout=2.0)
+            assert isolated_controller.cancel_http_assessment() == {"ok": True, "cancelling": True}
+            assert write_done.wait(timeout=2.0)
+            assert written[-1]["cmd"] == "assessment_result"
+            assert written[-1]["request_id"] == "req-cancel-1"
+            assert written[-1]["status"] == 200
+            assert written[-1]["payload"]["status"] == "cancelled"
+            assert written[-1]["payload"]["cancelled"] is True
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_p0_session_stop_and_fail_cancel_only_chat_assessment(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com\n", encoding="utf-8"
+        )
+        entered = threading.Event()
+        cancelled_flags: list[bool] = []
+        release_ui = threading.Event()
+
+        def blocking_runner(_b, _s, *, cancel_event=None):
+            entered.set()
+            if _b.get("_is_ui_run"):
+                release_ui.wait(timeout=2.0)
+                cancelled_flags.append(bool(cancel_event and cancel_event.is_set()))
+            else:
+                was_set = bool(cancel_event and cancel_event.wait(timeout=2.0))
+                cancelled_flags.append(was_set)
+            return {"results": [], "findings": [], "requests": 0}
+
+        monkeypatch.setattr("qwen_ui_server.controller.run_assessment", blocking_runner)
+
+        # 1. stop_session cancels active chat assessment
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+
+        chat_out: list[tuple[int, dict]] = []
+        t_chat = threading.Thread(
+            target=lambda: chat_out.append(
+                isolated_controller.run_http_assessment(
+                    {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                    source="chat",
+                )
+            ),
+            daemon=True,
+        )
+        t_chat.start()
+        assert entered.wait(timeout=2.0)
+        isolated_controller.stop_session()
+        t_chat.join(timeout=2.0)
+        assert cancelled_flags == [True]
+        assert chat_out and chat_out[0][1].get("cancelled") is True
+        assert not isolated_controller._assessment_lock.locked()
+
+        # 2. _fail_session cancels active chat assessment for matching session_gen
+        entered.clear()
+        cancelled_flags.clear()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 2
+            isolated_controller._session["status"] = "running"
+
+        t_chat2 = threading.Thread(
+            target=lambda: isolated_controller.run_http_assessment(
+                {"mode": "http", "url": "https://app.example.com/", "scenarios": ["headers"]},
+                source="chat",
+            ),
+            daemon=True,
+        )
+        t_chat2.start()
+        assert entered.wait(timeout=2.0)
+        isolated_controller._fail_session(2, "unexpected exit")
+        t_chat2.join(timeout=2.0)
+        assert cancelled_flags == [True]
+        assert not isolated_controller._assessment_lock.locked()
+
+        # 3. stop_session must NOT cancel a UI-triggered assessment
+        entered.clear()
+        cancelled_flags.clear()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 3
+            isolated_controller._session["status"] = "running"
+
+        ui_out: list[tuple[int, dict]] = []
+        t_ui = threading.Thread(
+            target=lambda: ui_out.append(
+                isolated_controller.run_http_assessment(
+                    {
+                        "mode": "http",
+                        "url": "https://app.example.com/",
+                        "scenarios": ["headers"],
+                        "_is_ui_run": True,
+                    },
+                    source="ui",
+                )
+            ),
+            daemon=True,
+        )
+        t_ui.start()
+        assert entered.wait(timeout=2.0)
+        isolated_controller.stop_session()
+        release_ui.set()
+        t_ui.join(timeout=2.0)
+        assert cancelled_flags == [False]
+        assert ui_out and ui_out[0][0] == 200
+        assert "cancelled" not in ui_out[0][1]
+
+    def test_p0_run_http_assessment_sanitizes_http_return_error_and_setup_secrets(
+        self, isolated_controller, monkeypatch
+    ):
+        from qwen_ui_server.assessment_runner import AssessmentInputError, _record_setup_secrets
+
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com\n", encoding="utf-8"
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            def fake_api_runner(_body, _scope, *, cancel_event=None):
+                _record_setup_secrets(
+                    {"authorization": "Bearer {{tok}}"},
+                    {"tok": "token", "flag": "ok"},
+                    {"tok": "setup-tok-zzz", "flag": "true"},
+                )
+                return {
+                    "results": [
+                        {
+                            "scenario": "jwt_none",
+                            "status": "finding",
+                            "detail": (
+                                "user saw true token=raw-bearer-token-abc ck=ck-val-987654 "
+                                "rk=rawreq-key-555 up=urlpw-111 qp=qsec-222 st=setup-tok-zzz"
+                            ),
+                        }
+                    ],
+                    "findings": [
+                        {
+                            "rule": "api.jwt-none",
+                            "severity": "high",
+                            "title": "Leak test",
+                            "evidence": (
+                                "hdr raw-bearer-token-abc cookie ck-val-987654 "
+                                "setup-tok-zzz rawreq-key-555"
+                            ),
+                            "recommendation": "Keep user=true safe while redacting qsec-222",
+                        }
+                    ],
+                    "requests": 2,
+                    "raw_headers": {"Authorization": "raw-bearer-token-abc"},
+                    "raw_body": "body-secret",
+                    "raw_payload": {"nested": "secret"},
+                }
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", fake_api_runner)
+
+            long_view = "v" * 2400
+            st, resp = isolated_controller.run_http_assessment(
+                {
+                    "mode": "api",
+                    "url": (
+                        f"https://bob:urlpw-111@app.example.com/v1/items"
+                        f"?api_key=qsec-222&ok=user&pad={long_view}"
+                    ),
+                    "checks": ["jwt_none"],
+                    "authorization": "Bearer raw-bearer-token-abc",
+                    "cookie": "sid=ck-val-987654; theme=light",
+                    "raw_request": "POST /v1/items HTTP/1.1\r\nX-Api-Key: rawreq-key-555\r\n\r\n{}",
+                },
+                source="ui",
+            )
+            assert st == 200
+            assert "raw_headers" not in resp
+            assert "raw_body" not in resp
+            assert "raw_payload" not in resp
+            serialized = json.dumps(resp)
+            for secret_val in (
+                "raw-bearer-token-abc",
+                "ck-val-987654",
+                "rawreq-key-555",
+                "urlpw-111",
+                "qsec-222",
+                "setup-tok-zzz",
+            ):
+                assert secret_val not in serialized
+            assert "user" in serialized
+            assert "true" in serialized
+
+            events = []
+            while True:
+                try:
+                    ev_name, raw = q.get_nowait()
+                except queue.Empty:
+                    break
+                events.append((ev_name, json.loads(raw)))
+            started_ev = [d for n, d in events if n == "assessment_started"][-1]
+            assert len(started_ev["url"]) <= 2048
+
+            def failing_runner(_body, _scope, *, cancel_event=None):
+                _record_setup_secrets(
+                    {"authorization": "Bearer {{tok}}"},
+                    {"tok": "token"},
+                    {"tok": "err-setup-tok-444"},
+                )
+                raise AssessmentInputError(
+                    "Invalid response token=err-setup-tok-444 auth=raw-bearer-token-abc ck=ck-val-987654"
+                )
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", failing_runner)
+            st_err, err_resp = isolated_controller.run_http_assessment(
+                {
+                    "mode": "api",
+                    "url": "https://app.example.com/v1/items",
+                    "checks": ["jwt_none"],
+                    "authorization": "Bearer raw-bearer-token-abc",
+                    "cookie": "sid=ck-val-987654",
+                },
+                source="ui",
+            )
+            assert st_err == 400
+            for secret_val in ("err-setup-tok-444", "raw-bearer-token-abc", "ck-val-987654"):
+                assert secret_val not in err_resp["error"]
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+
+class TestP1ServerAssessmentAndSyncFixes:
+    """P1 regression tests for set_bypass, assessment_cancel RPC, metadata, reducer, and OpenAPI cancel."""
+
+    def test_p1_set_bypass_preserves_pending_approval_when_allow_bypass_false(
+        self, isolated_controller
+    ):
+        class _RecordingPipe:
+            closed = False
+
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.append(data)
+                return len(data)
+
+            def flush(self):
+                pass
+
+        pipe = _RecordingPipe()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+            isolated_controller._session["phase"] = "idle"
+            isolated_controller._client_proc = types.SimpleNamespace(stdin=pipe)
+
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "approval_request",
+                "id": "call_mut",
+                "name": "assessment_run",
+                "arguments": {"mode": "api"},
+                "allow_bypass": False,
+            },
+        )
+        st_byp, _ = isolated_controller.set_bypass_permissions(True)
+        assert st_byp == 200
+        state = isolated_controller.get_state()
+        assert state["session"]["flags"]["bypass_permissions"] is True
+        assert state["session"]["phase"] == "waiting_approval"
+        assert state["pending_approval"] is not None
+        assert state["pending_approval"]["id"] == "call_mut"
+        assert state["pending_approval"]["allow_bypass"] is False
+        assert json.loads(pipe.lines[-1]) == {"cmd": "set_bypass", "enabled": True}
+
+        # Non-mutating / allow_bypass=True still clears pending_approval when enabled
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "approval_request",
+                "id": "call_read",
+                "name": "assessment_run",
+                "arguments": {"mode": "http"},
+                "allow_bypass": True,
+            },
+        )
+        st_byp2, _ = isolated_controller.set_bypass_permissions(True)
+        assert st_byp2 == 200
+        state2 = isolated_controller.get_state()
+        assert state2["pending_approval"] is None
+        assert state2["session"]["phase"] == "running_tool"
+
+    def test_p1_rpc_assessment_cancel_event_and_sse_metadata_sync(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            written: list[dict] = []
+            write_done = threading.Event()
+
+            class _Pipe:
+                closed = False
+
+                def write(self, data):
+                    written.append(json.loads(data))
+                    write_done.set()
+                    return len(data)
+
+                def flush(self):
+                    pass
+
+            with isolated_controller._lock:
+                isolated_controller._session_gen = 7
+                isolated_controller._session["status"] = "running"
+                isolated_controller._client_proc = types.SimpleNamespace(stdin=_Pipe())
+
+            entered = threading.Event()
+            seen_cancel: list[bool] = []
+
+            def fake_api_runner(_body, _scope, *, cancel_event=None):
+                entered.set()
+                assert cancel_event is not None and cancel_event.wait(timeout=2.0)
+                seen_cancel.append(cancel_event.is_set())
+                return {
+                    "results": [{"scenario": "ssrf_probe", "status": "cancelled", "detail": "Отменено"}],
+                    "findings": [
+                        {
+                            "rule": "api.ssrf-surface",
+                            "severity": "low",
+                            "title": "SSRF",
+                            "evidence": "POST /items",
+                            "recommendation": "Validate",
+                            "method": "POST",
+                        }
+                    ],
+                    "requests": 1,
+                    "method": "POST",
+                }
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", fake_api_runner)
+
+            # Pre-queued cancel via "type" for request_id="req-pre" stays scoped to that request_id
+            isolated_controller._handle_rpc_event(
+                7, {"type": "assessment_cancel", "request_id": "req-wrong"}
+            )
+            isolated_controller._handle_rpc_event(
+                7,
+                {
+                    "event": "assessment_request",
+                    "request_id": "req-live",
+                    "args": {
+                        "mode": "api",
+                        "url": "https://app.example.com/items",
+                        "checks": ["ssrf_probe"],
+                        "parameter": "cb",
+                        "parameter_location": "query",
+                        "field": "webhook",
+                    },
+                },
+            )
+            assert entered.wait(timeout=2.0)
+            # Mismatched request_id must NOT cancel "req-live"
+            isolated_controller._handle_rpc_event(
+                7, {"event": "assessment_cancel", "request_id": "req-other"}
+            )
+            with isolated_controller._lock:
+                active_run = isolated_controller._assessment_coordinator.active_assessment
+            assert active_run is not None and not active_run["cancel_event"].is_set()
+            assert not seen_cancel
+
+            # Matching request_id cancels cleanly and syncs SSE metadata
+            isolated_controller._handle_rpc_event(
+                7, {"event": "assessment_cancel", "request_id": "req-live"}
+            )
+            assert write_done.wait(timeout=2.0)
+            assert seen_cancel == [True]
+            assert not isolated_controller._assessment_lock.locked()
+            assert written[-1]["payload"]["status"] == "cancelled"
+            assert written[-1]["payload"]["cancelled"] is True
+
+            # Verify access metadata (other_url redacted, include_unauth, parameter, parameter_location, field) + finding method
+            monkeypatch.setattr(
+                "qwen_ui_server.controller.run_access_comparison",
+                lambda _b, _s, *, cancel_event=None: {
+                    "results": [{"scenario": "access", "status": "clear", "detail": "ok"}],
+                    "findings": [],
+                    "requests": 3,
+                    "method": "GET",
+                },
+            )
+            st_acc, _ = isolated_controller.run_http_assessment(
+                {
+                    "mode": "access",
+                    "access_kind": "object",
+                    "url": "https://app.example.com/items/1",
+                    "other_url": "https://bob:other-pw-999@app.example.com/items/2?token=other-qsec-888&tab=1",
+                    "include_unauth": True,
+                    "parameter": "item_id",
+                    "parameter_location": "query",
+                    "owner": {"authorization": "Bearer o1"},
+                    "other": {"authorization": "Bearer o2"},
+                },
+                source="chat",
+            )
+            assert st_acc == 200
+
+            finished_events = []
+            while True:
+                try:
+                    ev_name, raw = q.get_nowait()
+                except queue.Empty:
+                    break
+                if ev_name == "assessment_finished":
+                    finished_events.append(json.loads(raw))
+            ev_api = finished_events[0]
+            assert ev_api["parameter"] == "cb"
+            assert ev_api["parameter_location"] == "query"
+            assert ev_api["field"] == "webhook"
+            assert ev_api["findings"][0]["method"] == "POST"
+
+            ev_acc = finished_events[1]
+            assert ev_acc["other_url"] == "https://***@app.example.com/items/2?token=***&tab=1"
+            assert ev_acc["include_unauth"] is True
+            assert ev_acc["parameter"] == "item_id"
+            assert ev_acc["parameter_location"] == "query"
+            assert "other-pw-999" not in json.dumps(ev_acc)
+            assert "other-qsec-888" not in json.dumps(ev_acc)
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_p1_rpc_reducer_on_cancelled_cleans_trailing_unresolved_tool_calls(
+        self, isolated_controller
+    ):
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 4
+            isolated_controller._session["status"] = "running"
+            isolated_controller._session["phase"] = "waiting_approval"
+            isolated_controller._messages = [
+                {"id": "u1", "role": "user", "content": "scan target", "ts": "2026-01-01T00:00:00Z"},
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "content": "Running step 1",
+                    "tool_calls": [
+                        {"id": "tc_done", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "tc_abort", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                    ],
+                    "streaming": False,
+                    "ts": "2026-01-01T00:00:01Z",
+                },
+                {
+                    "id": "tc_done",
+                    "role": "tool",
+                    "name": "a",
+                    "approved": True,
+                    "auto_approved": False,
+                    "content": "ok",
+                    "ts": "2026-01-01T00:00:02Z",
+                },
+                {
+                    "id": "a2",
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "tc_orphan", "type": "function", "function": {"name": "c", "arguments": "{}"}},
+                    ],
+                    "streaming": False,
+                    "ts": "2026-01-01T00:00:03Z",
+                },
+            ]
+            isolated_controller._pending_approval = {
+                "id": "tc_orphan",
+                "name": "c",
+                "arguments": {},
+                "allow_bypass": False,
+            }
+
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            while not q.empty():
+                q.get_nowait()
+            isolated_controller._handle_rpc_event(
+                4, {"event": "cancelled", "message": "Отменено"}
+            )
+            ev_names = []
+            while not q.empty():
+                ev_names.append(q.get_nowait()[0])
+            assert "state" in ev_names
+            state = isolated_controller.get_state()
+            assert state["pending_approval"] is None
+            assert state["session"]["phase"] == "idle"
+            # Empty trailing assistant placeholder popped; user prompt kept; tc_abort stripped, tc_done kept
+            assert [m["id"] for m in state["messages"]] == ["u1", "a1", "tc_done"]
+            assert [tc["id"] for tc in state["messages"][1]["tool_calls"]] == ["tc_done"]
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_p1_controller_parse_openapi_forwards_cancel_event(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        pre_cancel = threading.Event()
+        pre_cancel.set()
+
+        from qwen_ui_server import controller as ctrl_mod
+
+        called = []
+
+        def fake_fetch(spec_url, scope_text, *, base_url="", cancel_event=None):
+            called.append((spec_url, cancel_event))
+            if cancel_event is not None and cancel_event.is_set():
+                raise ctrl_mod.AssessmentCancelled("Проверка отменена")
+            return {"endpoints": [], "spec_summary": {}}
+
+        monkeypatch.setattr(ctrl_mod, "fetch_and_parse_openapi_spec", fake_fetch)
+        st, payload = isolated_controller.parse_openapi(
+            {"spec_url": "https://app.example.com/openapi.json"},
+            cancel_event=pre_cancel,
+        )
+        assert st == 499
+        assert "отмен" in payload["error"].lower()
+        assert called == [("https://app.example.com/openapi.json", pre_cancel)]
+
+
+class TestP2ServerModularizationAndDiagnostics:
+    """Regression tests for Stage P2-A controller decomposition and bounded state."""
+
+    def test_p2_retired_secrets_bounded_deque_maxlen_512_and_dedup(
+        self, isolated_controller
+    ):
+        import collections
+
+        assert isinstance(isolated_controller._retired_secrets, collections.deque)
+        assert isolated_controller._retired_secrets.maxlen == 512
+
+        for idx in range(600):
+            isolated_controller.set_api_key(f"sk-rot-secret-{idx:04d}-xyz", provider="aimlapi")
+
+        assert len(isolated_controller._retired_secrets) == 512
+        assert "sk-rot-secret-0000-xyz" not in isolated_controller._retired_secrets
+        assert "sk-rot-secret-0598-xyz" in isolated_controller._retired_secrets
+
+        redacted = isolated_controller.redact_text(
+            "leak=sk-rot-secret-0598-xyz active=sk-rot-secret-0599-xyz"
+        )
+        assert "sk-rot-secret-0598-xyz" not in redacted
+        assert "sk-rot-secret-0599-xyz" not in redacted
+
+    def test_p2_assessment_coordinator_delegation_and_patch_hooks(
+        self, isolated_controller, monkeypatch
+    ):
+        from qwen_ui_server import controller as ctrl_mod
+
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        seen = []
+
+        def fake_api_runner(data, scope_text, *, cancel_event=None):
+            seen.append((data.get("url"), scope_text))
+            return {
+                "results": [{"scenario": "json_exposure", "status": "clear", "detail": "GET HTTP 200"}],
+                "findings": [],
+                "requests": 1,
+                "method": "GET",
+            }
+
+        monkeypatch.setattr(ctrl_mod, "run_api_assessment", fake_api_runner)
+        tok = isolated_controller._assessment_tool_token
+        assert isolated_controller.authorize_assessment_tool(tok) is True
+        isolated_controller.chat_assessment_rpm = 5
+        assert isolated_controller._assessment_coordinator.chat_assessment_rpm == 5
+
+        st, res = isolated_controller.run_http_assessment(
+            {"mode": "api", "url": "https://app.example.com/api/items", "checks": ["json_exposure"]},
+            source="chat",
+        )
+        assert st == 200
+        assert res["requests"] == 1
+        assert len(seen) == 1
+        assert "api" in isolated_controller.get_assessment_catalog()
 
 
 

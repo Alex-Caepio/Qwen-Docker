@@ -1,10 +1,9 @@
 import {
-  buildApiError,
+  authorizedPostJson,
   buildApiHeaders,
-  captureCsrfToken,
+  buildAuthorizedHeaders,
   getAuthToken,
-  getCsrfToken,
-  readJsonResponse,
+  requestJsonWithSessionError,
 } from "./transport.js";
 
 export const STORAGE_KEY = "qwen-ui-assessment-v1";
@@ -342,7 +341,14 @@ export function sanitizeSpecSummary(raw) {
   if (Array.isArray(raw.server_urls)) {
     const servers = raw.server_urls
       .slice(0, 16)
-      .map((s) => sanitizeNonSecretUrl(s).slice(0, 256))
+      .map((s) => {
+        if (typeof s !== "string" || !s.trim()) return "";
+        const trimmed = s.trim();
+        if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+          return sanitizeNonSecretPath(trimmed, 256);
+        }
+        return sanitizeNonSecretUrl(trimmed).slice(0, 256);
+      })
       .filter(Boolean);
     if (servers.length > 0) out.server_urls = servers;
   }
@@ -492,16 +498,26 @@ export function buildDiagnosticsDetailItems(diag) {
  * @param {unknown} comparison
  * @returns {string}
  */
-export function formatComparisonSummary(comparison) {
+export function formatComparisonSummary(
+  comparison,
+  { includeMethod = true, roleFallbackPrefix = "", roleSeparator = ": " } = {}
+) {
   if (!Array.isArray(comparison) || comparison.length === 0) return "";
   return comparison
     .map((item, idx) => {
       if (!object(item)) return "";
-      const role = item.role || (idx === 0 ? "Владелец" : idx === 1 ? "Вторая запись" : "Без авторизации");
-      const method = item.method ? `${item.method} ` : "";
+      const fallbackRole = roleFallbackPrefix
+        ? `${roleFallbackPrefix} ${idx + 1}`
+        : idx === 0
+          ? "Владелец"
+          : idx === 1
+            ? "Вторая запись"
+            : "Без авторизации";
+      const role = item.role || fallbackRole;
+      const method = includeMethod && item.method ? `${item.method} ` : "";
       const statusText = item.status ?? "—";
       const bytesText = Number.isInteger(item.bytes) ? ` (${item.bytes} Б)` : "";
-      return `${role}: ${method}HTTP ${statusText}${bytesText}`;
+      return `${role}${roleSeparator}${method}HTTP ${statusText}${bytesText}`;
     })
     .filter(Boolean)
     .join(" · ");
@@ -518,6 +534,58 @@ export function formatSpecSummaryText(specSummary) {
   const ver = specSummary.api_version ? ` v${specSummary.api_version}` : "";
   const count = Number.isInteger(specSummary.endpoint_count) ? specSummary.endpoint_count : "—";
   return `OpenAPI: ${title}${ver} · endpoints: ${count}`;
+}
+
+/**
+ * Normalize one comparison table entry into uniform display cells.
+ * @param {object} entry
+ * @param {number} [idx]
+ * @returns {{role: string, method: string, url: string, statusText: string, bytesText: string, shaShort: string, shaFull: string}}
+ */
+export function formatComparisonRowCells(entry, idx = 0) {
+  const rec = object(entry) ? entry : {};
+  const shaFull = typeof rec.sha256 === "string" ? rec.sha256 : "";
+  return {
+    role: rec.role || `Запись ${idx + 1}`,
+    method: rec.method || "—",
+    url: rec.url || "—",
+    statusText: Number.isInteger(rec.status) ? String(rec.status) : "—",
+    bytesText: Number.isInteger(rec.bytes) ? String(rec.bytes) : "—",
+    shaShort: shaFull ? shaFull.slice(0, 12) : "—",
+    shaFull,
+  };
+}
+
+/**
+ * Convert a sanitized OpenAPI spec_summary object into display label/value detail rows.
+ * @param {unknown} specSummary
+ * @returns {Array<{label: string, value: string, mono: boolean}>}
+ */
+export function formatSpecSummaryDetailItems(specSummary) {
+  if (!object(specSummary)) return [];
+  const rows = [];
+  if (specSummary.format) rows.push({ label: "Формат", value: String(specSummary.format), mono: true });
+  if (specSummary.spec_version) {
+    rows.push({ label: "Версия схемы", value: String(specSummary.spec_version), mono: true });
+  }
+  if (Number.isInteger(specSummary.path_count)) {
+    rows.push({ label: "Путей", value: String(specSummary.path_count), mono: true });
+  }
+  if (Array.isArray(specSummary.version_prefixes) && specSummary.version_prefixes.length) {
+    rows.push({
+      label: "Префиксы версий",
+      value: specSummary.version_prefixes.join(", "),
+      mono: true,
+    });
+  }
+  if (Array.isArray(specSummary.server_urls) && specSummary.server_urls.length) {
+    rows.push({
+      label: "Серверы",
+      value: specSummary.server_urls.join(", "),
+      mono: true,
+    });
+  }
+  return rows;
 }
 
 /**
@@ -561,6 +629,100 @@ export function normalizeTargetUrlForDedup(rawUrl) {
   } catch {
     return "";
   }
+}
+
+const EXPLICIT_SENSITIVE_HEADER_NAMES = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "api-key",
+  "x-auth-token",
+  "x-api-token",
+  "x-access-token",
+  "x-secret-key",
+  "x-csrf-token",
+  "x-xsrf-token",
+  "private-token",
+  "x-gitlab-token",
+  "x-github-token",
+  "x-caido-token",
+  "api-secret",
+]);
+
+const SENSITIVE_HEADER_MARKER_RE =
+  /api[-_]?key|apikey|auth|token|secret|cookie|session|passwd|password|passphrase|csrf|xsrf|credential|jwt|bearer|(?:^|[-_])pwd(?:$|[-_])/i;
+
+function isSensitiveHeaderName(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  if (!lower) return false;
+  if (EXPLICIT_SENSITIVE_HEADER_NAMES.has(lower)) return true;
+  return SENSITIVE_HEADER_MARKER_RE.test(lower);
+}
+
+/**
+ * Strip sensitive Authorization/Cookie/API-key headers and query tokens from an HTTP/1.x raw request.
+ * @param {string} raw
+ * @returns {string}
+ */
+export function stripSecretsFromRawRequest(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const sepMatch = raw.match(/\r?\n\r?\n/);
+  const sepIdx = sepMatch ? sepMatch.index : -1;
+  const head = sepIdx === -1 ? raw : raw.slice(0, sepIdx);
+  const tail = sepIdx === -1 ? "" : raw.slice(sepIdx);
+  const lines = head.split(/\r?\n/);
+  const reqLine = lines[0] || "";
+  const reqParts = reqLine.match(/^([A-Za-z]+)(\s+)(\S+)(\s+HTTP\/1\.[01])$/i);
+  const safeReqLine = reqParts
+    ? `${reqParts[1]}${reqParts[2]}${sanitizeNonSecretPath(reqParts[3], 2048) || reqParts[3]}${reqParts[4]}`
+    : reqLine;
+  const keptHeaders = [];
+  for (const line of lines.slice(1)) {
+    const colon = line.indexOf(":");
+    if (colon > 0) {
+      const hdrName = line.slice(0, colon).trim();
+      if (isSensitiveHeaderName(hdrName)) continue;
+    }
+    keptHeaders.push(line);
+  }
+  return [safeReqLine, ...keptHeaders].join("\n") + tail;
+}
+
+/**
+ * Strip sensitive Authorization/Cookie/API-key entries from custom headers text (JSON or lines).
+ * @param {string} raw
+ * @returns {string}
+ */
+export function stripSecretsFromCustomHeaders(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (object(parsed)) {
+        const kept = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (!isSensitiveHeaderName(k)) kept[k] = v;
+        }
+        return Object.keys(kept).length ? JSON.stringify(kept, null, 2) : "";
+      }
+    } catch {
+      return "";
+    }
+  }
+  const keptLines = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean) continue;
+    const colon = clean.indexOf(":");
+    if (colon > 0 && isSensitiveHeaderName(clean.slice(0, colon))) {
+      continue;
+    }
+    keptLines.push(line);
+  }
+  return keptLines.join("\n");
 }
 
 /**
@@ -1064,12 +1226,27 @@ export function sarifFindings(data) {
       const cwe =
         sanitizeFindingTag(props.cwe, 48) ||
         sanitizeFindingTag(tags.find((t) => /^CWE-\d+$/i.test(t.trim())), 48);
+      const recommendation =
+        typeof props.recommendation === "string" ? props.recommendation.trim().slice(0, 800) : "";
+      const rawUri =
+        typeof props.target_url === "string" && props.target_url.trim()
+          ? props.target_url
+          : result.locations?.[0]?.physicalLocation?.artifactLocation?.uri || "";
+      const targetUrl = sanitizeNonSecretUrl(rawUri);
+      const rawMethod = sanitizeCheckMethod(props.method || "");
+      const method = rawMethod && HTTP_METHODS.includes(rawMethod) ? rawMethod : "";
+      const propSeverity =
+        typeof props.severity === "string" && has(SEVERITIES, props.severity.trim().toLowerCase())
+          ? props.severity.trim().toLowerCase()
+          : "";
       findings.push({
         rule,
         title: description.trim().split(/\r?\n/, 1)[0].slice(0, 180),
-        severity: has(levels, result.level) ? levels[result.level] : "medium",
+        severity: propSeverity || (has(levels, result.level) ? levels[result.level] : "medium"),
         evidence: (line + description.trim()).slice(0, 1400),
-        recommendation: "",
+        recommendation,
+        ...(targetUrl ? { target_url: targetUrl } : {}),
+        ...(method ? { method } : {}),
         ...(owaspApi ? { owasp_api: owaspApi } : {}),
         ...(cwe ? { cwe } : {}),
       });
@@ -1380,136 +1557,6 @@ export async function readJsonFile(file, limit = MAX_REPORT_BYTES) {
   }
 }
 
-function buildAssessmentHeaders(
-  baseHeaders,
-  { includeCsrf = false, csrfToken = "", getToken = getAuthToken, headersBuilder = buildApiHeaders } = {}
-) {
-  const headers = headersBuilder(baseHeaders, { includeAuth: true, includeCsrf });
-  if (!headers["X-Qwen-Token"]) {
-    const token = getToken();
-    if (token) headers["X-Qwen-Token"] = token;
-  }
-  if (includeCsrf && csrfToken && !headers["X-Qwen-CSRF"]) {
-    headers["X-Qwen-CSRF"] = csrfToken;
-  }
-  return headers;
-}
-
-async function fetchJsonWithSessionError(
-  path,
-  init,
-  { fetchImpl = fetch } = {}
-) {
-  const response = await fetchImpl(path, init);
-  const { data, text } = await readJsonResponse(response);
-  if (!response.ok) {
-    if (response.status === 401 || response.status === 403) {
-      const err = new Error(
-        data?.error ||
-          "Не удалось получить доступ с текущим токеном сессии. Откройте рабочую область по ссылке запуска."
-      );
-      err.status = response.status;
-      throw err;
-    }
-    if (data?.error || data?.detail || data?.message) {
-      throw buildApiError(response, data, text);
-    }
-    const trimmed = typeof text === "string" ? text.trim() : "";
-    const messageText = trimmed && !trimmed.startsWith("<") ? trimmed : `Ошибка HTTP ${response.status}`;
-    const err = new Error(messageText);
-    err.status = response.status;
-    err.data = data;
-    throw err;
-  }
-  if (!data || typeof data !== "object") {
-    throw new Error(`Ошибка HTTP ${response.status}`);
-  }
-  return data;
-}
-
-async function ensureCsrfToken({
-  fetchImpl = fetch,
-  getToken = getAuthToken,
-  getCsrf = getCsrfToken,
-  headersBuilder = buildApiHeaders,
-  signal = undefined,
-  forceRefresh = false,
-} = {}) {
-  let csrfToken = getCsrf();
-  if (!forceRefresh && csrfToken) return csrfToken;
-  const stateHeaders = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
-  const stateResponse = await fetchImpl("/api/state", {
-    method: "GET",
-    credentials: "same-origin",
-    headers: stateHeaders,
-    ...(signal ? { signal } : {}),
-  });
-  const { data: stateData, text: stateText } = await readJsonResponse(stateResponse);
-  if (!stateResponse.ok) {
-    if (stateResponse.status === 401 || stateResponse.status === 403) {
-      const err = new Error(
-        "Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска."
-      );
-      err.status = stateResponse.status;
-      throw err;
-    }
-    throw buildApiError(stateResponse, stateData, stateText);
-  }
-  if (stateData && typeof stateData.csrf_token === "string" && stateData.csrf_token) {
-    captureCsrfToken(stateData);
-    csrfToken = stateData.csrf_token;
-  }
-  return csrfToken;
-}
-
-async function authorizedPostJson(
-  path,
-  payload,
-  {
-    fetchImpl = fetch,
-    getToken = getAuthToken,
-    getCsrf = getCsrfToken,
-    headersBuilder = buildApiHeaders,
-    signal = undefined,
-    refreshState = false,
-  } = {}
-) {
-  if (signal?.aborted) {
-    const err = new Error("Запрос отменён.");
-    err.name = "AbortError";
-    throw err;
-  }
-  const csrfToken = await ensureCsrfToken({
-    fetchImpl,
-    getToken,
-    getCsrf,
-    headersBuilder,
-    signal,
-    forceRefresh: refreshState,
-  });
-  const postHeaders = buildAssessmentHeaders(
-    { "Content-Type": "application/json" },
-    { includeCsrf: true, csrfToken, getToken, headersBuilder }
-  );
-  return fetchJsonWithSessionError(
-    path,
-    {
-      method: "POST",
-      credentials: "same-origin",
-      headers: postHeaders,
-      body: JSON.stringify(payload),
-      ...(signal ? { signal } : {}),
-    },
-    { fetchImpl }
-  );
-}
-
-/**
- * Fetch fresh CSRF token if needed and submit an active/access assessment run to /api/assessment/run.
- * @param {object} payload
- * @param {object} [opts]
- * @returns {Promise<object>}
- */
 export async function sendAssessment(payload, opts = {}) {
   return authorizedPostJson("/api/assessment/run", payload, { ...opts, refreshState: true });
 }
@@ -1533,8 +1580,8 @@ export async function fetchAssessmentCatalog({
   getToken = getAuthToken,
   headersBuilder = buildApiHeaders,
 } = {}) {
-  const headers = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
-  const data = await fetchJsonWithSessionError(
+  const headers = buildAuthorizedHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+  const data = await requestJsonWithSessionError(
     "/api/assessment/catalog",
     { method: "GET", credentials: "same-origin", headers },
     { fetchImpl }
@@ -1552,8 +1599,8 @@ export async function fetchScopeDocument({
   getToken = getAuthToken,
   headersBuilder = buildApiHeaders,
 } = {}) {
-  const headers = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
-  return fetchJsonWithSessionError(
+  const headers = buildAuthorizedHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+  return requestJsonWithSessionError(
     "/api/scope",
     { method: "GET", credentials: "same-origin", headers },
     { fetchImpl }
@@ -1639,10 +1686,17 @@ export function normalizeChatAssessmentEvent(payload) {
 
   const rawFindings = Array.isArray(payload.findings) ? payload.findings : [];
   const method = sanitizeCheckMethod(payload.method || payload.request_method);
+  const mode = typeof payload.mode === "string" ? payload.mode : "http";
   const basePayloadMeta = {
     url: parsedUrl ? parsedUrl.href : "",
+    mode,
     request_method: method,
+    parameter: payload.parameter,
+    parameter_location: payload.parameter_location,
+    field: payload.field,
     access_kind: payload.access_kind,
+    other_url: payload.other_url,
+    include_unauth: payload.include_unauth,
     checks: payload.checks,
   };
   const findings = [];
@@ -1658,7 +1712,6 @@ export function normalizeChatAssessmentEvent(payload) {
   }
 
   const requests = Number.isInteger(payload.requests) && payload.requests >= 0 ? payload.requests : 0;
-  const mode = typeof payload.mode === "string" ? payload.mode : "http";
   const selectedNames =
     mode === "access"
       ? [payload.access_kind === "function" ? "Сравнение функции (BFLA)" : "Сравнение объекта (BOLA)"]

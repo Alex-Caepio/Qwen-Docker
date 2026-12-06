@@ -1429,7 +1429,10 @@ class TestStage4DevExAndTooling:
         assert "docker build --target client" in ci_text
         assert "type=gha" in ci_text
         assert "import shell, qwen_common, mcp, httpx" in ci_text
-        assert "import client, qwen_common, qwen_client.app, mcp, httpx" in ci_text
+        assert (
+            "import client, qwen_common, qwen_client.app, qwen_client.assessment_tools, qwen_client.tool_guardrails, qwen_client.rpc_protocol, qwen_client.redaction, mcp, httpx"
+            in ci_text
+        )
         assert "shell_helpers.sh" in ci_text
 
     def test_qwen_ui_force_rebuild_and_no_build_env_sync(self, tmp_path):

@@ -643,7 +643,11 @@ export function renderPhaseBanner() {
     els.phaseBannerSub.textContent = "Проверьте инструмент и параметры перед запуском";
   } else if (ph === "running_tool") {
     els.phaseBannerTitle.textContent = "Выполняет инструмент...";
-    els.phaseBannerSub.textContent = "Ожидание результата выполнения MCP-команды";
+    const activeAssess = store.activeAssessment;
+    els.phaseBannerSub.textContent =
+      activeAssess && activeAssess.source === "chat"
+        ? `Выполняется проверка (${String(activeAssess.mode || "http")})…`
+        : "Ожидание результата выполнения MCP-команды";
   } else if (ph === "streaming") {
     els.phaseBannerTitle.textContent = "Генерация ответа...";
     els.phaseBannerSub.textContent = "Токены поступают в реальном времени";

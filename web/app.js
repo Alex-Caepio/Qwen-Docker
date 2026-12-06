@@ -71,6 +71,10 @@ function init() {
         els.approvalJsonDetails.open = false;
       }
     },
+    onAssessmentEvent: () => {
+      renderHeader();
+      renderPhaseBanner();
+    },
     isLogsModalOpen: () => Boolean(els.logsModal && !els.logsModal.hidden),
     isCaidoLoginModalOpen: () => Boolean(els.caidoLoginModal && !els.caidoLoginModal.hidden),
   });

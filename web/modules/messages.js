@@ -3,14 +3,20 @@ import {
   ACTIVE_SCENARIOS,
   SEVERITIES,
   SEVERITY_BADGES,
-  buildDiagnosticsDetailItems,
-  formatDiagnosticsSummary,
+  formatComparisonSummary,
   getAssessmentResultStatusMeta,
+  sanitizeCheckOutcomes,
   sanitizeComparison,
   sanitizeDiagnostics,
-  sanitizeFindingTag,
+  sanitizeNonSecretUrl,
   sanitizeSpecSummary,
 } from "./assessment_helpers.js";
+import {
+  appendClassificationTags,
+  createComparisonDetailsElement,
+  createDiagnosticsDetailsElement,
+  createSpecDetailsElement,
+} from "./assessment_renderers.js";
 import {
   cancelFrame,
   copyText,
@@ -430,7 +436,7 @@ function parseAssessmentToolPayload(toolName, outputText) {
 }
 
 function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
-  const results = Array.isArray(data.results) ? data.results : [];
+  const results = sanitizeCheckOutcomes(data.results);
   const findings = Array.isArray(data.findings) ? data.findings : [];
   const reqCount = Number.isFinite(Number(data.requests)) ? Number(data.requests) : 0;
 
@@ -450,7 +456,7 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
       span.textContent = text;
       summaryStrip.appendChild(span);
     };
-    addPill(`Режим: ${argsObj?.mode || "http"}`);
+    addPill(`Режим: ${data?.mode || argsObj?.mode || "http"}`);
     const effMethod = data?.method || argsObj?.request_method;
     if (effMethod) {
       addPill(`Метод: ${String(effMethod).toUpperCase()}`);
@@ -459,7 +465,10 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
     addPill(`Проверок: ${results.length}`);
     addPill(`Находок: ${findings.length}`, findings.length > 0 ? "badge-amber" : "badge-ok");
     if (argsObj?.other_url) {
-      addPill(`Другой URL: ${argsObj.other_url}`);
+      const safeOtherUrl = sanitizeNonSecretUrl(String(argsObj.other_url));
+      if (safeOtherUrl) {
+        addPill(`Другой URL: ${safeOtherUrl}`);
+      }
     }
     if (argsObj?.include_unauth === true) {
       addPill("Без авторизации: да");
@@ -469,66 +478,19 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
 
   const safeComparison = sanitizeComparison(data.comparison);
   if (safeComparison && safeComparison.length > 0) {
-    const cmpLine = document.createElement("p");
-    cmpLine.className = "muted-empty";
-    const parts = safeComparison.map((item, idx) => {
-      const role = item.role || (idx === 0 ? "Владелец" : idx === 1 ? "Вторая запись" : "Без авторизации");
-      const statusText = item.status ?? "—";
-      const bytesText = Number.isFinite(Number(item.bytes)) ? `${Number(item.bytes)} Б` : "";
-      return `${role}: HTTP ${statusText}${bytesText ? ` (${bytesText})` : ""}`;
-    }).filter(Boolean);
-    if (parts.length > 0) {
-      cmpLine.textContent = `Сравнение ответов — ${parts.join(" · ")}`;
+    const headline = formatComparisonSummary(safeComparison, { includeMethod: false });
+    if (headline) {
+      const cmpLine = document.createElement("p");
+      cmpLine.className = "muted-empty";
+      cmpLine.textContent = `Сравнение ответов — ${headline}`;
       wrap.appendChild(cmpLine);
     }
-
-    const cmpDetails = document.createElement("details");
-    cmpDetails.className = "approval-json-details";
-    const cmpSummary = document.createElement("summary");
-    cmpSummary.textContent = `Таблица сравнения ответов (${safeComparison.length})`;
-    const cmpWrap = document.createElement("div");
-    cmpWrap.className = "md-table-wrap";
-    const cmpTable = document.createElement("table");
-    const cmpHead = document.createElement("thead");
-    const cmpHeadTr = document.createElement("tr");
-    for (const label of ["Роль", "Метод", "URL", "HTTP", "Байт", "SHA-256"]) {
-      const th = document.createElement("th");
-      th.textContent = label;
-      cmpHeadTr.appendChild(th);
-    }
-    cmpHead.appendChild(cmpHeadTr);
-    const cmpBody = document.createElement("tbody");
-    safeComparison.forEach((entry, idx) => {
-      const tr = document.createElement("tr");
-      const roleTd = document.createElement("td");
-      roleTd.textContent = entry.role || `Запись ${idx + 1}`;
-      const methodTd = document.createElement("td");
-      methodTd.className = "mono";
-      methodTd.textContent = entry.method || "—";
-      const urlTd = document.createElement("td");
-      urlTd.className = "mono";
-      urlTd.textContent = entry.url || "—";
-      const stTd = document.createElement("td");
-      stTd.className = "mono";
-      stTd.textContent = Number.isInteger(entry.status) ? String(entry.status) : "—";
-      const bytesTd = document.createElement("td");
-      bytesTd.className = "mono";
-      bytesTd.textContent = Number.isInteger(entry.bytes) ? String(entry.bytes) : "—";
-      const shaTd = document.createElement("td");
-      shaTd.className = "mono";
-      if (entry.sha256) {
-        shaTd.textContent = entry.sha256.slice(0, 12);
-        shaTd.title = entry.sha256;
-      } else {
-        shaTd.textContent = "—";
-      }
-      tr.append(roleTd, methodTd, urlTd, stTd, bytesTd, shaTd);
-      cmpBody.appendChild(tr);
+    const cmpDetails = createComparisonDetailsElement(safeComparison, {
+      detailsClass: "approval-json-details",
+      wrapClass: "md-table-wrap",
+      tableClass: "",
     });
-    cmpTable.append(cmpHead, cmpBody);
-    cmpWrap.appendChild(cmpTable);
-    cmpDetails.append(cmpSummary, cmpWrap);
-    wrap.appendChild(cmpDetails);
+    if (cmpDetails) wrap.appendChild(cmpDetails);
   }
 
   const safeSpec = sanitizeSpecSummary(data.spec_summary);
@@ -540,6 +502,8 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
     const count = Number.isFinite(Number(safeSpec.endpoint_count)) ? Number(safeSpec.endpoint_count) : null;
     specLine.textContent = `Спецификация: ${title}${ver}${count !== null ? ` · endpoints: ${count}` : ""}`;
     wrap.appendChild(specLine);
+    const specDetails = createSpecDetailsElement(safeSpec, { detailsClass: "approval-json-details" });
+    if (specDetails) wrap.appendChild(specDetails);
   }
 
   if (results.length > 0) {
@@ -568,44 +532,17 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
       badge.className = `badge ${statusMeta.badgeCls}`;
       badge.textContent = statusMeta.label;
       statusTd.appendChild(badge);
-      if (diag?.owasp_api) {
-        const owaspBadge = document.createElement("span");
-        owaspBadge.className = "badge badge-cyan mono";
-        owaspBadge.textContent = diag.owasp_api;
-        statusTd.append(" ", owaspBadge);
-      }
-      if (diag?.cwe) {
-        const cweBadge = document.createElement("span");
-        cweBadge.className = "badge badge-neutral mono";
-        cweBadge.textContent = diag.cwe;
-        statusTd.append(" ", cweBadge);
-      }
+      appendClassificationTags(statusTd, { owaspApi: diag?.owasp_api, cwe: diag?.cwe });
 
       const detailTd = document.createElement("td");
       const detailSpan = document.createElement("span");
       detailSpan.textContent = String(item.detail || "");
       detailTd.appendChild(detailSpan);
 
-      const diagItems = buildDiagnosticsDetailItems(diag);
-      if (diagItems.length > 0) {
-        const diagDetails = document.createElement("details");
-        diagDetails.className = "approval-json-details";
-        const diagSummary = document.createElement("summary");
-        const summaryText = formatDiagnosticsSummary(diag);
-        diagSummary.textContent = summaryText ? `Диагностика: ${summaryText}` : "Диагностика";
-        const diagList = document.createElement("ul");
-        for (const entry of diagItems) {
-          const li = document.createElement("li");
-          const lbl = document.createElement("strong");
-          lbl.textContent = `${entry.label}: `;
-          const val = document.createElement(entry.mono ? "code" : "span");
-          val.textContent = entry.value;
-          li.append(lbl, val);
-          diagList.appendChild(li);
-        }
-        diagDetails.append(diagSummary, diagList);
-        detailTd.appendChild(diagDetails);
-      }
+      const diagDetails = createDiagnosticsDetailsElement(diag, {
+        detailsClass: "approval-json-details",
+      });
+      if (diagDetails) detailTd.appendChild(diagDetails);
 
       tr.append(nameTd, statusTd, detailTd);
       tbody.appendChild(tr);
@@ -629,21 +566,7 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
       sevBadge.className = Object.hasOwn(SEVERITY_BADGES, sev) ? SEVERITY_BADGES[sev] : "badge badge-neutral";
       sevBadge.textContent = Object.hasOwn(SEVERITIES, sev) ? SEVERITIES[sev] : sev;
       li.appendChild(sevBadge);
-
-      const owaspTag = sanitizeFindingTag(f.owasp_api, 48);
-      if (owaspTag) {
-        const owaspBadge = document.createElement("span");
-        owaspBadge.className = "badge badge-cyan mono";
-        owaspBadge.textContent = owaspTag;
-        li.append(" ", owaspBadge);
-      }
-      const cweTag = sanitizeFindingTag(f.cwe, 48);
-      if (cweTag) {
-        const cweBadge = document.createElement("span");
-        cweBadge.className = "badge badge-neutral mono";
-        cweBadge.textContent = cweTag;
-        li.append(" ", cweBadge);
-      }
+      appendClassificationTags(li, { owaspApi: f.owasp_api, cwe: f.cwe });
 
       const title = document.createElement("strong");
       title.textContent = ` ${f.title || f.rule || "Находка"}`;
@@ -784,11 +707,15 @@ export function createMessageEntry(msg) {
     nameEl.className = "tool-name mono";
     nameEl.textContent = toolName;
 
+    const safePreviewUrl =
+      toolName === "assessment_run" && argsObj.url
+        ? sanitizeNonSecretUrl(String(argsObj.url)) || String(argsObj.url)
+        : argsObj.url;
     const previewText =
       argsObj.command ||
-      (toolName === "assessment_run" && argsObj.request_method && argsObj.url
-        ? `${argsObj.request_method} ${argsObj.url}`
-        : argsObj.url) ||
+      (toolName === "assessment_run" && argsObj.request_method && safePreviewUrl
+        ? `${argsObj.request_method} ${safePreviewUrl}`
+        : safePreviewUrl) ||
       argsObj.httpql ||
       (Object.keys(argsObj).length ? JSON.stringify(argsObj) : "");
     titleGroup.append(catBadge, nameEl);
@@ -891,9 +818,18 @@ export function createMessageEntry(msg) {
     wrap.className = "tool-output-wrap";
 
     if (msg.arguments && Object.keys(argsObj).length > 0) {
+      let displayArgs = argsObj;
+      if (toolName.startsWith("assessment_")) {
+        displayArgs = { ...argsObj };
+        for (const urlKey of ["url", "other_url", "readback_url", "spec_url", "openapi_spec_url", "openapi_url", "base_url"]) {
+          if (typeof displayArgs[urlKey] === "string" && displayArgs[urlKey]) {
+            displayArgs[urlKey] = sanitizeNonSecretUrl(displayArgs[urlKey]) || displayArgs[urlKey];
+          }
+        }
+      }
       const argsPre = document.createElement("pre");
       argsPre.className = "tool-args-block mono";
-      argsPre.textContent = JSON.stringify(argsObj, null, 2);
+      argsPre.textContent = JSON.stringify(displayArgs, null, 2);
       wrap.appendChild(argsPre);
     }
 

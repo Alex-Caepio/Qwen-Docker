@@ -53,28 +53,36 @@ import {
   sanitizeSpecSummary,
   sarifFindings,
   sendAssessment,
+  stripSecretsFromCustomHeaders,
+  stripSecretsFromRawRequest,
 } from "./modules/assessment_helpers.js";
 import {
-  buildApiHeaders,
-  captureCsrfToken,
-  clearAuthTokens,
-  getAuthToken,
-  initAuthToken,
-  isCookielessMode,
-  openFetchSseConnection,
-  readJsonResponse,
-  requestAuthTokenFromTabs,
-  setMemoryAuthToken,
-  subscribeTabAssessmentEvents,
-  verifyCookieRejection,
-} from "./modules/transport.js";
+  addFindingsToReport,
+  bindReportDraftActions,
+  hasReportData,
+  hydrateDeferredDraft,
+  loadSavedDraft,
+  persistDraftToSession,
+  recordActiveCheckResult,
+} from "./modules/assessment_draft.js";
+import { bindOpenApiPanel, joinBaseAndPath, resolveEndpointUrl } from "./modules/assessment_openapi.js";
+import { bindAssessmentRunner } from "./modules/assessment_queue.js";
+import {
+  buildComparisonRowElement,
+  buildOutcomeRowElement,
+  buildSpecSummaryElement,
+  renderAssessmentReportView,
+  renderScopeViewerElements,
+  syncApiCheckCheckboxesFromCatalog,
+} from "./modules/assessment_renderers.js";
+import { createAssessmentSyncController } from "./modules/assessment_sync.js";
+import { initAuthToken } from "./modules/transport.js";
 import { initTheme, toggleTheme } from "./modules/utils.js";
 import {
   MAX_ARTIFACT_BYTES,
   run as runAssessmentChecks,
   utf8ByteLength,
 } from "./assessment_checks.js";
-import { toHtml, toSarif } from "./assessment_exports.js";
 
 export {
   ACTIVE_SCENARIOS,
@@ -113,6 +121,7 @@ export {
   formatSpecSummaryText,
   getAssessmentResultStatusMeta,
   getRetestScenario,
+  joinBaseAndPath,
   normalizeChatAssessmentEvent,
   normalizeTargetUrlForDedup,
   parseCustomHeadersInput,
@@ -120,6 +129,7 @@ export {
   parseQueueDelayMs,
   parseScopeSections,
   prepareRetestForm,
+  resolveEndpointUrl,
   sanitizeCheckMethod,
   sanitizeCheckOutcomes,
   sanitizeComparison,
@@ -137,8 +147,23 @@ const ROLE_PROFILE_LABELS = {
   user_b: "User B",
 };
 
+const CREDENTIAL_FIELD_GROUPS = {
+  active: ["active-authorization", "active-cookie"],
+  access: ["access-owner-auth", "access-owner-cookie", "access-other-auth", "access-other-cookie"],
+  api: ["api-authorization", "api-cookie"],
+};
+
+const RAW_CREDENTIAL_FIELDS = {
+  active: ["active-raw"],
+  access: ["access-raw"],
+  api: ["api-raw"],
+};
+
 let activeAssessmentTeardown = null;
 
+/**
+ * Clean up active SSE connections and lifecycle event listeners for unit tests.
+ */
 export function teardownAssessmentPageForTest() {
   if (typeof activeAssessmentTeardown === "function") {
     activeAssessmentTeardown();
@@ -146,6 +171,11 @@ export function teardownAssessmentPageForTest() {
   }
 }
 
+/**
+ * Initialize the standalone /assessment page UI, state draft, OpenAPI helper, runner, and live sync.
+ * @param {{initAuth?: boolean, enableLiveSync?: boolean}} [opts]
+ * @returns {{teardown: () => void, syncReady: Promise<void>}}
+ */
 export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth } = {}) {
   teardownAssessmentPageForTest();
   if (initAuth) {
@@ -165,19 +195,22 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   const owaspFilterEl = el("owasp-filter");
   const sourceFilterEl = el("source-filter");
   const statusFilterEl = el("status-filter");
-  let report = { version: 1, assets: [], findings: [], checks: [] };
-  let assetId = "";
-  let severityFilter = "all";
-  let owaspFilter = "all";
-  let sourceFilter = "all";
-  let statusFilter = "all";
+
+  const initialDraft = loadSavedDraft({ enableLiveSync });
+  let report = initialDraft.report;
+  let assetId = initialDraft.assetId;
+  let hasUnexportedChanges = initialDraft.hasUnexportedChanges;
+  let pendingSavedDraft = initialDraft.pendingSavedDraft;
+  const filters = {
+    severity: "all",
+    owasp: "all",
+    source: "all",
+    status: "all",
+  };
   let artifactRevision = 0;
   let reportRevision = 0;
-  let hasUnexportedChanges = false;
-  let activeQueue = null;
   let assessmentBusy = false;
   let retestFindingId = "";
-  let openapiEndpoints = [];
 
   // In-memory only credential role profiles (never stored in sessionStorage/localStorage).
   const roleProfiles = new Map([
@@ -185,10 +218,6 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     ["user_a", { authorization: "", cookie: "" }],
     ["user_b", { authorization: "", cookie: "" }],
   ]);
-
-  function hasReportData() {
-    return report.assets.length > 0 || report.findings.length > 0 || report.checks.length > 0;
-  }
 
   function setBusyState(busy, submitButton = null) {
     assessmentBusy = Boolean(busy);
@@ -210,17 +239,23 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   function message(target, text = "", error = false) {
     const node = el(`${target}-message`);
     if (!node) return;
-    node.textContent = text;
+    // Keep live-region `role="status"` and `aria-live="polite"` stable instead of flipping roles with textContent.
     node.dataset.error = String(error);
-    node.setAttribute("role", error ? "alert" : "status");
+    node.textContent = text;
+  }
+
+  if (initialDraft.loadError) {
+    message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
+  }
+
+  function persistSelection() {
+    persistDraftToSession(report, assetId);
   }
 
   function save({ markUnexported = true } = {}) {
     reportRevision += 1;
-    hasUnexportedChanges = markUnexported && hasReportData();
-    try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ report, assetId }));
-    } catch {
+    hasUnexportedChanges = markUnexported && hasReportData(report);
+    if (!persistDraftToSession(report, assetId)) {
       message("report", "Не удалось сохранить черновик в браузере. Скачайте отчёт перед уходом со страницы.", true);
       return false;
     }
@@ -233,27 +268,32 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const summary = Object.entries(ROLE_PROFILE_LABELS)
       .map(([key, label]) => {
         const prof = roleProfiles.get(key);
-        const present = Boolean(prof?.authorization || prof?.cookie);
-        return `${label}: ${present ? "задан" : "пусто"}`;
+        const hasCreds = Boolean(prof?.authorization || prof?.cookie);
+        return `${label}: ${hasCreds ? "задан" : "пусто"}`;
       })
       .join(" · ");
     statusEl.textContent = summary;
   }
 
-  const CREDENTIAL_FIELD_GROUPS = {
-    active: ["active-authorization", "active-cookie"],
-    access: ["access-owner-auth", "access-owner-cookie", "access-other-auth", "access-other-cookie"],
-    api: ["api-authorization", "api-cookie"],
-  };
-
   function clearFormCredentials(scope = "all") {
-    const names =
-      scope === "all"
-        ? Object.values(CREDENTIAL_FIELD_GROUPS).flat()
-        : CREDENTIAL_FIELD_GROUPS[scope] || [];
-    for (const name of names) {
-      const input = el(name);
-      if (input) input.value = "";
+    const scopes = scope === "all" ? Object.keys(CREDENTIAL_FIELD_GROUPS) : [scope];
+    for (const groupName of scopes) {
+      for (const name of CREDENTIAL_FIELD_GROUPS[groupName] || []) {
+        const input = el(name);
+        if (input) input.value = "";
+      }
+      for (const rawName of RAW_CREDENTIAL_FIELDS[groupName] || []) {
+        const rawInput = el(rawName);
+        if (rawInput && rawInput.value) {
+          rawInput.value = stripSecretsFromRawRequest(rawInput.value);
+        }
+      }
+      if (groupName === "api") {
+        const headersInput = el("api-headers");
+        if (headersInput && headersInput.value) {
+          headersInput.value = stripSecretsFromCustomHeaders(headersInput.value);
+        }
+      }
     }
   }
 
@@ -328,9 +368,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const val = sourceEl.value;
     for (const id of ["active-delay", "access-delay", "api-delay"]) {
       const target = el(id);
-      if (target && target !== sourceEl) {
-        target.value = val;
-      }
+      if (target && target !== sourceEl) target.value = val;
     }
   }
 
@@ -348,10 +386,10 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   function selectAsset(next, { resetInputs = true } = {}) {
     assetId = next;
-    severityFilter = "all";
-    owaspFilter = "all";
-    sourceFilter = "all";
-    statusFilter = "all";
+    filters.severity = "all";
+    filters.owasp = "all";
+    filters.source = "all";
+    filters.status = "all";
     if (severityFilterEl) severityFilterEl.value = "all";
     if (owaspFilterEl) owaspFilterEl.value = "all";
     if (sourceFilterEl) sourceFilterEl.value = "all";
@@ -392,632 +430,186 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     for (const target of ["check", "manual", "import", "active", "access", "api", "sync"]) message(target);
   }
 
-  function buildDiagnosticsDetailsElement(diag) {
-    const items = buildDiagnosticsDetailItems(diag);
-    if (!items.length) return null;
-    const details = document.createElement("details");
-    details.className = "assessment-diag-details";
-    const summaryEl = document.createElement("summary");
-    const summaryText = formatDiagnosticsSummary(diag);
-    summaryEl.textContent = summaryText ? `Диагностика: ${summaryText}` : "Диагностика";
-    const grid = document.createElement("dl");
-    grid.className = "assessment-diag-grid";
-    for (const entry of items) {
-      const dt = document.createElement("dt");
-      dt.textContent = entry.label;
-      const dd = document.createElement("dd");
-      if (entry.mono) dd.className = "mono";
-      dd.textContent = entry.value;
-      grid.append(dt, dd);
-    }
-    details.append(summaryEl, grid);
-    return details;
-  }
-
-  function buildOutcomeRowElement(result) {
-    const item = document.createElement("li");
-    item.className = "assessment-outcome-item";
-    const head = document.createElement("div");
-    head.className = "assessment-outcome-head";
-
-    const scenarioSpan = document.createElement("span");
-    scenarioSpan.textContent = `${ACTIVE_SCENARIOS[result.scenario] || result.scenario}: `;
-    const statusMeta = getAssessmentResultStatusMeta(result.status);
-    const statusBadge = document.createElement("span");
-    statusBadge.className = `badge ${statusMeta.badgeCls}`;
-    statusBadge.textContent = statusMeta.label;
-    head.append(scenarioSpan, statusBadge);
-
-    if (result.detail) {
-      const detailSpan = document.createElement("span");
-      detailSpan.className = "assessment-outcome-detail";
-      detailSpan.textContent = ` · ${result.detail}`;
-      head.append(detailSpan);
-    }
-    if (result.diagnostics?.owasp_api) {
-      const owaspBadge = document.createElement("span");
-      owaspBadge.className = "badge badge-cyan mono";
-      owaspBadge.textContent = result.diagnostics.owasp_api;
-      head.append(" ", owaspBadge);
-    }
-    if (result.diagnostics?.cwe) {
-      const cweBadge = document.createElement("span");
-      cweBadge.className = "badge badge-neutral mono";
-      cweBadge.textContent = result.diagnostics.cwe;
-      head.append(" ", cweBadge);
-    }
-    item.append(head);
-
-    const diagEl = buildDiagnosticsDetailsElement(result.diagnostics);
-    if (diagEl) item.append(diagEl);
-    return item;
-  }
-
-  function buildComparisonRowElement(comparison) {
-    const cmpRow = document.createElement("li");
-    cmpRow.className = "assessment-outcome-item";
-    const summaryEl = document.createElement("div");
-    summaryEl.className = "assessment-outcome-detail";
-    summaryEl.textContent = `Сводка сравнения: ${comparison
-      .map((item, idx) => `${item.role || `Запись ${idx + 1}`} HTTP ${item.status ?? "—"} (${item.bytes ?? "—"} Б)`)
-      .join(" · ")}`;
-    cmpRow.append(summaryEl);
-
-    const details = document.createElement("details");
-    details.className = "assessment-diag-details";
-    const sumEl = document.createElement("summary");
-    sumEl.textContent = `Таблица сравнения ответов (${comparison.length})`;
-    const wrap = document.createElement("div");
-    wrap.className = "assessment-cmp-wrap";
-    const table = document.createElement("table");
-    table.className = "assessment-cmp-table";
-    const thead = document.createElement("thead");
-    const headTr = document.createElement("tr");
-    for (const label of ["Роль", "Метод", "URL", "HTTP", "Байт", "SHA-256"]) {
-      const th = document.createElement("th");
-      th.textContent = label;
-      headTr.append(th);
-    }
-    thead.append(headTr);
-    const tbody = document.createElement("tbody");
-    comparison.forEach((entry, idx) => {
-      const tr = document.createElement("tr");
-      const roleTd = document.createElement("td");
-      roleTd.textContent = entry.role || `Запись ${idx + 1}`;
-      const methodTd = document.createElement("td");
-      methodTd.className = "mono";
-      methodTd.textContent = entry.method || "—";
-      const urlTd = document.createElement("td");
-      urlTd.className = "mono";
-      urlTd.textContent = entry.url || "—";
-      const statusTd = document.createElement("td");
-      statusTd.className = "mono";
-      statusTd.textContent = Number.isInteger(entry.status) ? String(entry.status) : "—";
-      const bytesTd = document.createElement("td");
-      bytesTd.className = "mono";
-      bytesTd.textContent = Number.isInteger(entry.bytes) ? String(entry.bytes) : "—";
-      const shaTd = document.createElement("td");
-      shaTd.className = "mono";
-      if (entry.sha256) {
-        shaTd.textContent = entry.sha256.slice(0, 12);
-        shaTd.title = entry.sha256;
-      } else {
-        shaTd.textContent = "—";
-      }
-      tr.append(roleTd, methodTd, urlTd, statusTd, bytesTd, shaTd);
-      tbody.append(tr);
+  function handleRetestFinding(finding, formName) {
+    const formEl = el(`${formName}-form`);
+    const urlEl = el(`${formName}-url`);
+    const prep = prepareRetestForm({
+      finding,
+      urlEl,
+      methodEl: el(`${formName}-method`),
+      parameterEl: el("active-parameter"),
+      fieldEl: el("api-field"),
+      accessKindEl: el("access-kind"),
+      otherUrlEl: el("access-other-url"),
+      includeUnauthEl: el("access-include-unauth"),
+      formEl,
+      busy: assessmentBusy,
     });
-    table.append(thead, tbody);
-    wrap.append(table);
-    details.append(sumEl, wrap);
-    cmpRow.append(details);
-    return cmpRow;
+    if (!prep.ok) {
+      if (prep.error) message(formName, prep.error, true);
+      if (prep.reason === "invalid-url" && typeof urlEl?.reportValidity === "function") {
+        urlEl.reportValidity();
+      }
+      urlEl?.focus?.();
+      return;
+    }
+    if (formName === "api") updateApiHints();
+    if (typeof formEl.checkValidity === "function" && !formEl.checkValidity()) {
+      formEl.reportValidity?.();
+      return;
+    }
+    retestFindingId = finding.id;
+    try {
+      if (typeof formEl.requestSubmit === "function") {
+        formEl.requestSubmit();
+      } else if (typeof formEl.dispatchEvent === "function" && typeof Event === "function") {
+        formEl.dispatchEvent(new Event("submit", { cancelable: true }));
+      }
+    } finally {
+      retestFindingId = "";
+    }
   }
 
-  function buildSpecSummaryElement(specSummary) {
-    const specRow = document.createElement("li");
-    specRow.className = "assessment-outcome-item";
-    const summaryEl = document.createElement("div");
-    summaryEl.className = "assessment-outcome-detail";
-    summaryEl.textContent = formatSpecSummaryText(specSummary);
-    specRow.append(summaryEl);
+  function handleDeleteFinding(finding, rowIndex, deleteBtn) {
+    if (
+      typeof window.confirm === "function" &&
+      !window.confirm(`Удалить находку «${finding.title}»?`)
+    ) {
+      return;
+    }
+    const findingsListEl = el("findings");
+    const hadFocusInFindings =
+      typeof document !== "undefined" &&
+      (document.activeElement === deleteBtn || Boolean(findingsListEl?.contains?.(document.activeElement)));
 
-    const extraRows = [];
-    if (specSummary.format) extraRows.push({ label: "Формат", value: specSummary.format, mono: true });
-    if (specSummary.spec_version) extraRows.push({ label: "Версия схемы", value: specSummary.spec_version, mono: true });
-    if (Number.isInteger(specSummary.path_count)) {
-      extraRows.push({ label: "Путей", value: String(specSummary.path_count), mono: true });
-    }
-    if (Array.isArray(specSummary.version_prefixes) && specSummary.version_prefixes.length) {
-      extraRows.push({ label: "Префиксы версий", value: specSummary.version_prefixes.join(", "), mono: true });
-    }
-    if (Array.isArray(specSummary.server_urls) && specSummary.server_urls.length) {
-      extraRows.push({ label: "Серверы", value: specSummary.server_urls.join(", "), mono: true });
-    }
-    if (extraRows.length) {
-      const details = document.createElement("details");
-      details.className = "assessment-diag-details";
-      const sumEl = document.createElement("summary");
-      sumEl.textContent = "Детали OpenAPI";
-      const grid = document.createElement("dl");
-      grid.className = "assessment-diag-grid";
-      for (const entry of extraRows) {
-        const dt = document.createElement("dt");
-        dt.textContent = entry.label;
-        const dd = document.createElement("dd");
-        if (entry.mono) dd.className = "mono";
-        dd.textContent = entry.value;
-        grid.append(dt, dd);
+    report.findings = report.findings.filter((item) => item.id !== finding.id);
+    save();
+    render();
+
+    if (hadFocusInFindings && findingsListEl) {
+      const rows = findingsListEl.children || [];
+      if (rows.length > 0) {
+        const nextRow = rows[Math.min(rowIndex, rows.length - 1)];
+        const focusTarget =
+          nextRow?.querySelector?.(".assessment-finding-delete, .assessment-retest-btn, select") ||
+          nextRow;
+        focusTarget?.focus?.();
+      } else {
+        const fallbackEl = el("findings-empty") || el("import");
+        if (fallbackEl === el("findings-empty") && fallbackEl && !fallbackEl.hasAttribute?.("tabindex")) {
+          fallbackEl.setAttribute?.("tabindex", "-1");
+          fallbackEl.tabIndex = -1;
+        }
+        fallbackEl?.focus?.();
       }
-      details.append(sumEl, grid);
-      specRow.append(details);
     }
-    return specRow;
   }
 
   function render() {
-    const asset = report.assets.find((item) => item.id === assetId);
-    assetSelect.replaceChildren(...report.assets.map(({ name, id }) => new Option(name, id)));
-    if (!asset) assetSelect.append(new Option("Нет активов", ""));
-    assetSelect.value = assetId;
-    assetSelect.disabled = !asset;
-    el("rename-asset").disabled = !asset;
-    el("delete-asset").disabled = !asset;
-    el("scope-note").hidden = !asset?.scope;
-    el("scope-note").textContent = asset?.scope || "";
-    el("check-fields").disabled = !asset;
-    el("active-fields").disabled = !asset;
-    el("access-fields").disabled = !asset;
-    if (el("api-fields")) el("api-fields").disabled = !asset;
-    el("manual").hidden = !asset;
-    el("import").disabled = !asset;
-    el("export").disabled = !hasReportData();
-    el("export-sarif").disabled = !hasReportData();
-    el("export-html").disabled = !hasReportData();
-    el("reset-draft").disabled = !hasReportData();
-    el("format").textContent = CHECKS[kindSelect.value][1];
-
-    const allFindings = report.findings.filter((item) => item.assetId === assetId);
-    const severityOrder = Object.keys(SEVERITIES);
-    allFindings.sort((a, b) => severityOrder.indexOf(a.severity) - severityOrder.indexOf(b.severity));
-
-    const counts = Object.fromEntries(severityOrder.map((sev) => [sev, 0]));
-    for (const item of allFindings) {
-      if (Object.hasOwn(counts, item.severity)) counts[item.severity] += 1;
-    }
-    const summaryBadges = severityOrder
-      .filter((sev) => counts[sev] > 0)
-      .map((sev) => {
-        const badge = document.createElement("span");
-        badge.className = SEVERITY_BADGES[sev];
-        badge.textContent = `${SEVERITIES[sev]}: ${counts[sev]}`;
-        return badge;
-      });
-    el("severity-summary").replaceChildren(...summaryBadges);
-    el("severity-bar").hidden = allFindings.length === 0;
-    if (severityFilterEl) severityFilterEl.value = severityFilter;
-    if (owaspFilterEl) {
-      const owaspTags = [...new Set(allFindings.map((item) => item.owasp_api).filter(Boolean))].sort((a, b) => {
-        const na = Number((a.match(/^API(\d+)/i) || [])[1] || 999);
-        const nb = Number((b.match(/^API(\d+)/i) || [])[1] || 999);
-        return na !== nb ? na - nb : a.localeCompare(b);
-      });
-      if (owaspFilter !== "all" && !owaspTags.includes(owaspFilter)) {
-        owaspFilter = "all";
-      }
-      owaspFilterEl.replaceChildren(
-        new Option("Все", "all"),
-        ...owaspTags.map((tag) => new Option(tag, tag))
-      );
-      owaspFilterEl.value = owaspFilter;
-    }
-    if (sourceFilterEl) sourceFilterEl.value = sourceFilter;
-    if (statusFilterEl) statusFilterEl.value = statusFilter;
-
-    const visibleFindings = allFindings.filter((item) => {
-      if (severityFilter !== "all" && item.severity !== severityFilter) return false;
-      if (owaspFilter !== "all" && item.owasp_api !== owaspFilter) return false;
-      if (sourceFilter !== "all" && item.source !== sourceFilter) return false;
-      if (statusFilter !== "all" && item.status !== statusFilter) return false;
-      return true;
+    renderAssessmentReportView({
+      el,
+      dateFormat,
+      report,
+      assetId,
+      filters,
+      hasReportData: hasReportData(report),
+      assessmentBusy,
+      callbacks: {
+        onStatusChange: (finding, nextStatus) => {
+          finding.status = nextStatus;
+          finding.updatedAt = new Date().toISOString();
+          save();
+        },
+        onDeleteFinding: handleDeleteFinding,
+        onRetestFinding: handleRetestFinding,
+      },
     });
-
-    el("findings").replaceChildren(...visibleFindings.map(findingRow));
-    el("findings-empty").hidden = visibleFindings.length > 0;
-    const hasActiveFilters =
-      severityFilter !== "all" ||
-      owaspFilter !== "all" ||
-      sourceFilter !== "all" ||
-      statusFilter !== "all";
-    el("findings-empty").textContent = !asset
-      ? "Сначала добавьте актив."
-      : allFindings.length === 0
-        ? "Находок пока нет."
-        : hasActiveFilters
-          ? "По выбранным фильтрам находок нет."
-          : "Находок пока нет.";
-
-    const checks = report.checks.filter((item) => item.assetId === assetId).reverse();
-    el("history").replaceChildren(...checks.map(({ kind, count, at, summary, outcomes = [], method, comparison, spec_summary }) => {
-      const row = document.createElement("li");
-      row.className = "assessment-outcome-item";
-      const head = document.createElement("div");
-      head.className = "assessment-history-head";
-      head.textContent = `${dateFormat.format(new Date(at))} · ${CHECKS[kind][0]}${method ? ` · ${method}` : ""} · Срабатываний: ${count}${summary ? ` · ${summary}` : ""}`;
-      row.append(head);
-
-      const hasSubRows =
-        outcomes.length > 0 ||
-        (Array.isArray(comparison) && comparison.length > 0) ||
-        Boolean(spec_summary);
-      if (hasSubRows) {
-        const details = document.createElement("ul");
-        details.className = "assessment-outcome-list";
-        for (const result of outcomes) {
-          details.append(buildOutcomeRowElement(result));
-        }
-        if (Array.isArray(comparison) && comparison.length) {
-          details.append(buildComparisonRowElement(comparison));
-        }
-        if (spec_summary && typeof spec_summary === "object") {
-          details.append(buildSpecSummaryElement(spec_summary));
-        }
-        row.append(details);
-      }
-      return row;
-    }));
-    el("history-empty").hidden = checks.length > 0;
-  }
-
-  function findingRow(finding) {
-    const row = document.createElement("li");
-    const title = document.createElement("h3");
-    title.textContent = finding.title;
-    const tagStrip = document.createElement("div");
-    tagStrip.className = "assessment-tag-strip";
-    const sevBadge = document.createElement("span");
-    sevBadge.className = SEVERITY_BADGES[finding.severity] || "badge badge-neutral";
-    sevBadge.textContent = SEVERITIES[finding.severity] || finding.severity;
-    tagStrip.append(sevBadge);
-    if (finding.owasp_api) {
-      const owaspBadge = document.createElement("span");
-      owaspBadge.className = "badge badge-cyan mono";
-      owaspBadge.textContent = finding.owasp_api;
-      tagStrip.append(" ", owaspBadge);
-    }
-    if (finding.cwe) {
-      const cweBadge = document.createElement("span");
-      cweBadge.className = "badge badge-neutral mono";
-      cweBadge.textContent = finding.cwe;
-      tagStrip.append(" ", cweBadge);
-    }
-    const metadata = document.createElement("p");
-    const targetBits = [
-      finding.method || "",
-      finding.target_url || "",
-      finding.field ? `поле ${finding.field}` : "",
-    ].filter(Boolean);
-    metadata.textContent = `${SEVERITIES[finding.severity]} · ${SOURCES[finding.source]} · ${finding.rule}${
-      targetBits.length ? ` · ${targetBits.join(" ")}` : ""
-    }`;
-    const evidence = document.createElement("p");
-    evidence.className = "assessment-finding-evidence";
-    evidence.textContent = finding.evidence;
-    const recommendation = document.createElement("p");
-    recommendation.textContent = finding.recommendation;
-    recommendation.hidden = !finding.recommendation;
-
-    const controls = document.createElement("div");
-    controls.className = "assessment-actions assessment-finding-controls";
-
-    const label = document.createElement("label");
-    label.className = "assessment-actions assessment-finding-status";
-    label.textContent = "Повторная проверка";
-    const status = document.createElement("select");
-    status.className = "select-input";
-    status.setAttribute("aria-label", `Повторная проверка: ${finding.title}`);
-    status.append(...Object.entries(STATUSES).map(([value, name]) => new Option(name, value)));
-    status.value = finding.status;
-    status.addEventListener("change", () => {
-      finding.status = status.value;
-      finding.updatedAt = new Date().toISOString();
-      save();
-    });
-    label.append(status);
-
-    const deleteBtn = document.createElement("button");
-    deleteBtn.type = "button";
-    deleteBtn.className = "btn btn-danger-outline btn-xs";
-    deleteBtn.textContent = "Удалить";
-    deleteBtn.setAttribute("aria-label", `Удалить находку: ${finding.title}`);
-    deleteBtn.addEventListener("click", () => {
-      if (
-        typeof window.confirm === "function" &&
-        !window.confirm(`Удалить находку «${finding.title}»?`)
-      ) {
-        return;
-      }
-      report.findings = report.findings.filter((item) => item.id !== finding.id);
-      save();
-      render();
-    });
-
-    const retestScenario = finding.source === "active" ? getRetestScenario(finding.rule) : "";
-    if (retestScenario) {
-      const isApi = String(finding.rule || "").startsWith("api.");
-      const isAccess = !isApi && retestScenario === "access";
-      const formName = isApi ? "api" : isAccess ? "access" : "active";
-      const retest = document.createElement("button");
-      retest.type = "button";
-      retest.className = "btn btn-secondary btn-xs assessment-retest-btn";
-      retest.textContent = "Повторить на текущем URL";
-      retest.disabled = assessmentBusy;
-      retest.addEventListener("click", () => {
-        const formEl = el(`${formName}-form`);
-        const urlEl = el(`${formName}-url`);
-        const prep = prepareRetestForm({
-          finding,
-          urlEl,
-          methodEl: el(`${formName}-method`),
-          parameterEl: el("active-parameter"),
-          fieldEl: el("api-field"),
-          accessKindEl: el("access-kind"),
-          otherUrlEl: el("access-other-url"),
-          includeUnauthEl: el("access-include-unauth"),
-          formEl,
-          busy: assessmentBusy,
-        });
-        if (!prep.ok) {
-          if (prep.error) message(formName, prep.error, true);
-          if (prep.reason === "invalid-url" && typeof urlEl?.reportValidity === "function") {
-            urlEl.reportValidity();
-          }
-          urlEl?.focus?.();
-          return;
-        }
-        if (isApi) updateApiHints();
-        if (typeof formEl.checkValidity === "function" && !formEl.checkValidity()) {
-          formEl.reportValidity?.();
-          return;
-        }
-        retestFindingId = finding.id;
-        try {
-          if (typeof formEl.requestSubmit === "function") {
-            formEl.requestSubmit();
-          } else if (typeof formEl.dispatchEvent === "function" && typeof Event === "function") {
-            formEl.dispatchEvent(new Event("submit", { cancelable: true }));
-          }
-        } finally {
-          retestFindingId = "";
-        }
-      });
-      controls.append(retest);
-    }
-    controls.append(label, deleteBtn);
-    row.append(title, tagStrip, metadata, evidence, recommendation, controls);
-    return row;
-  }
-
-  function addFindings(items, targetAssetId, source, payload = null) {
-    const known = new Set(
-      report.findings.filter((item) => item.assetId === targetAssetId).map(buildFindingDedupKey)
-    );
-    const additions = [];
-    for (const item of items) {
-      const meta = source === "active" ? buildFindingRetestMeta(item, payload) : {};
-      const owaspApi = sanitizeFindingTag(item?.owasp_api, 48);
-      const cwe = sanitizeFindingTag(item?.cwe, 48);
-      const cleanItem = { ...item };
-      delete cleanItem.owasp_api;
-      delete cleanItem.cwe;
-      const record = {
-        ...cleanItem,
-        ...meta,
-        ...(owaspApi ? { owasp_api: owaspApi } : {}),
-        ...(cwe ? { cwe } : {}),
-        assetId: targetAssetId,
-        source,
-      };
-      const key = buildFindingDedupKey(record);
-      if (known.has(key)) continue;
-      known.add(key);
-      additions.push({ ...record, id: crypto.randomUUID(), status: "open", updatedAt: new Date().toISOString() });
-    }
-    if (report.findings.length + additions.length > MAX_FINDINGS) {
-      throw new Error(`Отчёт вмещает до ${MAX_FINDINGS} находок.`);
-    }
-    report.findings.push(...additions);
-    return additions.length;
   }
 
   function renderScopeViewer(scopeDoc) {
-    const content = typeof scopeDoc?.content === "string" ? scopeDoc.content : "";
-    const parsed = parseScopeSections(content);
-    const fillList = (listEl, entries) => {
-      if (!listEl) return;
-      if (!entries.length) {
-        const li = document.createElement("li");
-        li.textContent = "Нет записей";
-        listEl.replaceChildren(li);
-        return;
-      }
-      listEl.replaceChildren(
-        ...entries.map((entry) => {
-          const li = document.createElement("li");
-          li.textContent = entry;
-          return li;
-        })
-      );
-    };
-    fillList(el("scope-targets"), parsed.targets);
-    fillList(el("scope-mutations"), parsed.mutations);
-    fillList(el("scope-private"), parsed.privateIps);
-    if (el("scope-private-wrap")) {
-      el("scope-private-wrap").hidden = parsed.privateIps.length === 0;
-    }
-    if (el("scope-raw")) {
-      el("scope-raw").textContent = content.trim() ? content : "(файл SCOPE.md пуст)";
-    }
-    if (el("scope-dirty-hint")) {
-      el("scope-dirty-hint").hidden = !scopeDoc?.dirty_since_session;
-    }
+    renderScopeViewerElements(el, scopeDoc);
   }
+
+  let syncCtrl = null;
 
   async function loadScopeViewer({ quiet = false } = {}) {
     if (!quiet) message("scope-viewer", "Загрузка SCOPE.md…");
     try {
       const scopeDoc = await fetchScopeDocument();
-      if (sseUnloading) return;
+      if (syncCtrl?.isUnloading()) return;
       renderScopeViewer(scopeDoc);
       message("scope-viewer", "SCOPE.md обновлён.");
     } catch (error) {
-      if (sseUnloading) return;
+      if (syncCtrl?.isUnloading()) return;
       message("scope-viewer", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    }
-  }
-
-  function syncApiCheckCheckboxesFromCatalog(catalog) {
-    const apiChecks = catalog?.api?.checks;
-    const labels = catalog?.api?.labels || {};
-    const container = el("api-checks-box") || el("api-form")?.querySelector("fieldset");
-    if (!Array.isArray(apiChecks) || !container) return;
-    const existing = new Set(
-      [...container.querySelectorAll('input[name="api-check"]')].map((n) => n.value)
-    );
-    for (const checkId of apiChecks) {
-      if (typeof checkId !== "string" || existing.has(checkId)) continue;
-      const lbl = document.createElement("label");
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.name = "api-check";
-      cb.setAttribute("name", "api-check");
-      cb.value = checkId;
-      lbl.append(cb, ` ${labels[checkId] || ACTIVE_SCENARIOS[checkId] || checkId}`);
-      container.append(lbl);
+      if (error?.status === 401 || error?.status === 403) syncCtrl?.handleAuthError(error.message);
     }
   }
 
   async function loadAssessmentCatalog() {
     try {
       const catalog = await fetchAssessmentCatalog();
-      if (sseUnloading) return;
+      if (syncCtrl?.isUnloading()) return;
       if (catalog && typeof catalog === "object") {
-        syncApiCheckCheckboxesFromCatalog(catalog);
+        syncApiCheckCheckboxesFromCatalog(el, catalog);
+      }
+      if (pendingSavedDraft && reportRevision === 0 && !hasReportData(report)) {
+        const hydrated = hydrateDeferredDraft(pendingSavedDraft);
+        pendingSavedDraft = null;
+        if (hydrated) {
+          report = hydrated.report;
+          assetId = hydrated.assetId;
+          hasUnexportedChanges = hasReportData(report);
+          selectAsset(assetId);
+          message("report");
+          render();
+        }
+      } else {
+        pendingSavedDraft = null;
       }
     } catch {
+      pendingSavedDraft = null;
       /* keep built-in catalog defaults */
     }
   }
 
-  function getSelectedOpenApiEndpoint() {
-    const idx = Number(el("openapi-endpoint")?.value);
-    if (!Number.isInteger(idx) || idx < 0 || idx >= openapiEndpoints.length) return null;
-    return openapiEndpoints[idx];
+  function activePayload(url) {
+    return buildActivePayload({
+      url,
+      methodValue: el("active-method").value,
+      parameter: el("active-parameter").value,
+      body: el("active-body").value,
+      rawRequest: el("active-raw").value,
+      scenarios: [...el("active-form").querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value),
+      authorization: el("active-authorization").value,
+      cookie: el("active-cookie").value,
+      delayMs: resolveDelayValue("active-delay"),
+    });
   }
 
-  function resolveEndpointUrl(ep) {
-    if (!ep) return "";
-    if (typeof ep.url === "string" && /^https?:\/\//i.test(ep.url.trim())) {
-      return ep.url.trim();
-    }
-    const baseCandidates = [
-      el("openapi-base-url")?.value.trim(),
-      report.assets.find((a) => a.id === assetId)?.name,
-      el("api-url")?.value.trim(),
-      el("active-url")?.value.trim(),
-    ];
-    for (const candidate of baseCandidates) {
-      if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
-      try {
-        return new URL(ep.path || "/", candidate).href;
-      } catch {
-        /* try next */
+  function recordActive(payload, result, targetAssetId, targetReport, retestId = "") {
+    if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) return;
+    const recorded = recordActiveCheckResult(report, { payload, result, targetAssetId, retestId });
+    if (targetAssetId === assetId) {
+      const targetPanel = payload.mode === "access" ? "access" : payload.mode === "api" ? "api" : "active";
+      const output = el(`${targetPanel}-results`);
+      const resultItems = recorded.outcomes.map(buildOutcomeRowElement);
+      if (payload.mode === "access" && recorded.comparison?.length) {
+        resultItems.push(buildComparisonRowElement(recorded.comparison));
       }
-    }
-    return "";
-  }
-
-  function formatOpenApiSampleBody(sampleBody) {
-    if (typeof sampleBody === "string") return sampleBody;
-    if (sampleBody && typeof sampleBody === "object") {
-      return JSON.stringify(sampleBody, null, 2);
-    }
-    return "";
-  }
-
-  function updateOpenApiEndpointInfo() {
-    const infoEl = el("openapi-endpoint-info");
-    if (!infoEl) return;
-    const ep = getSelectedOpenApiEndpoint();
-    if (!ep) {
-      infoEl.textContent = "";
-      return;
-    }
-    const parts = [];
-    if (ep.summary) parts.push(ep.summary);
-    if (ep.requires_auth) parts.push("требует авторизацию");
-    if (ep.deprecated) parts.push("deprecated");
-    if (Array.isArray(ep.query_params) && ep.query_params.length) {
-      parts.push(`query: ${ep.query_params.join(", ")}`);
-    }
-    if (Array.isArray(ep.request_fields) && ep.request_fields.length) {
-      parts.push(`поля тела: ${ep.request_fields.slice(0, 6).join(", ")}`);
-    }
-    infoEl.textContent = parts.join(" · ");
-  }
-
-  function autofillFromOpenApi(targetForm) {
-    const ep = getSelectedOpenApiEndpoint();
-    if (!ep) {
-      return message("openapi", "Сначала разберите спецификацию и выберите endpoint.", true);
-    }
-    const fullUrl = resolveEndpointUrl(ep);
-    if (!fullUrl) {
-      return message("openapi", "Укажите базовый URL (https://...) или выберите актив с URL.", true);
-    }
-    const method = String(ep.method || "GET").toUpperCase();
-    const sampleBody = formatOpenApiSampleBody(ep.sample_body);
-    const firstField = Array.isArray(ep.request_fields) && ep.request_fields[0] ? String(ep.request_fields[0]) : "";
-    const firstQueryParam = Array.isArray(ep.query_params) && ep.query_params[0] ? String(ep.query_params[0]) : "";
-
-    if (targetForm === "api") {
-      if (el("api-url")) el("api-url").value = fullUrl;
-      if (el("api-method") && HTTP_METHODS.includes(method)) el("api-method").value = method;
-      if (el("api-json-body") && sampleBody) el("api-json-body").value = sampleBody;
-      if (el("api-field") && firstField && !el("api-field").value.trim()) {
-        el("api-field").value = firstField;
+      if (payload.mode === "api" && recorded.specSummary) {
+        resultItems.push(buildSpecSummaryElement(recorded.specSummary));
       }
-      updateApiHints();
-    } else if (targetForm === "active") {
-      const activeUrl =
-        ep.sample_query && !fullUrl.includes("?") ? `${fullUrl}?${ep.sample_query}` : fullUrl;
-      if (el("active-url")) el("active-url").value = activeUrl;
-      const isJson = !ep.request_content_type || String(ep.request_content_type).includes("json");
-      const activeMethodVal =
-        method === "GET"
-          ? "GET:query"
-          : method === "DELETE"
-            ? isJson && sampleBody
-              ? "DELETE:json"
-              : "DELETE:query"
-            : `${HTTP_METHODS.includes(method) ? method : "POST"}:${isJson ? "json" : "form"}`;
-      if (el("active-method")) {
-        el("active-method").value = activeMethodVal;
-        updateActiveMethodState();
-      }
-      if (el("active-body") && sampleBody) el("active-body").value = sampleBody;
-      if (el("active-parameter") && (firstQueryParam || firstField)) {
-        el("active-parameter").value = method === "GET" ? firstQueryParam || firstField : firstField || firstQueryParam;
-      }
-    } else if (targetForm === "access") {
-      if (el("access-url")) el("access-url").value = fullUrl;
-      if (el("access-method") && HTTP_METHODS.includes(method)) el("access-method").value = method;
-      if (el("access-body") && sampleBody) el("access-body").value = sampleBody;
+      output.replaceChildren(...resultItems);
+      const limitNote = recorded.checksFull ? ` История проверок заполнена (${MAX_CHECKS}).` : "";
+      message(
+        targetPanel,
+        `Запросов: ${recorded.reqCount}. Срабатываний: ${recorded.findingsCount}. Новых находок: ${recorded.added}.${limitNote}`,
+        recorded.checksFull
+      );
     }
-
-    const assetNote = assetId ? "" : " Добавьте или выберите актив для запуска.";
-    message("openapi", `Endpoint ${method} ${ep.path || fullUrl} подставлен.${assetNote}`);
+    save();
+    render();
   }
 
   const themeToggleBtn = el("theme-toggle");
@@ -1025,22 +617,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   themeToggleBtn?.addEventListener("click", () => {
     toggleTheme({ toggleBtn: themeToggleBtn });
   });
-  window.addEventListener("beforeunload", (event) => {
+  const onBeforeUnload = (event) => {
     if (!hasUnexportedChanges) return;
     event.preventDefault();
     event.returnValue = "";
-  });
-
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY));
-    if (saved) {
-      report = checkedReport(saved.report);
-      assetId = report.assets.find(({ id }) => id === saved.assetId)?.id || report.assets[0]?.id || "";
-      hasUnexportedChanges = hasReportData();
-    }
-  } catch {
-    message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
-  }
+  };
+  window.addEventListener("beforeunload", onBeforeUnload);
 
   el("active-method").addEventListener("change", updateActiveMethodState);
   for (const delayId of ["active-delay", "access-delay", "api-delay"]) {
@@ -1092,67 +674,28 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   });
 
   el("scope-viewer")?.addEventListener("toggle", () => {
-    if (sseUnloading) return;
+    if (syncCtrl?.isUnloading()) return;
     if (el("scope-viewer").open) {
       void loadScopeViewer({ quiet: true });
     }
   });
   el("scope-refresh")?.addEventListener("click", () => {
-    if (sseUnloading) return;
+    if (syncCtrl?.isUnloading()) return;
     void loadScopeViewer();
   });
 
-  openapiFile?.addEventListener("change", async () => {
-    if (sseUnloading) return;
-    const file = openapiFile.files[0];
-    openapiFile.value = "";
-    if (!file) return;
-    try {
-      const content = await readFileText(file, MAX_ARTIFACT_BYTES);
-      if (sseUnloading) return;
-      if (el("openapi-spec")) el("openapi-spec").value = content;
-      message("openapi", "Файл спецификации загружен. Нажмите «Разобрать OpenAPI».");
-    } catch (error) {
-      if (!sseUnloading) message("openapi", error.message, true);
-    }
+  bindOpenApiPanel({
+    el,
+    openapiFile,
+    maxSpecBytes: MAX_ARTIFACT_BYTES,
+    getReport: () => report,
+    getAssetId: () => assetId,
+    isUnloading: () => Boolean(syncCtrl?.isUnloading()),
+    message,
+    handleAuthError: (msg) => syncCtrl?.handleAuthError(msg),
+    updateActiveMethodState,
+    updateApiHints,
   });
-  el("openapi-parse")?.addEventListener("click", async () => {
-    if (sseUnloading) return;
-    const specText = el("openapi-spec")?.value || "";
-    const baseUrl = el("openapi-base-url")?.value.trim() || "";
-    if (!specText.trim()) {
-      return message("openapi", "Вставьте OpenAPI/Swagger спецификацию или загрузите файл.", true);
-    }
-    message("openapi", "Разбор OpenAPI-спецификации…");
-    try {
-      const res = await parseOpenApiSpecRequest({ spec_text: specText, base_url: baseUrl });
-      if (sseUnloading) return;
-      openapiEndpoints = Array.isArray(res.endpoints) ? res.endpoints : [];
-      const selectEl = el("openapi-endpoint");
-      if (selectEl) {
-        selectEl.replaceChildren(
-          ...openapiEndpoints.map((ep, idx) =>
-            new Option(
-              `${String(ep.method || "GET").toUpperCase()} ${ep.path || "/"}${ep.summary ? ` — ${ep.summary}` : ""}`,
-              String(idx)
-            )
-          )
-        );
-        selectEl.value = openapiEndpoints.length ? "0" : "";
-      }
-      if (el("openapi-results")) el("openapi-results").hidden = openapiEndpoints.length === 0;
-      updateOpenApiEndpointInfo();
-      const warnings = Array.isArray(res.warnings) && res.warnings.length ? ` Предупреждения: ${res.warnings.slice(0, 2).join("; ")}` : "";
-      message("openapi", `Найдено endpoints: ${openapiEndpoints.length}.${warnings}`);
-    } catch (error) {
-      message("openapi", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    }
-  });
-  el("openapi-endpoint")?.addEventListener("change", updateOpenApiEndpointInfo);
-  el("openapi-fill-api")?.addEventListener("click", () => autofillFromOpenApi("api"));
-  el("openapi-fill-active")?.addEventListener("click", () => autofillFromOpenApi("active"));
-  el("openapi-fill-access")?.addEventListener("click", () => autofillFromOpenApi("access"));
 
   el("api-form")?.addEventListener("change", updateApiHints);
   el("api-form")?.addEventListener("input", updateApiHints);
@@ -1167,8 +710,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const name = el("asset-name").value.trim();
     const scope = el("asset-scope").value.trim();
     if (!name) return message("scope", "Укажите название актива.", true);
-    if (report.assets.some((asset) => asset.name === name)) return message("scope", "Актив с таким названием уже есть.", true);
-    if (report.assets.length >= MAX_ASSETS) return message("scope", `Отчёт вмещает до ${MAX_ASSETS} активов.`, true);
+    if (report.assets.some((asset) => asset.name === name)) {
+      return message("scope", "Актив с таким названием уже есть.", true);
+    }
+    if (report.assets.length >= MAX_ASSETS) {
+      return message("scope", `Отчёт вмещает до ${MAX_ASSETS} активов.`, true);
+    }
     const id = crypto.randomUUID();
     report.assets.push({ id, name, scope });
     selectAsset(id);
@@ -1181,7 +728,8 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   assetSelect.addEventListener("change", () => {
     selectAsset(assetSelect.value);
     message("scope");
-    save({ markUnexported: hasUnexportedChanges });
+    // Persist the active asset selection without advancing reportRevision so mid-read open-report is unaffected.
+    persistSelection();
     render();
   });
 
@@ -1229,21 +777,22 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   });
 
   severityFilterEl?.addEventListener("change", () => {
-    severityFilter = severityFilterEl.value || "all";
+    filters.severity = severityFilterEl.value || "all";
     render();
   });
   owaspFilterEl?.addEventListener("change", () => {
-    owaspFilter = owaspFilterEl.value || "all";
+    filters.owasp = owaspFilterEl.value || "all";
     render();
   });
   sourceFilterEl?.addEventListener("change", () => {
-    sourceFilter = sourceFilterEl.value || "all";
+    filters.source = sourceFilterEl.value || "all";
     render();
   });
   statusFilterEl?.addEventListener("change", () => {
-    statusFilter = statusFilterEl.value || "all";
+    filters.status = statusFilterEl.value || "all";
     render();
   });
+
   el("active-raw").addEventListener("change", () => {
     const raw = el("active-raw").value;
     if (!raw) return;
@@ -1278,351 +827,110 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
   });
 
-  function recordActive(payload, result, targetAssetId, targetReport, retestId = "") {
-    if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) return;
-    const added = addFindings(result.findings, targetAssetId, "active", payload);
-    const target = new URL(payload.url);
-    const names =
-      payload.mode === "access"
-        ? [payload.access_kind === "function" ? "Сравнение функции (BFLA)" : "Сравнение объекта (BOLA)"]
-        : (payload.mode === "api" ? payload.checks : payload.scenarios).map((item) => ACTIVE_SCENARIOS[item] || item);
-    const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
-      `; ${names.join(", ").slice(0, 100)}; запросов: ${result.requests}`;
-    const outcomes = sanitizeCheckOutcomes(result.results);
-    const method = sanitizeCheckMethod(result.method || payload.request_method);
-    const comparison = sanitizeComparison(result.comparison);
-    const specSummary = sanitizeSpecSummary(result.spec_summary);
-    report.checks.push({
-      assetId: targetAssetId,
-      kind: "active",
-      at: new Date().toISOString(),
-      count: result.findings.length,
-      summary,
-      outcomes,
-      ...(method ? { method } : {}),
-      ...(comparison ? { comparison } : {}),
-      ...(specSummary ? { spec_summary: specSummary } : {}),
-    });
-    if (retestId) {
-      const finding = report.findings.find((item) => item.id === retestId && item.assetId === targetAssetId);
-      if (finding) {
-        if (result.findings.some((item) => item.rule === finding.rule)) {
-          finding.status = "reopened";
-          finding.updatedAt = new Date().toISOString();
-        } else if (result.results.every((item) => item.status !== "error" && item.status !== "inconclusive")) {
-          finding.status = "verified";
-          finding.updatedAt = new Date().toISOString();
-        }
-      }
-    }
-    if (targetAssetId === assetId) {
-      const targetPanel = payload.mode === "access" ? "access" : payload.mode === "api" ? "api" : "active";
-      const output = el(`${targetPanel}-results`);
-      const resultItems = outcomes.map(buildOutcomeRowElement);
-      if (payload.mode === "access" && comparison?.length) {
-        resultItems.push(buildComparisonRowElement(comparison));
-      }
-      if (payload.mode === "api" && specSummary) {
-        resultItems.push(buildSpecSummaryElement(specSummary));
-      }
-      output.replaceChildren(...resultItems);
-      message(targetPanel,
-        `Запросов: ${result.requests}. Срабатываний: ${result.findings.length}. Новых находок: ${added}.`);
-    }
-    save();
-    render();
-  }
-
-  function activePayload(url) {
-    return buildActivePayload({
-      url,
-      methodValue: el("active-method").value,
-      parameter: el("active-parameter").value,
-      body: el("active-body").value,
-      rawRequest: el("active-raw").value,
-      scenarios: [...el("active-form").querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value),
-      authorization: el("active-authorization").value,
-      cookie: el("active-cookie").value,
-      delayMs: resolveDelayValue("active-delay"),
-    });
-  }
+  const runner = bindAssessmentRunner({
+    el,
+    getReport: () => report,
+    getAssetId: () => assetId,
+    isUnloading: () => Boolean(syncCtrl?.isUnloading()),
+    getBusy: () => assessmentBusy,
+    setBusyState,
+    message,
+    recordActive,
+    shouldClearSecretsAfterSuccess,
+    clearFormCredentials,
+    handleAuthError: (msg) => syncCtrl?.handleAuthError(msg),
+    buildActivePayload: activePayload,
+  });
 
   el("active-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (sseUnloading) return;
+    if (syncCtrl?.isUnloading()) return;
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
-    const targetAssetId = assetId;
-    const targetReport = report;
-    let payload;
-    try {
-      payload = activePayload(el("active-url").value.trim());
-    } catch (error) {
-      return message("active", error.message, true);
-    }
-    if (!payload.scenarios.length) return message("active", "Выберите хотя бы один сценарий.", true);
-    if (report.checks.length >= MAX_CHECKS) return message("active", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
-    const button = event.currentTarget.querySelector('button[type="submit"]');
-    setBusyState(true, button);
-    message("active", "Проверка выполняется…");
-    try {
-      const result = await sendAssessment(payload);
-      recordActive(payload, result, targetAssetId, targetReport, retestId);
-      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("active");
-    } catch (error) {
-      if (targetReport === report) message("active", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    } finally {
-      setBusyState(false, button);
-    }
-  });
-
-  function createAbortError(messageText = "Серия отменена пользователем.") {
-    const err = new Error(messageText);
-    err.name = "AbortError";
-    return err;
-  }
-
-  function waitQueueStep(ms, queue) {
-    if (queue.cancelled || queue.controller.signal.aborted) {
-      return Promise.reject(createAbortError());
-    }
-    if (!ms || ms <= 0) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const signal = queue.controller.signal;
-      const onAbort = () => {
-        clearTimeout(timerId);
-        reject(createAbortError());
-      };
-      const timerId = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      }, ms);
-      signal.addEventListener("abort", onAbort, { once: true });
+    await runner.runSingle({
+      panelName: "active",
+      formEl: event.currentTarget,
+      cancelBtn: el("active-cancel"),
+      busyMessage: "Проверка выполняется…",
+      credentialScope: "active",
+      retestId,
+      buildPayload: () => activePayload(el("active-url").value.trim()),
+      validatePayload: (payload) => {
+        if (!payload.scenarios.length) {
+          message("active", "Выберите хотя бы один сценарий.", true);
+          return false;
+        }
+        return true;
+      },
     });
-  }
-
-  async function waitWhilePausedOrDelay(delayMs, queue) {
-    const waitPaused = async () => {
-      while (queue.paused) {
-        if (queue.cancelled || queue.controller.signal.aborted) {
-          throw createAbortError();
-        }
-        await new Promise((resolve, reject) => {
-          const signal = queue.controller.signal;
-          const cleanup = () => {
-            clearTimeout(timerId);
-            signal.removeEventListener("abort", onAbort);
-            queue.resumeWaiter = null;
-          };
-          const onAbort = () => {
-            cleanup();
-            reject(createAbortError());
-          };
-          const timerId = setTimeout(() => {
-            cleanup();
-            resolve();
-          }, 50);
-          queue.resumeWaiter = () => {
-            cleanup();
-            resolve();
-          };
-          signal.addEventListener("abort", onAbort, { once: true });
-        });
-      }
-    };
-
-    await waitPaused();
-    if (delayMs > 0) {
-      await waitQueueStep(delayMs, queue);
-      await waitPaused();
-    }
-  }
-
-  el("active-start-queue").addEventListener("click", async () => {
-    if (sseUnloading || !assetId || assessmentBusy) return;
-    const urls = el("active-queue").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    if (!urls.length || urls.length > 10 || new Set(urls).size !== urls.length) {
-      return message("active", "Укажите от 1 до 10 разных URL.", true);
-    }
-    if (el("active-raw").value) {
-      return message("active", "Скопированный запрос запускается отдельно для одного URL.", true);
-    }
-    if (report.checks.length + urls.length > MAX_CHECKS) {
-      return message("active", "Не хватит места в истории проверок.", true);
-    }
-    let payloads;
-    try {
-      payloads = urls.map(activePayload);
-    } catch (error) {
-      return message("active", error.message, true);
-    }
-    if (payloads.some((payload) => !payload.scenarios.length)) {
-      return message("active", "Выберите сценарии.", true);
-    }
-    const targetAssetId = assetId;
-    const targetReport = report;
-    const queue = {
-      paused: false,
-      cancelled: false,
-      controller: new AbortController(),
-      resumeWaiter: null,
-    };
-    activeQueue = queue;
-    setBusyState(true, el("active-start-queue"));
-    el("active-pause-queue").disabled = false;
-    el("active-resume-queue").disabled = true;
-    if (el("active-cancel-queue")) el("active-cancel-queue").disabled = false;
-    let completed = 0;
-    try {
-      for (const payload of payloads) {
-        if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) {
-          throw new Error("Черновик или актив изменился во время серии.");
-        }
-        await waitWhilePausedOrDelay(completed > 0 ? payload.delay_ms : 0, queue);
-        if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) {
-          throw new Error("Черновик или актив изменился во время серии.");
-        }
-        message("active", `Серия: ${completed + 1} из ${payloads.length}…`);
-        const result = await sendAssessment(payload, { signal: queue.controller.signal });
-        if (queue.cancelled) throw createAbortError();
-        recordActive(payload, result, targetAssetId, targetReport);
-        completed += 1;
-      }
-      message("active", `Серия завершена: ${completed} из ${payloads.length}.`);
-      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("active");
-    } catch (error) {
-      if (queue.cancelled || error?.name === "AbortError") {
-        message("active", `Серия отменена после ${completed} проверок.`, false);
-      } else {
-        message("active", `Серия остановлена после ${completed} проверок: ${error.message}`, true);
-        if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-      }
-    } finally {
-      activeQueue = null;
-      setBusyState(false, el("active-start-queue"));
-      el("active-pause-queue").disabled = true;
-      el("active-resume-queue").disabled = true;
-      if (el("active-cancel-queue")) el("active-cancel-queue").disabled = true;
-    }
-  });
-  el("active-pause-queue").addEventListener("click", () => {
-    if (!activeQueue || activeQueue.cancelled) return;
-    activeQueue.paused = true;
-    el("active-pause-queue").disabled = true;
-    el("active-resume-queue").disabled = false;
-    message("active", "Серия на паузе перед следующим URL.");
-  });
-  el("active-resume-queue").addEventListener("click", () => {
-    if (!activeQueue || activeQueue.cancelled) return;
-    activeQueue.paused = false;
-    el("active-pause-queue").disabled = false;
-    el("active-resume-queue").disabled = true;
-    activeQueue.resumeWaiter?.();
-  });
-  el("active-cancel-queue")?.addEventListener("click", () => {
-    if (!activeQueue) return;
-    activeQueue.cancelled = true;
-    activeQueue.paused = false;
-    activeQueue.resumeWaiter = null;
-    activeQueue.controller.abort();
-    void cancelAssessment().catch((err) => {
-      if (err?.status === 401 || err?.status === 403) handleAuthError(err.message);
-    });
-    el("active-pause-queue").disabled = true;
-    el("active-resume-queue").disabled = true;
-    el("active-cancel-queue").disabled = true;
-    message("active", "Остановка серии…");
   });
 
   el("access-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (sseUnloading) return;
+    if (syncCtrl?.isUnloading()) return;
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
-    if (report.checks.length >= MAX_CHECKS) {
-      return message("access", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
-    }
-    let payload;
-    try {
-      payload = buildAccessPayload({
-        accessKind: el("access-kind").value,
-        requestMethod: el("access-method")?.value || "GET",
-        url: el("access-url").value.trim(),
-        otherUrl: el("access-other-url")?.value.trim() || "",
-        body: el("access-body")?.value || "",
-        rawRequest: el("access-raw")?.value || "",
-        includeUnauth: Boolean(el("access-include-unauth")?.checked),
-        owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
-        other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
-        delayMs: resolveDelayValue("access-delay"),
-      });
-    } catch (error) {
-      return message("access", error.message, true);
-    }
-    const targetAssetId = assetId;
-    const targetReport = report;
-    const button = event.currentTarget.querySelector('button[type="submit"]');
-    setBusyState(true, button);
-    message("access", "Сравнение выполняется…");
-    try {
-      const result = await sendAssessment(payload);
-      recordActive(payload, result, targetAssetId, targetReport, retestId);
-      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("access");
-    } catch (error) {
-      if (targetReport === report) message("access", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    } finally {
-      setBusyState(false, button);
-    }
+    await runner.runSingle({
+      panelName: "access",
+      formEl: event.currentTarget,
+      cancelBtn: el("access-cancel"),
+      busyMessage: "Сравнение выполняется…",
+      credentialScope: "access",
+      retestId,
+      buildPayload: () =>
+        buildAccessPayload({
+          accessKind: el("access-kind").value,
+          requestMethod: el("access-method")?.value || "GET",
+          url: el("access-url").value.trim(),
+          otherUrl: el("access-other-url")?.value.trim() || "",
+          body: el("access-body")?.value || "",
+          rawRequest: el("access-raw")?.value || "",
+          includeUnauth: Boolean(el("access-include-unauth")?.checked),
+          owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
+          other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
+          delayMs: resolveDelayValue("access-delay"),
+        }),
+    });
   });
 
   el("api-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (sseUnloading) return;
+    if (syncCtrl?.isUnloading()) return;
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
-    if (report.checks.length >= MAX_CHECKS) {
-      return message("api", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
-    }
-    let payload;
-    try {
-      payload = buildApiPayload({
-        url: el("api-url").value.trim(),
-        requestMethod: el("api-method")?.value || "GET",
-        checks: [...el("api-form").querySelectorAll('input[name="api-check"]:checked')].map((node) => node.value),
-        authorization: el("api-authorization").value,
-        cookie: el("api-cookie").value,
-        customHeaders: el("api-headers")?.value || "",
-        rawRequest: el("api-raw")?.value || "",
-        jsonBody: el("api-json-body").value,
-        field: el("api-field").value.trim(),
-        readbackUrl: el("api-readback-url").value.trim(),
-        openapiSpec: el("openapi-spec")?.value || "",
-        delayMs: resolveDelayValue("api-delay"),
-      });
-    } catch (error) {
-      return message("api", error.message, true);
-    }
-    if (!payload.checks.length) return message("api", "Выберите хотя бы один API-сценарий.", true);
-    const targetAssetId = assetId;
-    const targetReport = report;
-    const button = event.currentTarget.querySelector('button[type="submit"]');
-    setBusyState(true, button);
-    message("api", "API-проверки выполняются…");
-    try {
-      const result = await sendAssessment(payload);
-      recordActive(payload, result, targetAssetId, targetReport, retestId);
-      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("api");
-    } catch (error) {
-      if (targetReport === report) message("api", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    } finally {
-      setBusyState(false, button);
-    }
+    await runner.runSingle({
+      panelName: "api",
+      formEl: event.currentTarget,
+      cancelBtn: el("api-cancel"),
+      busyMessage: "API-проверки выполняются…",
+      credentialScope: "api",
+      retestId,
+      buildPayload: () =>
+        buildApiPayload({
+          url: el("api-url").value.trim(),
+          requestMethod: el("api-method")?.value || "GET",
+          checks: [...el("api-form").querySelectorAll('input[name="api-check"]:checked')].map((node) => node.value),
+          authorization: el("api-authorization").value,
+          cookie: el("api-cookie").value,
+          customHeaders: el("api-headers")?.value || "",
+          rawRequest: el("api-raw")?.value || "",
+          jsonBody: el("api-json-body").value,
+          field: el("api-field").value.trim(),
+          readbackUrl: el("api-readback-url").value.trim(),
+          openapiSpec: el("openapi-spec")?.value || "",
+          delayMs: resolveDelayValue("api-delay"),
+        }),
+      validatePayload: (payload) => {
+        if (!payload.checks.length) {
+          message("api", "Выберите хотя бы один API-сценарий.", true);
+          return false;
+        }
+        return true;
+      },
+    });
   });
 
   kindSelect.addEventListener("change", () => {
@@ -1631,7 +939,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     message("check");
     render();
   });
-  artifact.addEventListener("input", () => { artifactRevision += 1; });
+  artifact.addEventListener("input", () => {
+    artifactRevision += 1;
+  });
 
   artifactFile.addEventListener("change", async () => {
     const file = artifactFile.files[0];
@@ -1659,7 +969,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       if (report.checks.length >= MAX_CHECKS) throw new Error(`Отчёт вмещает до ${MAX_CHECKS} проверок.`);
       const items = runAssessmentChecks(kind, artifact.value);
       if (items.length > MAX_FINDINGS) throw new Error(`Одна проверка может добавить до ${MAX_FINDINGS} находок.`);
-      const added = addFindings(items, assetId, kind);
+      const added = addFindingsToReport(report, items, assetId, kind);
       report.checks.push({ assetId, kind, at: new Date().toISOString(), count: items.length });
       message("check", `Срабатываний: ${items.length}. Новых находок: ${added}.`);
       save();
@@ -1676,440 +986,82 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const evidence = el("finding-evidence").value.trim();
     if (!title || !evidence) return message("manual", "Укажите название и доказательство.", true);
     try {
-      const added = addFindings([{
-        rule: "MANUAL", title, evidence, severity: el("finding-severity").value,
-        recommendation: el("finding-recommendation").value.trim(),
-      }], assetId, "manual");
-      if (added) event.currentTarget.reset();
+      const owaspApi = sanitizeFindingTag(el("finding-owasp")?.value || "", 48);
+      const cwe = sanitizeFindingTag(el("finding-cwe")?.value || "", 48);
+      const added = addFindingsToReport(
+        report,
+        [
+          {
+            rule: "MANUAL",
+            title,
+            evidence,
+            severity: el("finding-severity").value,
+            recommendation: el("finding-recommendation").value.trim(),
+            ...(owaspApi ? { owasp_api: owaspApi } : {}),
+            ...(cwe ? { cwe } : {}),
+          },
+        ],
+        assetId,
+        "manual"
+      );
+      if (added > 0) {
+        event.currentTarget.reset();
+        save();
+        render();
+      }
       message("manual", added ? "Находка сохранена." : "Такая находка уже есть.");
-      save();
-      render();
     } catch (error) {
       message("manual", error.message, true);
     }
   });
 
-  el("import").addEventListener("click", () => sarifFile.click());
-  sarifFile.addEventListener("change", async () => {
-    const file = sarifFile.files[0];
-    sarifFile.value = "";
-    if (!file || !assetId) return;
-    const targetAssetId = assetId;
-    const targetReport = report;
-    try {
-      const data = await readJsonFile(file);
-      if (targetReport !== report) return;
-      const findings = sarifFindings(data);
-      const added = addFindings(findings, targetAssetId, "sarif");
-      const name = report.assets.find(({ id }) => id === targetAssetId).name;
-      message("import", `${name} · Импортировано находок: ${added}.`);
-      save();
-      render();
-    } catch (error) {
-      if (targetReport === report) message("import", error.message, true);
-    }
+  bindReportDraftActions({
+    el,
+    reportFile,
+    sarifFile,
+    getReport: () => report,
+    setReport: (nextReport) => {
+      report = nextReport;
+    },
+    getAssetId: () => assetId,
+    getReportRevision: () => reportRevision,
+    hasUnexported: () => hasUnexportedChanges,
+    clearUnexported: () => {
+      hasUnexportedChanges = false;
+    },
+    selectAsset,
+    save,
+    render,
+    message,
+    clearAllSecrets,
   });
 
-  el("open-report").addEventListener("click", () => reportFile.click());
-  reportFile.addEventListener("change", async () => {
-    const file = reportFile.files[0];
-    reportFile.value = "";
-    if (!file) return;
-    const revision = reportRevision;
-    try {
-      const imported = checkedReport(await readJsonFile(file));
-      if (revision !== reportRevision) throw new Error("Черновик изменился во время загрузки. Откройте файл ещё раз.");
-      if (report.assets.length && !window.confirm("Заменить текущий черновик? Чтобы сохранить его, сначала скачайте отчёт.")) return;
-      report = imported;
-      selectAsset(report.assets[0]?.id || "");
-      message("scope");
-      if (save({ markUnexported: false })) message("report", "Отчёт открыт.");
-      render();
-    } catch (error) {
-      message("report", error.message, true);
-    }
+  syncCtrl = createAssessmentSyncController({
+    el,
+    enableLiveSync,
+    getReport: () => report,
+    getAssetId: () => assetId,
+    selectAsset,
+    addFindings: (items, targetAssetId, source) => addFindingsToReport(report, items, targetAssetId, source),
+    save,
+    render,
+    message,
+    loadAssessmentCatalog,
+    loadScopeViewer,
+    renderScopeViewer,
+    isBusy: () => runner.isBusy(),
   });
 
-  function download(content, mime, extension) {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `qwen-assessment-${new Date().toISOString().slice(0, 10)}.${extension}`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-  el("export").addEventListener("click", () => {
-    download(JSON.stringify(report, null, 2), "application/json", "json");
-    hasUnexportedChanges = false;
-  });
-  el("export-sarif").addEventListener("click", () => download(JSON.stringify(toSarif(report), null, 2), "application/sarif+json", "sarif"));
-  el("export-html").addEventListener("click", () => download(toHtml(report), "text/html", "html"));
-
-  el("reset-draft").addEventListener("click", () => {
-    if (!hasReportData()) return;
-    if (
-      typeof window.confirm === "function" &&
-      !window.confirm("Сбросить весь черновик аудита (активы, находки и историю проверок)?")
-    ) {
-      return;
-    }
-    report = { version: 1, assets: [], findings: [], checks: [] };
-    selectAsset("");
-    clearAllSecrets({ clearProfiles: true });
-    hasUnexportedChanges = false;
-    try {
-      sessionStorage.removeItem(STORAGE_KEY);
-    } catch {
-      /* ignore */
-    }
-    message("scope");
-    message("report", "Черновик сброшен.");
-    render();
-  });
-
-  const seenChatRunIds = new Set();
-  let sseHandle = null;
-  let sseRetryTimer = null;
-  let sseUnloading = false;
-  let attemptedTabRecovery = false;
-  let unsubscribeTabSync = null;
-
-  function showAuthBanner(detail = "") {
-    const banner = el("auth-banner");
-    if (banner) banner.hidden = false;
-    const detailEl = el("auth-detail");
-    if (detailEl && detail) detailEl.textContent = detail;
-  }
-
-  function hideAuthBanner() {
-    const banner = el("auth-banner");
-    if (banner) banner.hidden = true;
-  }
-
-  function closeAssessmentSse() {
-    if (sseRetryTimer !== null) {
-      clearTimeout(sseRetryTimer);
-      sseRetryTimer = null;
-    }
-    if (sseHandle) {
-      try {
-        sseHandle.close();
-      } catch (_) {
-        /* ignore */
-      }
-      sseHandle = null;
-    }
-  }
-
-  function handleAuthError(detail = "") {
-    clearAuthTokens();
-    closeAssessmentSse();
-    showAuthBanner(
-      detail ||
-        "Сессионный токен недействителен или cookie заблокированы. Откройте ссылку из терминала или введите токен:"
-    );
-  }
-
-  async function tryRecoverTabToken() {
-    if (attemptedTabRecovery) return "";
-    attemptedTabRecovery = true;
-    const tok = await requestAuthTokenFromTabs({ timeoutMs: 200 });
-    if (tok) {
-      setMemoryAuthToken(tok, { persist: false });
-      return tok;
-    }
-    return "";
-  }
-
-  function recordChatAssessment(payload) {
-    const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
-    if (runId && seenChatRunIds.has(runId)) return;
-    if (runId) {
-      if (seenChatRunIds.size >= 500) seenChatRunIds.clear();
-      seenChatRunIds.add(runId);
-    }
-    const normalized = normalizeChatAssessmentEvent(payload);
-    if (!normalized) return;
-
-    if (normalized.outcomes.length === 0 && normalized.findings.length === 0) {
-      const errNote = payload.error ? `: ${payload.error}` : "";
-      message(
-        "sync",
-        `Проверка из чата завершена (${payload.status || "error"})${errNote}.`,
-        payload.status === "error"
-      );
-      return;
-    }
-
-    let targetAsset = normalized.url
-      ? findMatchingAsset(report.assets, normalized.url, assetId)
-      : report.assets.find((item) => item.id === assetId) || null;
-    let createdAsset = false;
-    if (!targetAsset) {
-      if (report.assets.length >= MAX_ASSETS) {
-        message("sync", `Результаты чата не записаны: достигнут лимит активов (${MAX_ASSETS}).`, true);
-        return;
-      }
-      targetAsset = {
-        id: crypto.randomUUID(),
-        name: (normalized.origin || "chat-target").slice(0, 160),
-        scope: "Добавлен автоматически из чата",
-      };
-      report.assets.push(targetAsset);
-      createdAsset = true;
-    }
-
-    let added = 0;
-    try {
-      added = addFindings(normalized.findings, targetAsset.id, "active");
-    } catch (error) {
-      message("sync", error.message, true);
-      return;
-    }
-
-    if (report.checks.length >= MAX_CHECKS) {
-      message("sync", `История проверок заполнена (${MAX_CHECKS}).`, true);
-      save();
-      render();
-      return;
-    }
-
-    report.checks.push({
-      assetId: targetAsset.id,
-      kind: "active",
-      at: normalized.at,
-      count: normalized.findings.length,
-      summary: normalized.summary,
-      outcomes: normalized.outcomes,
-      ...(normalized.method ? { method: normalized.method } : {}),
-      ...(normalized.comparison ? { comparison: normalized.comparison } : {}),
-      ...(normalized.spec_summary ? { spec_summary: normalized.spec_summary } : {}),
-    });
-    if (!assetId || (createdAsset && !report.assets.some((item) => item.id === assetId))) {
-      selectAsset(targetAsset.id);
-    }
-    save();
-    render();
-    message(
-      "sync",
-      `Синхронизация из чата (${targetAsset.name}): запросов ${normalized.requests}, срабатываний ${normalized.findings.length}, новых находок ${added}.`
-    );
-  }
-
-  function handleSyncEvent(eventName, payload) {
-    if (!payload || typeof payload !== "object") return;
-    if (eventName === "scope" && el("scope-viewer")?.open) {
-      const scopeDoc = payload.scope && typeof payload.scope === "object" ? payload.scope : payload;
-      if (typeof scopeDoc.content === "string") {
-        renderScopeViewer(scopeDoc);
-      }
-      return;
-    }
-    if (payload.source !== "chat") return;
-    if (eventName === "assessment_started") {
-      const modeLabel = payload.mode ? ` (${payload.mode})` : "";
-      const urlLabel = payload.url ? `: ${payload.url}` : "";
-      message("sync", `Чат запустил проверку${modeLabel}${urlLabel}…`);
-      return;
-    }
-    if (eventName === "assessment_finished") {
-      recordChatAssessment(payload);
-    }
-  }
-
-  function scheduleSseReconnect({ forceHeaderAuth = false } = {}) {
-    if (sseUnloading || sseRetryTimer !== null) return;
-    sseRetryTimer = setTimeout(() => {
-      sseRetryTimer = null;
-      if (!sseUnloading) connectAssessmentSse({ forceHeaderAuth });
-    }, 4000);
-  }
-
-  function connectAssessmentSse({ forceHeaderAuth = false } = {}) {
-    if (sseUnloading) return;
-    closeAssessmentSse();
-    const token = getAuthToken();
-    const useFetchStream = Boolean(token && (forceHeaderAuth || isCookielessMode()));
-
-    if (useFetchStream) {
-      const abortCtrl = new AbortController();
-      const handle = {
-        close() {
-          abortCtrl.abort();
-        },
-      };
-      sseHandle = handle;
-      openFetchSseConnection({
-        path: "/api/events",
-        signal: abortCtrl.signal,
-        shouldContinue: () => sseHandle === handle && !sseUnloading && !abortCtrl.signal.aborted,
-        onOpen: () => {
-          if (sseHandle === handle) hideAuthBanner();
-        },
-        onEvent: (eventName, rawData) => {
-          if (sseHandle !== handle) return;
-          if (eventName === "snapshot" || eventName === "state") {
-            try {
-              captureCsrfToken(JSON.parse(rawData));
-            } catch (_) {
-              /* ignore */
-            }
-            return;
-          }
-          if (eventName === "assessment_started" || eventName === "assessment_finished" || eventName === "scope") {
-            try {
-              handleSyncEvent(eventName, JSON.parse(rawData));
-            } catch (_) {
-              /* ignore */
-            }
-          }
-        },
-        onUnauthorized: async () => {
-          if (sseHandle !== handle || sseUnloading) return;
-          const recovered = await tryRecoverTabToken();
-          if (sseHandle !== handle || sseUnloading) return;
-          if (recovered) {
-            connectAssessmentSse({ forceHeaderAuth: true });
-          } else {
-            handleAuthError();
-          }
-        },
-        onFallback: () => {
-          if (sseHandle === handle) scheduleSseReconnect({ forceHeaderAuth: true });
-        },
-        onDisconnect: () => {
-          if (sseHandle === handle) scheduleSseReconnect({ forceHeaderAuth: true });
-        },
-      });
-      return;
-    }
-
-    if (typeof EventSource !== "function") return;
-    const source = new EventSource("/api/events");
-    const handle = {
-      close() {
-        source.onerror = null;
-        source.close();
-      },
-    };
-    sseHandle = handle;
-    source.addEventListener("open", () => {
-      if (sseHandle === handle) hideAuthBanner();
-    });
-    source.addEventListener("snapshot", (ev) => {
-      if (sseHandle !== handle) return;
-      try {
-        captureCsrfToken(JSON.parse(ev.data));
-      } catch (_) {
-        /* ignore */
-      }
-    });
-    for (const evName of ["assessment_started", "assessment_finished", "scope"]) {
-      source.addEventListener(evName, (ev) => {
-        if (sseHandle !== handle) return;
-        try {
-          handleSyncEvent(evName, JSON.parse(ev.data));
-        } catch (_) {
-          /* ignore */
-        }
-      });
-    }
-    source.onerror = async () => {
-      if (sseHandle !== handle || sseUnloading) return;
-      closeAssessmentSse();
-      const check = await verifyCookieRejection();
-      if (sseUnloading) return;
-      if (check.rejected) {
-        const recovered = getAuthToken() || (await tryRecoverTabToken());
-        if (sseUnloading) return;
-        if (recovered) {
-          setMemoryAuthToken(recovered, { persist: false });
-          connectAssessmentSse({ forceHeaderAuth: true });
-        } else {
-          handleAuthError();
-        }
-        return;
-      }
-      scheduleSseReconnect({ forceHeaderAuth: false });
-    };
-  }
-
-  el("reauth-form")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const input = el("reauth-token-input");
-    const raw = String(input?.value || "").trim();
-    if (!raw) {
-      showAuthBanner("Введите токен авторизации из терминала.");
-      input?.focus?.();
-      return;
-    }
-    const submitBtn = el("reauth-submit");
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      const res = await fetch("/api/state", {
-        method: "GET",
-        credentials: "same-origin",
-        headers: buildApiHeaders({ "X-Qwen-Token": raw }, { includeAuth: false, includeCsrf: false }),
-      });
-      const { data } = await readJsonResponse(res);
-      if (!res.ok) {
-        if (res.status === 401 || res.status === 403) {
-          handleAuthError("Неверный токен авторизации (403). Проверьте токен из терминала.");
-          return;
-        }
-        showAuthBanner(`Ошибка проверки токена: HTTP ${res.status}`);
-        return;
-      }
-      setMemoryAuthToken(raw, { persist: isCookielessMode() });
-      captureCsrfToken(data);
-      if (input) input.value = "";
-      attemptedTabRecovery = false;
-      hideAuthBanner();
-      connectAssessmentSse({ forceHeaderAuth: isCookielessMode() });
-      void loadAssessmentCatalog();
-      if (el("scope-viewer")?.open) {
-        void loadScopeViewer({ quiet: true });
-      }
-    } catch (err) {
-      showAuthBanner(`Не удалось связаться с сервером: ${err.message}`);
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
-
-  const cleanup = () => {
-    sseUnloading = true;
-    closeAssessmentSse();
-    if (typeof unsubscribeTabSync === "function") {
-      unsubscribeTabSync();
-      unsubscribeTabSync = null;
+  const teardown = () => {
+    syncCtrl.cleanup();
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("beforeunload", onBeforeUnload);
     }
   };
-  activeAssessmentTeardown = cleanup;
-  window.addEventListener("pagehide", cleanup);
 
-  let syncReady = Promise.resolve();
-  if (enableLiveSync) {
-    unsubscribeTabSync = subscribeTabAssessmentEvents(handleSyncEvent);
-    syncReady = (async () => {
-      if (sseUnloading) return;
-      if (isCookielessMode() && !getAuthToken()) {
-        const tok = await tryRecoverTabToken();
-        if (sseUnloading) return;
-        if (!tok) {
-          showAuthBanner(
-            "Сессионный токен не найден в текущей вкладке. Введите токен из терминала или откройте рабочую область по ссылке запуска:"
-          );
-          return;
-        }
-      }
-      connectAssessmentSse({ forceHeaderAuth: Boolean(getAuthToken() && isCookielessMode()) });
-      void loadAssessmentCatalog();
-    })();
-  }
+  activeAssessmentTeardown = teardown;
 
-  return { teardown: cleanup, syncReady };
+  return { teardown, syncReady: syncCtrl.syncReady };
 }
 
 if (typeof document !== "undefined") {

@@ -251,6 +251,12 @@ async def main(args=None) -> int:
 
     _harden_process_secrets()
     assessment_runtime = load_assessment_runtime()
+    if (
+        (is_check or bool(getattr(cur, "test", False)))
+        and assessment_runtime == ("rpc", 0)
+        and get_assessment_dispatcher() is None
+    ):
+        assessment_runtime = None
 
     caido_url = runtime_cfg.caido_url
     auth_home = runtime_cfg.auth_home

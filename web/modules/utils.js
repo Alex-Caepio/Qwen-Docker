@@ -111,7 +111,7 @@ export function parseArguments(args) {
   if (typeof args === "string") {
     try {
       const parsed = JSON.parse(args);
-      if (parsed && typeof parsed === "object") return parsed;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
     } catch (_) {
       /* ignore */
     }

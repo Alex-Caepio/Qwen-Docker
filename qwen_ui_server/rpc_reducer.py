@@ -473,11 +473,14 @@ class RpcEventReducer:
         args = ev.get("arguments")
         if not isinstance(args, dict):
             args = {}
+        raw_allow_bypass = ev.get("allow_bypass")
+        allow_bypass = True if raw_allow_bypass is None else bool(raw_allow_bypass)
         ctrl._session["phase"] = "waiting_approval"
         ctrl._pending_approval = {
             "id": call_id,
             "name": name,
             "arguments": args,
+            "allow_bypass": allow_bypass,
         }
         ctrl._pending_args_by_id[call_id] = args
         ctrl._state_seq += 1
@@ -571,8 +574,52 @@ class RpcEventReducer:
         ctrl._append_log_unlocked("session", "История чата очищена (/new).")
         ctrl._emit_domain_unlocked("state")
 
+    def _cleanup_trailing_unresolved_tool_calls_unlocked(self) -> bool:
+        """Drop trailing unresolved assistant.tool_calls (and empty tail placeholder) on cancel."""
+        msgs = self._ctrl._messages
+        if not msgs:
+            return False
+        turn_start = next(
+            (i + 1 for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "user"),
+            0,
+        )
+        changed = False
+        for i in range(turn_start, len(msgs)):
+            msg = msgs[i]
+            if msg.get("role") != "assistant":
+                continue
+            raw_tcs = msg.get("tool_calls")
+            if not isinstance(raw_tcs, list) or not raw_tcs:
+                continue
+            resolved_ids: set[str] = set()
+            for j in range(i + 1, len(msgs)):
+                nxt = msgs[j]
+                if nxt.get("role") == "assistant":
+                    break
+                if nxt.get("role") == "tool" and nxt.get("id"):
+                    resolved_ids.add(str(nxt["id"]))
+            kept = [
+                tc
+                for tc in raw_tcs
+                if isinstance(tc, dict) and tc.get("id") and str(tc["id"]) in resolved_ids
+            ]
+            if len(kept) != len(raw_tcs):
+                msg["tool_calls"] = kept
+                changed = True
+        while (
+            len(msgs) > turn_start
+            and msgs[-1].get("role") == "assistant"
+            and not msgs[-1].get("tool_calls")
+            and not str(msgs[-1].get("content") or "").strip()
+        ):
+            msgs.pop()
+            changed = True
+        return changed
+
     def _on_cancelled(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
+        sync_history_bytes_unlocked(ctrl._session, ev)
+        sync_history_limit_unlocked(ctrl._session, ev)
         had_streaming = bool(ctrl._streaming_msg_by_id) or any(
             m.get("streaming") for m in ctrl._messages
         )
@@ -585,13 +632,16 @@ class RpcEventReducer:
         ):
             ctrl._messages.pop()
             removed_dangling_user = True
+        cleaned_tool_calls = self._cleanup_trailing_unresolved_tool_calls_unlocked()
         ctrl._pending_approval = None
         ctrl._pending_args_by_id.clear()
         ctrl._session["phase"] = "idle"
         ctrl._state_seq += 1
         ctrl._append_log_unlocked("session", "Текущий шаг отменён.")
         ctrl._emit_domain_unlocked(
-            "state" if (had_streaming or removed_dangling_user) else "session_status"
+            "state"
+            if (had_streaming or removed_dangling_user or cleaned_tool_calls)
+            else "session_status"
         )
 
     def _on_error(self, _gen: int, ev: dict) -> None:

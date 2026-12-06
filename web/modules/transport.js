@@ -38,7 +38,7 @@ let sseRetryTimerId = null;
 let initialFetchBackupTimerId = null;
 let pollTimerId = null;
 let pollActive = false;
-let stateFetchInFlight = false;
+let stateFetchPromise = null;
 let lastStateOk = null;
 let lastStateFetchAt = 0;
 let isPageUnloading = false;
@@ -134,6 +134,15 @@ export function isCookielessMode() {
   return Boolean(cookielessMode);
 }
 
+export function setCookielessMode(enabled) {
+  cookielessMode = Boolean(enabled);
+  if (cookielessMode && memoryAuthToken) {
+    persistCookielessToken(memoryAuthToken);
+  } else if (!cookielessMode) {
+    clearSessionStorageToken();
+  }
+}
+
 export function setMemoryAuthToken(token, { persist = false } = {}) {
   const clean = String(token || "").trim();
   if (!clean) return false;
@@ -163,12 +172,17 @@ export function requestAuthTokenFromTabs({ timeoutMs = 250 } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     let timerId = null;
+    const usesAddListener = typeof ch.addEventListener === "function";
+    let chainedPrev = null;
+    let chainedWrapper = null;
     const finish = (token) => {
       if (settled) return;
       settled = true;
       if (timerId !== null) clearTimeout(timerId);
-      if (typeof ch.removeEventListener === "function") {
+      if (usesAddListener && typeof ch.removeEventListener === "function") {
         ch.removeEventListener("message", onResponse);
+      } else if (chainedWrapper && ch.onmessage === chainedWrapper) {
+        ch.onmessage = chainedPrev;
       }
       resolve(token);
     };
@@ -184,14 +198,15 @@ export function requestAuthTokenFromTabs({ timeoutMs = 250 } = {}) {
         finish(msg.token.trim());
       }
     };
-    if (typeof ch.addEventListener === "function") {
+    if (usesAddListener) {
       ch.addEventListener("message", onResponse);
     } else {
-      const prevHandler = ch.onmessage;
-      ch.onmessage = (ev) => {
-        if (typeof prevHandler === "function") prevHandler(ev);
+      chainedPrev = ch.onmessage;
+      chainedWrapper = (ev) => {
+        if (typeof chainedPrev === "function") chainedPrev(ev);
         onResponse(ev);
       };
+      ch.onmessage = chainedWrapper;
     }
     timerId = setTimeout(() => finish(""), Math.max(0, Number(timeoutMs) || 0));
     try {
@@ -323,6 +338,169 @@ export function captureCsrfToken(data) {
   }
 }
 
+/**
+ * Merge auth/CSRF tokens onto request headers, honoring custom token/header callbacks.
+ * @param {object} [baseHeaders]
+ * @param {object} [opts]
+ * @returns {Record<string, string>}
+ */
+export function buildAuthorizedHeaders(
+  baseHeaders = {},
+  { includeCsrf = false, csrfToken = "", getToken = getAuthToken, headersBuilder = buildApiHeaders } = {}
+) {
+  const headers = headersBuilder(baseHeaders, { includeAuth: true, includeCsrf });
+  if (!headers["X-Qwen-Token"]) {
+    const token = getToken();
+    if (token) headers["X-Qwen-Token"] = token;
+  }
+  if (includeCsrf && csrfToken && !headers["X-Qwen-CSRF"]) {
+    headers["X-Qwen-CSRF"] = csrfToken;
+  }
+  return headers;
+}
+
+/**
+ * Fetch JSON with session/error normalization without forcing workbench global auth teardown.
+ * @param {string} path
+ * @param {RequestInit} init
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function requestJsonWithSessionError(
+  path,
+  init,
+  {
+    fetchImpl = fetch,
+    sessionErrorMessage = "Не удалось получить доступ с текущим токеном сессии. Откройте рабочую область по ссылке запуска.",
+  } = {}
+) {
+  const response = await fetchImpl(path, init);
+  const { data, text } = await readJsonResponse(response);
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      const err = new Error(data?.error || sessionErrorMessage);
+      err.status = response.status;
+      throw err;
+    }
+    if (data?.error || data?.detail || data?.message) {
+      throw buildApiError(response, data, text);
+    }
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    const messageText = trimmed && !trimmed.startsWith("<") ? trimmed : `Ошибка HTTP ${response.status}`;
+    const err = new Error(messageText);
+    err.status = response.status;
+    err.data = data;
+    throw err;
+  }
+  if (!data || typeof data !== "object") {
+    throw new Error(`Ошибка HTTP ${response.status}`);
+  }
+  return data;
+}
+
+/**
+ * Ensure a CSRF token is available, optionally forcing a GET /api/state refresh.
+ * @param {object} [opts]
+ * @returns {Promise<string>}
+ */
+export async function ensureCsrfToken({
+  fetchImpl = fetch,
+  getToken = getAuthToken,
+  getCsrf = getCsrfToken,
+  headersBuilder = buildApiHeaders,
+  signal = undefined,
+  forceRefresh = false,
+} = {}) {
+  let csrfToken = getCsrf();
+  if (!forceRefresh && csrfToken) return csrfToken;
+  const stateHeaders = buildAuthorizedHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+  const stateData = await requestJsonWithSessionError(
+    "/api/state",
+    {
+      method: "GET",
+      credentials: "same-origin",
+      headers: stateHeaders,
+      ...(signal ? { signal } : {}),
+    },
+    {
+      fetchImpl,
+      sessionErrorMessage: "Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска.",
+    }
+  );
+  if (typeof stateData.csrf_token === "string" && stateData.csrf_token) {
+    captureCsrfToken(stateData);
+    csrfToken = stateData.csrf_token;
+  }
+  return csrfToken;
+}
+
+/**
+ * Execute an authenticated JSON POST with CSRF injection and one-shot stale-CSRF recovery.
+ * @param {string} path
+ * @param {object} payload
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function authorizedPostJson(
+  path,
+  payload,
+  {
+    fetchImpl = fetch,
+    getToken = getAuthToken,
+    getCsrf = getCsrfToken,
+    headersBuilder = buildApiHeaders,
+    signal = undefined,
+    refreshState = false,
+  } = {}
+) {
+  if (signal?.aborted) {
+    const err = new Error("Запрос отменён.");
+    err.name = "AbortError";
+    throw err;
+  }
+  const sendWithCsrf = (tokenValue) =>
+    requestJsonWithSessionError(
+      path,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthorizedHeaders(
+          { "Content-Type": "application/json" },
+          { includeCsrf: true, csrfToken: tokenValue, getToken, headersBuilder }
+        ),
+        body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
+      },
+      { fetchImpl }
+    );
+  const csrfToken = await ensureCsrfToken({
+    fetchImpl,
+    getToken,
+    getCsrf,
+    headersBuilder,
+    signal,
+    forceRefresh: refreshState,
+  });
+  try {
+    return await sendWithCsrf(csrfToken);
+  } catch (err) {
+    if (!refreshState && err?.status === 403) {
+      const nextCsrf = await ensureCsrfToken({
+        fetchImpl,
+        getToken,
+        getCsrf,
+        headersBuilder,
+        signal,
+        forceRefresh: true,
+      });
+      if (nextCsrf && nextCsrf !== csrfToken) {
+        return sendWithCsrf(nextCsrf);
+      }
+    }
+    throw err;
+  }
+}
+
 export function handleAuthFailure(message) {
   if (authInvalidated) return;
   authInvalidated = true;
@@ -446,42 +624,44 @@ export async function apiPost(path, body = {}) {
 
 export async function fetchState({ quiet = false } = {}) {
   if (authInvalidated) return false;
-  if (stateFetchInFlight) return lastStateOk === true;
-  stateFetchInFlight = true;
+  if (stateFetchPromise) return stateFetchPromise;
   const prevStatus = sseStatus;
-  try {
-    const data = await apiGet("/api/state");
-    lastStateOk = true;
-    lastStateFetchAt = Date.now();
-    clearInitialFetchBackup();
-    if (data && typeof data === "object") {
-      captureCsrfToken(data);
-      applyState(data);
-    }
-    if (sseStatus === "disconnected") {
-      setSseStatus("fallback");
-      if (!sseSource && !isPageUnloading && !authInvalidated) {
-        connectSSE({ silent: true });
+  stateFetchPromise = (async () => {
+    try {
+      const data = await apiGet("/api/state");
+      lastStateOk = true;
+      lastStateFetchAt = Date.now();
+      clearInitialFetchBackup();
+      if (data && typeof data === "object") {
+        captureCsrfToken(data);
+        applyState(data);
       }
-    }
-    return true;
-  } catch (err) {
-    lastStateOk = false;
-    lastStateFetchAt = Date.now();
-    if (err.status === 401 || err.status === 403) {
-      handleAuthFailure();
+      if (sseStatus === "disconnected") {
+        setSseStatus("fallback");
+        if (!sseSource && !isPageUnloading && !authInvalidated) {
+          connectSSE({ silent: true });
+        }
+      }
+      return true;
+    } catch (err) {
+      lastStateOk = false;
+      lastStateFetchAt = Date.now();
+      if (err.status === 401 || err.status === 403) {
+        handleAuthFailure();
+        return false;
+      }
+      if (sseStatus === "fallback" || sseStatus === "disconnected" || (sseStatus === "connecting" && !sseConnected)) {
+        setSseStatus("disconnected");
+      }
+      if (!quiet || (prevStatus === "fallback" && sseStatus === "disconnected")) {
+        showToast(`Ошибка загрузки состояния: ${err.message}`, "error");
+      }
       return false;
+    } finally {
+      stateFetchPromise = null;
     }
-    if (sseStatus === "fallback" || sseStatus === "disconnected" || (sseStatus === "connecting" && !sseConnected)) {
-      setSseStatus("disconnected");
-    }
-    if (!quiet || (prevStatus === "fallback" && sseStatus === "disconnected")) {
-      showToast(`Ошибка загрузки состояния: ${err.message}`, "error");
-    }
-    return false;
-  } finally {
-    stateFetchInFlight = false;
-  }
+  })();
+  return stateFetchPromise;
 }
 
 export function setSseStatus(status) {
@@ -605,7 +785,7 @@ export function startPolling({ immediate = false } = {}) {
   if (isPageUnloading || authInvalidated) return;
   const wasActive = pollActive;
   pollActive = true;
-  if (immediate && !stateFetchInFlight) {
+  if (immediate && !stateFetchPromise) {
     if (pollTimerId !== null) {
       clearTimeout(pollTimerId);
       pollTimerId = null;
@@ -671,7 +851,7 @@ function enterFallbackMode({ checkStateNow = false } = {}) {
   closeSSE();
   sseTransientRetries = SSE_TRANSIENT_BACKOFF_MS.length;
   const shouldFetchNow =
-    !stateFetchInFlight &&
+    !stateFetchPromise &&
     (checkStateNow || Date.now() - lastStateFetchAt >= 1000);
   sseConnected = false;
   const nextStatus = lastStateOk === false ? "disconnected" : "fallback";
@@ -1162,7 +1342,7 @@ export function resetTransportStateForTest() {
   sseStatus = "connecting";
   sseConnected = false;
   sseTransientRetries = 0;
-  stateFetchInFlight = false;
+  stateFetchPromise = null;
   lastStateOk = null;
   lastStateFetchAt = 0;
   isPageUnloading = false;

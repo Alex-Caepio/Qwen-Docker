@@ -16,6 +16,7 @@ export const store = {
   flagsInitialized: false,
   lastStateSeq: 0,
   lastDeltaSeq: 0,
+  lastAssessmentSeq: 0,
 
   phaseKey: "",
   phaseStartedAt: Date.now(),
@@ -121,6 +122,7 @@ export function resetStateStoreForTest() {
   store.flagsInitialized = false;
   store.lastStateSeq = 0;
   store.lastDeltaSeq = 0;
+  store.lastAssessmentSeq = 0;
   store.phaseKey = "";
   store.phaseStartedAt = Date.now();
   store.currentApprovalId = null;
@@ -442,6 +444,13 @@ export function applyIncrementalEvent(eventName, raw) {
   if (!raw || typeof raw !== "object") return false;
 
   if (eventName === "assessment_started") {
+    const seq = Number(raw.state_seq);
+    if (Number.isFinite(seq) && seq > 0) {
+      if (store.lastAssessmentSeq > 0 && seq <= store.lastAssessmentSeq) {
+        return false;
+      }
+      store.lastAssessmentSeq = seq;
+    }
     store.activeAssessment = { ...raw };
     store.lastAssessmentEvent = { event: "assessment_started", ...raw };
     callbacks.onAssessmentEvent("assessment_started", raw);
@@ -449,9 +458,17 @@ export function applyIncrementalEvent(eventName, raw) {
   }
 
   if (eventName === "assessment_finished") {
+    const seq = Number(raw.state_seq);
+    if (Number.isFinite(seq) && seq > 0) {
+      if (store.lastAssessmentSeq > 0 && seq <= store.lastAssessmentSeq) {
+        return false;
+      }
+      store.lastAssessmentSeq = seq;
+    }
     if (
       !raw.run_id ||
-      (store.activeAssessment?.run_id && store.activeAssessment.run_id === raw.run_id)
+      !store.activeAssessment?.run_id ||
+      store.activeAssessment.run_id === raw.run_id
     ) {
       store.activeAssessment = null;
     }

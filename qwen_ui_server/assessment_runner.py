@@ -3,232 +3,147 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import contextvars
 import hashlib
 import http.client
-import ipaddress
 import json
 import re
 import secrets
 import threading
 import time
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from qwen_common import _SENSITIVE_QUERY_KEYS, is_loopback_host, redact_secret, redact_url_credentials
+from qwen_common import is_loopback_host, parse_raw_http_head
 
+from .constants import (
+    ACCESS_KINDS,
+    API_CHECKS,
+    API_CHECK_LABELS,
+    API_CHECK_RULES,
+    API_MUTATING_CHECKS,
+    DEFAULT_ASSESSMENT_DEADLINE_SECONDS,
+    DEFAULT_REQUEST_DEADLINE_SECONDS,
+    GET_ONLY_SCENARIOS,
+    MAX_ACCESS_REQUESTS,
+    MAX_API_REQUESTS,
+    MAX_CUSTOM_HEADERS,
+    MAX_HTTP_REQUESTS,
+    MAX_OPENAPI_BYTES,
+    MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
+    MAX_URL_LENGTH,
+    MUTATING_METHODS,
+    MUTATING_METHOD_SET,
+    PARAMETER_LOCATIONS,
+    PARAMETER_SCENARIOS,
+    PARAMETER_SCENARIO_ORDER,
+    RULE_CLASSIFICATION,
+    SCENARIOS,
+    SCENARIO_CLASSIFICATION,
+    SUPPORTED_METHODS,
+)
 from .http_client import (
     NoRedirectHandler,
+    RequestCancelledError,
     SAFE_REPLAY_HEADERS,
-    SENSITIVE_CUSTOM_HEADERS,
     SSRFBlockedError,
     build_safe_opener,
-    classify_ip_address,
     format_network_error,
     is_sensitive_header_name,
-    parse_ip_literal,
-    unwrap_ip_address,
+    scoped_cancel_event,
     validate_custom_headers,
-    validate_header_value,
+)
+from .probe_diagnostics import (
+    VOLATILE_JSON_KEYS as _VOLATILE_JSON_KEYS,
+    build_diagnostics,
+    build_finding,
+    decode_json_body,
+    diff_json_nodes,
+    is_meaningful_response,
+    json_key_diff,
+    mutate_query_param,
+    responses_equivalent,
+    safe_obs_url,
+    strip_volatile_json,
+)
+from .scope_policy import (
+    AssessmentCancelled,
+    AssessmentInputError,
+    AssessmentTimedOut,
+    CURRENT_IP_VALIDATOR as _CURRENT_IP_VALIDATOR,
+    ResponseTooLarge,
+    ScopePolicy,
+    build_scope_ip_validator,
+    get_current_ip_validator,
+    is_safe_path,
+    mutation_allowed,
+    parse_private_ip_opt_ins,
+    parse_scope_policy,
+    query_matches_scope,
+    scoped_ip_policy,
+    target_in_scope,
+    url_origin,
+    validate_private_header,
+    validate_target_ip_literal,
+    validate_target_url,
+)
+from .setup_vars import (
+    ANY_PLACEHOLDER_RE as _ANY_PLACEHOLDER_RE,
+    PLACEHOLDER_RE as _PLACEHOLDER_RE,
+    SETUP_SECRETS_COLLECTOR as _SETUP_SECRETS_COLLECTOR,
+    SETUP_SECRET_NAME_RE as _SETUP_SECRET_NAME_RE,
+    VAR_NAME_RE as _VAR_NAME_RE,
+    apply_setup_vars,
+    collect_setup_secrets,
+    execute_setup_request,
+    extract_json_dot_value,
+    is_trackable_setup_secret,
+    record_setup_secrets,
+    scrub_setup_secrets_output,
+    substitute_json_text,
+    validate_setup_request,
 )
 
-
-SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error", "header_injection", "template", "trace")
-PARAMETER_SCENARIO_ORDER = ("reflection", "redirect", "sql_error", "header_injection", "template")
-PARAMETER_SCENARIOS = set(PARAMETER_SCENARIO_ORDER)
-GET_ONLY_SCENARIOS = ("headers", "cors", "trace")
-SUPPORTED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
-MUTATING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
-MUTATING_METHOD_SET = frozenset(MUTATING_METHODS)
-PARAMETER_LOCATIONS = ("query", "json", "form")
-ACCESS_KINDS = ("object", "function")
-MAX_HTTP_REQUESTS = 8
-MAX_ACCESS_REQUESTS = 7
-MAX_API_REQUESTS = 16
-MAX_OPENAPI_BYTES = 512 * 1024
-MAX_CUSTOM_HEADERS = 16
-MAX_RESPONSE_BYTES = 128 * 1024
-MAX_URL_LENGTH = 2048
-MAX_REQUEST_BYTES = 16 * 1024
-DEFAULT_REQUEST_DEADLINE_SECONDS = 10.0
-DEFAULT_ASSESSMENT_DEADLINE_SECONDS = 30.0
 _MAX_DETAIL_CHARS = 240
-_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
-_EXTRACT_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
-_PLACEHOLDER_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]{0,31})\}\}")
-_ANY_PLACEHOLDER_RE = re.compile(r"\{\{([^{}]+)\}\}")
-
-
-class AssessmentInputError(ValueError):
-    pass
-
-
-class ResponseTooLarge(ValueError):
-    pass
-
-
-class AssessmentCancelled(RuntimeError):
-    pass
-
-
-class AssessmentTimedOut(TimeoutError):
-    pass
-
-
 _NoRedirect = NoRedirectHandler
-_CURRENT_IP_VALIDATOR: contextvars.ContextVar = contextvars.ContextVar(
-    "qwen_assessment_ip_validator", default=None
-)
-_SETUP_SECRETS_COLLECTOR: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
-    "qwen_assessment_setup_secrets", default=None
-)
-_SETUP_SECRET_NAME_RE = re.compile(
-    r"(?:token|auth|secret|pass(?:word|wd)?|api[_-]?key|jwt|session|cookie|csrf|xsrf|bearer|cred)",
-    re.IGNORECASE,
-)
+
+# Backward-compatible private aliases preserved for existing tests and callers.
+_url = validate_target_url
+_private_header = validate_private_header
+_origin = url_origin
+_safe_path = is_safe_path
+_query_matches_scope = query_matches_scope
+_in_scope = target_in_scope
+_mutation_allowed = mutation_allowed
+_parse_private_ip_opt_ins = parse_private_ip_opt_ins
+_build_scope_ip_validator = build_scope_ip_validator
+_validate_target_ip_literal = validate_target_ip_literal
+_scoped_ip_policy = scoped_ip_policy
+_mutate_query = mutate_query_param
+_strip_volatile_json = strip_volatile_json
+_decode_json_body = decode_json_body
+_is_meaningful_response = is_meaningful_response
+_responses_equivalent = responses_equivalent
+_finding = build_finding
+_diff_json_nodes = diff_json_nodes
+_json_key_diff = json_key_diff
+_build_diagnostics = build_diagnostics
+_safe_obs_url = safe_obs_url
+_collect_setup_secrets = collect_setup_secrets
+_is_trackable_setup_secret = is_trackable_setup_secret
+_record_setup_secrets = record_setup_secrets
+_extract_json_dot_value = extract_json_dot_value
+_substitute_json_text = substitute_json_text
+_apply_setup_vars = apply_setup_vars
+_scrub_setup_secrets_output = scrub_setup_secrets_output
 
 
 @contextmanager
-def _collect_setup_secrets():
-    bucket: list[str] = []
-    token = _SETUP_SECRETS_COLLECTOR.set(bucket)
-    try:
-        yield bucket
-    finally:
-        _SETUP_SECRETS_COLLECTOR.reset(token)
-
-
-def _is_trackable_setup_secret(val: str) -> bool:
-    s = str(val or "").strip()
-    if len(s) < 6:
-        return False
-    low = s.lower()
-    if low in ("true", "false", "null", "none", "undefined"):
-        return False
-    if s.isalpha() and len(s) < 10:
-        return False
-    return True
-
-
-def _record_setup_secrets(
-    data: dict,
-    extract_map: dict[str, str],
-    text_vars: dict[str, str],
-) -> tuple[str, ...]:
-    if not text_vars:
-        return ()
-    secret_vars: set[str] = set()
-    for var_name, val in text_vars.items():
-        dot_path = str(extract_map.get(var_name) or "")
-        if _SETUP_SECRET_NAME_RE.search(var_name) or _SETUP_SECRET_NAME_RE.search(dot_path):
-            secret_vars.add(var_name)
-    for hdr_key in ("authorization", "cookie"):
-        raw_hdr = data.get(hdr_key)
-        if isinstance(raw_hdr, str) and "{{" in raw_hdr:
-            for m in _PLACEHOLDER_RE.finditer(raw_hdr):
-                secret_vars.add(m.group(1))
-    for url_key in ("url", "readback_url", "other_url"):
-        raw_u = data.get(url_key)
-        if isinstance(raw_u, str) and "{{" in raw_u and "?" in raw_u:
-            try:
-                q = urlsplit(raw_u).query
-            except ValueError:
-                q = ""
-            for qk, qv in parse_qsl(q, keep_blank_values=True):
-                if qk.strip().lower() in _SENSITIVE_QUERY_KEYS and "{{" in qv:
-                    for m in _PLACEHOLDER_RE.finditer(qv):
-                        secret_vars.add(m.group(1))
-
-    collected: list[str] = []
-    for var_name in secret_vars:
-        val = text_vars.get(var_name)
-        if isinstance(val, str) and _is_trackable_setup_secret(val):
-            s = val.strip()
-            if s not in collected:
-                collected.append(s)
-            parts = s.split(None, 1)
-            if len(parts) == 2 and parts[0].lower() in ("bearer", "basic", "token"):
-                bare = parts[1].strip()
-                if _is_trackable_setup_secret(bare) and bare not in collected:
-                    collected.append(bare)
-
-    collector = _SETUP_SECRETS_COLLECTOR.get()
-    if collector is not None:
-        for item in collected:
-            if item not in collector:
-                collector.append(item)
-    return tuple(collected)
-_VOLATILE_JSON_KEYS = frozenset(
-    {
-        "timestamp",
-        "ts",
-        "time",
-        "date",
-        "datetime",
-        "server_time",
-        "request_id",
-        "requestid",
-        "req_id",
-        "trace_id",
-        "traceid",
-        "span_id",
-        "spanid",
-        "correlation_id",
-        "correlationid",
-        "nonce",
-        "csrf_token",
-        "csrftoken",
-        "etag",
-        "duration_ms",
-        "latency_ms",
-        "elapsed_ms",
-    }
-)
-RULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
-    "active.csp": ("API8:2023", "CWE-693"),
-    "active.frame": ("API8:2023", "CWE-1021"),
-    "active.nosniff": ("API8:2023", "CWE-693"),
-    "active.cors": ("API8:2023", "CWE-942"),
-    "active.reflection": ("API8:2023", "CWE-79"),
-    "active.redirect": ("API8:2023", "CWE-601"),
-    "active.sql-error": ("API8:2023", "CWE-89"),
-    "active.header-injection": ("API8:2023", "CWE-113"),
-    "active.template": ("API8:2023", "CWE-1336"),
-    "active.trace": ("API8:2023", "CWE-693"),
-    "active.access-comparison": ("API1:2023", "CWE-639"),
-    "active.function-access": ("API5:2023", "CWE-285"),
-    "api.sensitive-fields": ("API3:2023", "CWE-200"),
-    "api.debug-error": ("API8:2023", "CWE-209"),
-    "api.graphql-introspection": ("API8:2023", "CWE-200"),
-    "api.graphql-suggestions": ("API8:2023", "CWE-209"),
-    "api.graphql-batching": ("API4:2023", "CWE-770"),
-    "api.jwt-none": ("API2:2023", "CWE-287"),
-    "api.nosql-operator": ("API8:2023", "CWE-943"),
-    "api.mass-assignment": ("API3:2023", "CWE-915"),
-    "api.rate-limit-missing": ("API4:2023", "CWE-770"),
-    "api.ssrf-surface": ("API7:2023", "CWE-918"),
-    "api.openapi-exposed": ("API9:2023", "CWE-200"),
-    "api.openapi-drift": ("API9:2023", "CWE-1059"),
-    "api.undocumented-fields": ("API3:2023", "CWE-200"),
-}
-SCENARIO_CLASSIFICATION: dict[str, tuple[str, str]] = {
-    "headers": ("API8:2023", "CWE-693"),
-    "cors": ("API8:2023", "CWE-942"),
-    "reflection": ("API8:2023", "CWE-79"),
-    "redirect": ("API8:2023", "CWE-601"),
-    "sql_error": ("API8:2023", "CWE-89"),
-    "header_injection": ("API8:2023", "CWE-113"),
-    "template": ("API8:2023", "CWE-1336"),
-    "trace": ("API8:2023", "CWE-693"),
-}
-
-
-@contextmanager
-def _opener(ip_validator=None):
+def _default_opener(ip_validator=None):
     # urllib adds HTTP(S) handlers automatically while build_safe_opener disables
     # environment proxy variables, blocks HTTP redirects, and pins validated IPs.
-    validator = ip_validator if ip_validator is not None else _CURRENT_IP_VALIDATOR.get()
+    validator = ip_validator if ip_validator is not None else get_current_ip_validator()
     yield build_safe_opener(
         raise_on_redirect=False,
         ip_validator=validator,
@@ -236,283 +151,18 @@ def _opener(ip_validator=None):
     )
 
 
-def _url(raw: str):
-    if (
-        not isinstance(raw, str)
-        or not raw
-        or len(raw) > MAX_URL_LENGTH
-        or raw != raw.strip()
-    ):
-        raise AssessmentInputError("Укажите HTTP(S) URL длиной до 2048 символов.")
-    try:
-        parsed = urlsplit(raw)
-        port = parsed.port
-    except ValueError as exc:
-        raise AssessmentInputError("Некорректный URL цели.") from exc
-    if (
-        parsed.scheme not in ("http", "https")
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.fragment
-        or any(ord(char) < 33 for char in raw)
-        or (port is not None and port < 1)
-    ):
-        raise AssessmentInputError("Допустим только HTTP(S) URL без учётных данных и фрагмента.")
-    return parsed
-
-
-def _private_header(value, name: str) -> str:
-    try:
-        return validate_header_value(value, name)
-    except ValueError as exc:
-        raise AssessmentInputError(str(exc)) from exc
-
-
-def _origin(parsed) -> tuple[str, str, int]:
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    return parsed.scheme, (parsed.hostname or "").lower().rstrip("."), port
-
-
-def _safe_path(path: str) -> bool:
-    # Reject null bytes and traversal (including matrix `;` path parameters) after repeated URL decoding;
-    # downstream proxies and frameworks may normalize or decode paths again before routing.
-    decoded = path
-    for _ in range(4):
-        if "\x00" in decoded or "\\" in decoded or any(
-            part.split(";", 1)[0] in (".", "..") for part in decoded.split("/")
-        ):
-            return False
-        next_path = unquote(decoded)
-        if next_path == decoded:
-            return True
-        decoded = next_path
-    return (
-        "%" not in decoded
-        and "\x00" not in decoded
-        and "\\" not in decoded
-        and not any(part.split(";", 1)[0] in (".", "..") for part in decoded.split("/"))
-    )
-
-
-def _query_matches_scope(target_query: str, entry_query: str) -> bool:
-    if not entry_query:
-        return True
-    entry_pairs = parse_qsl(entry_query, keep_blank_values=True)
-    target_pairs = parse_qsl(target_query, keep_blank_values=True)
-    remaining = list(target_pairs)
-    for pair in entry_pairs:
-        try:
-            remaining.remove(pair)
-        except ValueError:
-            return False
-    return True
-
-
-def _in_scope(target, scope_text: str) -> bool:
-    # Only explicit bullet entries are grants. Prose and examples in other sections
-    # do not silently authorize network traffic.
-    if not _safe_path(target.path):
-        return False
-    allowed = False
-    in_targets = False
-    for line in scope_text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            in_targets = " ".join(stripped.lower().split()) in (
-                "## разрешённые цели",
-                "## allowed targets",
-            )
-            continue
-        if not in_targets or not stripped.startswith("- "):
-            continue
-        candidate = stripped[2:].strip()
-        try:
-            entry = _url(candidate)
-        except AssessmentInputError:
-            continue
-        base = entry.path or "/"
-        path = target.path or "/"
-        if not _safe_path(base):
-            continue
-        if (
-            _origin(target) == _origin(entry)
-            and (path == base or base == "/" or path.startswith(base.rstrip("/") + "/"))
-            and _query_matches_scope(target.query, entry.query)
-        ):
-            allowed = True
-    return allowed
-
-
-def _mutation_allowed(parsed, scope_text: str) -> bool:
-    """State-changing probes require an exact path grant in SCOPE.md."""
-    target_path = parsed.path or "/"
-    if not _safe_path(target_path):
-        return False
-    in_section = False
-    for line in scope_text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            in_section = " ".join(stripped.lower().split()) in (
-                "## разрешённые изменения",
-                "## allowed mutations",
-            )
-            continue
-        if not in_section or not stripped.startswith("- "):
-            continue
-        try:
-            entry = _url(stripped[2:].strip())
-        except AssessmentInputError:
-            continue
-        entry_path = entry.path or "/"
-        if not _safe_path(entry_path):
-            continue
-        if (
-            _origin(entry) == _origin(parsed)
-            and entry_path == target_path
-            and _query_matches_scope(parsed.query, entry.query)
-        ):
-            return True
-    return False
-
-
-def _parse_private_ip_opt_ins(
-    scope_text: str,
-) -> tuple[set[str], list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
-    """Parse explicit host/IP/CIDR entries from ## Разрешённые локальные адреса / ## allow private ips."""
-    allowed_hosts: set[str] = set()
-    allowed_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    in_section = False
-    for line in scope_text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            in_section = " ".join(stripped.lower().split()) in (
-                "## разрешённые локальные адреса",
-                "## allow private ips",
-            )
-            continue
-        if not in_section or not stripped.startswith("- "):
-            continue
-        item = stripped[2:].strip()
-        if not item:
-            continue
-        if "://" in item:
-            try:
-                entry = _url(item)
-            except AssessmentInputError:
-                continue
-            host = (entry.hostname or "").lower().rstrip(".")
-            if host:
-                lit = parse_ip_literal(host)
-                if lit is not None and lit[1]:
-                    ip_obj = unwrap_ip_address(lit[0])
-                    allowed_nets.append(ipaddress.ip_network(f"{ip_obj}/{ip_obj.max_prefixlen}"))
-                else:
-                    allowed_hosts.add(host)
-            continue
-        cleaned = item[1:-1] if item.startswith("[") and item.endswith("]") else item
-        try:
-            net = ipaddress.ip_network(cleaned, strict=False)
-        except ValueError:
-            host = cleaned.lower().rstrip(".")
-            if host and re.fullmatch(r"[a-z0-9._-]+", host) and any(ch.isalpha() for ch in host):
-                allowed_hosts.add(host)
-            continue
-        if net.prefixlen <= 0:
-            continue
-        if (
-            isinstance(net, ipaddress.IPv6Network)
-            and net.prefixlen == 128
-            and net.network_address.ipv4_mapped is not None
-        ):
-            mapped = net.network_address.ipv4_mapped
-            net = ipaddress.ip_network(f"{mapped}/{mapped.max_prefixlen}")
-        allowed_nets.append(net)
-    return allowed_hosts, allowed_nets
-
-
-def _build_scope_ip_validator(scope_text: str, *targets):
-    """Build a host/IP validator honoring SCOPE.md explicit target literals and opt-ins."""
-    optin_hosts, optin_nets = _parse_private_ip_opt_ins(scope_text)
-    explicit_localhost = False
-    explicit_target_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
-    for target in targets:
-        if target is None:
-            continue
-        host = (target.hostname or "").lower().rstrip(".")
-        if not host:
-            continue
-        if host == "localhost":
-            explicit_localhost = True
-            continue
-        lit = parse_ip_literal(host)
-        if lit is not None and lit[1]:
-            ip_obj = unwrap_ip_address(lit[0])
-            cat, _ = classify_ip_address(str(ip_obj))
-            if cat in ("loopback", "private"):
-                explicit_target_ips.add(ip_obj)
-
-    def _validate(host: str, ip_str: str) -> None:
-        category, ip_obj = classify_ip_address(ip_str)
-        if category == "public":
-            return
-        if category in ("link_local", "multicast", "unspecified", "reserved"):
-            raise SSRFBlockedError(
-                f"Запрос к запрещённому адресу ({category}) заблокирован политикой SSRF."
-            )
-        norm_host = str(host or "").strip().lower().rstrip(".")
-        if category == "loopback" and norm_host == "localhost" and explicit_localhost:
-            return
-        lit = parse_ip_literal(norm_host)
-        if (
-            lit is not None
-            and lit[1]
-            and unwrap_ip_address(lit[0]) == ip_obj
-            and ip_obj in explicit_target_ips
-        ):
-            return
-        if norm_host in optin_hosts or any(ip_obj in net for net in optin_nets):
-            return
-        raise SSRFBlockedError(
-            f"Запрос к локальному/приватному адресу ({category}) для {norm_host} не разрешён в SCOPE.md."
-        )
-
-    return _validate
-
-
-def _validate_target_ip_literal(parsed, scope_text: str, validator=None) -> None:
-    """Reject disallowed IP literals (including obfuscated forms) before any network call."""
-    host = (parsed.hostname or "").lower().rstrip(".")
-    lit = parse_ip_literal(host)
-    if lit is None:
-        return
-    ip_obj = unwrap_ip_address(lit[0])
-    check = validator or _build_scope_ip_validator(scope_text, parsed)
-    try:
-        check(host, str(ip_obj))
-    except SSRFBlockedError as exc:
-        raise AssessmentInputError(str(exc)) from exc
+_opener = _default_opener
 
 
 @contextmanager
-def _scoped_ip_policy(scope_text: str, *targets):
-    validator = _build_scope_ip_validator(scope_text, *targets)
-    token = _CURRENT_IP_VALIDATOR.set(validator)
-    try:
-        yield validator
-    finally:
-        _CURRENT_IP_VALIDATOR.reset(token)
-
-
-def _mutate_query(url: str, parameter: str, value: str) -> str:
-    parts = urlsplit(url)
-    pairs = [
-        (key, val)
-        for key, val in parse_qsl(parts.query, keep_blank_values=True)
-        if key != parameter
-    ]
-    pairs.append((parameter, value))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(pairs), ""))
+def open_http_client(ip_validator=None):
+    """Open an SSRF-pinned, redirect-blocking HTTP client (honoring test _opener patches)."""
+    if ip_validator is not None and _opener is _default_opener:
+        with _opener(ip_validator=ip_validator) as client:
+            yield client
+    else:
+        with _opener() as client:
+            yield client
 
 
 def _normalize_host_header(raw_host: str, scheme: str) -> tuple[str, int] | None:
@@ -565,27 +215,29 @@ def _request_template(
             raise AssessmentInputError("Скопированный запрос должен быть текстом до 16 КиБ.")
         idx_crlf = raw.find("\r\n\r\n")
         idx_lf = raw.find("\n\n")
-        if idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf):
-            head, separator, body = raw.partition("\r\n\r\n")
-        else:
-            head, separator, body = raw.partition("\n\n")
-        if not separator:
+        if idx_crlf == -1 and idx_lf == -1:
             raise AssessmentInputError("В скопированном запросе нужна пустая строка перед телом.")
-        lines = head.replace("\r\n", "\n").split("\n")
-        first = re.fullmatch(r"(GET|POST|PUT|PATCH|DELETE) (\S+) HTTP/1\.[01]", lines[0])
+        parsed_head = parse_raw_http_head(raw, allow_leading_empty_lines=False)
+        if parsed_head is None:
+            raise AssessmentInputError("Поддерживаются только GET, POST, PUT, PATCH и DELETE в формате HTTP/1.x.")
+        request_line, _, _, header_pairs, body = parsed_head
+        head_end = idx_crlf if (idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf)) else idx_lf
+        head_lines = raw[:head_end].replace("\r\n", "\n").split("\n")
+        first = re.fullmatch(r"(GET|POST|PUT|PATCH|DELETE) (\S+) HTTP/1\.[01]", request_line)
         if not first:
             raise AssessmentInputError("Поддерживаются только GET, POST, PUT, PATCH и DELETE в формате HTTP/1.x.")
         method, target = first.groups()
         expected = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
         if target != expected:
             raise AssessmentInputError("Путь и query скопированного запроса должны совпадать с URL цели.")
+        if len(header_pairs) != len(head_lines) - 1:
+            raise AssessmentInputError("Некорректный заголовок скопированного запроса.")
         fields = {}
-        for line in lines[1:]:
-            header = re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(.*)", line)
-            if not header:
+        for raw_key, raw_val in header_pairs:
+            if not re.fullmatch(r"[A-Za-z0-9-]+", raw_key):
                 raise AssessmentInputError("Некорректный заголовок скопированного запроса.")
-            key, value = header.groups()
-            key = key.lower()
+            key = raw_key.lower()
+            value = raw_val.lstrip(" \t")
             if key in fields or any(ord(char) < 32 for char in value):
                 raise AssessmentInputError("Повторяющийся или некорректный HTTP-заголовок.")
             fields[key] = value
@@ -743,89 +395,11 @@ def _format_fetch_error(exc: Exception) -> str:
     return f"Ошибка запроса: {type(exc).__name__}"[:_MAX_DETAIL_CHARS]
 
 
-def _strip_volatile_json(value, *, depth: int = 0):
-    """Strip volatile per-request keys (timestamps, trace/request IDs, nonces) recursively."""
-    if depth > 32:
-        return value
-    if isinstance(value, dict):
-        return {
-            key: _strip_volatile_json(child, depth=depth + 1)
-            for key, child in value.items()
-            if not isinstance(key, str)
-            or key.strip().lower().replace("-", "_") not in _VOLATILE_JSON_KEYS
-        }
-    if isinstance(value, list):
-        return [_strip_volatile_json(item, depth=depth + 1) for item in value]
-    return value
-
-
-def _decode_json_body(headers, body: bytes, *, allow_sniff: bool = False) -> tuple[bool, object]:
-    """Decode response body as JSON when Content-Type indicates JSON (or optionally sniffed)."""
-    ct = (headers.get("content-type", "") if headers else "").lower()
-    is_json_ct = "json" in ct
-    if not is_json_ct:
-        if not (allow_sniff and not ct and body.strip().startswith((b"{", b"["))):
-            return False, None
-    try:
-        return True, json.loads(body)
-    except (UnicodeDecodeError, ValueError):
-        return False, None
-
-
-def _has_meaningful_json_value(value, *, depth: int = 0) -> bool:
-    """Return True if JSON value contains at least one non-empty scalar or true/non-zero value."""
-    if depth > 32:
-        return True
-    if isinstance(value, dict):
-        return bool(value) and any(
-            _has_meaningful_json_value(child, depth=depth + 1) for child in value.values()
-        )
-    if isinstance(value, list):
-        return bool(value) and any(
-            _has_meaningful_json_value(child, depth=depth + 1) for child in value
-        )
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, bool):
-        return value is True
-    if isinstance(value, (int, float)):
-        return value != 0
-    return False
-
-
-def _is_meaningful_response(headers, body: bytes) -> bool:
-    """Reject empty or structurally empty/zero-match baseline responses."""
-    if not body or not body.strip():
-        return False
-    is_json, decoded = _decode_json_body(headers, body, allow_sniff=True)
-    if is_json:
-        return _has_meaningful_json_value(_strip_volatile_json(decoded))
-    return True
-
-
-def _responses_equivalent(
-    status_a: int,
-    headers_a,
-    body_a: bytes,
-    status_b: int,
-    headers_b,
-    body_b: bytes,
-    *,
-    allow_empty_2xx: bool = True,
-    allow_json_sniff: bool = True,
-) -> bool:
-    """Compare HTTP status and body, using structural JSON comparison ignoring volatile keys."""
-    if status_a != status_b:
-        return False
-    if not body_a and not body_b:
-        return allow_empty_2xx and 200 <= status_a < 300
-    if body_a == body_b:
-        return True
-    is_json_a, json_a = _decode_json_body(headers_a, body_a, allow_sniff=allow_json_sniff)
-    is_json_b, json_b = _decode_json_body(headers_b, body_b, allow_sniff=allow_json_sniff)
-    if is_json_a and is_json_b:
-        return _strip_volatile_json(json_a) == _strip_volatile_json(json_b)
-    return False
+validate_request_template = _request_template
+mutate_body = _mutate_body
+validate_delay_ms = _delay
+sleep_bounded = _sleep_bounded
+format_fetch_error = _format_fetch_error
 
 
 def _response_socket(response):
@@ -879,15 +453,18 @@ def _fetch(
     byte_limit = min(max(1024, int(max_bytes)), MAX_OPENAPI_BYTES)
     request = Request(url, data=body, headers=headers or {}, method=method)
     try:
-        response = client.open(request, timeout=sock_timeout)
+        with scoped_cancel_event(cancel_event):
+            response = client.open(request, timeout=sock_timeout)
     except HTTPError as exc:
         # A redirect or 4xx/5xx response is still evidence for a scenario.
         response = exc
+    except RequestCancelledError as exc:
+        raise AssessmentCancelled("Проверка отменена") from exc
     except (TimeoutError, URLError) as exc:
-        if (
-            isinstance(exc, TimeoutError)
-            or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError))
-        ) and time.monotonic() >= effective_deadline:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        if isinstance(reason, RequestCancelledError):
+            raise AssessmentCancelled("Проверка отменена") from exc
+        if isinstance(reason, TimeoutError):
             raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
         raise
     with response:
@@ -909,10 +486,10 @@ def _fetch(
                         pass
                 try:
                     chunk = response.read(8192)
+                except RequestCancelledError as exc:
+                    raise AssessmentCancelled("Проверка отменена") from exc
                 except TimeoutError as exc:
-                    if time.monotonic() >= effective_deadline:
-                        raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
-                    raise
+                    raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
                 if not chunk:
                     break
                 chunks.extend(chunk)
@@ -922,361 +499,11 @@ def _fetch(
         return response.getcode(), response.headers, bytes(chunks)
 
 
-def _finding(
-    rule: str,
-    severity: str,
-    title: str,
-    evidence: str,
-    recommendation: str,
-    *,
-    owasp_api: str | None = None,
-    cwe: str | None = None,
-) -> dict:
-    default_owasp, default_cwe = RULE_CLASSIFICATION.get(rule, ("", ""))
-    eff_owasp = (owasp_api if owasp_api is not None else default_owasp) or ""
-    eff_cwe = (cwe if cwe is not None else default_cwe) or ""
-    finding = {
-        "rule": rule,
-        "severity": severity,
-        "title": title,
-        "evidence": evidence[:1400],
-        "recommendation": recommendation,
-    }
-    if eff_owasp:
-        finding["owasp_api"] = eff_owasp
-    if eff_cwe:
-        finding["cwe"] = eff_cwe
-    return finding
-
-
-def _clean_content_type(headers) -> str:
-    raw = (headers.get("content-type", "") if headers else "") or ""
-    media = str(raw).split(";", 1)[0].strip().lower()
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", media)[:128]
-
-
-def _safe_diag_path(raw_path: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", str(raw_path or "/"))
-    return (cleaned or "/")[:256]
-
-
-def _sanitize_key_name(key: str) -> str:
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(key)).strip()[:64]
-
-
-def _diff_json_nodes(
-    a,
-    b,
-    *,
-    prefix: str = "",
-    depth: int = 0,
-    added: set[str],
-    removed: set[str],
-    changed: set[str],
-) -> None:
-    if depth > 4:
-        if a != b and prefix:
-            changed.add(_sanitize_key_name(prefix))
-        return
-    if isinstance(a, dict) and isinstance(b, dict):
-        for k in b:
-            if not isinstance(k, str):
-                continue
-            path = f"{prefix}.{k}" if prefix else k
-            if k not in a:
-                added.add(_sanitize_key_name(path))
-        for k in a:
-            if not isinstance(k, str):
-                continue
-            path = f"{prefix}.{k}" if prefix else k
-            if k not in b:
-                removed.add(_sanitize_key_name(path))
-            else:
-                _diff_json_nodes(
-                    a[k],
-                    b[k],
-                    prefix=path,
-                    depth=depth + 1,
-                    added=added,
-                    removed=removed,
-                    changed=changed,
-                )
-        return
-    if a != b:
-        changed.add(_sanitize_key_name(prefix or "$root"))
-
-
-def _json_key_diff(
-    headers_a, body_a: bytes, headers_b, body_b: bytes
-) -> tuple[list[str], list[str], list[str]]:
-    is_json_a, json_a = _decode_json_body(headers_a, body_a, allow_sniff=True)
-    is_json_b, json_b = _decode_json_body(headers_b, body_b, allow_sniff=True)
-    if not (is_json_a and is_json_b):
-        return [], [], []
-    clean_a = _strip_volatile_json(json_a)
-    clean_b = _strip_volatile_json(json_b)
-    added: set[str] = set()
-    removed: set[str] = set()
-    changed: set[str] = set()
-    _diff_json_nodes(clean_a, clean_b, added=added, removed=removed, changed=changed)
-    return (
-        sorted(k for k in added if k)[:20],
-        sorted(k for k in removed if k)[:20],
-        sorted(k for k in changed if k)[:20],
-    )
-
-
-def _build_diagnostics(
-    *,
-    method: str,
-    path: str,
-    status: int | None,
-    headers,
-    body: bytes | None,
-    duration_ms: int,
-    owasp_api: str,
-    cwe: str,
-    baseline_resp: tuple[int, object, bytes] | None = None,
-    probe_resp: tuple[int, object, bytes] | None = None,
-) -> dict:
-    """Build sanitized, credential-free per-result diagnostics and optional baseline-vs-probe diff."""
-    diag: dict = {
-        "method": re.sub(r"[\x00-\x1f\x7f]+", "", str(method or "")).strip().upper()[:32],
-        "path": _safe_diag_path(path),
-        "status": int(status) if isinstance(status, int) and not isinstance(status, bool) else None,
-        "content_type": _clean_content_type(headers),
-        "bytes": max(0, len(body)) if body is not None else 0,
-        "duration_ms": max(0, int(duration_ms)),
-        "owasp_api": str(owasp_api or "")[:32],
-        "cwe": str(cwe or "")[:32],
-    }
-    if baseline_resp is not None and probe_resp is not None:
-        b_st, b_hdrs, b_body = baseline_resp
-        p_st, p_hdrs, p_body = probe_resp
-        added_keys, removed_keys, changed_keys = _json_key_diff(
-            b_hdrs, b_body or b"", p_hdrs, p_body or b""
-        )
-        diag["baseline_vs_probe"] = {
-            "baseline_status": int(b_st),
-            "baseline_bytes": max(0, len(b_body)) if b_body is not None else 0,
-            "probe_status": int(p_st),
-            "probe_bytes": max(0, len(p_body)) if p_body is not None else 0,
-            "added_keys": added_keys,
-            "removed_keys": removed_keys,
-            "changed_keys": changed_keys,
-        }
-    return diag
-
-
-def _safe_obs_url(raw_url: str) -> str:
-    """Return URL sanitized for comparison observations (no userinfo/fragment, secret query masked)."""
-    try:
-        redacted = redact_url_credentials(str(raw_url or "").strip())
-        sp = urlsplit(redacted)
-    except ValueError:
-        return ""
-    if sp.scheme not in ("http", "https") or not sp.hostname:
-        return ""
-    host = f"[{sp.hostname}]" if ":" in sp.hostname else sp.hostname
-    netloc = host + (f":{sp.port}" if sp.port else "")
-    return urlunsplit((sp.scheme, netloc, sp.path or "/", sp.query, ""))
-
-
-def _extract_json_dot_value(root, dot_path: str) -> tuple[str, object]:
-    """Extract a scalar value from a JSON structure using dot notation (including list indices)."""
-    cur = root
-    for seg in dot_path.split("."):
-        if isinstance(cur, dict) and seg in cur:
-            cur = cur[seg]
-        elif isinstance(cur, list) and seg.isdigit():
-            idx = int(seg)
-            if 0 <= idx < len(cur):
-                cur = cur[idx]
-            else:
-                raise AssessmentInputError(f"Индекс извлечения {dot_path} вне диапазона.")
-        else:
-            raise AssessmentInputError(f"Путь извлечения {dot_path} не найден в ответе setup_request.")
-    if cur is None or isinstance(cur, (dict, list)):
-        raise AssessmentInputError(f"Поле {dot_path} должно содержать простое значение.")
-    if isinstance(cur, bool):
-        text = "true" if cur else "false"
-    else:
-        text = str(cur)
-    if any(ord(ch) < 32 or ord(ch) > 126 for ch in text) or len(text) > 512:
-        raise AssessmentInputError(f"Извлечённое значение {dot_path} содержит недопустимые символы.")
-    return text, cur
-
-
-def _validate_setup_request(data: dict, target_parsed, scope_text: str) -> dict | None:
-    """Validate optional setup_request specification before any network calls."""
-    raw_setup = data.get("setup_request")
-    if raw_setup is None or raw_setup == "":
-        return None
-    if not isinstance(raw_setup, dict):
-        raise AssessmentInputError("setup_request должен быть объектом.")
-    setup_url = raw_setup.get("url")
-    setup_parsed = _url(setup_url)
-    if not _in_scope(setup_parsed, scope_text):
-        raise AssessmentInputError("URL setup_request отсутствует в разделе «Разрешённые цели» SCOPE.md.")
-    if _origin(setup_parsed) != _origin(target_parsed):
-        raise AssessmentInputError("URL setup_request должен быть на том же origin, что и цель.")
-    _validate_target_ip_literal(setup_parsed, scope_text)
-
-    tmpl_input = dict(raw_setup)
-    if "request_method" not in tmpl_input and "method" in tmpl_input:
-        tmpl_input["request_method"] = tmpl_input["method"]
-    if "authorization" not in tmpl_input and isinstance(data.get("authorization"), str):
-        top_auth = data["authorization"]
-        if top_auth and not _ANY_PLACEHOLDER_RE.search(top_auth):
-            tmpl_input["authorization"] = top_auth
-    if "cookie" not in tmpl_input and isinstance(data.get("cookie"), str):
-        top_cookie = data["cookie"]
-        if top_cookie and not _ANY_PLACEHOLDER_RE.search(top_cookie):
-            tmpl_input["cookie"] = top_cookie
-    if "custom_headers" not in tmpl_input and isinstance(data.get("custom_headers"), dict):
-        tmpl_input["custom_headers"] = data["custom_headers"]
-
-    s_method, s_loc, s_body, s_ct, s_auth, s_cookie, s_replay = _request_template(tmpl_input, setup_parsed)
-    if s_method in MUTATING_METHOD_SET and not _mutation_allowed(setup_parsed, scope_text):
-        raise AssessmentInputError("Для изменяющего setup_request добавьте его URL в раздел «Разрешённые изменения» SCOPE.md.")
-
-    raw_extract = raw_setup.get("extract") or {}
-    if not isinstance(raw_extract, dict) or len(raw_extract) > 8:
-        raise AssessmentInputError("extract в setup_request должен быть словарём до 8 переменных.")
-    extract_map: dict[str, str] = {}
-    for var_name, dot_path in raw_extract.items():
-        if not isinstance(var_name, str) or not _VAR_NAME_RE.fullmatch(var_name):
-            raise AssessmentInputError("Некорректное имя переменной в setup_request.extract.")
-        if not isinstance(dot_path, str) or not _EXTRACT_PATH_RE.fullmatch(dot_path):
-            raise AssessmentInputError("Некорректный JSON-путь в setup_request.extract.")
-        extract_map[var_name] = dot_path
-
-    # Validate that any {{var}} placeholders in top-level fields refer to declared extract vars
-    declared = set(extract_map.keys())
-    for key in ("url", "readback_url", "other_url", "body", "json_body", "authorization", "cookie"):
-        val = data.get(key)
-        if isinstance(val, str) and "{{" in val:
-            for m in _ANY_PLACEHOLDER_RE.finditer(val):
-                name = m.group(1).strip()
-                if name not in declared:
-                    raise AssessmentInputError(f"Неизвестный шаблон {{{{{name}}}}} (не указан в setup_request.extract).")
-
-    return {
-        "url": setup_url,
-        "parsed": setup_parsed,
-        "method": s_method,
-        "location": s_loc,
-        "body": s_body,
-        "content_type": s_ct,
-        "authorization": s_auth,
-        "cookie": s_cookie,
-        "replay_headers": s_replay,
-        "extract": extract_map,
-    }
-
-
-def _execute_setup_request(
-    client,
-    setup_spec: dict,
-    *,
-    request_deadline: float,
-    overall_deadline: float,
-    cancel_event: threading.Event | None,
-) -> tuple[dict[str, str], dict[str, object]]:
-    """Run validated setup_request and extract scalar variables from its JSON response."""
-    req_headers = dict(setup_spec["replay_headers"])
-    if setup_spec["authorization"]:
-        req_headers["Authorization"] = setup_spec["authorization"]
-    if setup_spec["cookie"]:
-        req_headers["Cookie"] = setup_spec["cookie"]
-    req_body: bytes | None = None
-    if setup_spec["method"] in MUTATING_METHOD_SET and setup_spec["location"] in ("json", "form"):
-        req_headers["Content-Type"] = setup_spec["content_type"]
-        req_body = setup_spec["body"].encode("utf-8")
-    status, resp_headers, resp_body = _fetch(
-        client,
-        setup_spec["url"],
-        method=setup_spec["method"],
-        headers=req_headers,
-        body=req_body,
-        request_deadline=request_deadline,
-        overall_deadline=overall_deadline,
-        cancel_event=cancel_event,
-    )
-    if status < 200 or status >= 300:
-        raise AssessmentInputError(f"setup_request вернул HTTP {status}.")
-    extracted_text: dict[str, str] = {}
-    extracted_raw: dict[str, object] = {}
-    if setup_spec["extract"]:
-        if "json" not in resp_headers.get("content-type", "").lower():
-            raise AssessmentInputError("Для extract ответ setup_request должен быть в формате JSON.")
-        try:
-            decoded = json.loads(resp_body)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise AssessmentInputError("Некорректный JSON в ответе setup_request.") from exc
-        for var_name, dot_path in setup_spec["extract"].items():
-            text_val, raw_val = _extract_json_dot_value(decoded, dot_path)
-            extracted_text[var_name] = text_val
-            extracted_raw[var_name] = raw_val
-    return extracted_text, extracted_raw
-
-
-def _substitute_json_text(raw_json: str, text_vars: dict[str, str], raw_vars: dict[str, object]) -> str:
-    def _repl(match: re.Match) -> str:
-        name = match.group(1)
-        if name not in text_vars:
-            return match.group(0)
-        start, end = match.span()
-        before_q = start > 0 and raw_json[start - 1] == '"'
-        after_q = end < len(raw_json) and raw_json[end] == '"'
-        if before_q and after_q:
-            return json.dumps(text_vars[name], ensure_ascii=False)[1:-1]
-        return json.dumps(raw_vars[name], ensure_ascii=False)
-
-    return _PLACEHOLDER_RE.sub(_repl, raw_json)
-
-
-def _apply_setup_vars(data: dict, text_vars: dict[str, str], raw_vars: dict[str, object]) -> dict:
-    """Substitute extracted {{var}} placeholders into URL, headers, and request body."""
-    if not text_vars:
-        return dict(data)
-    updated = dict(data)
-    for url_key in ("url", "readback_url", "other_url"):
-        val = updated.get(url_key)
-        if isinstance(val, str) and "{{" in val:
-            updated[url_key] = _PLACEHOLDER_RE.sub(
-                lambda m: quote(text_vars[m.group(1)], safe="") if m.group(1) in text_vars else m.group(0),
-                val,
-            )
-    for hdr_key in ("authorization", "cookie"):
-        val = updated.get(hdr_key)
-        if isinstance(val, str) and "{{" in val:
-            updated[hdr_key] = _PLACEHOLDER_RE.sub(
-                lambda m: text_vars[m.group(1)] if m.group(1) in text_vars else m.group(0),
-                val,
-            )
-    for body_key in ("json_body", "body"):
-        val = updated.get(body_key)
-        if isinstance(val, str) and "{{" in val:
-            if body_key == "json_body" or updated.get("parameter_location") == "json" or val.lstrip().startswith("{"):
-                updated[body_key] = _substitute_json_text(val, text_vars, raw_vars)
-            else:
-                updated[body_key] = _PLACEHOLDER_RE.sub(
-                    lambda m: quote_plus(text_vars[m.group(1)]) if m.group(1) in text_vars else m.group(0),
-                    val,
-                )
-    return updated
+fetch_http = _fetch
 
 
 def get_assessment_catalog() -> dict:
     """Return canonical catalog of supported active HTTP, access, and API checks and limits."""
-    from .api_assessment import (
-        API_CHECKS,
-        API_CHECK_LABELS,
-        API_CHECK_RULES,
-        API_MUTATING_CHECKS,
-    )
-
     return {
         "version": 2,
         "http": {
@@ -1333,9 +560,10 @@ def run_assessment(
     request_deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
 ) -> dict:
     """Run selected low-impact checks, with at most eight requests to one scoped URL."""
+    policy = parse_scope_policy(scope_text)
     url = data.get("url")
-    parsed = _url(url)
-    if not _in_scope(parsed, scope_text):
+    parsed = validate_target_url(url)
+    if not target_in_scope(parsed, policy):
         raise AssessmentInputError(
             "URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
         )
@@ -1358,21 +586,23 @@ def run_assessment(
     ):
         raise AssessmentInputError("Для проверок параметра укажите имя длиной до 64 символов.")
 
-    setup_spec = _validate_setup_request(data, parsed, scope_text)
+    setup_spec = validate_setup_request(
+        data, parsed, policy, request_template_fn=validate_request_template
+    )
     has_url_placeholders = isinstance(url, str) and "{{" in url
-    method, location, request_body_template, content_type, authorization, cookie, replay_headers = _request_template(
+    method, location, request_body_template, content_type, authorization, cookie, replay_headers = validate_request_template(
         data, parsed, defer_body_json=setup_spec is not None
     )
-    delay = _delay(data)
-    if method in MUTATING_METHOD_SET and not has_url_placeholders and not _mutation_allowed(parsed, scope_text):
+    delay = validate_delay_ms(data)
+    if method in MUTATING_METHOD_SET and not has_url_placeholders and not mutation_allowed(parsed, policy):
         raise AssessmentInputError(
             f"Для {method}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
         )
-    _validate_target_ip_literal(parsed, scope_text)
+    validate_target_ip_literal(parsed, policy)
     if method in MUTATING_METHOD_SET and any(item in GET_ONLY_SCENARIOS for item in scenarios):
         raise AssessmentInputError("Для методов изменения доступны проверки параметров; заголовки, CORS и TRACE выполняются с GET.")
     if method in MUTATING_METHOD_SET and location in ("json", "form") and not (setup_spec is not None and "{{" in request_body_template):
-        _mutate_body(request_body_template, location, parameter, "")
+        mutate_body(request_body_template, location, parameter, "")
 
     overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
     results: list[dict] = []
@@ -1381,36 +611,42 @@ def run_assessment(
     probe_id = secrets.token_hex(8)
     aborted_detail = ""
     scope_targets = (parsed, setup_spec["parsed"]) if setup_spec is not None else (parsed,)
-    with _scoped_ip_policy(scope_text, *scope_targets), _opener() as client:
+    setup_secrets: tuple[str, ...] = ()
+    with scoped_ip_policy(policy, *scope_targets) as scope_ip_validator, open_http_client() as client:
         if setup_spec is not None:
             requests += 1
             try:
-                text_vars, raw_vars = _execute_setup_request(
+                text_vars, raw_vars = execute_setup_request(
                     client,
                     setup_spec,
+                    fetch_fn=fetch_http,
                     request_deadline=request_deadline_seconds,
                     overall_deadline=overall_deadline,
                     cancel_event=cancel_event,
                 )
-                effective_data = _apply_setup_vars(data, text_vars, raw_vars)
+                setup_secrets = record_setup_secrets(data, setup_spec["extract"], text_vars)
+                effective_data = apply_setup_vars(
+                    data, text_vars, raw_vars, extract_map=setup_spec["extract"]
+                )
                 url = effective_data.get("url")
-                parsed = _url(url)
-                if not _in_scope(parsed, scope_text):
+                parsed = validate_target_url(url)
+                if not target_in_scope(parsed, policy):
                     raise AssessmentInputError("Подставленный URL отсутствует в разделе «Разрешённые цели» SCOPE.md.")
-                _validate_target_ip_literal(parsed, scope_text)
-                method, location, request_body_template, content_type, authorization, cookie, replay_headers = _request_template(
+                validate_target_ip_literal(parsed, policy)
+                scope_ip_validator.update(parsed, setup_spec["parsed"])
+                method, location, request_body_template, content_type, authorization, cookie, replay_headers = validate_request_template(
                     effective_data, parsed
                 )
-                if method in MUTATING_METHOD_SET and not _mutation_allowed(parsed, scope_text):
+                if method in MUTATING_METHOD_SET and not mutation_allowed(parsed, policy):
                     raise AssessmentInputError(
                         f"Для {method}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
                     )
                 if method in MUTATING_METHOD_SET and location in ("json", "form"):
-                    _mutate_body(request_body_template, location, parameter, "")
+                    mutate_body(request_body_template, location, parameter, "")
             except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
-                aborted_detail = _format_fetch_error(exc)
+                aborted_detail = format_fetch_error(exc)
             except (OSError, ValueError, http.client.HTTPException) as exc:
-                aborted_detail = str(exc)[:_MAX_DETAIL_CHARS] if isinstance(exc, AssessmentInputError) else _format_fetch_error(exc)
+                aborted_detail = str(exc)[:_MAX_DETAIL_CHARS] if isinstance(exc, AssessmentInputError) else format_fetch_error(exc)
 
         path = parsed.path or "/"
 
@@ -1467,20 +703,23 @@ def run_assessment(
         baseline_duration_ms = 0
         baseline_scenarios = {"headers", "reflection", "sql_error", "template"}
         if not aborted_detail and any(item in baseline_scenarios for item in scenarios):
-            requests += 1
-            b_started = time.monotonic()
-            try:
-                needs_body = any(
-                    item in scenarios for item in ("reflection", "sql_error", "template")
-                )
-                baseline = fetch(url, read_body=needs_body)
-            except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
-                aborted_detail = _format_fetch_error(exc)
-                baseline_error = aborted_detail
-            except (OSError, ValueError, http.client.HTTPException) as exc:
-                baseline_error = _format_fetch_error(exc)
-            finally:
-                baseline_duration_ms = int(round((time.monotonic() - b_started) * 1000))
+            if requests >= MAX_HTTP_REQUESTS:
+                baseline_error = f"Достигнут лимит {MAX_HTTP_REQUESTS} запросов за один запуск проверки."
+            else:
+                requests += 1
+                b_started = time.monotonic()
+                try:
+                    needs_body = any(
+                        item in scenarios for item in ("reflection", "sql_error", "template")
+                    )
+                    baseline = fetch(url, read_body=needs_body)
+                except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
+                    aborted_detail = _format_fetch_error(exc)
+                    baseline_error = aborted_detail
+                except (OSError, ValueError, http.client.HTTPException) as exc:
+                    baseline_error = _format_fetch_error(exc)
+                finally:
+                    baseline_duration_ms = int(round((time.monotonic() - b_started) * 1000))
 
         for scenario in scenarios:
             sc_owasp, sc_cwe = _scenario_tags(scenario, [])
@@ -1549,6 +788,23 @@ def run_assessment(
                         headers=None,
                         body=None,
                         duration_ms=baseline_duration_ms,
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
+                continue
+            if scenario != "headers" and requests >= MAX_HTTP_REQUESTS:
+                results.append({
+                    "scenario": scenario,
+                    "status": "inconclusive",
+                    "detail": f"Достигнут лимит {MAX_HTTP_REQUESTS} запросов за один запуск проверки.",
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=0,
                         owasp_api=sc_owasp,
                         cwe=sc_cwe,
                     ),
@@ -1796,7 +1052,10 @@ def run_assessment(
                         cwe=sc_cwe,
                     ),
                 })
-    return {"results": results, "findings": findings, "requests": requests, "method": method}
+    return _scrub_setup_secrets_output(
+        {"results": results, "findings": findings, "requests": requests, "method": method},
+        setup_secrets,
+    )
 
 
 def _access_cred_signature(tmpl: dict) -> tuple[str, str, tuple[tuple[str, str], ...]]:
@@ -1833,14 +1092,15 @@ def run_access_comparison(
     request_deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
 ) -> dict:
     """Compare a resource as its owner and an independent account (with unauth, cross-ID, and verb checks)."""
+    policy = parse_scope_policy(scope_text)
     url = data.get("url")
-    parsed = _url(url)
+    parsed = validate_target_url(url)
     access_kind = data.get("access_kind", "object")
     if access_kind not in ACCESS_KINDS:
         raise AssessmentInputError("Выберите проверку объекта (BOLA) или функции (BFLA).")
-    if not _in_scope(parsed, scope_text):
+    if not target_in_scope(parsed, policy):
         raise AssessmentInputError("URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md.")
-    delay = _delay(data)
+    delay = validate_delay_ms(data)
     include_unauth = data.get("include_unauth", False)
     if not isinstance(include_unauth, bool):
         raise AssessmentInputError("Поле include_unauth должно быть булевым.")
@@ -1865,12 +1125,12 @@ def run_access_comparison(
             acct_url = raw_other_url if (label == "other" and raw_other_url) else url
         if not isinstance(acct_url, str):
             raise AssessmentInputError(f"Некорректный URL для {label}.")
-        acct_parsed = _url(acct_url)
-        if not _in_scope(acct_parsed, scope_text):
+        acct_parsed = validate_target_url(acct_url)
+        if not target_in_scope(acct_parsed, policy):
             raise AssessmentInputError(f"URL для {label} отсутствует в разделе «Разрешённые цели» SCOPE.md.")
-        if _origin(acct_parsed) != _origin(parsed):
+        if url_origin(acct_parsed) != url_origin(parsed):
             raise AssessmentInputError(f"URL для {label} должен быть на том же origin, что и основной URL.")
-        _validate_target_ip_literal(acct_parsed, scope_text)
+        validate_target_ip_literal(acct_parsed, policy)
         target_urls.append((acct_url, acct_parsed))
 
         merged_account = dict(account)
@@ -1884,7 +1144,7 @@ def run_access_comparison(
                 merged_account["custom_headers"] = dict(top_custom_headers)
             elif isinstance(acct_ch, dict):
                 merged_account["custom_headers"] = {**top_custom_headers, **acct_ch}
-        method, location, body_str, content_type, authorization, cookie, replay_headers = _request_template(
+        method, location, body_str, content_type, authorization, cookie, replay_headers = validate_request_template(
             merged_account, acct_parsed
         )
         has_cred_header = any(is_sensitive_header_name(k) for k in replay_headers)
@@ -1912,7 +1172,7 @@ def run_access_comparison(
     other_target_url, other_parsed = target_urls[1]
     has_cross_url = other_target_url != owner_url
 
-    # Enforce _mutation_allowed on every mutating request target pair before network
+    # Enforce mutation_allowed on every mutating request target pair before network
     required_mutations: list[tuple[str, object]] = [(owner_tmpl["method"], owner_parsed)]
     if other_tmpl["method"] in MUTATING_METHOD_SET:
         required_mutations.append((other_tmpl["method"], owner_parsed))
@@ -1922,12 +1182,12 @@ def run_access_comparison(
         if owner_tmpl["method"] in MUTATING_METHOD_SET:
             required_mutations.append((owner_tmpl["method"], other_parsed))
     for req_method, req_parsed in required_mutations:
-        if req_method in MUTATING_METHOD_SET and not _mutation_allowed(req_parsed, scope_text):
+        if req_method in MUTATING_METHOD_SET and not mutation_allowed(req_parsed, policy):
             raise AssessmentInputError(
                 f"Для {req_method}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
             )
 
-    _validate_target_ip_literal(parsed, scope_text)
+    validate_target_ip_literal(parsed, policy)
     scope_targets = tuple({p for p in (parsed, owner_parsed, other_parsed)})
     overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
     access_started = time.monotonic()
@@ -1946,7 +1206,7 @@ def run_access_comparison(
     def _access_diag(*, method_str: str, resp=None, baseline_r=None, probe_r=None) -> dict:
         eff_owasp = findings[0].get("owasp_api", default_owasp) if findings else default_owasp
         eff_cwe = findings[0].get("cwe", default_cwe) if findings else default_cwe
-        return _build_diagnostics(
+        return build_diagnostics(
             method=method_str,
             path=owner_parsed.path or "/",
             status=resp[0] if resp else None,
@@ -1959,10 +1219,24 @@ def run_access_comparison(
             probe_resp=probe_r,
         )
 
-    def _access_error(err_detail: str, *, method_str: str) -> dict:
+    def _access_error(
+        err_detail: str,
+        *,
+        method_str: str,
+        baseline_r=None,
+        probe_r=None,
+    ) -> dict:
         last_r = captured_responses[-1] if captured_responses else None
-        b_r = captured_responses[0] if len(captured_responses) >= 2 else None
-        p_r = captured_responses[1] if len(captured_responses) >= 2 else None
+        b_r = (
+            baseline_r
+            if baseline_r is not None
+            else (captured_responses[-2] if len(captured_responses) >= 2 else None)
+        )
+        p_r = (
+            probe_r
+            if probe_r is not None
+            else (captured_responses[-1] if len(captured_responses) >= 2 else None)
+        )
         return {
             "results": [{
                 "scenario": "access",
@@ -1980,7 +1254,7 @@ def run_access_comparison(
         nonlocal requests_made
         try:
             if requests_made:
-                _sleep_bounded(
+                sleep_bounded(
                     delay,
                     cancel_event=cancel_event,
                     overall_deadline=overall_deadline,
@@ -1995,7 +1269,7 @@ def run_access_comparison(
 
         requests_made += 1
         try:
-            status, resp_headers, resp_body = _fetch(
+            status, resp_headers, resp_body = fetch_http(
                 client,
                 step_url,
                 method=req_method,
@@ -2007,10 +1281,10 @@ def run_access_comparison(
             )
             return (status, resp_headers, resp_body), ""
         except (OSError, ValueError, http.client.HTTPException, AssessmentCancelled, AssessmentTimedOut) as exc:
-            detail = f"Ошибка запроса {err_idx}: {_format_fetch_error(exc)}."[:_MAX_DETAIL_CHARS]
+            detail = f"Ошибка запроса {err_idx}: {format_fetch_error(exc)}."[:_MAX_DETAIL_CHARS]
             return None, detail
 
-    with _scoped_ip_policy(scope_text, *scope_targets), _opener() as client:
+    with scoped_ip_policy(policy, *scope_targets), open_http_client() as client:
         # 1. Primary comparison on owner_url: owner vs other
         for index, tmpl in enumerate((owner_tmpl, other_tmpl)):
             headers, req_body = _build_access_request(tmpl)
@@ -2061,6 +1335,7 @@ def run_access_comparison(
 
         # 2. Optional unauthenticated baseline check
         unauth_matched = False
+        resp_unauth = None
         if include_unauth:
             unauth_headers = {
                 k: v for k, v in owner_tmpl["replay_headers"].items()
@@ -2075,8 +1350,14 @@ def run_access_comparison(
                 client, owner_url, owner_tmpl["method"], unauth_headers, unauth_body, requests_made + 1
             )
             if resp_unauth is None:
-                return _access_error(err_detail, method_str=method_label)
+                return _access_error(
+                    err_detail,
+                    method_str=method_label,
+                    baseline_r=owner_resp,
+                    probe_r=other_resp,
+                )
             u_status, u_headers, u_body = resp_unauth
+            captured_responses.append(resp_unauth)
             observations.append(
                 {
                     "role": "unauth",
@@ -2108,14 +1389,22 @@ def run_access_comparison(
 
         # 3. Optional cross-ID BOLA comparison when other_url != owner_url
         cross_bola_matched = False
+        resp_other_own = None
+        resp_owner_on_other = None
         if has_cross_url:
             other_headers, other_body = _build_access_request(other_tmpl)
             resp_other_own, err_detail = _run_step(
                 client, other_target_url, other_tmpl["method"], other_headers, other_body, requests_made + 1
             )
             if resp_other_own is None:
-                return _access_error(err_detail, method_str=method_label)
+                return _access_error(
+                    err_detail,
+                    method_str=method_label,
+                    baseline_r=owner_resp,
+                    probe_r=other_resp,
+                )
             o_own_st, o_own_h, o_own_b = resp_other_own
+            captured_responses.append(resp_other_own)
             observations.append(
                 {
                     "role": "other_own",
@@ -2132,8 +1421,14 @@ def run_access_comparison(
                 client, other_target_url, owner_tmpl["method"], owner_headers, owner_body, requests_made + 1
             )
             if resp_owner_on_other is None:
-                return _access_error(err_detail, method_str=method_label)
+                return _access_error(
+                    err_detail,
+                    method_str=method_label,
+                    baseline_r=resp_other_own,
+                    probe_r=resp_other_own,
+                )
             ow_o_st, ow_o_h, ow_o_b = resp_owner_on_other
+            captured_responses.append(resp_owner_on_other)
             observations.append(
                 {
                     "role": "owner_on_other",
@@ -2163,6 +1458,7 @@ def run_access_comparison(
 
         # 4. Safe HTTP verb tampering for access_kind="function" when primary access was denied
         verb_tamper_matched = False
+        verb_matched_resp = None
         if (
             access_kind == "function"
             and verb_tampering
@@ -2182,6 +1478,7 @@ def run_access_comparison(
             if resp_alt is None:
                 return _access_error(err_detail, method_str=method_label)
             a_st, a_h, a_b = resp_alt
+            captured_responses.append(resp_alt)
             observations.append(
                 {
                     "role": "other_verb_alt",
@@ -2201,13 +1498,14 @@ def run_access_comparison(
                 )
             ):
                 verb_tamper_matched = True
+                verb_matched_resp = resp_alt
                 findings.append(_finding(
                     "active.function-access", "medium",
                     "Обход проверки функции сменой HTTP-метода",
                     f"{alt_method} {owner_parsed.path or '/'}: вторая роль получила HTTP {a_st} вместо HTTP {other_resp[0]} на {other_tmpl['method']}.",
                     "Применяйте проверку прав ко всем HTTP-методам маршрута и отклоняйте неподдерживаемые глаголы.",
                 ))
-            elif _mutation_allowed(owner_parsed, scope_text):
+            elif other_tmpl["method"] != "POST" and mutation_allowed(owner_parsed, policy):
                 ov_headers, ov_body = _build_access_request(other_tmpl)
                 ov_headers["X-HTTP-Method-Override"] = owner_tmpl["method"]
                 resp_ov, err_detail = _run_step(
@@ -2216,6 +1514,7 @@ def run_access_comparison(
                 if resp_ov is None:
                     return _access_error(err_detail, method_str=method_label)
                 ov_st, ov_h, ov_b = resp_ov
+                captured_responses.append(resp_ov)
                 observations.append(
                     {
                         "role": "other_method_override",
@@ -2232,12 +1531,30 @@ def run_access_comparison(
                     allow_empty_2xx=True, allow_json_sniff=True,
                 ):
                     verb_tamper_matched = True
+                    verb_matched_resp = resp_ov
                     findings.append(_finding(
                         "active.function-access", "medium",
                         "Обход проверки функции через X-HTTP-Method-Override",
                         f"POST (X-HTTP-Method-Override: {owner_tmpl['method']}) {owner_parsed.path or '/'}: вторая роль получила HTTP {ov_st} вместо HTTP {other_resp[0]}.",
                         "Отключите небезопасное переопределение метода или выполняйте авторизацию после определения итогового метода.",
                     ))
+
+    diag_resp = other_resp
+    diag_baseline = owner_resp
+    diag_probe = other_resp
+    if not (accessible and same):
+        if unauth_matched and resp_unauth is not None:
+            diag_resp = resp_unauth
+            diag_baseline = owner_resp
+            diag_probe = resp_unauth
+        elif cross_bola_matched and resp_other_own is not None and resp_owner_on_other is not None:
+            diag_resp = resp_owner_on_other
+            diag_baseline = resp_other_own
+            diag_probe = resp_owner_on_other
+        elif verb_tamper_matched and verb_matched_resp is not None:
+            diag_resp = verb_matched_resp
+            diag_baseline = owner_resp
+            diag_probe = verb_matched_resp
 
     match_label = (
         "пустые 2xx совпали"
@@ -2271,9 +1588,9 @@ def run_access_comparison(
             "detail": detail_str[:_MAX_DETAIL_CHARS],
             "diagnostics": _access_diag(
                 method_str=method_label,
-                resp=other_resp,
-                baseline_r=owner_resp,
-                probe_r=other_resp,
+                resp=diag_resp,
+                baseline_r=diag_baseline,
+                probe_r=diag_probe,
             ),
         }],
         "findings": findings,

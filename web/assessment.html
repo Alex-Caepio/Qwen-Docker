@@ -61,18 +61,17 @@
         <button id="assessment-reset-draft" class="btn btn-danger-outline btn-sm" type="button" disabled>Сбросить черновик</button>
       </div>
     </div>
-    <p id="assessment-report-message" class="assessment-message" role="status"></p>
-    <p id="assessment-sync-message" class="assessment-message" role="status"></p>
+    <p id="assessment-report-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
+    <p id="assessment-sync-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
 
     <div class="assessment-grid">
       <details id="assessment-scope-viewer" class="panel assessment-panel assessment-results">
-        <summary>SCOPE.md: разрешённые цели и изменения</summary>
+        <summary>SCOPE.md: разрешённые цели и изменения <span id="assessment-scope-dirty-hint" class="badge badge-amber assessment-scope-dirty-hint" hidden>Изменён после старта сессии</span></summary>
         <div class="assessment-scope-viewer-body">
           <div class="assessment-actions">
             <button id="assessment-scope-refresh" class="btn btn-secondary btn-xs" type="button">Обновить SCOPE.md</button>
-            <span id="assessment-scope-dirty-hint" class="badge badge-amber" hidden>Изменён после старта сессии</span>
           </div>
-          <p id="assessment-scope-viewer-message" class="assessment-message" role="status"></p>
+          <p id="assessment-scope-viewer-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
           <div class="assessment-scope-columns">
             <div>
               <h3>Разрешённые цели</h3>
@@ -133,7 +132,7 @@
             <span>Очищать секреты после успешного запуска (200)</span>
           </label>
         </div>
-        <p id="assessment-profile-message" class="assessment-message" role="status"></p>
+        <p id="assessment-profile-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
       </section>
 
       <details id="assessment-openapi-panel" class="panel assessment-panel assessment-results">
@@ -143,11 +142,14 @@
           <textarea id="assessment-openapi-spec" class="text-input mono" rows="4" placeholder='{"openapi":"3.0.0","paths":{"/api/items":{"get":{"summary":"List items"}}}}'></textarea>
           <label for="assessment-openapi-file">Или выберите файл спецификации</label>
           <input id="assessment-openapi-file" type="file" accept=".json,.yaml,.yml,application/json,text/yaml" />
+          <label for="assessment-openapi-url">Или URL спецификации OpenAPI (в пределах SCOPE.md)</label>
+          <input id="assessment-openapi-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/openapi.json" />
+          <label for="assessment-openapi-base-url">Базовый URL (необязательно)</label>
           <div class="assessment-actions">
-            <input id="assessment-openapi-base-url" class="text-input assessment-openapi-base-url" type="url" maxlength="2048" placeholder="Базовый URL (например https://staging.example.org)" />
+            <input id="assessment-openapi-base-url" class="text-input assessment-openapi-base-url" type="url" maxlength="2048" aria-label="Базовый URL для подстановки OpenAPI" placeholder="Базовый URL (например https://staging.example.org)" />
             <button id="assessment-openapi-parse" class="btn btn-primary btn-xs" type="button">Разобрать OpenAPI</button>
           </div>
-          <p id="assessment-openapi-message" class="assessment-message" role="status"></p>
+          <p id="assessment-openapi-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
           <div id="assessment-openapi-results" class="assessment-openapi-results" hidden>
             <label for="assessment-openapi-endpoint">Найденные endpoints</label>
             <select id="assessment-openapi-endpoint" class="select-input"></select>
@@ -177,7 +179,7 @@
           <button id="assessment-delete-asset" class="btn btn-danger-outline btn-xs" type="button" disabled>Удалить актив</button>
         </div>
         <p id="assessment-scope-note" hidden></p>
-        <p id="assessment-scope-message" class="assessment-message" role="status"></p>
+        <p id="assessment-scope-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
       </section>
 
       <section class="panel assessment-panel" aria-labelledby="assessment-check-title">
@@ -199,7 +201,7 @@
             <button type="submit" class="btn btn-primary">Проверить</button>
           </fieldset>
         </form>
-        <p id="assessment-check-message" class="assessment-message" role="status"></p>
+        <p id="assessment-check-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
       </section>
 
       <section class="panel assessment-panel" aria-labelledby="assessment-active-title">
@@ -244,7 +246,10 @@
               <label><input type="checkbox" name="scenario" value="template" /> Вычисление шаблонного выражения</label>
               <label><input type="checkbox" name="scenario" value="trace" /> Метод TRACE</label>
             </fieldset>
-            <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
+            <div class="assessment-actions">
+              <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
+              <button id="assessment-active-cancel" class="btn btn-danger-outline" type="button" disabled>Остановить</button>
+            </div>
             <label for="assessment-active-delay">Пауза между запросами, мс (0–2000)</label>
             <input id="assessment-active-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
             <label for="assessment-active-queue">Серия точных URL, по одному в строке (до 10)</label>
@@ -257,7 +262,7 @@
             </div>
           </fieldset>
         </form>
-        <p id="assessment-active-message" class="assessment-message" role="status"></p>
+        <p id="assessment-active-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
         <ol id="assessment-active-results" class="assessment-history"></ol>
       </section>
 
@@ -301,14 +306,17 @@
             </label>
             <label for="assessment-access-delay">Пауза между запросами, мс (0–2000)</label>
             <input id="assessment-access-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
-            <button type="submit" class="btn btn-primary">Сравнить два ответа</button>
+            <div class="assessment-actions">
+              <button type="submit" class="btn btn-primary">Сравнить два ответа</button>
+              <button id="assessment-access-cancel" class="btn btn-danger-outline" type="button" disabled>Остановить</button>
+            </div>
           </fieldset>
         </form>
-        <p id="assessment-access-message" class="assessment-message" role="status"></p>
+        <p id="assessment-access-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
         <ol id="assessment-access-results" class="assessment-history"></ol>
       </section>
 
-      <section class="panel assessment-panel" aria-labelledby="assessment-api-title">
+      <section class="panel assessment-panel assessment-results" aria-labelledby="assessment-api-title">
         <h2 id="assessment-api-title">Точечные проверки API</h2>
         <p>Проверки по главам книги «Хакинг API» и OWASP API Top 10. Выберите точный endpoint, метод и сценарии (до 16 запросов за запуск).</p>
         <form id="assessment-api-form">
@@ -340,7 +348,7 @@
               <label><input type="checkbox" name="api-check" value="mass_assignment" /> Проба массового назначения (BOPLA)</label>
               <label><input type="checkbox" name="api-check" value="rate_limit" /> Ограничение частоты запросов (Rate Limit)</label>
               <label><input type="checkbox" name="api-check" value="ssrf_probe" /> Безопасная проверка поверхности SSRF</label>
-              <label><input type="checkbox" name="api-check" value="openapi_inventory" /> OpenAPI инвентаризация и расхождения схемы</label>
+              <label><input type="checkbox" name="api-check" value="openapi_inventory" /> OpenAPI инвентаризация и схема</label>
             </fieldset>
             <p id="assessment-api-hints" class="assessment-hint" aria-live="polite"></p>
             <label for="assessment-api-json-body">Исходное тело JSON (для NoSQL и массового назначения)</label>
@@ -352,10 +360,13 @@
             <label for="assessment-api-delay">Пауза между запросами, мс (0–2000)</label>
             <input id="assessment-api-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
             <p>Изменяющие пробы (POST/PUT/PATCH/DELETE, NoSQL, массовое назначение) требуют точного URL в разделе «Разрешённые изменения» SCOPE.md. Тело, токены и значения ответа не сохраняются в отчёте.</p>
-            <button type="submit" class="btn btn-primary">Проверить API</button>
+            <div class="assessment-actions">
+              <button type="submit" class="btn btn-primary">Проверить API</button>
+              <button id="assessment-api-cancel" class="btn btn-danger-outline" type="button" disabled>Остановить</button>
+            </div>
           </fieldset>
         </form>
-        <p id="assessment-api-message" class="assessment-message" role="status"></p>
+        <p id="assessment-api-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
         <ol id="assessment-api-results" class="assessment-history"></ol>
       </section>
 
@@ -365,7 +376,7 @@
           <button id="assessment-import" class="btn btn-secondary btn-sm" type="button" disabled>Импортировать SARIF</button>
           <input id="assessment-sarif-file" type="file" accept=".sarif,.json,application/json" hidden />
         </div>
-        <p id="assessment-import-message" class="assessment-message" role="status"></p>
+        <p id="assessment-import-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
         <details id="assessment-manual" hidden>
           <summary>Добавить находку вручную</summary>
           <form id="assessment-finding-form">
@@ -379,13 +390,29 @@
               <option value="high">Высокий</option>
               <option value="critical">Критический</option>
             </select>
+            <label for="assessment-finding-owasp">OWASP API (необязательно)</label>
+            <select id="assessment-finding-owasp" class="select-input">
+              <option value="">Без категории</option>
+              <option value="API1:2023">API1:2023 — Broken Object Level Authorization</option>
+              <option value="API2:2023">API2:2023 — Broken Authentication</option>
+              <option value="API3:2023">API3:2023 — Broken Object Property Level Authorization</option>
+              <option value="API4:2023">API4:2023 — Unrestricted Resource Consumption</option>
+              <option value="API5:2023">API5:2023 — Broken Function Level Authorization</option>
+              <option value="API6:2023">API6:2023 — Unrestricted Access to Sensitive Business Flows</option>
+              <option value="API7:2023">API7:2023 — Server Side Request Forgery</option>
+              <option value="API8:2023">API8:2023 — Security Misconfiguration</option>
+              <option value="API9:2023">API9:2023 — Improper Inventory Management</option>
+              <option value="API10:2023">API10:2023 — Unsafe Consumption of APIs</option>
+            </select>
+            <label for="assessment-finding-cwe">CWE (необязательно)</label>
+            <input id="assessment-finding-cwe" class="text-input" maxlength="48" placeholder="CWE-639" />
             <label for="assessment-finding-evidence">Доказательство без секретов</label>
             <textarea id="assessment-finding-evidence" class="text-input" rows="2" required maxlength="1400"></textarea>
             <label for="assessment-finding-recommendation">Как исправить (необязательно)</label>
             <textarea id="assessment-finding-recommendation" class="text-input" rows="2" maxlength="800"></textarea>
             <button type="submit" class="btn btn-secondary">Сохранить находку</button>
           </form>
-          <p id="assessment-manual-message" class="assessment-message" role="status"></p>
+          <p id="assessment-manual-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
         </details>
         <div id="assessment-severity-bar" class="assessment-severity-bar" hidden>
           <div id="assessment-severity-summary" class="assessment-severity-summary" aria-label="Сводка по критичности"></div>
