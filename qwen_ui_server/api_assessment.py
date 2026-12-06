@@ -195,7 +195,6 @@ _URL_PARAM_HINT_NAMES = frozenset(
 _SSRF_DIFF_SIGNATURES = (
     "unsupported scheme",
     "unsupported protocol",
-    "invalid url",
     "invalid scheme",
     "only http",
     "https required",
@@ -211,7 +210,11 @@ MARKER_FIELD = "qwen_audit_marker"
 INCONCLUSIVE_STATUSES = frozenset({401, 403, 404, 405, 429})
 _GRAPHQL_INTROSPECTION_QUERY = "query QwenAuditSchema { __schema { queryType { name } } }"
 _GRAPHQL_TYPE_FALLBACK_QUERY = 'query QwenAuditType { __type(name: "Query") { name fields { name } } }'
-_GRAPHQL_BATCH_ALIAS_QUERY = "query QwenAuditBatch { a1: __typename a2: __typename a3: __typename }"
+_GRAPHQL_BATCH_ALIAS_QUERY = (
+    "query QwenAuditBatch { "
+    + " ".join(f"a{i}: __typename" for i in range(1, 13))
+    + " }"
+)
 _SAFE_CANDIDATE_EXTRA_FIELDS = {"role": "admin", "is_admin": True, "isAdmin": True}
 
 
@@ -547,6 +550,7 @@ def run_api_assessment(
             and tmpl_data["json_body"]
             and isinstance(raw_method_val, str)
             and raw_method_val.strip().upper() in MUTATING_METHOD_SET
+            and str(tmpl_data.get("parameter_location") or "").strip().lower() != "query"
         ):
             tmpl_data["body"] = tmpl_data["json_body"]
             if not tmpl_data.get("parameter_location"):
@@ -599,7 +603,11 @@ def run_api_assessment(
 
         j_body = None
         if any(item in checks for item in ("nosql_operator", "mass_assignment")) or (
-            "ssrf_probe" in checks and (loc == "json" or (m in MUTATING_METHOD_SET and cur_data.get("json_body")))
+            "ssrf_probe" in checks
+            and (
+                loc == "json"
+                or (m in MUTATING_METHOD_SET and cur_data.get("json_body") and loc != "query")
+            )
         ):
             raw_jb = cur_data.get("json_body")
             if raw_jb is None or raw_jb == "":
@@ -663,7 +671,12 @@ def run_api_assessment(
             elif raw_spec_url is not None and raw_spec_url != "":
                 if not isinstance(raw_spec_url, str):
                     raise AssessmentInputError("openapi_url должен быть строкой.")
-                spec_url_parsed = _url(raw_spec_url)
+                check_spec_url = (
+                    _PLACEHOLDER_SAFE(raw_spec_url)
+                    if (deferred and "{{" in raw_spec_url)
+                    else raw_spec_url
+                )
+                spec_url_parsed = _url(check_spec_url)
                 if not _in_scope(spec_url_parsed, scope_text) or _origin(spec_url_parsed) != _origin(cur_parsed):
                     raise AssessmentInputError("openapi_url должен быть в scope и на том же origin.")
                 _validate_target_ip_literal(spec_url_parsed, scope_text)
@@ -721,7 +734,7 @@ def run_api_assessment(
     setup_secrets: tuple[str, ...] = ()
     spec_summary = state["parsed_spec"]["spec_summary"] if state["parsed_spec"] else None
 
-    with _scoped_ip_policy(scope_text, *scope_targets_list), _opener() as client:
+    with _scoped_ip_policy(scope_text, *scope_targets_list) as scope_policy, _opener() as client:
         if setup_spec is not None:
             count += 1
             try:
@@ -744,6 +757,17 @@ def run_api_assessment(
                     raise AssessmentInputError("Подставленный URL отсутствует в разделе «Разрешённые цели» SCOPE.md.")
                 _validate_target_ip_literal(eff_parsed, scope_text)
                 state = _prepare_request_state(eff_data, eff_parsed, deferred=False)
+                post_targets = [
+                    t
+                    for t in (
+                        eff_parsed,
+                        state["readback"],
+                        state["openapi_parsed"],
+                        setup_spec["parsed"],
+                    )
+                    if t is not None
+                ]
+                scope_policy.update(*post_targets)
                 if state["parsed_spec"] is not None:
                     spec_summary = state["parsed_spec"]["spec_summary"]
             except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
@@ -814,13 +838,26 @@ def run_api_assessment(
             if chk in ("nosql_operator", "mass_assignment"):
                 return method if method in ("POST", "PUT", "PATCH") else "POST"
             if chk == "rate_limit":
-                return "GET"
+                return method
             if chk == "ssrf_probe":
                 ssrf_t = state.get("ssrf_target")
                 if ssrf_t and ssrf_t[0] in ("json", "form"):
                     return method if method in MUTATING_METHOD_SET else "POST"
-                return "GET"
+                return method if method in MUTATING_METHOD_SET else "GET"
             return method
+
+        def _api_finding(
+            method_str: str,
+            rule: str,
+            severity: str,
+            title: str,
+            evidence: str,
+            recommendation: str,
+            **kw,
+        ) -> dict:
+            item = _finding(rule, severity, title, evidence, recommendation, **kw)
+            item["method"] = method_str
+            return item
 
         def _api_check_tags(chk: str, added_findings: list[dict]) -> tuple[str, str]:
             if added_findings:
@@ -919,7 +956,8 @@ def run_api_assessment(
                         matches = sorted(_sensitive_key_matches(decoded))
                         detail += f"; подозрительных имён: {len(matches)}"
                         if matches:
-                            findings.append(_finding(
+                            findings.append(_api_finding(
+                                req_method,
                                 "api.sensitive-fields",
                                 "info",
                                 "Ответ JSON содержит потенциально чувствительные поля",
@@ -930,7 +968,8 @@ def run_api_assessment(
                         debug_signals = _detect_debug_leak(response_headers, response_body, decoded)
                         if debug_signals:
                             detail += f"; отладочные признаки: {len(debug_signals)}"
-                            findings.append(_finding(
+                            findings.append(_api_finding(
+                                req_method,
                                 "api.debug-error",
                                 "medium",
                                 "Ответ об ошибке раскрывает отладочную информацию",
@@ -965,7 +1004,8 @@ def run_api_assessment(
                     )
                     schema_ok = isinstance(schema, dict) and isinstance(schema.get("queryType"), dict)
                     if status < 300 and schema_ok:
-                        findings.append(_finding(
+                        findings.append(_api_finding(
+                            req_method,
                             "api.graphql-introspection",
                             "info",
                             "GraphQL introspection доступна",
@@ -974,9 +1014,13 @@ def run_api_assessment(
                         ))
 
                     is_gql_endpoint = isinstance(decoded, dict) and ("data" in decoded or "errors" in decoded)
+                    type_checked = False
+                    suggest_found = False
+                    batch_found = False
                     if not http_error and not inconclusive and is_gql_endpoint:
                         # Fallback __type(name: "Query") if __schema was blocked
                         if not schema_ok:
+                            type_checked = True
                             resp_t = _run_gql({"query": _GRAPHQL_TYPE_FALLBACK_QUERY})
                             last_resp = resp_t
                             st_t, rh_t, rb_t = resp_t
@@ -993,7 +1037,8 @@ def run_api_assessment(
                                     isinstance(type_obj.get("name"), str) or isinstance(type_obj.get("fields"), list)
                                 ):
                                     schema_ok = True
-                                    findings.append(_finding(
+                                    findings.append(_api_finding(
+                                        req_method,
                                         "api.graphql-introspection",
                                         "info",
                                         "GraphQL introspection доступна через __type",
@@ -1001,9 +1046,13 @@ def run_api_assessment(
                                         "Отключите __schema и __type introspection в production, если схема не должна быть публичной.",
                                     ))
 
-                        # Field suggestion leak ("Did you mean") probe
+                        # Field suggestion leak ("Did you mean") probe with common near-miss field names
                         if not http_error:
-                            suggest_query = f"query QwenAuditSuggest {{ qwenAuditInvalidField_{probe_id[:6]} }}"
+                            suggest_query = (
+                                "query QwenAuditSuggest { "
+                                f"user_ items_ account_ node_ viewer_ qwenAuditInvalidField_{probe_id[:6]} "
+                                "}"
+                            )
                             resp_s = _run_gql({"query": suggest_query})
                             last_resp = resp_s
                             st_s, rh_s, rb_s = resp_s
@@ -1018,7 +1067,9 @@ def run_api_assessment(
                                     and "did you mean" in e["message"].lower()
                                     for e in errs
                                 ):
-                                    findings.append(_finding(
+                                    suggest_found = True
+                                    findings.append(_api_finding(
+                                        req_method,
                                         "api.graphql-suggestions",
                                         "info",
                                         "GraphQL раскрывает подсказки имён полей",
@@ -1026,7 +1077,7 @@ def run_api_assessment(
                                         "Отключите field suggestions в GraphQL на production-окружении.",
                                     ))
 
-                        # Bounded alias / array batching probe
+                        # Bounded 12-alias / array batching probe
                         if not http_error:
                             resp_b = _run_gql({"query": _GRAPHQL_BATCH_ALIAS_QUERY})
                             last_resp = resp_b
@@ -1039,17 +1090,20 @@ def run_api_assessment(
                                 alias_ok = (
                                     st_b < 300
                                     and isinstance(data_b, dict)
-                                    and all(k in data_b for k in ("a1", "a2", "a3"))
+                                    and all(f"a{i}" in data_b for i in range(1, 13))
                                 )
                                 if alias_ok:
-                                    findings.append(_finding(
+                                    batch_found = True
+                                    findings.append(_api_finding(
+                                        req_method,
                                         "api.graphql-batching",
                                         "low",
                                         "GraphQL разрешает множественные алиасы в одном запросе",
-                                        f"{req_method} {path}: HTTP {st_b}; запрос с тремя алиасами (__typename) выполнен без ограничения.",
+                                        f"{req_method} {path}: HTTP {st_b}; запрос с 12 алиасами (__typename) выполнен без ограничения.",
                                         "Ограничьте число алиасов, глубину и сложность GraphQL-запросов и примените rate limit.",
                                     ))
                                 elif not state["graphql_is_get"] and st_b not in INCONCLUSIVE_STATUSES:
+                                    diag_method = "POST"
                                     arr_payload = [
                                         {"query": "query QwenAuditArr1 { __typename }"},
                                         {"query": "query QwenAuditArr2 { __typename }"},
@@ -1072,7 +1126,9 @@ def run_api_assessment(
                                             and len(dec_arr) == 2
                                             and all(isinstance(x, dict) and "data" in x for x in dec_arr)
                                         ):
-                                            findings.append(_finding(
+                                            batch_found = True
+                                            findings.append(_api_finding(
+                                                "POST",
                                                 "api.graphql-batching",
                                                 "low",
                                                 "GraphQL разрешает пакетное выполнение (batching)",
@@ -1080,10 +1136,13 @@ def run_api_assessment(
                                                 "Отключите batching или учитывайте стоимость каждой операции в rate limit.",
                                             ))
 
-                    detail = f"{req_method} HTTP {status}; introspection: {'доступна' if schema_ok else 'не обнаружена'}"
-                    if any(f["rule"] == "api.graphql-suggestions" for f in findings[before:]):
+                    final_status = last_resp[0] if last_resp else status
+                    detail = f"{diag_method} HTTP {final_status}; introspection: {'доступна' if schema_ok else 'не обнаружена'}"
+                    if type_checked and schema_ok:
+                        detail += " (__type)"
+                    if suggest_found:
                         detail += "; suggestions: да"
-                    if any(f["rule"] == "api.graphql-batching" for f in findings[before:]):
+                    if batch_found:
                         detail += "; batching: да"
 
                 elif check == "jwt_none":
@@ -1188,15 +1247,20 @@ def run_api_assessment(
                             f"{'совпали' if matched else 'различаются'}"
                         )
                         if matched and not http_error:
-                            findings.append(_finding(
+                            findings.append(_api_finding(
+                                req_method,
                                 "api.jwt-none",
                                 "medium",
                                 "Неподписанный JWT получил тот же приватный ответ",
                                 f"{req_method} {path}: без токена HTTP {unauth_status}, исходный и alg={matched_variant} JWT дали эквивалентный HTTP {last_probe_status}. Токены и claims не сохранены; проверьте приватность endpoint.",
                                 "Отклоняйте alg=none, проверяйте подпись и ожидаемый алгоритм на сервере.",
                             ))
-                    else:
+                    elif not (200 <= baseline_status < 300):
                         detail = f"{req_method} HTTP {baseline_status}/unauth:{unauth_status}; нет базового 2xx"
+                    elif http_error:
+                        detail = f"{req_method} HTTP {baseline_status}/unauth:{unauth_status}; ошибка сервера"
+                    else:
+                        detail = f"{req_method} HTTP {baseline_status}/unauth:{unauth_status}; проверка не завершена"
 
                 elif check == "nosql_operator":
                     nosql_method = method if method in ("POST", "PUT", "PATCH") else "POST"
@@ -1270,7 +1334,8 @@ def run_api_assessment(
                                 f"{'совпало только $eq' if eq_differs_from_neg else 'совпало и с $ne'}"
                             )
                             if not http_error and not inconclusive and eq_differs_from_neg:
-                                findings.append(_finding(
+                                findings.append(_api_finding(
+                                    nosql_method,
                                     "api.nosql-operator",
                                     "low",
                                     "Строковое поле приняло JSON-оператор с тем же результатом",
@@ -1378,7 +1443,8 @@ def run_api_assessment(
 
                         if persisted_fields:
                             rb_note = f", затем GET {urlsplit(effective_rb).path or '/'}" if (effective_rb and "GET HTTP" in detail) else " в ответе записи"
-                            findings.append(_finding(
+                            findings.append(_api_finding(
+                                write_method,
                                 "api.mass-assignment",
                                 "low",
                                 "Неожиданное поле сохранилось в объекте",
@@ -1404,17 +1470,33 @@ def run_api_assessment(
                                 detail += f"; cleanup {write_method} HTTP {c_st}"
 
                 elif check == "rate_limit":
-                    diag_method = "GET"
+                    req_method = method
+                    diag_method = req_method
+                    rl_body = (
+                        template_body.encode("utf-8")
+                        if (req_method in MUTATING_METHOD_SET and location in ("json", "form"))
+                        else None
+                    )
+                    rl_ct = content_type if rl_body is not None else None
                     statuses: list[int] = []
                     saw_rl_headers = False
                     saw_429 = False
                     first_resp = None
                     first_body_decoded = None
                     for idx in range(4):
-                        resp_rl = fetch(url, "GET", no_delay=True)
+                        resp_rl = fetch(
+                            url,
+                            req_method,
+                            rl_body,
+                            req_content_type=rl_ct,
+                            no_delay=True,
+                        )
                         last_resp = resp_rl
                         st, rh, rb = resp_rl
                         statuses.append(st)
+                        if st == 429:
+                            saw_429 = True
+                            break
                         if idx == 0:
                             first_resp = resp_rl
                             first_body_decoded = _json_response(rh, rb)
@@ -1424,13 +1506,9 @@ def run_api_assessment(
                             if st in INCONCLUSIVE_STATUSES:
                                 inconclusive = True
                                 break
-                        else:
-                            if st == 429:
-                                saw_429 = True
-                                break
-                            if st >= 500:
-                                http_error = True
-                                break
+                        elif st >= 500:
+                            http_error = True
+                            break
                         if rh and any(k.lower() in _RATE_LIMIT_HEADERS for k in rh.keys()):
                             saw_rl_headers = True
 
@@ -1444,11 +1522,18 @@ def run_api_assessment(
                     if (
                         not http_error
                         and not inconclusive
+                        and not saw_429
                         and pag_param
                         and count < MAX_API_REQUESTS
                     ):
                         pag_url = _mutate_query_param(url, pag_param, "10000")
-                        resp_p = fetch(pag_url, "GET", no_delay=True)
+                        resp_p = fetch(
+                            pag_url,
+                            req_method,
+                            rl_body,
+                            req_content_type=rl_ct,
+                            no_delay=True,
+                        )
                         last_resp = resp_p
                         bvp_baseline = first_resp
                         bvp_probe = resp_p
@@ -1459,28 +1544,37 @@ def run_api_assessment(
                             p_dec = _json_response(p_rh, p_rb)
                             base_count = _count_json_items(first_body_decoded)
                             big_count = _count_json_items(p_dec)
-                            if big_count > 100 or (base_count > 0 and big_count > base_count):
+                            if big_count > 100 and (
+                                base_count == 0 or big_count >= max(base_count * 2, 101)
+                            ):
                                 unbounded_pagination = True
 
-                    detail = f"GET burst HTTP {'/'.join(str(s) for s in statuses)}; заголовки rate-limit: {'да' if saw_rl_headers else 'нет'}"
+                    detail = f"{req_method} burst HTTP {'/'.join(str(s) for s in statuses)}; заголовки rate-limit: {'да' if saw_rl_headers else 'нет'}"
                     if unbounded_pagination:
                         detail += f"; {pag_param}=10000 принят без ограничения"
                     if not http_error and not inconclusive and not saw_429 and (not saw_rl_headers or unbounded_pagination):
                         reasons = []
                         if not saw_rl_headers:
-                            reasons.append("отсутствуют заголовки X-RateLimit-*/RateLimit-*/Retry-After и 429 на серии из 4 GET")
+                            reasons.append(f"отсутствуют заголовки X-RateLimit-*/RateLimit-*/Retry-After и 429 на серии из 4 {req_method}")
                         if unbounded_pagination:
                             reasons.append(f"параметр пагинации {pag_param}=10000 вернул увеличенный список без ограничения")
-                        findings.append(_finding(
+                        findings.append(_api_finding(
+                            req_method,
                             "api.rate-limit-missing",
                             "info",
                             "Не обнаружены признаки ограничения частоты или объёма запросов",
-                            f"GET {path}: {'; '.join(reasons)}.",
+                            f"{req_method} {path}: {'; '.join(reasons)}.",
                             "Настройте rate limiting (HTTP 429 / Retry-After) и жёсткий верхний предел пагинации.",
                         ))
 
                 elif check == "ssrf_probe":
                     s_mode, s_param = state["ssrf_target"]
+                    ssrf_exec_m = (
+                        method
+                        if (s_mode in ("json", "form") and method in MUTATING_METHOD_SET)
+                        else ("POST" if s_mode in ("json", "form") else (method if method in MUTATING_METHOD_SET else "GET"))
+                    )
+                    diag_method = ssrf_exec_m
                     canary_url = _mutate_query_param(url, "qwen_ssrf", f"audit-{probe_id}")
                     disallowed_url = f"ftp://audit-{probe_id}.invalid/ssrf-probe"
 
@@ -1488,19 +1582,23 @@ def run_api_assessment(
                         if s_mode == "json":
                             payload = json.loads(json.dumps(state["json_body"]))
                             _nested_set(payload, s_param, val)
-                            ssrf_m = method if method in MUTATING_METHOD_SET else "POST"
                             return fetch(
                                 url,
-                                ssrf_m,
+                                ssrf_exec_m,
                                 json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                                 req_content_type="application/json",
                             )
                         if s_mode == "form":
                             pairs = parse_qsl(template_body, keep_blank_values=True)
                             new_body = urlencode([(k, val if k == s_param else v) for k, v in pairs]).encode("utf-8")
-                            ssrf_m = method if method in MUTATING_METHOD_SET else "POST"
-                            return fetch(url, ssrf_m, new_body, req_content_type="application/x-www-form-urlencoded")
-                        return fetch(_mutate_query_param(url, s_param, val), "GET")
+                            return fetch(url, ssrf_exec_m, new_body, req_content_type="application/x-www-form-urlencoded")
+                        q_body = (
+                            template_body.encode("utf-8")
+                            if (ssrf_exec_m in MUTATING_METHOD_SET and location in ("json", "form") and template_body)
+                            else None
+                        )
+                        q_ct = content_type if q_body is not None else None
+                        return fetch(_mutate_query_param(url, s_param, val), ssrf_exec_m, q_body, req_content_type=q_ct)
 
                     resp_a = _send_ssrf(canary_url)
                     last_resp = resp_a
@@ -1527,7 +1625,7 @@ def run_api_assessment(
                         validation_surface = (
                             200 <= st_a < 300
                             and _is_meaningful_response(rh_a, rb_a)
-                            and (st_b in (400, 422) or scheme_err_diff)
+                            and scheme_err_diff
                             and differs
                         )
                         canary_fetch_echo = (
@@ -1537,7 +1635,8 @@ def run_api_assessment(
                             and differs
                         )
                         if not http_error and not inconclusive and (validation_surface or canary_fetch_echo):
-                            findings.append(_finding(
+                            findings.append(_api_finding(
+                                ssrf_exec_m,
                                 "api.ssrf-surface",
                                 "low",
                                 "Параметр URL влияет на серверную обработку адресов (поверхность SSRF)",
@@ -1591,7 +1690,8 @@ def run_api_assessment(
                                         parsed_spec = None
                             if parsed_spec is not None:
                                 spec_summary = parsed_spec["spec_summary"]
-                                findings.append(_finding(
+                                findings.append(_api_finding(
+                                    "GET",
                                     "api.openapi-exposed",
                                     "info",
                                     "Обнаружена доступная спецификация OpenAPI/Swagger",
@@ -1632,7 +1732,8 @@ def run_api_assessment(
                                     f"заголовок версии ответа ({resp_ver}) не совпадает со спецификацией ({spec_api_ver})"
                                 )
                             if drift_reasons:
-                                findings.append(_finding(
+                                findings.append(_api_finding(
+                                    req_method,
                                     "api.openapi-drift",
                                     "low",
                                     "Обнаружено расхождение API со спецификацией OpenAPI",
@@ -1650,7 +1751,8 @@ def run_api_assessment(
                                     )
                                     undoc = diff.get("undocumented_fields") or []
                                     if undoc:
-                                        findings.append(_finding(
+                                        findings.append(_api_finding(
+                                            req_method,
                                             "api.undocumented-fields",
                                             "low",
                                             "Ответ API содержит поля, не описанные в схеме OpenAPI",
@@ -1732,11 +1834,27 @@ def run_api_assessment(
                     ),
                 })
 
+    executed_methods = list(
+        dict.fromkeys(
+            r["diagnostics"]["method"]
+            for r in results
+            if isinstance(r.get("diagnostics"), dict) and r["diagnostics"].get("method")
+        )
+    )
+    if len(executed_methods) == 1:
+        top_method = executed_methods[0]
+    elif state["method"] in executed_methods:
+        top_method = state["method"]
+    elif executed_methods:
+        top_method = executed_methods[0]
+    else:
+        top_method = state["method"]
+
     output = {
         "results": results,
         "findings": findings,
         "requests": count,
-        "method": state["method"],
+        "method": top_method,
     }
     if spec_summary is not None:
         output["spec_summary"] = spec_summary

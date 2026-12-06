@@ -6,9 +6,11 @@ import {
   buildDiagnosticsDetailItems,
   formatDiagnosticsSummary,
   getAssessmentResultStatusMeta,
+  sanitizeCheckOutcomes,
   sanitizeComparison,
   sanitizeDiagnostics,
   sanitizeFindingTag,
+  sanitizeNonSecretUrl,
   sanitizeSpecSummary,
 } from "./assessment_helpers.js";
 import {
@@ -430,7 +432,7 @@ function parseAssessmentToolPayload(toolName, outputText) {
 }
 
 function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
-  const results = Array.isArray(data.results) ? data.results : [];
+  const results = sanitizeCheckOutcomes(data.results);
   const findings = Array.isArray(data.findings) ? data.findings : [];
   const reqCount = Number.isFinite(Number(data.requests)) ? Number(data.requests) : 0;
 
@@ -450,7 +452,7 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
       span.textContent = text;
       summaryStrip.appendChild(span);
     };
-    addPill(`Режим: ${argsObj?.mode || "http"}`);
+    addPill(`Режим: ${data?.mode || argsObj?.mode || "http"}`);
     const effMethod = data?.method || argsObj?.request_method;
     if (effMethod) {
       addPill(`Метод: ${String(effMethod).toUpperCase()}`);
@@ -459,7 +461,10 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
     addPill(`Проверок: ${results.length}`);
     addPill(`Находок: ${findings.length}`, findings.length > 0 ? "badge-amber" : "badge-ok");
     if (argsObj?.other_url) {
-      addPill(`Другой URL: ${argsObj.other_url}`);
+      const safeOtherUrl = sanitizeNonSecretUrl(String(argsObj.other_url));
+      if (safeOtherUrl) {
+        addPill(`Другой URL: ${safeOtherUrl}`);
+      }
     }
     if (argsObj?.include_unauth === true) {
       addPill("Без авторизации: да");
@@ -784,11 +789,15 @@ export function createMessageEntry(msg) {
     nameEl.className = "tool-name mono";
     nameEl.textContent = toolName;
 
+    const safePreviewUrl =
+      toolName === "assessment_run" && argsObj.url
+        ? sanitizeNonSecretUrl(String(argsObj.url)) || String(argsObj.url)
+        : argsObj.url;
     const previewText =
       argsObj.command ||
-      (toolName === "assessment_run" && argsObj.request_method && argsObj.url
-        ? `${argsObj.request_method} ${argsObj.url}`
-        : argsObj.url) ||
+      (toolName === "assessment_run" && argsObj.request_method && safePreviewUrl
+        ? `${argsObj.request_method} ${safePreviewUrl}`
+        : safePreviewUrl) ||
       argsObj.httpql ||
       (Object.keys(argsObj).length ? JSON.stringify(argsObj) : "");
     titleGroup.append(catBadge, nameEl);
@@ -891,9 +900,18 @@ export function createMessageEntry(msg) {
     wrap.className = "tool-output-wrap";
 
     if (msg.arguments && Object.keys(argsObj).length > 0) {
+      let displayArgs = argsObj;
+      if (toolName.startsWith("assessment_")) {
+        displayArgs = { ...argsObj };
+        for (const urlKey of ["url", "other_url", "readback_url", "spec_url", "openapi_spec_url", "openapi_url", "base_url"]) {
+          if (typeof displayArgs[urlKey] === "string" && displayArgs[urlKey]) {
+            displayArgs[urlKey] = sanitizeNonSecretUrl(displayArgs[urlKey]) || displayArgs[urlKey];
+          }
+        }
+      }
       const argsPre = document.createElement("pre");
       argsPre.className = "tool-args-block mono";
-      argsPre.textContent = JSON.stringify(argsObj, null, 2);
+      argsPre.textContent = JSON.stringify(displayArgs, null, 2);
       wrap.appendChild(argsPre);
     }
 

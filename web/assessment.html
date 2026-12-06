@@ -143,6 +143,9 @@
           <textarea id="assessment-openapi-spec" class="text-input mono" rows="4" placeholder='{"openapi":"3.0.0","paths":{"/api/items":{"get":{"summary":"List items"}}}}'></textarea>
           <label for="assessment-openapi-file">Или выберите файл спецификации</label>
           <input id="assessment-openapi-file" type="file" accept=".json,.yaml,.yml,application/json,text/yaml" />
+          <label for="assessment-openapi-url">Или URL спецификации OpenAPI (в пределах SCOPE.md)</label>
+          <input id="assessment-openapi-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/openapi.json" />
+          <label for="assessment-openapi-base-url">Базовый URL (необязательно)</label>
           <div class="assessment-actions">
             <input id="assessment-openapi-base-url" class="text-input assessment-openapi-base-url" type="url" maxlength="2048" placeholder="Базовый URL (например https://staging.example.org)" />
             <button id="assessment-openapi-parse" class="btn btn-primary btn-xs" type="button">Разобрать OpenAPI</button>
@@ -244,7 +247,10 @@
               <label><input type="checkbox" name="scenario" value="template" /> Вычисление шаблонного выражения</label>
               <label><input type="checkbox" name="scenario" value="trace" /> Метод TRACE</label>
             </fieldset>
-            <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
+            <div class="assessment-actions">
+              <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
+              <button id="assessment-active-cancel" class="btn btn-danger-outline" type="button" disabled>Остановить</button>
+            </div>
             <label for="assessment-active-delay">Пауза между запросами, мс (0–2000)</label>
             <input id="assessment-active-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
             <label for="assessment-active-queue">Серия точных URL, по одному в строке (до 10)</label>
@@ -301,7 +307,10 @@
             </label>
             <label for="assessment-access-delay">Пауза между запросами, мс (0–2000)</label>
             <input id="assessment-access-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
-            <button type="submit" class="btn btn-primary">Сравнить два ответа</button>
+            <div class="assessment-actions">
+              <button type="submit" class="btn btn-primary">Сравнить два ответа</button>
+              <button id="assessment-access-cancel" class="btn btn-danger-outline" type="button" disabled>Остановить</button>
+            </div>
           </fieldset>
         </form>
         <p id="assessment-access-message" class="assessment-message" role="status"></p>
@@ -352,7 +361,10 @@
             <label for="assessment-api-delay">Пауза между запросами, мс (0–2000)</label>
             <input id="assessment-api-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
             <p>Изменяющие пробы (POST/PUT/PATCH/DELETE, NoSQL, массовое назначение) требуют точного URL в разделе «Разрешённые изменения» SCOPE.md. Тело, токены и значения ответа не сохраняются в отчёте.</p>
-            <button type="submit" class="btn btn-primary">Проверить API</button>
+            <div class="assessment-actions">
+              <button type="submit" class="btn btn-primary">Проверить API</button>
+              <button id="assessment-api-cancel" class="btn btn-danger-outline" type="button" disabled>Остановить</button>
+            </div>
           </fieldset>
         </form>
         <p id="assessment-api-message" class="assessment-message" role="status"></p>

@@ -134,7 +134,7 @@ def _show_output(text) -> None:
 
 
 def _get_read_scope_fn():
-    """Return effective scope reader, honoring client._read_scope or rpc._read_scope patches."""
+    """Return effective scope reader, honoring client._read_scope, rpc._read_scope, or config._read_scope."""
     client_fn = get_client_override("_read_scope", None, _ORIG_READ_SCOPE)
     if callable(client_fn):
         return client_fn
@@ -143,6 +143,11 @@ def _get_read_scope_fn():
         rpc_fn = getattr(rpc_mod, "_read_scope", _ORIG_READ_SCOPE)
         if callable(rpc_fn) and rpc_fn is not _ORIG_READ_SCOPE:
             return rpc_fn
+    cfg_mod = sys.modules.get("qwen_client.config")
+    if cfg_mod is not None:
+        cfg_fn = getattr(cfg_mod, "_read_scope", _ORIG_READ_SCOPE)
+        if callable(cfg_fn) and cfg_fn is not _ORIG_READ_SCOPE:
+            return cfg_fn
     return _ORIG_READ_SCOPE
 
 
@@ -1577,50 +1582,44 @@ async def _invoke_wait_for_approval(
     bypass_state: dict,
     history_limit: int,
     allow_bypass: bool,
-) -> bool | None:
-    """Invoke _wait_for_approval forwarding allow_bypass only when supported by wait_fn."""
-    if allow_bypass:
-        return await wait_fn(
-            reader,
-            history_bytes,
-            call_id,
-            name,
-            safe_args,
-            bypass_state=bypass_state,
-            history_limit=history_limit,
-        )
+) -> tuple[bool | None, bool]:
+    """Invoke wait_fn compatibly and atomically return (allow, via_bypass)."""
     supports_allow_bypass = False
+    supports_return_via_bypass = False
     try:
         sig = inspect.signature(wait_fn)
-        supports_allow_bypass = (
-            "allow_bypass" in sig.parameters
-            or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
-            )
+        params = sig.parameters
+        has_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
+        supports_allow_bypass = "allow_bypass" in params or has_varkw
+        supports_return_via_bypass = "return_via_bypass" in params or has_varkw
     except (TypeError, ValueError):
         supports_allow_bypass = False
+        supports_return_via_bypass = False
+
+    eff_bypass = bypass_state if (allow_bypass or supports_allow_bypass) else {"enabled": False}
+    call_kwargs: dict = {
+        "bypass_state": eff_bypass,
+        "history_limit": history_limit,
+    }
     if supports_allow_bypass:
-        return await wait_fn(
-            reader,
-            history_bytes,
-            call_id,
-            name,
-            safe_args,
-            bypass_state=bypass_state,
-            history_limit=history_limit,
-            allow_bypass=False,
-        )
-    return await wait_fn(
+        call_kwargs["allow_bypass"] = allow_bypass
+    if supports_return_via_bypass:
+        call_kwargs["return_via_bypass"] = True
+
+    res = await wait_fn(
         reader,
         history_bytes,
         call_id,
         name,
         safe_args,
-        bypass_state={"enabled": False},
-        history_limit=history_limit,
+        **call_kwargs,
     )
+    if isinstance(res, tuple) and len(res) == 2:
+        allow_val, via_bypass = res
+        return allow_val, bool(allow_val and allow_bypass and via_bypass)
+    return res, False
 
 
 async def _handle_tool_call(
@@ -1691,7 +1690,10 @@ async def _handle_tool_call(
         if args_error is None and n == "assessment_run" and "delay_ms" in args:
             delay_val = args.get("delay_ms")
             if delay_val is not None and (
-                not isinstance(delay_val, int) or isinstance(delay_val, bool)
+                not isinstance(delay_val, int)
+                or isinstance(delay_val, bool)
+                or delay_val < 0
+                or delay_val > 2000
             ):
                 args_error = "Ошибка: некорректные аргументы assessment_run"
         if args_error is not None:
@@ -1761,7 +1763,7 @@ async def _handle_tool_call(
                         _show_output("[Bypass] Авто-разрешение: " + n)
                 elif is_rpc:
                     wait_fn = _resolve_wait_for_approval()
-                    allow = await _invoke_wait_for_approval(
+                    allow, via_bypass = await _invoke_wait_for_approval(
                         wait_fn,
                         reader,
                         history_bytes,
@@ -1774,11 +1776,7 @@ async def _handle_tool_call(
                     )
                     if allow is None:
                         return None, True
-                    auto_approved = (
-                        bool(allow and bypass_state.get("enabled"))
-                        if allow_bypass
-                        else False
-                    )
+                    auto_approved = bool(allow and allow_bypass and via_bypass)
                     _emit_tool_start(
                         call_id,
                         n,

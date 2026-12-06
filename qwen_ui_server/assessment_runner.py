@@ -20,6 +20,7 @@ from qwen_common import _SENSITIVE_QUERY_KEYS, is_loopback_host, redact_secret, 
 
 from .http_client import (
     NoRedirectHandler,
+    RequestCancelledError,
     SAFE_REPLAY_HEADERS,
     SENSITIVE_CUSTOM_HEADERS,
     SSRFBlockedError,
@@ -28,6 +29,7 @@ from .http_client import (
     format_network_error,
     is_sensitive_header_name,
     parse_ip_literal,
+    scoped_cancel_event,
     unwrap_ip_address,
     validate_custom_headers,
     validate_header_value,
@@ -128,7 +130,7 @@ def _record_setup_secrets(
         if isinstance(raw_hdr, str) and "{{" in raw_hdr:
             for m in _PLACEHOLDER_RE.finditer(raw_hdr):
                 secret_vars.add(m.group(1))
-    for url_key in ("url", "readback_url", "other_url"):
+    for url_key in ("url", "readback_url", "other_url", "openapi_url"):
         raw_u = data.get(url_key)
         if isinstance(raw_u, str) and "{{" in raw_u and "?" in raw_u:
             try:
@@ -496,10 +498,18 @@ def _validate_target_ip_literal(parsed, scope_text: str, validator=None) -> None
 
 @contextmanager
 def _scoped_ip_policy(scope_text: str, *targets):
-    validator = _build_scope_ip_validator(scope_text, *targets)
-    token = _CURRENT_IP_VALIDATOR.set(validator)
+    active = [_build_scope_ip_validator(scope_text, *targets)]
+
+    def _validator(host: str, ip_str: str) -> None:
+        return active[0](host, ip_str)
+
+    def _update(*new_targets) -> None:
+        active[0] = _build_scope_ip_validator(scope_text, *new_targets)
+
+    _validator.update = _update  # type: ignore[attr-defined]
+    token = _CURRENT_IP_VALIDATOR.set(_validator)
     try:
-        yield validator
+        yield _validator
     finally:
         _CURRENT_IP_VALIDATOR.reset(token)
 
@@ -879,15 +889,18 @@ def _fetch(
     byte_limit = min(max(1024, int(max_bytes)), MAX_OPENAPI_BYTES)
     request = Request(url, data=body, headers=headers or {}, method=method)
     try:
-        response = client.open(request, timeout=sock_timeout)
+        with scoped_cancel_event(cancel_event):
+            response = client.open(request, timeout=sock_timeout)
     except HTTPError as exc:
         # A redirect or 4xx/5xx response is still evidence for a scenario.
         response = exc
+    except RequestCancelledError as exc:
+        raise AssessmentCancelled("Проверка отменена") from exc
     except (TimeoutError, URLError) as exc:
-        if (
-            isinstance(exc, TimeoutError)
-            or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError))
-        ) and time.monotonic() >= effective_deadline:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        if isinstance(reason, RequestCancelledError):
+            raise AssessmentCancelled("Проверка отменена") from exc
+        if isinstance(reason, TimeoutError):
             raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
         raise
     with response:
@@ -909,10 +922,10 @@ def _fetch(
                         pass
                 try:
                     chunk = response.read(8192)
+                except RequestCancelledError as exc:
+                    raise AssessmentCancelled("Проверка отменена") from exc
                 except TimeoutError as exc:
-                    if time.monotonic() >= effective_deadline:
-                        raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
-                    raise
+                    raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
                 if not chunk:
                     break
                 chunks.extend(chunk)
@@ -1223,14 +1236,25 @@ def _execute_setup_request(
 
 
 def _substitute_json_text(raw_json: str, text_vars: dict[str, str], raw_vars: dict[str, object]) -> str:
+    in_str = False
+    escaped = False
+    str_flags: list[bool] = [False] * (len(raw_json) + 1)
+    for idx, ch in enumerate(raw_json):
+        str_flags[idx] = in_str
+        if escaped:
+            escaped = False
+        elif in_str and ch == "\\":
+            escaped = True
+        elif ch == '"':
+            in_str = not in_str
+    str_flags[len(raw_json)] = in_str
+
     def _repl(match: re.Match) -> str:
         name = match.group(1)
         if name not in text_vars:
             return match.group(0)
-        start, end = match.span()
-        before_q = start > 0 and raw_json[start - 1] == '"'
-        after_q = end < len(raw_json) and raw_json[end] == '"'
-        if before_q and after_q:
+        start = match.start()
+        if start < len(str_flags) and str_flags[start]:
             return json.dumps(text_vars[name], ensure_ascii=False)[1:-1]
         return json.dumps(raw_vars[name], ensure_ascii=False)
 
@@ -1249,7 +1273,7 @@ def _apply_setup_vars(
         return dict(data)
     _record_setup_secrets(data, extract_map or {}, text_vars)
     updated = dict(data)
-    for url_key in ("url", "readback_url", "other_url"):
+    for url_key in ("url", "readback_url", "other_url", "openapi_url"):
         val = updated.get(url_key)
         if isinstance(val, str) and "{{" in val:
             updated[url_key] = _PLACEHOLDER_RE.sub(
@@ -1408,7 +1432,7 @@ def run_assessment(
     aborted_detail = ""
     scope_targets = (parsed, setup_spec["parsed"]) if setup_spec is not None else (parsed,)
     setup_secrets: tuple[str, ...] = ()
-    with _scoped_ip_policy(scope_text, *scope_targets), _opener() as client:
+    with _scoped_ip_policy(scope_text, *scope_targets) as scope_policy, _opener() as client:
         if setup_spec is not None:
             requests += 1
             try:
@@ -1428,6 +1452,7 @@ def run_assessment(
                 if not _in_scope(parsed, scope_text):
                     raise AssessmentInputError("Подставленный URL отсутствует в разделе «Разрешённые цели» SCOPE.md.")
                 _validate_target_ip_literal(parsed, scope_text)
+                scope_policy.update(parsed, setup_spec["parsed"])
                 method, location, request_body_template, content_type, authorization, cookie, replay_headers = _request_template(
                     effective_data, parsed
                 )
@@ -1497,20 +1522,23 @@ def run_assessment(
         baseline_duration_ms = 0
         baseline_scenarios = {"headers", "reflection", "sql_error", "template"}
         if not aborted_detail and any(item in baseline_scenarios for item in scenarios):
-            requests += 1
-            b_started = time.monotonic()
-            try:
-                needs_body = any(
-                    item in scenarios for item in ("reflection", "sql_error", "template")
-                )
-                baseline = fetch(url, read_body=needs_body)
-            except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
-                aborted_detail = _format_fetch_error(exc)
-                baseline_error = aborted_detail
-            except (OSError, ValueError, http.client.HTTPException) as exc:
-                baseline_error = _format_fetch_error(exc)
-            finally:
-                baseline_duration_ms = int(round((time.monotonic() - b_started) * 1000))
+            if requests >= MAX_HTTP_REQUESTS:
+                baseline_error = f"Достигнут лимит {MAX_HTTP_REQUESTS} запросов за один запуск проверки."
+            else:
+                requests += 1
+                b_started = time.monotonic()
+                try:
+                    needs_body = any(
+                        item in scenarios for item in ("reflection", "sql_error", "template")
+                    )
+                    baseline = fetch(url, read_body=needs_body)
+                except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
+                    aborted_detail = _format_fetch_error(exc)
+                    baseline_error = aborted_detail
+                except (OSError, ValueError, http.client.HTTPException) as exc:
+                    baseline_error = _format_fetch_error(exc)
+                finally:
+                    baseline_duration_ms = int(round((time.monotonic() - b_started) * 1000))
 
         for scenario in scenarios:
             sc_owasp, sc_cwe = _scenario_tags(scenario, [])
@@ -1579,6 +1607,23 @@ def run_assessment(
                         headers=None,
                         body=None,
                         duration_ms=baseline_duration_ms,
+                        owasp_api=sc_owasp,
+                        cwe=sc_cwe,
+                    ),
+                })
+                continue
+            if scenario != "headers" and requests >= MAX_HTTP_REQUESTS:
+                results.append({
+                    "scenario": scenario,
+                    "status": "inconclusive",
+                    "detail": f"Достигнут лимит {MAX_HTTP_REQUESTS} запросов за один запуск проверки.",
+                    "diagnostics": _build_diagnostics(
+                        method=_scenario_method(scenario),
+                        path=path,
+                        status=None,
+                        headers=None,
+                        body=None,
+                        duration_ms=0,
                         owasp_api=sc_owasp,
                         cwe=sc_cwe,
                     ),
@@ -1992,10 +2037,24 @@ def run_access_comparison(
             probe_resp=probe_r,
         )
 
-    def _access_error(err_detail: str, *, method_str: str) -> dict:
+    def _access_error(
+        err_detail: str,
+        *,
+        method_str: str,
+        baseline_r=None,
+        probe_r=None,
+    ) -> dict:
         last_r = captured_responses[-1] if captured_responses else None
-        b_r = captured_responses[0] if len(captured_responses) >= 2 else None
-        p_r = captured_responses[1] if len(captured_responses) >= 2 else None
+        b_r = (
+            baseline_r
+            if baseline_r is not None
+            else (captured_responses[-2] if len(captured_responses) >= 2 else None)
+        )
+        p_r = (
+            probe_r
+            if probe_r is not None
+            else (captured_responses[-1] if len(captured_responses) >= 2 else None)
+        )
         return {
             "results": [{
                 "scenario": "access",
@@ -2094,6 +2153,7 @@ def run_access_comparison(
 
         # 2. Optional unauthenticated baseline check
         unauth_matched = False
+        resp_unauth = None
         if include_unauth:
             unauth_headers = {
                 k: v for k, v in owner_tmpl["replay_headers"].items()
@@ -2108,8 +2168,14 @@ def run_access_comparison(
                 client, owner_url, owner_tmpl["method"], unauth_headers, unauth_body, requests_made + 1
             )
             if resp_unauth is None:
-                return _access_error(err_detail, method_str=method_label)
+                return _access_error(
+                    err_detail,
+                    method_str=method_label,
+                    baseline_r=owner_resp,
+                    probe_r=other_resp,
+                )
             u_status, u_headers, u_body = resp_unauth
+            captured_responses.append(resp_unauth)
             observations.append(
                 {
                     "role": "unauth",
@@ -2141,14 +2207,22 @@ def run_access_comparison(
 
         # 3. Optional cross-ID BOLA comparison when other_url != owner_url
         cross_bola_matched = False
+        resp_other_own = None
+        resp_owner_on_other = None
         if has_cross_url:
             other_headers, other_body = _build_access_request(other_tmpl)
             resp_other_own, err_detail = _run_step(
                 client, other_target_url, other_tmpl["method"], other_headers, other_body, requests_made + 1
             )
             if resp_other_own is None:
-                return _access_error(err_detail, method_str=method_label)
+                return _access_error(
+                    err_detail,
+                    method_str=method_label,
+                    baseline_r=owner_resp,
+                    probe_r=other_resp,
+                )
             o_own_st, o_own_h, o_own_b = resp_other_own
+            captured_responses.append(resp_other_own)
             observations.append(
                 {
                     "role": "other_own",
@@ -2165,8 +2239,14 @@ def run_access_comparison(
                 client, other_target_url, owner_tmpl["method"], owner_headers, owner_body, requests_made + 1
             )
             if resp_owner_on_other is None:
-                return _access_error(err_detail, method_str=method_label)
+                return _access_error(
+                    err_detail,
+                    method_str=method_label,
+                    baseline_r=resp_other_own,
+                    probe_r=resp_other_own,
+                )
             ow_o_st, ow_o_h, ow_o_b = resp_owner_on_other
+            captured_responses.append(resp_owner_on_other)
             observations.append(
                 {
                     "role": "owner_on_other",
@@ -2196,6 +2276,7 @@ def run_access_comparison(
 
         # 4. Safe HTTP verb tampering for access_kind="function" when primary access was denied
         verb_tamper_matched = False
+        verb_matched_resp = None
         if (
             access_kind == "function"
             and verb_tampering
@@ -2215,6 +2296,7 @@ def run_access_comparison(
             if resp_alt is None:
                 return _access_error(err_detail, method_str=method_label)
             a_st, a_h, a_b = resp_alt
+            captured_responses.append(resp_alt)
             observations.append(
                 {
                     "role": "other_verb_alt",
@@ -2234,13 +2316,14 @@ def run_access_comparison(
                 )
             ):
                 verb_tamper_matched = True
+                verb_matched_resp = resp_alt
                 findings.append(_finding(
                     "active.function-access", "medium",
                     "Обход проверки функции сменой HTTP-метода",
                     f"{alt_method} {owner_parsed.path or '/'}: вторая роль получила HTTP {a_st} вместо HTTP {other_resp[0]} на {other_tmpl['method']}.",
                     "Применяйте проверку прав ко всем HTTP-методам маршрута и отклоняйте неподдерживаемые глаголы.",
                 ))
-            elif _mutation_allowed(owner_parsed, scope_text):
+            elif other_tmpl["method"] != "POST" and _mutation_allowed(owner_parsed, scope_text):
                 ov_headers, ov_body = _build_access_request(other_tmpl)
                 ov_headers["X-HTTP-Method-Override"] = owner_tmpl["method"]
                 resp_ov, err_detail = _run_step(
@@ -2249,6 +2332,7 @@ def run_access_comparison(
                 if resp_ov is None:
                     return _access_error(err_detail, method_str=method_label)
                 ov_st, ov_h, ov_b = resp_ov
+                captured_responses.append(resp_ov)
                 observations.append(
                     {
                         "role": "other_method_override",
@@ -2265,12 +2349,30 @@ def run_access_comparison(
                     allow_empty_2xx=True, allow_json_sniff=True,
                 ):
                     verb_tamper_matched = True
+                    verb_matched_resp = resp_ov
                     findings.append(_finding(
                         "active.function-access", "medium",
                         "Обход проверки функции через X-HTTP-Method-Override",
                         f"POST (X-HTTP-Method-Override: {owner_tmpl['method']}) {owner_parsed.path or '/'}: вторая роль получила HTTP {ov_st} вместо HTTP {other_resp[0]}.",
                         "Отключите небезопасное переопределение метода или выполняйте авторизацию после определения итогового метода.",
                     ))
+
+    diag_resp = other_resp
+    diag_baseline = owner_resp
+    diag_probe = other_resp
+    if not (accessible and same):
+        if unauth_matched and resp_unauth is not None:
+            diag_resp = resp_unauth
+            diag_baseline = owner_resp
+            diag_probe = resp_unauth
+        elif cross_bola_matched and resp_other_own is not None and resp_owner_on_other is not None:
+            diag_resp = resp_owner_on_other
+            diag_baseline = resp_other_own
+            diag_probe = resp_owner_on_other
+        elif verb_tamper_matched and verb_matched_resp is not None:
+            diag_resp = verb_matched_resp
+            diag_baseline = owner_resp
+            diag_probe = verb_matched_resp
 
     match_label = (
         "пустые 2xx совпали"
@@ -2304,9 +2406,9 @@ def run_access_comparison(
             "detail": detail_str[:_MAX_DETAIL_CHARS],
             "diagnostics": _access_diag(
                 method_str=method_label,
-                resp=other_resp,
-                baseline_r=owner_resp,
-                probe_r=other_resp,
+                resp=diag_resp,
+                baseline_r=diag_baseline,
+                probe_r=diag_probe,
             ),
         }],
         "findings": findings,

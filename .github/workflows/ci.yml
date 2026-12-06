@@ -93,5 +93,5 @@ jobs:
             --cache-from type=gha,scope=client \
             --cache-to type=gha,mode=max,scope=client \
             -t qwen-caido-client:ci .
-          docker run --rm --entrypoint /venv/bin/python qwen-caido-client:ci -c "import client, qwen_common, qwen_client.app, mcp, httpx"
+          docker run --rm --entrypoint /venv/bin/python qwen-caido-client:ci -c "import client, qwen_common, qwen_client.app, qwen_client.assessment_tools, qwen_client.tool_guardrails, qwen_client.rpc_protocol, qwen_client.redaction, mcp, httpx"
           docker run --rm --entrypoint /bin/bash qwen-caido-client:ci -c "test -x /app/caido-mcp-server && chromium --version >/dev/null"

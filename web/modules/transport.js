@@ -38,7 +38,7 @@ let sseRetryTimerId = null;
 let initialFetchBackupTimerId = null;
 let pollTimerId = null;
 let pollActive = false;
-let stateFetchInFlight = false;
+let stateFetchPromise = null;
 let lastStateOk = null;
 let lastStateFetchAt = 0;
 let isPageUnloading = false;
@@ -134,6 +134,15 @@ export function isCookielessMode() {
   return Boolean(cookielessMode);
 }
 
+export function setCookielessMode(enabled) {
+  cookielessMode = Boolean(enabled);
+  if (cookielessMode && memoryAuthToken) {
+    persistCookielessToken(memoryAuthToken);
+  } else if (!cookielessMode) {
+    clearSessionStorageToken();
+  }
+}
+
 export function setMemoryAuthToken(token, { persist = false } = {}) {
   const clean = String(token || "").trim();
   if (!clean) return false;
@@ -163,12 +172,17 @@ export function requestAuthTokenFromTabs({ timeoutMs = 250 } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     let timerId = null;
+    const usesAddListener = typeof ch.addEventListener === "function";
+    let chainedPrev = null;
+    let chainedWrapper = null;
     const finish = (token) => {
       if (settled) return;
       settled = true;
       if (timerId !== null) clearTimeout(timerId);
-      if (typeof ch.removeEventListener === "function") {
+      if (usesAddListener && typeof ch.removeEventListener === "function") {
         ch.removeEventListener("message", onResponse);
+      } else if (chainedWrapper && ch.onmessage === chainedWrapper) {
+        ch.onmessage = chainedPrev;
       }
       resolve(token);
     };
@@ -184,14 +198,15 @@ export function requestAuthTokenFromTabs({ timeoutMs = 250 } = {}) {
         finish(msg.token.trim());
       }
     };
-    if (typeof ch.addEventListener === "function") {
+    if (usesAddListener) {
       ch.addEventListener("message", onResponse);
     } else {
-      const prevHandler = ch.onmessage;
-      ch.onmessage = (ev) => {
-        if (typeof prevHandler === "function") prevHandler(ev);
+      chainedPrev = ch.onmessage;
+      chainedWrapper = (ev) => {
+        if (typeof chainedPrev === "function") chainedPrev(ev);
         onResponse(ev);
       };
+      ch.onmessage = chainedWrapper;
     }
     timerId = setTimeout(() => finish(""), Math.max(0, Number(timeoutMs) || 0));
     try {
@@ -446,42 +461,44 @@ export async function apiPost(path, body = {}) {
 
 export async function fetchState({ quiet = false } = {}) {
   if (authInvalidated) return false;
-  if (stateFetchInFlight) return lastStateOk === true;
-  stateFetchInFlight = true;
+  if (stateFetchPromise) return stateFetchPromise;
   const prevStatus = sseStatus;
-  try {
-    const data = await apiGet("/api/state");
-    lastStateOk = true;
-    lastStateFetchAt = Date.now();
-    clearInitialFetchBackup();
-    if (data && typeof data === "object") {
-      captureCsrfToken(data);
-      applyState(data);
-    }
-    if (sseStatus === "disconnected") {
-      setSseStatus("fallback");
-      if (!sseSource && !isPageUnloading && !authInvalidated) {
-        connectSSE({ silent: true });
+  stateFetchPromise = (async () => {
+    try {
+      const data = await apiGet("/api/state");
+      lastStateOk = true;
+      lastStateFetchAt = Date.now();
+      clearInitialFetchBackup();
+      if (data && typeof data === "object") {
+        captureCsrfToken(data);
+        applyState(data);
       }
-    }
-    return true;
-  } catch (err) {
-    lastStateOk = false;
-    lastStateFetchAt = Date.now();
-    if (err.status === 401 || err.status === 403) {
-      handleAuthFailure();
+      if (sseStatus === "disconnected") {
+        setSseStatus("fallback");
+        if (!sseSource && !isPageUnloading && !authInvalidated) {
+          connectSSE({ silent: true });
+        }
+      }
+      return true;
+    } catch (err) {
+      lastStateOk = false;
+      lastStateFetchAt = Date.now();
+      if (err.status === 401 || err.status === 403) {
+        handleAuthFailure();
+        return false;
+      }
+      if (sseStatus === "fallback" || sseStatus === "disconnected" || (sseStatus === "connecting" && !sseConnected)) {
+        setSseStatus("disconnected");
+      }
+      if (!quiet || (prevStatus === "fallback" && sseStatus === "disconnected")) {
+        showToast(`Ошибка загрузки состояния: ${err.message}`, "error");
+      }
       return false;
+    } finally {
+      stateFetchPromise = null;
     }
-    if (sseStatus === "fallback" || sseStatus === "disconnected" || (sseStatus === "connecting" && !sseConnected)) {
-      setSseStatus("disconnected");
-    }
-    if (!quiet || (prevStatus === "fallback" && sseStatus === "disconnected")) {
-      showToast(`Ошибка загрузки состояния: ${err.message}`, "error");
-    }
-    return false;
-  } finally {
-    stateFetchInFlight = false;
-  }
+  })();
+  return stateFetchPromise;
 }
 
 export function setSseStatus(status) {
@@ -605,7 +622,7 @@ export function startPolling({ immediate = false } = {}) {
   if (isPageUnloading || authInvalidated) return;
   const wasActive = pollActive;
   pollActive = true;
-  if (immediate && !stateFetchInFlight) {
+  if (immediate && !stateFetchPromise) {
     if (pollTimerId !== null) {
       clearTimeout(pollTimerId);
       pollTimerId = null;
@@ -671,7 +688,7 @@ function enterFallbackMode({ checkStateNow = false } = {}) {
   closeSSE();
   sseTransientRetries = SSE_TRANSIENT_BACKOFF_MS.length;
   const shouldFetchNow =
-    !stateFetchInFlight &&
+    !stateFetchPromise &&
     (checkStateNow || Date.now() - lastStateFetchAt >= 1000);
   sseConnected = false;
   const nextStatus = lastStateOk === false ? "disconnected" : "fallback";
@@ -1162,7 +1179,7 @@ export function resetTransportStateForTest() {
   sseStatus = "connecting";
   sseConnected = false;
   sseTransientRetries = 0;
-  stateFetchInFlight = false;
+  stateFetchPromise = null;
   lastStateOk = null;
   lastStateFetchAt = 0;
   isPageUnloading = false;

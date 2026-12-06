@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import errno
 import http.client
 import ipaddress
@@ -9,6 +11,8 @@ import re
 import socket
 import ssl
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Callable
@@ -18,6 +22,28 @@ from qwen_common import _SENSITIVE_HEADER_NAMES, is_loopback_host, should_send_a
 
 class SSRFBlockedError(ValueError):
     """Raised when a target resolves to or specifies a blocked non-public IP."""
+
+
+class RequestCancelledError(OSError):
+    """Raised when an active HTTP/DNS operation is cancelled."""
+
+
+_ACTIVE_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = (
+    contextvars.ContextVar("qwen_http_cancel_event", default=None)
+)
+
+
+@contextmanager
+def scoped_cancel_event(cancel_event: threading.Event | None):
+    """Bind cancel_event for pinned socket/DNS resolution inside the current context."""
+    if cancel_event is None:
+        yield
+        return
+    token = _ACTIVE_CANCEL_EVENT.set(cancel_event)
+    try:
+        yield
+    finally:
+        _ACTIVE_CANCEL_EVENT.reset(token)
 
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
@@ -283,6 +309,8 @@ def resolve_and_validate_host(
     port: int,
     *,
     ip_validator: Callable[[str, str], None] | None = None,
+    timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[tuple[int, int, int, str, tuple]]:
     """Resolve host via getaddrinfo, validate all returned IPs, and return pinned addrs."""
     cleaned_host = str(host or "").strip().lower().rstrip(".")
@@ -291,8 +319,54 @@ def resolve_and_validate_host(
     if not cleaned_host:
         raise SSRFBlockedError("Пустое имя хоста цели.")
 
+    eff_cancel = cancel_event if cancel_event is not None else _ACTIVE_CANCEL_EVENT.get()
+    if eff_cancel is not None and eff_cancel.is_set():
+        raise RequestCancelledError("Проверка отменена")
+
+    eff_timeout = (
+        float(timeout)
+        if timeout is not None
+        and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT
+        and isinstance(timeout, (int, float))
+        and timeout > 0
+        else None
+    )
+
+    if eff_timeout is None and eff_cancel is None:
+        infos = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
+    else:
+        done = threading.Event()
+        result_box: list[tuple[list | None, BaseException | None]] = []
+
+        def _lookup() -> None:
+            try:
+                res = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
+                result_box.append((res, None))
+            except BaseException as exc:  # noqa: BLE001 - propagated back to caller
+                result_box.append((None, exc))
+            finally:
+                done.set()
+
+        threading.Thread(target=_lookup, name="qwen-dns-resolve", daemon=True).start()
+        deadline = time.monotonic() + eff_timeout if eff_timeout is not None else None
+        while not done.is_set():
+            if eff_cancel is not None and eff_cancel.is_set():
+                raise RequestCancelledError("Проверка отменена")
+            wait_step = 0.05
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Превышен таймаут DNS-разрешения цели")
+                wait_step = min(wait_step, rem)
+            done.wait(timeout=wait_step)
+        if eff_cancel is not None and eff_cancel.is_set():
+            raise RequestCancelledError("Проверка отменена")
+        res_list, err = result_box[0]
+        if err is not None:
+            raise err
+        infos = res_list or []
+
     validator = ip_validator or default_ip_validator
-    infos = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
     validated: list[tuple[int, int, int, str, tuple]] = []
     seen: set[tuple[int, int, int, tuple]] = set()
     for family, socktype, proto, canonname, sockaddr in infos:
@@ -314,10 +388,28 @@ def resolve_and_validate_host(
 def _connect_pinned(conn: http.client.HTTPConnection, ip_validator) -> None:
     """Resolve once, validate IPs, and connect directly to the pinned IP sockaddr."""
     sys.audit("http.client.connect", conn, conn.host, conn.port)
-    addrs = resolve_and_validate_host(conn.host, conn.port, ip_validator=ip_validator)
+    eff_cancel = _ACTIVE_CANCEL_EVENT.get()
+    if eff_cancel is not None and eff_cancel.is_set():
+        raise RequestCancelledError("Проверка отменена")
+    conn_timeout = (
+        conn.timeout
+        if conn.timeout is not None
+        and conn.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT
+        and isinstance(conn.timeout, (int, float))
+        else None
+    )
+    addrs = resolve_and_validate_host(
+        conn.host,
+        conn.port,
+        ip_validator=ip_validator,
+        timeout=conn_timeout,
+        cancel_event=eff_cancel,
+    )
     last_err: OSError | None = None
     sock: socket.socket | None = None
     for family, socktype, proto, _, sockaddr in addrs:
+        if eff_cancel is not None and eff_cancel.is_set():
+            raise RequestCancelledError("Проверка отменена")
         candidate: socket.socket | None = None
         try:
             candidate = socket.socket(family, socktype, proto)
@@ -420,6 +512,8 @@ def format_network_error(exc: BaseException) -> str | None:
         if isinstance(exc, urllib.error.URLError) and exc.reason is not None
         else exc
     )
+    if isinstance(root, RequestCancelledError):
+        return "Проверка отменена"
     if isinstance(root, SSRFBlockedError):
         return str(root)
     if isinstance(root, ssl.SSLCertVerificationError):

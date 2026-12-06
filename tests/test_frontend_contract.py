@@ -439,6 +439,19 @@ class TestEsModuleGraphAndJsContracts:
         assert "checkCount" in assessment_exports_js
         assert "История проверок" in assessment_exports_js
 
+        # 7. P1 audit remediation contracts: bfcache/SSE watchdog, cookieless sync, single-run cancel,
+        #    secret clearing in raw/headers, monotonic assessment seq, enriched SARIF 2.1.0 & OpenAPI URL
+        app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        assert "pageshow" in assessment_js
+        assert "SSE_HEARTBEAT_TIMEOUT_MS" in assessment_js
+        assert "setCookielessMode" in transport_js and "setCookielessMode" in assessment_js
+        assert "stripSecretsFromRawRequest" in assessment_helpers_js and "stripSecretsFromRawRequest" in assessment_js
+        assert "stripSecretsFromCustomHeaders" in assessment_helpers_js and "stripSecretsFromCustomHeaders" in assessment_js
+        assert "onAssessmentEvent" in state_js and "onAssessmentEvent" in app_js
+        assert "lastAssessmentSeq" in state_js
+        assert "partialFingerprints" in assessment_exports_js and "locations" in assessment_exports_js
+        assert "resolveEndpointUrl" in assessment_js
+
     def test_assessment_catalog_frontend_parity(self):
         from qwen_ui_server import api_assessment, assessment_runner
 
@@ -520,6 +533,13 @@ class TestEsModuleGraphAndJsContracts:
         )
         assert 'id="assessment-active-scenarios-box"' in assessment_html
         assert 'id="assessment-api-checks-box"' in assessment_html
+        for p1_id in (
+            "assessment-openapi-url",
+            "assessment-active-cancel",
+            "assessment-access-cancel",
+            "assessment-api-cancel",
+        ):
+            assert f'id="{p1_id}"' in assessment_html, f"Missing #{p1_id} in web/assessment.html"
 
     def test_styles_css_required_fixes(self):
         entry_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")

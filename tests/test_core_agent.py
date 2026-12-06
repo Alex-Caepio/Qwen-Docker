@@ -2966,9 +2966,22 @@ class TestWave3Cleanup:
             d = qrp._AsyncStdinDispatcher(r, bypass_state)
             d.start()
             try:
-                f_cat = d.register_assessment("cat-1")
+                f_cat = d.register_catalog("cat-1")
                 r.push({"cmd": "assessment_catalog_result", "request_id": "cat-1", "status": 200, "payload": {"version": 2}})
                 assert await asyncio.wait_for(f_cat, timeout=1.0) == (200, {"version": 2})
+
+                # Catalog and assessment futures are isolated by cmd kind
+                f_run_iso = d.register_assessment("iso-1")
+                f_cat_iso = d.register_catalog("iso-2")
+                r.push({"cmd": "assessment_catalog_result", "request_id": "iso-1", "status": 200, "payload": {"wrong": True}})
+                r.push({"cmd": "assessment_result", "request_id": "iso-2", "status": 200, "payload": {"wrong": True}})
+                await asyncio.sleep(0.05)
+                assert not f_run_iso.done()
+                assert not f_cat_iso.done()
+                r.push({"cmd": "assessment_result", "request_id": "iso-1", "status": 200, "payload": {"ok": "run"}})
+                r.push({"cmd": "assessment_catalog_result", "request_id": "iso-2", "status": 200, "payload": {"ok": "cat"}})
+                assert await asyncio.wait_for(f_run_iso, timeout=1.0) == (200, {"ok": "run"})
+                assert await asyncio.wait_for(f_cat_iso, timeout=1.0) == (200, {"ok": "cat"})
 
                 wait_task = asyncio.create_task(d.wait_for_approval_reply("mut-1", allow_bypass=False))
                 r.push({"cmd": "set_bypass", "enabled": True})
@@ -3257,3 +3270,437 @@ class TestWave3Cleanup:
 
         asyncio.run(_run())
         assert called == [("browser_navigate", {"url": "http://127.0.0.1:3000/"})]
+
+    def test_p1_dispatcher_errors_post_turn_cancel_atomic_bypass_history_and_cli(self, tmp_path, monkeypatch):
+        """P1 regressions: reader exception EOF cleanup, post-turn cancel, atomic auto_approved, cancel rollback parity, fresh SCOPE.md, call id/delay/CLI/check guards."""
+        from qwen_client import app as qapp, assessment_tools as qat, rpc_protocol as qrp, tool_guardrails as qtg
+
+        emitted: list[dict] = []
+        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        monkeypatch.setattr(qrp, "_rpc_emit", emitted.append)
+        monkeypatch.setattr(qtg, "_rpc_emit", emitted.append)
+
+        # 1) _reader_loop exception sets eof_event, pushes sentinels, cancels futures and active turn task
+        class _ExplodingReader:
+            def __init__(self):
+                self._calls = 0
+
+            async def readline(self):
+                self._calls += 1
+                if self._calls == 1:
+                    return json.dumps({"cmd": "prompt", "text": "queued"}) + "\n"
+                raise OSError("broken pipe")
+
+            def close(self):
+                pass
+
+        async def _test_reader_exception():
+            disp = qrp._AsyncStdinDispatcher(_ExplodingReader(), {"enabled": False})
+            cancel_ev = threading.Event()
+            turn_task = asyncio.create_task(asyncio.sleep(10))
+            disp.set_active_turn(turn_task, cancel_ev)
+            f_run = disp.register_assessment("err-run")
+            f_cat = disp.register_catalog("err-cat")
+            disp.start()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(turn_task, timeout=1.0)
+            assert cancel_ev.is_set()
+            assert disp.eof_event.is_set()
+            assert f_run.cancelled()
+            assert f_cat.cancelled()
+            assert disp._prompt_seqs == {}
+            assert await asyncio.wait_for(disp.approval_queue.get(), timeout=1.0) is None
+            first_cmd = await asyncio.wait_for(disp.next_command(), timeout=1.0)
+            assert first_cmd and first_cmd["cmd"] == "prompt"
+            assert await asyncio.wait_for(disp.next_command(), timeout=1.0) is None
+            assert await asyncio.wait_for(disp.wait_for_approval_reply("any"), timeout=1.0) is None
+            await disp.close()
+
+        asyncio.run(_test_reader_exception())
+
+        # 2) Post-turn cancel is not swallowed as queued-prompt cancel
+        class _SeqReader:
+            def __init__(self):
+                self._lines: list[str] = []
+                self._eof = False
+
+            def push(self, obj: dict):
+                self._lines.append(json.dumps(obj) + "\n")
+
+            async def readline(self) -> str:
+                while not self._lines:
+                    if self._eof:
+                        return ""
+                    await asyncio.sleep(0.01)
+                return self._lines.pop(0)
+
+            def close(self):
+                pass
+
+        emitted.clear()
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+
+        async def _test_post_turn_cancel():
+            pipe = _SeqReader()
+            monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
+
+            def chat_ok(h, reg, on_delta=None):
+                return {"role": "assistant", "content": "finished fast"}
+
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    client.build_parser().parse_args(["--rpc"]),
+                    {},
+                    chat_ok,
+                    lambda n, a: ("", False),
+                    llm_config={
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": "https://api.openai.com/v1",
+                        "api_key": "sk-test",
+                        "history_limit": 120000,
+                        "max_steps": 4,
+                    },
+                )
+            )
+            pipe.push({"cmd": "prompt", "text": "quick"})
+            for _ in range(50):
+                if any(e.get("event") == "assistant" and e.get("content") == "finished fast" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            idle_before = sum(1 for e in emitted if e.get("event") == "status" and e.get("state") == "idle")
+            pipe.push({"cmd": "cancel"})
+            for _ in range(50):
+                idle_after = sum(1 for e in emitted if e.get("event") == "status" and e.get("state") == "idle")
+                if idle_after > idle_before:
+                    break
+                await asyncio.sleep(0.01)
+            assert sum(1 for e in emitted if e.get("event") == "status" and e.get("state") == "idle") > idle_before
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=1.0)
+
+        asyncio.run(_test_post_turn_cancel())
+
+        # 3) Atomic (allow, via_bypass) prevents auto_approved corruption when bypass_state flips concurrently
+        emitted.clear()
+        registry_bypass = {
+            "bash": (None, {"type": "function", "function": {"name": "bash"}}),
+            "assessment_run": (None, qat.TOOL_DEFINITIONS["assessment_run"]),
+        }
+
+        async def _test_atomic_approval():
+            pipe = _SeqReader()
+            bypass_state = {"enabled": False}
+            disp = qrp._AsyncStdinDispatcher(pipe, bypass_state)
+            disp.start()
+            try:
+                async def call_ok(name, args):
+                    return "ok", False
+
+                # A. Manual allow=True right before bypass_state flips True -> auto_approved stays False
+                t1 = asyncio.create_task(
+                    qtg._handle_tool_call(
+                        {"id": "man_1", "function": {"name": "bash", "arguments": {"command": "id"}}},
+                        0,
+                        0,
+                        registry_bypass,
+                        call_ok,
+                        is_rpc=True,
+                        reader=disp,
+                        history_bytes=10,
+                        bypass_state=bypass_state,
+                    )
+                )
+                for _ in range(50):
+                    if any(e.get("event") == "approval_request" and e.get("id") == "man_1" for e in emitted):
+                        break
+                    await asyncio.sleep(0.01)
+                app_ev_bash = next(e for e in emitted if e.get("event") == "approval_request" and e.get("id") == "man_1")
+                assert app_ev_bash["allow_bypass"] is True
+                bypass_state["enabled"] = True
+                pipe.push({"cmd": "approval", "id": "man_1", "allow": True})
+                await asyncio.wait_for(t1, timeout=1.0)
+                ts1 = next(e for e in emitted if e.get("event") == "tool_start" and e.get("id") == "man_1")
+                tr1 = next(e for e in emitted if e.get("event") == "tool_result" and e.get("id") == "man_1")
+                assert ts1["auto_approved"] is False and tr1["auto_approved"] is False
+
+                # B. Mutating assessment_run emits allow_bypass=False and ignores set_bypass=True
+                bypass_state["enabled"] = False
+                t2 = asyncio.create_task(
+                    qtg._handle_tool_call(
+                        {
+                            "id": "mut_2",
+                            "function": {
+                                "name": "assessment_run",
+                                "arguments": {"mode": "api", "url": "https://example.org/u", "checks": ["mass_assignment"]},
+                            },
+                        },
+                        0,
+                        1,
+                        registry_bypass,
+                        call_ok,
+                        is_rpc=True,
+                        reader=disp,
+                        history_bytes=10,
+                        bypass_state=bypass_state,
+                        scope_text="## Разрешённые цели\n- https://example.org\n",
+                    )
+                )
+                for _ in range(50):
+                    if any(e.get("event") == "approval_request" and e.get("id") == "mut_2" for e in emitted):
+                        break
+                    await asyncio.sleep(0.01)
+                app_ev_mut = next(e for e in emitted if e.get("event") == "approval_request" and e.get("id") == "mut_2")
+                assert app_ev_mut["allow_bypass"] is False
+                pipe.push({"cmd": "set_bypass", "enabled": True})
+                await asyncio.sleep(0.05)
+                assert not t2.done()
+                pipe.push({"cmd": "approval", "id": "mut_2", "allow": True})
+                await asyncio.wait_for(t2, timeout=1.0)
+                ts2 = next(e for e in emitted if e.get("event") == "tool_start" and e.get("id") == "mut_2")
+                assert ts2["auto_approved"] is False
+            finally:
+                await disp.close()
+
+        asyncio.run(_test_atomic_approval())
+
+        # 4) step > 0 partial cancel preserves partial in h matching UI + mid-tool cancel trims unresolved tool_calls
+        #    + call_id normalization across non-assessment tools + fresh mid-turn SCOPE.md reload
+        scope_file = tmp_path / "SCOPE.md"
+        scope_file.write_text("## Разрешённые цели\n- https://one.example\n", encoding="utf-8")
+        monkeypatch.setattr(qconfig, "SCOPE_PATH", scope_file)
+        monkeypatch.setattr(client, "_read_scope", qconfig._read_scope)
+        emitted.clear()
+
+        async def _test_cancel_alignment_and_fresh_scope():
+            pipe = _SeqReader()
+            monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
+
+            seen_h: list[list[dict]] = []
+            turn1_step = {"n": 0}
+            step1_entered = asyncio.Event()
+            tool2_entered = asyncio.Event()
+
+            async def chat_cancel(h, reg, on_delta=None, cancel_event=None):
+                seen_h.append([dict(m) for m in h])
+                last_u_idx = max(i for i, m in enumerate(h) if m.get("role") == "user")
+                last_user = h[last_u_idx].get("content")
+                turn_has_tool = any(m.get("role") == "tool" for m in h[last_u_idx + 1 :])
+                if last_user == "step1-partial-cancel":
+                    turn1_step["n"] += 1
+                    if turn1_step["n"] == 1:
+                        return {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"id": "", "function": {"name": "bash", "arguments": {"command": "step0"}}}],
+                        }
+                    on_delta("Partial step1 ")
+                    step1_entered.set()
+                    while cancel_event is None or not cancel_event.is_set():
+                        await asyncio.sleep(0.01)
+                    raise asyncio.CancelledError()
+                if last_user == "mid-tool-cancel":
+                    return {
+                        "role": "assistant",
+                        "content": "Checking both",
+                        "tool_calls": [
+                            {"id": "done_1", "function": {"name": "bash", "arguments": {"command": "first"}}},
+                            {"id": "wait_2", "function": {"name": "bash", "arguments": {"command": "second"}}},
+                        ],
+                    }
+                if last_user == "fresh-scope":
+                    if not turn_has_tool:
+                        return {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "sc1", "function": {"name": "bash", "arguments": {"command": "update-scope"}}},
+                                {
+                                    "id": "sc2",
+                                    "function": {
+                                        "name": "assessment_run",
+                                        "arguments": {"mode": "http", "url": "https://two.example/b", "scenarios": ["headers"]},
+                                    },
+                                },
+                                {
+                                    "id": "sc3",
+                                    "function": {
+                                        "name": "assessment_run",
+                                        "arguments": {"mode": "http", "url": "https://one.example/b", "scenarios": ["headers"]},
+                                    },
+                                },
+                            ],
+                        }
+                    return {"role": "assistant", "content": "scope done"}
+                return {"role": "assistant", "content": "after ok"}
+
+            async def call_multi(name, args):
+                if name == "bash" and args.get("command") == "second":
+                    tool2_entered.set()
+                    await asyncio.sleep(10)
+                if name == "bash" and args.get("command") == "update-scope":
+                    scope_file.write_text("## Разрешённые цели\n- https://two.example/b\n", encoding="utf-8")
+                    return "updated", False
+                return f"ran:{name}", False
+
+            reg = {
+                "bash": (None, {"type": "function", "function": {"name": "bash"}}),
+                "assessment_run": (None, qat.TOOL_DEFINITIONS["assessment_run"]),
+            }
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    client.build_parser().parse_args(["--rpc", "--bypass-permissions"]),
+                    reg,
+                    chat_cancel,
+                    call_multi,
+                    llm_config={
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": "https://api.openai.com/v1",
+                        "api_key": "sk-test",
+                        "history_limit": 120000,
+                        "max_steps": 6,
+                    },
+                )
+            )
+            # A. step > 0 cancel preserves partial + empty bash call id normalized to call_0_0
+            pipe.push({"cmd": "prompt", "text": "step1-partial-cancel"})
+            await asyncio.wait_for(step1_entered.wait(), timeout=1.0)
+            pipe.push({"cmd": "cancel"})
+            for _ in range(50):
+                if any(e.get("event") == "cancelled" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            asst_bash = next(e for e in emitted if e.get("event") == "assistant" and e.get("tool_calls"))
+            assert asst_bash["tool_calls"][0]["id"] == "call_0_0"
+            asst_s1 = next(e for e in emitted if e.get("event") == "assistant" and e.get("finish_reason") == "cancelled")
+            assert asst_s1["content"] == "Partial step1 "
+
+            # B. Next prompt sees partial preserved in h; mid-tool cancel keeps done_1 and trims wait_2 in UI+h
+            emitted.clear()
+            pipe.push({"cmd": "prompt", "text": "mid-tool-cancel"})
+            await asyncio.wait_for(tool2_entered.wait(), timeout=1.0)
+            pipe.push({"cmd": "cancel"})
+            for _ in range(50):
+                if any(e.get("event") == "cancelled" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(m.get("content") == "Partial step1 " for m in seen_h[-1])
+            asst_mid = [e for e in emitted if e.get("event") == "assistant" and e.get("finish_reason") == "cancelled"][-1]
+            assert [tc["id"] for tc in asst_mid["tool_calls"]] == ["done_1"]
+
+            # C. Fresh SCOPE.md picked up mid-turn between tool calls 1 and 2 + follow-up sees done_1 in h
+            emitted.clear()
+            pipe.push({"cmd": "prompt", "text": "fresh-scope"})
+            for _ in range(50):
+                if any(e.get("event") == "assistant" and e.get("content") == "scope done" for e in emitted):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(m.get("role") == "tool" and m.get("tool_call_id") == "done_1" for m in seen_h[-1])
+            scope_trs = [e for e in emitted if e.get("event") == "tool_result"]
+            assert [tr["id"] for tr in scope_trs] == ["sc1", "sc2", "sc3"]
+            assert scope_trs[0]["output"] == "updated" and scope_trs[0]["is_error"] is False
+            assert scope_trs[1]["output"] == "ran:assessment_run" and scope_trs[1]["is_error"] is False
+            assert scope_trs[2]["is_error"] is True and "SCOPE.md" in scope_trs[2]["output"]
+
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=1.0)
+
+        asyncio.run(_test_cancel_alignment_and_fresh_scope())
+
+        # 5) _run_cli catches asyncio.CancelledError cleanly
+        async def _test_cli_cancel():
+            with monkeypatch.context() as mp:
+                mp.setattr("builtins.input", lambda _p="": (_ for _ in ()).throw(asyncio.CancelledError()))
+                await qrpc._run_cli(
+                    client.build_parser().parse_args([]),
+                    {},
+                    lambda h, r, on_delta=None: {"role": "assistant", "content": ""},
+                    lambda n, a: ("", False),
+                    llm_config={"max_steps": 4, "api_key": "sk-k"},
+                )
+
+        asyncio.run(_test_cli_cancel())
+
+        # 6) app.main --test with QWEN_ASSESSMENT_RPC=1 and dispatcher=None skips assessment_* RPC tools
+        class _FakeTestTransport:
+            def __init__(self, label: str):
+                self.label = label
+
+            async def __aenter__(self):
+                return (self.label, self.label)
+
+            async def __aexit__(self, *a):
+                return False
+
+        class _FakeTestSession:
+            def __init__(self, r, w):
+                self.label = r
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def initialize(self):
+                return None
+
+            async def list_tools(self):
+                name = "bash" if self.label == "Shell" else "browser_navigate"
+                return types.SimpleNamespace(tools=[types.SimpleNamespace(name=name, description="d", inputSchema={})])
+
+            async def call_tool(self, name, arguments=None):
+                return types.SimpleNamespace(
+                    isError=False,
+                    content=[types.SimpleNamespace(text="exit=0\n/data" if name == "bash" else "ok")],
+                )
+
+        seen_test_tools: list[str] = []
+
+        async def _fake_test_achat(h, tool_defs, on_delta=None, **_kw):
+            seen_test_tools.extend(t["function"]["name"] for t in tool_defs)
+            if not any(m.get("role") == "tool" for m in h):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c0", "function": {"name": "bash", "arguments": {"command": "pwd"}}}],
+                }
+            return {"role": "assistant", "content": "done"}
+
+        with monkeypatch.context() as mp:
+            mp.setenv("AIMLAPI_API_KEY", "sk-test")
+            mp.setenv("QWEN_ASSESSMENT_RPC", "1")
+            mp.setattr(qapp, "show", lambda _x: None)
+            mp.setattr(client, "stdio_client", lambda p: _FakeTestTransport("Shell" if p.command == "socat" else "Playwright"))
+            mp.setattr(client, "ClientSession", _FakeTestSession)
+            mp.setattr("qwen_client.providers._apost_chat", _fake_test_achat)
+            rc_test = asyncio.run(qapp.main(client.build_parser().parse_args(["--test"])))
+        assert rc_test == 0
+        assert "assessment_run" not in seen_test_tools
+        assert "assessment_catalog" not in seen_test_tools
+
+        # 7) delay_ms validation rejects bool, <0, and >2000 while allowing 0..2000
+        for bad_delay in (-1, 2001, True):
+            msg_bad, _ = asyncio.run(
+                qtg._handle_tool_call(
+                    {
+                        "id": f"d_bad_{bad_delay}",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {"mode": "http", "url": "https://example.org", "scenarios": ["headers"], "delay_ms": bad_delay},
+                        },
+                    },
+                    0,
+                    0,
+                    registry_bypass,
+                    lambda n, a: ("ok", False),
+                    is_rpc=True,
+                    reader=None,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text="## Разрешённые цели\n- https://example.org\n",
+                )
+            )
+            assert "некорректные аргументы" in msg_bad["content"]
+

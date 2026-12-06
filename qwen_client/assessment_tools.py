@@ -128,40 +128,37 @@ CATALOG = {
     },
 }
 
+_BASE_REQUEST_PROPERTIES = {
+    "url": {"type": "string"},
+    "request_method": {"type": "string", "enum": list(REQUEST_METHODS)},
+    "parameter_location": {"type": "string", "enum": ["query", "json", "form"]},
+    "body": {"type": "string"},
+    "content_type": {"type": "string"},
+    "raw_request": {"type": "string"},
+    "custom_headers": {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+    },
+    "authorization": {"type": "string"},
+    "cookie": {"type": "string"},
+}
+
 _ACCOUNT_SCHEMA = {
     "type": "object",
-    "properties": {
-        "url": {"type": "string"},
-        "request_method": {"type": "string", "enum": list(REQUEST_METHODS)},
-        "parameter_location": {"type": "string", "enum": ["query", "json", "form"]},
-        "body": {"type": "string"},
-        "content_type": {"type": "string"},
-        "raw_request": {"type": "string"},
-        "custom_headers": {
-            "type": "object",
-            "additionalProperties": {"type": "string"},
-        },
-        "authorization": {"type": "string"},
-        "cookie": {"type": "string"},
-    },
+    "properties": dict(_BASE_REQUEST_PROPERTIES),
     "additionalProperties": False,
 }
 
 _SETUP_REQUEST_SCHEMA = {
     "type": "object",
     "properties": {
-        "url": {"type": "string"},
-        "request_method": {"type": "string", "enum": list(REQUEST_METHODS)},
-        "parameter_location": {"type": "string", "enum": ["query", "json", "form"]},
-        "body": {"type": "string"},
-        "content_type": {"type": "string"},
-        "raw_request": {"type": "string"},
-        "custom_headers": {
+        **_BASE_REQUEST_PROPERTIES,
+        "method": {"type": "string", "enum": list(REQUEST_METHODS)},
+        "headers": {
             "type": "object",
             "additionalProperties": {"type": "string"},
         },
-        "authorization": {"type": "string"},
-        "cookie": {"type": "string"},
+        "json_body": {"type": "string"},
         "extract": {
             "type": "object",
             "additionalProperties": {"type": "string"},
@@ -202,7 +199,7 @@ TOOL_DEFINITIONS = {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["http", "access", "api"]},
+                    "mode": {"type": "string", "enum": ["http", "assessment", "access", "api"]},
                     "url": {"type": "string"},
                     "scenarios": {
                         "type": "array",
@@ -246,7 +243,7 @@ TOOL_DEFINITIONS = {
                     "openapi_spec": {"type": "string"},
                     "openapi_url": {"type": "string"},
                     "setup_request": _SETUP_REQUEST_SCHEMA,
-                    "delay_ms": {"type": "integer"},
+                    "delay_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -336,6 +333,9 @@ def _extract_json_dict_keys(raw_value: object) -> list[str]:
     return []
 
 
+_BASE64_PADDED_RE = re.compile(r"[A-Za-z0-9+/_-]+={1,2}")
+
+
 def _extract_body_keys(raw_value: object) -> list[str]:
     json_keys = _extract_json_dict_keys(raw_value)
     if json_keys:
@@ -344,18 +344,27 @@ def _extract_body_keys(raw_value: object) -> list[str]:
         return []
     if "\n" in raw_value or "\r" in raw_value or "=" not in raw_value:
         return []
-    if raw_value.lstrip().startswith(("<", "{", "[")):
+    cleaned = raw_value.strip()
+    if cleaned.startswith(("<", "{", "[")):
+        return []
+    segments = cleaned.split("&")
+    if (
+        len(segments) == 1
+        and _BASE64_PADDED_RE.fullmatch(cleaned)
+        and (cleaned.endswith("==") or (len(cleaned) >= 8 and len(cleaned) % 4 == 0))
+    ):
         return []
     keys: list[str] = []
-    segments = raw_value.split("&")
     for segment in segments:
         if "=" not in segment:
             continue
         k_raw, v_raw = segment.split("=", 1)
         if len(segments) == 1 and v_raw.startswith("="):
             continue
+        if any(ch.isspace() for ch in k_raw):
+            continue
         k_dec = urllib.parse.unquote_plus(k_raw).strip()
-        if k_dec and len(k_dec) <= 128:
+        if k_dec and len(k_dec) <= 128 and not any(ch.isspace() for ch in k_dec):
             keys.append(k_dec)
     return list(dict.fromkeys(keys))[:50]
 
@@ -451,11 +460,16 @@ def _account_has_creds(acct: object) -> bool:
         return True
     if isinstance(acct.get("cookie"), str) and acct["cookie"].strip():
         return True
-    if isinstance(acct.get("custom_headers"), dict) and any(
-        isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
-        for k, v in acct["custom_headers"].items()
-    ):
-        return True
+    for hdrs in (acct.get("custom_headers"), acct.get("headers")):
+        if isinstance(hdrs, dict) and any(
+            isinstance(k, str)
+            and k.strip()
+            and isinstance(v, str)
+            and v.strip()
+            and is_secret_header_name(k)
+            for k, v in hdrs.items()
+        ):
+            return True
     raw_hdrs = _raw_http_header_names(acct.get("raw_request"))
     if any(is_secret_header_name(h) for h in raw_hdrs):
         return True
@@ -467,6 +481,7 @@ def _account_has_creds(acct: object) -> bool:
         "body",
         "raw_request",
         "custom_headers",
+        "headers",
         "authorization",
         "cookie",
     }
@@ -504,7 +519,7 @@ def public_assessment_args(raw_args) -> dict:
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
             public[key] = list(value)
     delay_val = args.get("delay_ms")
-    if isinstance(delay_val, int) and not isinstance(delay_val, bool):
+    if isinstance(delay_val, int) and not isinstance(delay_val, bool) and 0 <= delay_val <= 2000:
         public["delay_ms"] = delay_val
     for bool_key in ("include_unauth", "verb_tampering", "cleanup"):
         bval = args.get(bool_key)
@@ -566,6 +581,10 @@ def public_assessment_args(raw_args) -> dict:
         public["setup_summary"] = setup_summary
 
     top_raw_headers = _raw_http_header_names(args.get("raw_request"))
+    all_raw_headers = set(top_raw_headers)
+    for nested_obj in (owner, other, setup):
+        if isinstance(nested_obj, dict):
+            all_raw_headers.update(_raw_http_header_names(nested_obj.get("raw_request")))
     public["has_authorization"] = bool(
         (isinstance(args.get("authorization"), str) and args["authorization"].strip())
         or bool(top_raw_headers & {"authorization", "proxy-authorization"})
@@ -584,7 +603,7 @@ def public_assessment_args(raw_args) -> dict:
             setup.get("custom_headers") if isinstance(setup, dict) else None,
             setup.get("headers") if isinstance(setup, dict) else None,
         )
-    ) or bool(top_raw_headers - _STANDARD_RAW_HEADERS)
+    ) or bool(all_raw_headers - _STANDARD_RAW_HEADERS)
     public["has_custom_headers"] = bool(has_custom)
     public["has_owner_creds"] = _account_has_creds(owner)
     public["has_other_creds"] = _account_has_creds(other)
@@ -951,14 +970,20 @@ async def call_assessment_tool(
             active_dispatcher = (
                 dispatcher if dispatcher is not None else get_assessment_dispatcher()
             )
-            if active_dispatcher is not None and hasattr(
-                active_dispatcher, "register_assessment"
+            if active_dispatcher is not None and (
+                hasattr(active_dispatcher, "register_catalog")
+                or hasattr(active_dispatcher, "register_assessment")
             ):
                 cat_timeout = (
                     ASSESSMENT_CATALOG_RPC_TIMEOUT if timeout is None else timeout
                 )
                 req_id = uuid.uuid4().hex
-                fut = active_dispatcher.register_assessment(req_id)
+                use_catalog_reg = hasattr(active_dispatcher, "register_catalog")
+                fut = (
+                    active_dispatcher.register_catalog(req_id)
+                    if use_catalog_reg
+                    else active_dispatcher.register_assessment(req_id)
+                )
                 try:
                     if fut.cancelled():
                         raise asyncio.CancelledError()
@@ -979,7 +1004,11 @@ async def call_assessment_tool(
                 except asyncio.TimeoutError:
                     pass
                 finally:
-                    if hasattr(active_dispatcher, "discard_assessment"):
+                    if use_catalog_reg and hasattr(
+                        active_dispatcher, "discard_catalog"
+                    ):
+                        active_dispatcher.discard_catalog(req_id, fut)
+                    elif hasattr(active_dispatcher, "discard_assessment"):
                         active_dispatcher.discard_assessment(req_id, fut)
         return _bounded_assessment_json(CATALOG, extra_secrets=all_secrets), False
 
@@ -1007,6 +1036,7 @@ async def call_assessment_tool(
             )
             status, payload = await asyncio.wait_for(fut, timeout=eff_timeout)
         except asyncio.TimeoutError:
+            _rpc_emit({"event": "assessment_cancel", "request_id": req_id})
             return "Сервер проверок недоступен: TimeoutError", True
         finally:
             if hasattr(active_dispatcher, "discard_assessment"):

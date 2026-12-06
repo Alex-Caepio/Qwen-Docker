@@ -53,7 +53,14 @@ import {
   sanitizeSpecSummary,
   sarifFindings,
   sendAssessment,
+  stripSecretsFromCustomHeaders,
+  stripSecretsFromRawRequest,
 } from "./modules/assessment_helpers.js";
+import {
+  SSE_CONNECT_TIMEOUT_MS,
+  SSE_HEARTBEAT_TIMEOUT_MS,
+  SSE_TRANSIENT_BACKOFF_MS,
+} from "./modules/constants.js";
 import {
   buildApiHeaders,
   captureCsrfToken,
@@ -64,6 +71,7 @@ import {
   openFetchSseConnection,
   readJsonResponse,
   requestAuthTokenFromTabs,
+  setCookielessMode,
   setMemoryAuthToken,
   subscribeTabAssessmentEvents,
   verifyCookieRejection,
@@ -175,9 +183,13 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   let reportRevision = 0;
   let hasUnexportedChanges = false;
   let activeQueue = null;
+  let activeSingleRun = null;
   let assessmentBusy = false;
   let retestFindingId = "";
   let openapiEndpoints = [];
+  let openapiServers = [];
+  let openapiParseInFlight = false;
+  let pendingSavedDraft = null;
 
   // In-memory only credential role profiles (never stored in sessionStorage/localStorage).
   const roleProfiles = new Map([
@@ -245,15 +257,31 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     access: ["access-owner-auth", "access-owner-cookie", "access-other-auth", "access-other-cookie"],
     api: ["api-authorization", "api-cookie"],
   };
+  const RAW_CREDENTIAL_FIELDS = {
+    active: ["active-raw"],
+    access: ["access-raw"],
+    api: ["api-raw"],
+  };
 
   function clearFormCredentials(scope = "all") {
-    const names =
-      scope === "all"
-        ? Object.values(CREDENTIAL_FIELD_GROUPS).flat()
-        : CREDENTIAL_FIELD_GROUPS[scope] || [];
-    for (const name of names) {
-      const input = el(name);
-      if (input) input.value = "";
+    const scopes = scope === "all" ? Object.keys(CREDENTIAL_FIELD_GROUPS) : [scope];
+    for (const groupName of scopes) {
+      for (const name of CREDENTIAL_FIELD_GROUPS[groupName] || []) {
+        const input = el(name);
+        if (input) input.value = "";
+      }
+      for (const rawName of RAW_CREDENTIAL_FIELDS[groupName] || []) {
+        const rawInput = el(rawName);
+        if (rawInput && rawInput.value) {
+          rawInput.value = stripSecretsFromRawRequest(rawInput.value);
+        }
+      }
+      if (groupName === "api") {
+        const headersInput = el("api-headers");
+        if (headersInput && headersInput.value) {
+          headersInput.value = stripSecretsFromCustomHeaders(headersInput.value);
+        }
+      }
     }
   }
 
@@ -799,19 +827,33 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   }
 
   function addFindings(items, targetAssetId, source, payload = null) {
+    if (!Array.isArray(items) || items.length === 0) return 0;
     const known = new Set(
       report.findings.filter((item) => item.assetId === targetAssetId).map(buildFindingDedupKey)
     );
     const additions = [];
     for (const item of items) {
-      const meta = source === "active" ? buildFindingRetestMeta(item, payload) : {};
+      if (!item || typeof item !== "object") continue;
+      const rule =
+        String(item.rule || (source === "active" ? "active.chat" : "MANUAL")).trim().slice(0, 160) ||
+        "UNKNOWN";
+      const severity = Object.hasOwn(SEVERITIES, item.severity) ? item.severity : "info";
+      const title = String(item.title || rule).trim().slice(0, 180) || rule;
+      const evidence = String(item.evidence || title).trim().slice(0, 1400) || title;
+      const recommendation =
+        typeof item.recommendation === "string" ? item.recommendation.trim().slice(0, 800) : "";
+      const meta =
+        source === "active"
+          ? buildFindingRetestMeta(item, payload)
+          : buildFindingRetestMeta(item, null);
       const owaspApi = sanitizeFindingTag(item?.owasp_api, 48);
       const cwe = sanitizeFindingTag(item?.cwe, 48);
-      const cleanItem = { ...item };
-      delete cleanItem.owasp_api;
-      delete cleanItem.cwe;
       const record = {
-        ...cleanItem,
+        rule,
+        severity,
+        title,
+        evidence,
+        recommendation,
         ...meta,
         ...(owaspApi ? { owasp_api: owaspApi } : {}),
         ...(cwe ? { cwe } : {}),
@@ -905,7 +947,26 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       if (catalog && typeof catalog === "object") {
         syncApiCheckCheckboxesFromCatalog(catalog);
       }
+      if (pendingSavedDraft && reportRevision === 0 && !hasReportData()) {
+        try {
+          const hydrated = checkedReport(pendingSavedDraft.report);
+          report = hydrated;
+          assetId =
+            report.assets.find(({ id }) => id === pendingSavedDraft.assetId)?.id ||
+            report.assets[0]?.id ||
+            "";
+          hasUnexportedChanges = hasReportData();
+          selectAsset(assetId);
+          message("report");
+          render();
+        } catch {
+          /* draft genuinely invalid even after catalog load */
+        } finally {
+          pendingSavedDraft = null;
+        }
+      }
     } catch {
+      pendingSavedDraft = null;
       /* keep built-in catalog defaults */
     }
   }
@@ -916,21 +977,44 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     return openapiEndpoints[idx];
   }
 
+  function joinBaseAndPath(baseUrl, relPath) {
+    const parsed = new URL(baseUrl);
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    const rawRel = String(relPath || "/").trim() || "/";
+    const qIdx = rawRel.indexOf("?");
+    const pathPart = qIdx === -1 ? rawRel : rawRel.slice(0, qIdx);
+    const queryPart = qIdx === -1 ? "" : rawRel.slice(qIdx);
+    const cleanRel = pathPart.startsWith("/") ? pathPart : `/${pathPart}`;
+    let joinedPath;
+    if (!basePath || basePath === "/") {
+      joinedPath = cleanRel;
+    } else if (cleanRel === basePath || cleanRel.startsWith(`${basePath}/`)) {
+      joinedPath = cleanRel;
+    } else {
+      joinedPath = `${basePath}${cleanRel}`;
+    }
+    return `${parsed.origin}${joinedPath}${queryPart}`;
+  }
+
   function resolveEndpointUrl(ep) {
     if (!ep) return "";
     if (typeof ep.url === "string" && /^https?:\/\//i.test(ep.url.trim())) {
       return ep.url.trim();
     }
+    const relPath =
+      typeof ep.url === "string" && ep.url.trim().startsWith("/") ? ep.url.trim() : ep.path || "/";
     const baseCandidates = [
       el("openapi-base-url")?.value.trim(),
+      ...openapiServers.filter((s) => typeof s === "string" && /^https?:\/\//i.test(s.trim())),
       report.assets.find((a) => a.id === assetId)?.name,
       el("api-url")?.value.trim(),
       el("active-url")?.value.trim(),
+      el("openapi-url")?.value.trim(),
     ];
     for (const candidate of baseCandidates) {
       if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
       try {
-        return new URL(ep.path || "/", candidate).href;
+        return joinBaseAndPath(candidate, relPath);
       } catch {
         /* try next */
       }
@@ -942,6 +1026,22 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     if (typeof sampleBody === "string") return sampleBody;
     if (sampleBody && typeof sampleBody === "object") {
       return JSON.stringify(sampleBody, null, 2);
+    }
+    return "";
+  }
+
+  function formatOpenApiSampleQuery(sampleQuery) {
+    if (typeof sampleQuery === "string") {
+      return sampleQuery.trim().replace(/^\?/, "");
+    }
+    if (sampleQuery && typeof sampleQuery === "object" && !Array.isArray(sampleQuery)) {
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(sampleQuery)) {
+        if (typeof k === "string" && k && v !== undefined && v !== null) {
+          params.append(k, String(v));
+        }
+      }
+      return params.toString();
     }
     return "";
   }
@@ -978,22 +1078,52 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
     const method = String(ep.method || "GET").toUpperCase();
     const sampleBody = formatOpenApiSampleBody(ep.sample_body);
+    const sampleQueryStr = formatOpenApiSampleQuery(ep.sample_query);
     const firstField = Array.isArray(ep.request_fields) && ep.request_fields[0] ? String(ep.request_fields[0]) : "";
     const firstQueryParam = Array.isArray(ep.query_params) && ep.query_params[0] ? String(ep.query_params[0]) : "";
+    const isJson = !ep.request_content_type || String(ep.request_content_type).toLowerCase().includes("json");
 
     if (targetForm === "api") {
-      if (el("api-url")) el("api-url").value = fullUrl;
+      const apiUrl =
+        (method === "GET" || !sampleBody) && sampleQueryStr && !fullUrl.includes("?")
+          ? `${fullUrl}?${sampleQueryStr}`
+          : fullUrl;
+      if (el("api-url")) el("api-url").value = apiUrl;
       if (el("api-method") && HTTP_METHODS.includes(method)) el("api-method").value = method;
-      if (el("api-json-body") && sampleBody) el("api-json-body").value = sampleBody;
-      if (el("api-field") && firstField && !el("api-field").value.trim()) {
-        el("api-field").value = firstField;
+      let firstFormKey = "";
+      if (sampleBody) {
+        const looksJson = isJson || typeof ep.sample_body === "object" || sampleBody.trim().startsWith("{");
+        if (looksJson) {
+          if (el("api-json-body")) el("api-json-body").value = sampleBody;
+        } else {
+          if (el("api-json-body")) el("api-json-body").value = "";
+          try {
+            const parsedUrl = new URL(apiUrl);
+            const ctype = String(ep.request_content_type || "application/x-www-form-urlencoded");
+            if (el("api-raw")) {
+              el("api-raw").value = [
+                `${method} ${parsedUrl.pathname}${parsedUrl.search} HTTP/1.1`,
+                `Host: ${parsedUrl.host}`,
+                `Content-Type: ${ctype}`,
+                "",
+                sampleBody,
+              ].join("\n");
+            }
+          } catch {
+            /* ignore raw assembly failure */
+          }
+          const formParams = new URLSearchParams(sampleBody);
+          firstFormKey = formParams.keys().next().value || "";
+        }
+      }
+      if (el("api-field") && (firstField || firstFormKey || firstQueryParam) && !el("api-field").value.trim()) {
+        el("api-field").value = firstField || firstFormKey || firstQueryParam;
       }
       updateApiHints();
     } else if (targetForm === "active") {
       const activeUrl =
-        ep.sample_query && !fullUrl.includes("?") ? `${fullUrl}?${ep.sample_query}` : fullUrl;
+        sampleQueryStr && !fullUrl.includes("?") ? `${fullUrl}?${sampleQueryStr}` : fullUrl;
       if (el("active-url")) el("active-url").value = activeUrl;
-      const isJson = !ep.request_content_type || String(ep.request_content_type).includes("json");
       const activeMethodVal =
         method === "GET"
           ? "GET:query"
@@ -1011,13 +1141,20 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         el("active-parameter").value = method === "GET" ? firstQueryParam || firstField : firstField || firstQueryParam;
       }
     } else if (targetForm === "access") {
-      if (el("access-url")) el("access-url").value = fullUrl;
+      const accessUrl =
+        method === "GET" && sampleQueryStr && !fullUrl.includes("?")
+          ? `${fullUrl}?${sampleQueryStr}`
+          : fullUrl;
+      if (el("access-url")) el("access-url").value = accessUrl;
       if (el("access-method") && HTTP_METHODS.includes(method)) el("access-method").value = method;
       if (el("access-body") && sampleBody) el("access-body").value = sampleBody;
     }
 
+    const templateHint = /\{[^}]+\}/.test(fullUrl)
+      ? " Замените параметры пути в фигурных скобках ({id}) реальным значением."
+      : "";
     const assetNote = assetId ? "" : " Добавьте или выберите актив для запуска.";
-    message("openapi", `Endpoint ${method} ${ep.path || fullUrl} подставлен.${assetNote}`);
+    message("openapi", `Endpoint ${method} ${ep.path || fullUrl} подставлен.${templateHint}${assetNote}`);
   }
 
   const themeToggleBtn = el("theme-toggle");
@@ -1025,18 +1162,27 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   themeToggleBtn?.addEventListener("click", () => {
     toggleTheme({ toggleBtn: themeToggleBtn });
   });
-  window.addEventListener("beforeunload", (event) => {
+  const onBeforeUnload = (event) => {
     if (!hasUnexportedChanges) return;
     event.preventDefault();
     event.returnValue = "";
-  });
+  };
+  window.addEventListener("beforeunload", onBeforeUnload);
 
   try {
-    const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY));
+    const rawSaved = sessionStorage.getItem(STORAGE_KEY);
+    const saved = rawSaved ? JSON.parse(rawSaved) : null;
     if (saved) {
-      report = checkedReport(saved.report);
-      assetId = report.assets.find(({ id }) => id === saved.assetId)?.id || report.assets[0]?.id || "";
-      hasUnexportedChanges = hasReportData();
+      try {
+        report = checkedReport(saved.report);
+        assetId = report.assets.find(({ id }) => id === saved.assetId)?.id || report.assets[0]?.id || "";
+        hasUnexportedChanges = hasReportData();
+      } catch (err) {
+        if (enableLiveSync && saved?.report?.version === 1) {
+          pendingSavedDraft = saved;
+        }
+        throw err;
+      }
     }
   } catch {
     message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
@@ -1111,23 +1257,39 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       const content = await readFileText(file, MAX_ARTIFACT_BYTES);
       if (sseUnloading) return;
       if (el("openapi-spec")) el("openapi-spec").value = content;
+      if (el("openapi-url")) el("openapi-url").value = "";
       message("openapi", "Файл спецификации загружен. Нажмите «Разобрать OpenAPI».");
     } catch (error) {
       if (!sseUnloading) message("openapi", error.message, true);
     }
   });
   el("openapi-parse")?.addEventListener("click", async () => {
-    if (sseUnloading) return;
+    if (sseUnloading || openapiParseInFlight) return;
     const specText = el("openapi-spec")?.value || "";
+    const specUrl = el("openapi-url")?.value.trim() || "";
     const baseUrl = el("openapi-base-url")?.value.trim() || "";
-    if (!specText.trim()) {
-      return message("openapi", "Вставьте OpenAPI/Swagger спецификацию или загрузите файл.", true);
+    if (!specText.trim() && !specUrl) {
+      return message("openapi", "Вставьте OpenAPI/Swagger спецификацию, загрузите файл или укажите URL спецификации.", true);
     }
+    if (specText.trim() && specUrl) {
+      return message("openapi", "Укажите либо текст спецификации, либо URL спецификации (не оба поля сразу).", true);
+    }
+    const parseBtn = el("openapi-parse");
+    openapiParseInFlight = true;
+    if (parseBtn) parseBtn.disabled = true;
     message("openapi", "Разбор OpenAPI-спецификации…");
     try {
-      const res = await parseOpenApiSpecRequest({ spec_text: specText, base_url: baseUrl });
+      const reqPayload = specText.trim()
+        ? { spec_text: specText, base_url: baseUrl }
+        : { spec_url: specUrl, base_url: baseUrl };
+      const res = await parseOpenApiSpecRequest(reqPayload);
       if (sseUnloading) return;
       openapiEndpoints = Array.isArray(res.endpoints) ? res.endpoints : [];
+      openapiServers = Array.isArray(res.servers)
+        ? res.servers
+        : Array.isArray(res.spec_summary?.server_urls)
+          ? res.spec_summary.server_urls
+          : [];
       const selectEl = el("openapi-endpoint");
       if (selectEl) {
         selectEl.replaceChildren(
@@ -1147,6 +1309,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     } catch (error) {
       message("openapi", error.message, true);
       if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
+    } finally {
+      openapiParseInFlight = false;
+      if (parseBtn) parseBtn.disabled = false;
     }
   });
   el("openapi-endpoint")?.addEventListener("change", updateOpenApiEndpointInfo);
@@ -1280,36 +1445,54 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   function recordActive(payload, result, targetAssetId, targetReport, retestId = "") {
     if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) return;
-    const added = addFindings(result.findings, targetAssetId, "active", payload);
-    const target = new URL(payload.url);
+    const findingsList = Array.isArray(result?.findings) ? result.findings : [];
+    const reqCount = Number.isInteger(result?.requests) ? result.requests : 0;
+    const added = addFindings(findingsList, targetAssetId, "active", payload);
+    let targetLabel = String(payload?.url || "").trim() || "target";
+    try {
+      const target = new URL(payload.url);
+      targetLabel = `${target.origin}${target.pathname}`;
+    } catch {
+      /* keep raw fallback */
+    }
     const names =
       payload.mode === "access"
         ? [payload.access_kind === "function" ? "Сравнение функции (BFLA)" : "Сравнение объекта (BOLA)"]
         : (payload.mode === "api" ? payload.checks : payload.scenarios).map((item) => ACTIVE_SCENARIOS[item] || item);
-    const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
-      `; ${names.join(", ").slice(0, 100)}; запросов: ${result.requests}`;
-    const outcomes = sanitizeCheckOutcomes(result.results);
-    const method = sanitizeCheckMethod(result.method || payload.request_method);
-    const comparison = sanitizeComparison(result.comparison);
-    const specSummary = sanitizeSpecSummary(result.spec_summary);
-    report.checks.push({
-      assetId: targetAssetId,
-      kind: "active",
-      at: new Date().toISOString(),
-      count: result.findings.length,
-      summary,
-      outcomes,
-      ...(method ? { method } : {}),
-      ...(comparison ? { comparison } : {}),
-      ...(specSummary ? { spec_summary: specSummary } : {}),
-    });
+    const summary = `${targetLabel.slice(0, 170)}; ${names.join(", ").slice(0, 100)}; запросов: ${reqCount}`.slice(
+      0,
+      300
+    );
+    const outcomes = sanitizeCheckOutcomes(result?.results);
+    const method = sanitizeCheckMethod(result?.method || payload.request_method);
+    const comparison = sanitizeComparison(result?.comparison);
+    const specSummary = sanitizeSpecSummary(result?.spec_summary);
+    let checksFull = false;
+    if (report.checks.length < MAX_CHECKS) {
+      report.checks.push({
+        assetId: targetAssetId,
+        kind: "active",
+        at: new Date().toISOString(),
+        count: Math.min(findingsList.length, MAX_FINDINGS),
+        summary,
+        outcomes,
+        ...(method ? { method } : {}),
+        ...(comparison ? { comparison } : {}),
+        ...(specSummary ? { spec_summary: specSummary } : {}),
+      });
+    } else {
+      checksFull = true;
+    }
     if (retestId) {
       const finding = report.findings.find((item) => item.id === retestId && item.assetId === targetAssetId);
       if (finding) {
-        if (result.findings.some((item) => item.rule === finding.rule)) {
+        if (findingsList.some((item) => item?.rule === finding.rule)) {
           finding.status = "reopened";
           finding.updatedAt = new Date().toISOString();
-        } else if (result.results.every((item) => item.status !== "error" && item.status !== "inconclusive")) {
+        } else if (
+          outcomes.length > 0 &&
+          outcomes.every((item) => item.status !== "error" && item.status !== "inconclusive")
+        ) {
           finding.status = "verified";
           finding.updatedAt = new Date().toISOString();
         }
@@ -1326,8 +1509,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         resultItems.push(buildSpecSummaryElement(specSummary));
       }
       output.replaceChildren(...resultItems);
-      message(targetPanel,
-        `Запросов: ${result.requests}. Срабатываний: ${result.findings.length}. Новых находок: ${added}.`);
+      const limitNote = checksFull ? ` История проверок заполнена (${MAX_CHECKS}).` : "";
+      message(
+        targetPanel,
+        `Запросов: ${reqCount}. Срабатываний: ${findingsList.length}. Новых находок: ${added}.${limitNote}`,
+        checksFull
+      );
     }
     save();
     render();
@@ -1347,35 +1534,102 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     });
   }
 
+  function cancelSingleAssessment() {
+    if (!activeSingleRun || activeSingleRun.cancelRequested) return;
+    activeSingleRun.cancelRequested = true;
+    if (activeSingleRun.cancelBtn) activeSingleRun.cancelBtn.disabled = true;
+    activeSingleRun.controller.abort();
+    message(activeSingleRun.panelName, "Остановка проверки…");
+    activeSingleRun.cancelPromise = cancelAssessment().catch((err) => {
+      if (err?.status === 401 || err?.status === 403) handleAuthError(err.message);
+    });
+  }
+
+  for (const cancelId of ["active-cancel", "access-cancel", "api-cancel"]) {
+    el(cancelId)?.addEventListener("click", cancelSingleAssessment);
+  }
+
+  async function runSingleAssessment({
+    panelName,
+    formEl,
+    cancelBtn,
+    busyMessage,
+    credentialScope,
+    buildPayload,
+    validatePayload = null,
+    retestId = "",
+  }) {
+    const targetAssetId = assetId;
+    const targetReport = report;
+    let payload;
+    try {
+      payload = buildPayload();
+    } catch (error) {
+      return message(panelName, error.message, true);
+    }
+    if (validatePayload && !validatePayload(payload)) return;
+    if (report.checks.length >= MAX_CHECKS) {
+      return message(panelName, `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
+    }
+    const button = formEl.querySelector('button[type="submit"]');
+    const runState = {
+      panelName,
+      cancelBtn,
+      controller: new AbortController(),
+      cancelRequested: false,
+      cancelPromise: null,
+    };
+    activeSingleRun = runState;
+    setBusyState(true, button);
+    if (cancelBtn) cancelBtn.disabled = false;
+    message(panelName, busyMessage);
+    try {
+      const result = await sendAssessment(payload, { signal: runState.controller.signal });
+      if (runState.cancelRequested || result?.cancelled === true || result?.status === "cancelled") {
+        if (targetReport === report) message(panelName, "Проверка отменена пользователем.", false);
+        return;
+      }
+      recordActive(payload, result, targetAssetId, targetReport, retestId);
+      if (shouldClearSecretsAfterSuccess()) clearFormCredentials(credentialScope);
+    } catch (error) {
+      if (runState.cancelRequested || error?.name === "AbortError") {
+        if (targetReport === report) message(panelName, "Проверка отменена пользователем.", false);
+      } else {
+        if (targetReport === report) message(panelName, error.message, true);
+        if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
+      }
+    } finally {
+      if (runState.cancelPromise) {
+        await runState.cancelPromise.catch(() => {});
+      }
+      if (activeSingleRun === runState) activeSingleRun = null;
+      if (cancelBtn) cancelBtn.disabled = true;
+      setBusyState(false, button);
+    }
+  }
+
   el("active-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (sseUnloading) return;
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
-    const targetAssetId = assetId;
-    const targetReport = report;
-    let payload;
-    try {
-      payload = activePayload(el("active-url").value.trim());
-    } catch (error) {
-      return message("active", error.message, true);
-    }
-    if (!payload.scenarios.length) return message("active", "Выберите хотя бы один сценарий.", true);
-    if (report.checks.length >= MAX_CHECKS) return message("active", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
-    const button = event.currentTarget.querySelector('button[type="submit"]');
-    setBusyState(true, button);
-    message("active", "Проверка выполняется…");
-    try {
-      const result = await sendAssessment(payload);
-      recordActive(payload, result, targetAssetId, targetReport, retestId);
-      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("active");
-    } catch (error) {
-      if (targetReport === report) message("active", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    } finally {
-      setBusyState(false, button);
-    }
+    await runSingleAssessment({
+      panelName: "active",
+      formEl: event.currentTarget,
+      cancelBtn: el("active-cancel"),
+      busyMessage: "Проверка выполняется…",
+      credentialScope: "active",
+      retestId,
+      buildPayload: () => activePayload(el("active-url").value.trim()),
+      validatePayload: (payload) => {
+        if (!payload.scenarios.length) {
+          message("active", "Выберите хотя бы один сценарий.", true);
+          return false;
+        }
+        return true;
+      },
+    });
   });
 
   function createAbortError(messageText = "Серия отменена пользователем.") {
@@ -1412,7 +1666,6 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         await new Promise((resolve, reject) => {
           const signal = queue.controller.signal;
           const cleanup = () => {
-            clearTimeout(timerId);
             signal.removeEventListener("abort", onAbort);
             queue.resumeWaiter = null;
           };
@@ -1420,10 +1673,6 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
             cleanup();
             reject(createAbortError());
           };
-          const timerId = setTimeout(() => {
-            cleanup();
-            resolve();
-          }, 50);
           queue.resumeWaiter = () => {
             cleanup();
             resolve();
@@ -1468,6 +1717,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       cancelled: false,
       controller: new AbortController(),
       resumeWaiter: null,
+      cancelPromise: null,
     };
     activeQueue = queue;
     setBusyState(true, el("active-start-queue"));
@@ -1486,7 +1736,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         }
         message("active", `Серия: ${completed + 1} из ${payloads.length}…`);
         const result = await sendAssessment(payload, { signal: queue.controller.signal });
-        if (queue.cancelled) throw createAbortError();
+        if (queue.cancelled || result?.cancelled === true || result?.status === "cancelled") {
+          throw createAbortError();
+        }
         recordActive(payload, result, targetAssetId, targetReport);
         completed += 1;
       }
@@ -1500,6 +1752,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
       }
     } finally {
+      if (queue.cancelPromise) {
+        await queue.cancelPromise.catch(() => {});
+      }
       activeQueue = null;
       setBusyState(false, el("active-start-queue"));
       el("active-pause-queue").disabled = true;
@@ -1527,7 +1782,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     activeQueue.paused = false;
     activeQueue.resumeWaiter = null;
     activeQueue.controller.abort();
-    void cancelAssessment().catch((err) => {
+    activeQueue.cancelPromise = cancelAssessment().catch((err) => {
       if (err?.status === 401 || err?.status === 403) handleAuthError(err.message);
     });
     el("active-pause-queue").disabled = true;
@@ -1542,41 +1797,27 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
-    if (report.checks.length >= MAX_CHECKS) {
-      return message("access", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
-    }
-    let payload;
-    try {
-      payload = buildAccessPayload({
-        accessKind: el("access-kind").value,
-        requestMethod: el("access-method")?.value || "GET",
-        url: el("access-url").value.trim(),
-        otherUrl: el("access-other-url")?.value.trim() || "",
-        body: el("access-body")?.value || "",
-        rawRequest: el("access-raw")?.value || "",
-        includeUnauth: Boolean(el("access-include-unauth")?.checked),
-        owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
-        other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
-        delayMs: resolveDelayValue("access-delay"),
-      });
-    } catch (error) {
-      return message("access", error.message, true);
-    }
-    const targetAssetId = assetId;
-    const targetReport = report;
-    const button = event.currentTarget.querySelector('button[type="submit"]');
-    setBusyState(true, button);
-    message("access", "Сравнение выполняется…");
-    try {
-      const result = await sendAssessment(payload);
-      recordActive(payload, result, targetAssetId, targetReport, retestId);
-      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("access");
-    } catch (error) {
-      if (targetReport === report) message("access", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    } finally {
-      setBusyState(false, button);
-    }
+    await runSingleAssessment({
+      panelName: "access",
+      formEl: event.currentTarget,
+      cancelBtn: el("access-cancel"),
+      busyMessage: "Сравнение выполняется…",
+      credentialScope: "access",
+      retestId,
+      buildPayload: () =>
+        buildAccessPayload({
+          accessKind: el("access-kind").value,
+          requestMethod: el("access-method")?.value || "GET",
+          url: el("access-url").value.trim(),
+          otherUrl: el("access-other-url")?.value.trim() || "",
+          body: el("access-body")?.value || "",
+          rawRequest: el("access-raw")?.value || "",
+          includeUnauth: Boolean(el("access-include-unauth")?.checked),
+          owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
+          other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
+          delayMs: resolveDelayValue("access-delay"),
+        }),
+    });
   });
 
   el("api-form").addEventListener("submit", async (event) => {
@@ -1585,44 +1826,36 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
-    if (report.checks.length >= MAX_CHECKS) {
-      return message("api", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
-    }
-    let payload;
-    try {
-      payload = buildApiPayload({
-        url: el("api-url").value.trim(),
-        requestMethod: el("api-method")?.value || "GET",
-        checks: [...el("api-form").querySelectorAll('input[name="api-check"]:checked')].map((node) => node.value),
-        authorization: el("api-authorization").value,
-        cookie: el("api-cookie").value,
-        customHeaders: el("api-headers")?.value || "",
-        rawRequest: el("api-raw")?.value || "",
-        jsonBody: el("api-json-body").value,
-        field: el("api-field").value.trim(),
-        readbackUrl: el("api-readback-url").value.trim(),
-        openapiSpec: el("openapi-spec")?.value || "",
-        delayMs: resolveDelayValue("api-delay"),
-      });
-    } catch (error) {
-      return message("api", error.message, true);
-    }
-    if (!payload.checks.length) return message("api", "Выберите хотя бы один API-сценарий.", true);
-    const targetAssetId = assetId;
-    const targetReport = report;
-    const button = event.currentTarget.querySelector('button[type="submit"]');
-    setBusyState(true, button);
-    message("api", "API-проверки выполняются…");
-    try {
-      const result = await sendAssessment(payload);
-      recordActive(payload, result, targetAssetId, targetReport, retestId);
-      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("api");
-    } catch (error) {
-      if (targetReport === report) message("api", error.message, true);
-      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
-    } finally {
-      setBusyState(false, button);
-    }
+    await runSingleAssessment({
+      panelName: "api",
+      formEl: event.currentTarget,
+      cancelBtn: el("api-cancel"),
+      busyMessage: "API-проверки выполняются…",
+      credentialScope: "api",
+      retestId,
+      buildPayload: () =>
+        buildApiPayload({
+          url: el("api-url").value.trim(),
+          requestMethod: el("api-method")?.value || "GET",
+          checks: [...el("api-form").querySelectorAll('input[name="api-check"]:checked')].map((node) => node.value),
+          authorization: el("api-authorization").value,
+          cookie: el("api-cookie").value,
+          customHeaders: el("api-headers")?.value || "",
+          rawRequest: el("api-raw")?.value || "",
+          jsonBody: el("api-json-body").value,
+          field: el("api-field").value.trim(),
+          readbackUrl: el("api-readback-url").value.trim(),
+          openapiSpec: el("openapi-spec")?.value || "",
+          delayMs: resolveDelayValue("api-delay"),
+        }),
+      validatePayload: (payload) => {
+        if (!payload.checks.length) {
+          message("api", "Выберите хотя бы один API-сценарий.", true);
+          return false;
+        }
+        return true;
+      },
+    });
   });
 
   kindSelect.addEventListener("change", () => {
@@ -1699,10 +1932,14 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     try {
       const data = await readJsonFile(file);
       if (targetReport !== report) return;
+      const targetAsset = report.assets.find(({ id }) => id === targetAssetId);
+      if (!targetAsset) {
+        message("import", "Выбранный актив был удалён во время импорта.", true);
+        return;
+      }
       const findings = sarifFindings(data);
       const added = addFindings(findings, targetAssetId, "sarif");
-      const name = report.assets.find(({ id }) => id === targetAssetId).name;
-      message("import", `${name} · Импортировано находок: ${added}.`);
+      message("import", `${targetAsset.name} · Импортировано находок: ${added}.`);
       save();
       render();
     } catch (error) {
@@ -1769,13 +2006,20 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   });
 
   const seenChatRunIds = new Set();
+  const seenStartedRunIds = new Set();
   let sseHandle = null;
   let sseRetryTimer = null;
+  let sseWatchdogTimer = null;
+  let sseHeartbeatTimer = null;
+  let sseConnected = false;
+  let sseTransientRetries = 0;
   let sseUnloading = false;
+  let authBannerVisible = false;
   let attemptedTabRecovery = false;
   let unsubscribeTabSync = null;
 
   function showAuthBanner(detail = "") {
+    authBannerVisible = true;
     const banner = el("auth-banner");
     if (banner) banner.hidden = false;
     const detailEl = el("auth-detail");
@@ -1783,11 +2027,52 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   }
 
   function hideAuthBanner() {
+    authBannerVisible = false;
     const banner = el("auth-banner");
     if (banner) banner.hidden = true;
   }
 
+  function clearSseWatchdogs() {
+    if (sseWatchdogTimer !== null) {
+      clearTimeout(sseWatchdogTimer);
+      sseWatchdogTimer = null;
+    }
+    if (sseHeartbeatTimer !== null) {
+      clearTimeout(sseHeartbeatTimer);
+      sseHeartbeatTimer = null;
+    }
+  }
+
+  function resetHeartbeatWatchdog(handle, useFetchAuth) {
+    if (sseHeartbeatTimer !== null) {
+      clearTimeout(sseHeartbeatTimer);
+      sseHeartbeatTimer = null;
+    }
+    if (sseHandle !== handle || sseUnloading) return;
+    sseHeartbeatTimer = setTimeout(() => {
+      sseHeartbeatTimer = null;
+      if (sseHandle !== handle || sseUnloading) return;
+      closeAssessmentSse();
+      scheduleSseReconnect({ forceHeaderAuth: useFetchAuth || isCookielessMode() });
+    }, SSE_HEARTBEAT_TIMEOUT_MS);
+  }
+
+  function markAssessmentSseActivity(handle, useFetchAuth) {
+    if (sseHandle !== handle || sseUnloading) return;
+    sseConnected = true;
+    sseTransientRetries = 0;
+    attemptedTabRecovery = false;
+    if (sseWatchdogTimer !== null) {
+      clearTimeout(sseWatchdogTimer);
+      sseWatchdogTimer = null;
+    }
+    hideAuthBanner();
+    resetHeartbeatWatchdog(handle, useFetchAuth);
+  }
+
   function closeAssessmentSse() {
+    sseConnected = false;
+    clearSseWatchdogs();
     if (sseRetryTimer !== null) {
       clearTimeout(sseRetryTimer);
       sseRetryTimer = null;
@@ -1823,6 +2108,15 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   }
 
   function recordChatAssessment(payload) {
+    if (payload.status === "cancelled" || payload.cancelled === true) {
+      const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+      if (runId) {
+        if (seenChatRunIds.size >= 500) seenChatRunIds.clear();
+        seenChatRunIds.add(runId);
+      }
+      message("sync", "Проверка из чата отменена.", false);
+      return;
+    }
     const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
     if (runId && seenChatRunIds.has(runId)) return;
     if (runId) {
@@ -1906,24 +2200,52 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       }
       return;
     }
-    if (payload.source !== "chat") return;
+    if (payload.source !== "chat" && payload.source !== "ui") return;
+    const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+    const safeUrl = typeof payload.url === "string" ? sanitizeNonSecretUrl(payload.url) : "";
+    const modeLabel = payload.mode ? ` (${payload.mode})` : "";
+    const urlLabel = safeUrl ? `: ${safeUrl}` : "";
+
     if (eventName === "assessment_started") {
-      const modeLabel = payload.mode ? ` (${payload.mode})` : "";
-      const urlLabel = payload.url ? `: ${payload.url}` : "";
-      message("sync", `Чат запустил проверку${modeLabel}${urlLabel}…`);
+      if (runId) {
+        if (seenStartedRunIds.has(runId)) return;
+        if (seenStartedRunIds.size >= 500) seenStartedRunIds.clear();
+        seenStartedRunIds.add(runId);
+      }
+      if (payload.source === "chat") {
+        message("sync", `Чат запустил проверку${modeLabel}${urlLabel}…`);
+      } else if (!assessmentBusy && !activeSingleRun && !activeQueue) {
+        message("sync", `Другая вкладка запустила проверку${modeLabel}${urlLabel}…`);
+      }
       return;
     }
     if (eventName === "assessment_finished") {
-      recordChatAssessment(payload);
+      if (payload.source === "chat") {
+        recordChatAssessment(payload);
+      } else if (!assessmentBusy && !activeSingleRun && !activeQueue) {
+        const cancelled = payload.status === "cancelled" || payload.cancelled === true;
+        message(
+          "sync",
+          cancelled
+            ? "Проверка в другой вкладке отменена."
+            : `Проверка в другой вкладке завершена${modeLabel}${urlLabel}.`
+        );
+      }
     }
   }
 
   function scheduleSseReconnect({ forceHeaderAuth = false } = {}) {
-    if (sseUnloading || sseRetryTimer !== null) return;
+    if (sseUnloading || authBannerVisible || sseRetryTimer !== null) return;
+    const delay =
+      sseTransientRetries < SSE_TRANSIENT_BACKOFF_MS.length
+        ? SSE_TRANSIENT_BACKOFF_MS[sseTransientRetries++]
+        : 4000;
     sseRetryTimer = setTimeout(() => {
       sseRetryTimer = null;
-      if (!sseUnloading) connectAssessmentSse({ forceHeaderAuth });
-    }, 4000);
+      if (!sseUnloading && !authBannerVisible) {
+        connectAssessmentSse({ forceHeaderAuth: forceHeaderAuth || isCookielessMode() });
+      }
+    }, delay);
   }
 
   function connectAssessmentSse({ forceHeaderAuth = false } = {}) {
@@ -1940,21 +2262,32 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         },
       };
       sseHandle = handle;
+      sseWatchdogTimer = setTimeout(() => {
+        sseWatchdogTimer = null;
+        if (sseHandle !== handle || sseConnected || sseUnloading) return;
+        closeAssessmentSse();
+        scheduleSseReconnect({ forceHeaderAuth: true });
+      }, SSE_CONNECT_TIMEOUT_MS);
       openFetchSseConnection({
         path: "/api/events",
         signal: abortCtrl.signal,
         shouldContinue: () => sseHandle === handle && !sseUnloading && !abortCtrl.signal.aborted,
-        onOpen: () => {
-          if (sseHandle === handle) hideAuthBanner();
-        },
+        onOpen: () => markAssessmentSseActivity(handle, true),
+        onComment: () => markAssessmentSseActivity(handle, true),
         onEvent: (eventName, rawData) => {
           if (sseHandle !== handle) return;
+          markAssessmentSseActivity(handle, true);
           if (eventName === "snapshot" || eventName === "state") {
             try {
               captureCsrfToken(JSON.parse(rawData));
             } catch (_) {
               /* ignore */
             }
+            return;
+          }
+          if (eventName === "resync") {
+            void loadAssessmentCatalog();
+            if (el("scope-viewer")?.open) void loadScopeViewer({ quiet: true });
             return;
           }
           if (eventName === "assessment_started" || eventName === "assessment_finished" || eventName === "scope") {
@@ -1976,10 +2309,16 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
           }
         },
         onFallback: () => {
-          if (sseHandle === handle) scheduleSseReconnect({ forceHeaderAuth: true });
+          if (sseHandle === handle) {
+            closeAssessmentSse();
+            scheduleSseReconnect({ forceHeaderAuth: true });
+          }
         },
         onDisconnect: () => {
-          if (sseHandle === handle) scheduleSseReconnect({ forceHeaderAuth: true });
+          if (sseHandle === handle) {
+            closeAssessmentSse();
+            scheduleSseReconnect({ forceHeaderAuth: true });
+          }
         },
       });
       return;
@@ -1994,20 +2333,35 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       },
     };
     sseHandle = handle;
-    source.addEventListener("open", () => {
-      if (sseHandle === handle) hideAuthBanner();
-    });
-    source.addEventListener("snapshot", (ev) => {
+    sseWatchdogTimer = setTimeout(() => {
+      sseWatchdogTimer = null;
+      if (sseHandle !== handle || sseConnected || sseUnloading) return;
+      closeAssessmentSse();
+      scheduleSseReconnect({ forceHeaderAuth: false });
+    }, SSE_CONNECT_TIMEOUT_MS);
+    source.addEventListener("open", () => markAssessmentSseActivity(handle, false));
+    for (const evName of ["snapshot", "state"]) {
+      source.addEventListener(evName, (ev) => {
+        if (sseHandle !== handle) return;
+        markAssessmentSseActivity(handle, false);
+        try {
+          captureCsrfToken(JSON.parse(ev.data));
+        } catch (_) {
+          /* ignore */
+        }
+      });
+    }
+    source.addEventListener("heartbeat", () => markAssessmentSseActivity(handle, false));
+    source.addEventListener("resync", () => {
       if (sseHandle !== handle) return;
-      try {
-        captureCsrfToken(JSON.parse(ev.data));
-      } catch (_) {
-        /* ignore */
-      }
+      markAssessmentSseActivity(handle, false);
+      void loadAssessmentCatalog();
+      if (el("scope-viewer")?.open) void loadScopeViewer({ quiet: true });
     });
     for (const evName of ["assessment_started", "assessment_finished", "scope"]) {
       source.addEventListener(evName, (ev) => {
         if (sseHandle !== handle) return;
+        markAssessmentSseActivity(handle, false);
         try {
           handleSyncEvent(evName, JSON.parse(ev.data));
         } catch (_) {
@@ -2021,10 +2375,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       const check = await verifyCookieRejection();
       if (sseUnloading) return;
       if (check.rejected) {
-        const recovered = getAuthToken() || (await tryRecoverTabToken());
+        setCookielessMode(true);
+        const existing = getAuthToken();
+        const recovered = existing || (await tryRecoverTabToken());
         if (sseUnloading) return;
         if (recovered) {
-          setMemoryAuthToken(recovered, { persist: false });
+          if (existing) setMemoryAuthToken(existing, { persist: true });
           connectAssessmentSse({ forceHeaderAuth: true });
         } else {
           handleAuthError();
@@ -2078,16 +2434,55 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
   });
 
-  const cleanup = () => {
+  const onPageHide = () => {
     sseUnloading = true;
     closeAssessmentSse();
+  };
+  const onPageShow = (ev) => {
+    if (ev?.persisted || sseUnloading) {
+      sseUnloading = false;
+      attemptedTabRecovery = false;
+      if (enableLiveSync && !authBannerVisible) {
+        if (typeof unsubscribeTabSync !== "function") {
+          unsubscribeTabSync = subscribeTabAssessmentEvents(handleSyncEvent);
+        }
+        connectAssessmentSse({ forceHeaderAuth: Boolean(getAuthToken() && isCookielessMode()) });
+        void loadAssessmentCatalog();
+        if (el("scope-viewer")?.open) {
+          void loadScopeViewer({ quiet: true });
+        }
+      }
+    }
+  };
+  const onVisibilityChange = () => {
+    if (sseUnloading || authBannerVisible || typeof document === "undefined" || document.hidden) return;
+    if (enableLiveSync && !sseHandle && !sseRetryTimer) {
+      connectAssessmentSse({ forceHeaderAuth: Boolean(getAuthToken() && isCookielessMode()) });
+    }
+  };
+  const cleanup = () => {
+    onPageHide();
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     if (typeof unsubscribeTabSync === "function") {
       unsubscribeTabSync();
       unsubscribeTabSync = null;
     }
   };
   activeAssessmentTeardown = cleanup;
-  window.addEventListener("pagehide", cleanup);
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
 
   let syncReady = Promise.resolve();
   if (enableLiveSync) {

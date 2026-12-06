@@ -324,20 +324,19 @@ async def _run_turn(
                 turn_state["cancelled"] = True
             if cancel_event is not None:
                 cancel_event.set()
-            if step == 0:
-                if is_rpc and turn_state is not None and turn_state.get("stream_id"):
-                    partial = "".join(turn_state.get("partial_content") or [])
-                    h.append(
-                        {
-                            "role": "assistant",
-                            "content": partial or "[Запрос отменён пользователем]",
-                        }
-                    )
-                    turn_state["history"] = h
-                else:
-                    del h[prev_len:]
+            del h[step_base_len:]
+            if is_rpc and turn_state is not None and turn_state.get("stream_id"):
+                partial = "".join(turn_state.get("partial_content") or [])
+                h.append(
+                    {
+                        "role": "assistant",
+                        "content": partial or "[Запрос отменён пользователем]",
+                    }
+                )
+                turn_state["history"] = h
+            elif step == 0:
+                del h[prev_len:]
             else:
-                del h[step_base_len:]
                 ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
             raise
         except Exception as exc:
@@ -379,12 +378,17 @@ async def _run_turn(
         tool_calls = m.get("tool_calls") or []
         step_call_secrets: list[str] = list(turn_secrets)
         for idx, call in enumerate(tool_calls):
-            if isinstance(call, dict) and isinstance(call.get("function"), dict):
-                if call["function"].get("name") == "assessment_run":
-                    call.setdefault("id", f"call_{step}_{idx}")
-                    step_call_secrets.extend(
-                        extract_assessment_secrets(call["function"].get("arguments"))
-                    )
+            if not isinstance(call, dict):
+                continue
+            raw_id = call.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                call["id"] = f"call_{step}_{idx}"
+            call.setdefault("type", "function")
+            fn = call.get("function")
+            if isinstance(fn, dict) and fn.get("name") == "assessment_run":
+                step_call_secrets.extend(
+                    extract_assessment_secrets(fn.get("arguments"))
+                )
         step_secrets = _build_redaction_secrets(step_call_secrets)
         visible_tool_calls, history_tool_calls = _prepare_visible_tool_calls(
             tool_calls, step_secrets
@@ -448,7 +452,6 @@ async def _run_turn(
                     history_bytes=_history_bytes(h),
                     bypass_state=bypass_state,
                     history_limit=history_limit,
-                    scope_text=raw_scope,
                     redact_secrets=turn_secrets,
                     turn_state=active_turn_state,
                 )
@@ -462,16 +465,31 @@ async def _run_turn(
                 turn_state["cancelled"] = True
             if cancel_event is not None:
                 cancel_event.set()
-            del h[step_base_len:]
-            if step == 0:
+            completed_count = max(0, len(h) - (step_base_len + 1))
+            if completed_count > 0:
+                hist_msg["tool_calls"] = history_tool_calls[:completed_count]
+                ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
+                if is_rpc and turn_state is not None:
+                    turn_state["history"] = h
+                    turn_state["cancelled_assistant_id"] = stream_id
+                    turn_state["cancelled_assistant_content"] = content
+                    turn_state["cancelled_assistant_tool_calls"] = visible_tool_calls[
+                        :completed_count
+                    ]
+            else:
+                del h[step_base_len:]
                 if is_rpc:
-                    h.append({"role": "assistant", "content": "[Запрос отменён пользователем]"})
+                    cancel_content = content or "[Запрос отменён пользователем]"
+                    h.append({"role": "assistant", "content": cancel_content})
                     if turn_state is not None:
                         turn_state["history"] = h
-                else:
+                        turn_state["cancelled_assistant_id"] = stream_id
+                        turn_state["cancelled_assistant_content"] = cancel_content
+                        turn_state["cancelled_assistant_tool_calls"] = []
+                elif step == 0:
                     del h[prev_len:]
-            else:
-                ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
+                else:
+                    ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
             raise
         last_step_had_tools = True
 
@@ -538,7 +556,7 @@ async def _run_cli(
     while True:
         try:
             q = await asyncio.to_thread(input, "> ")
-        except (EOFError, KeyboardInterrupt):
+        except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
             return
         cmd_text = q.strip()
         if not cmd_text:
@@ -563,19 +581,23 @@ async def _run_cli(
             scope_text = scope_fn().strip()
             show(scope_text if scope_text else "SCOPE.md не задан или пуст.")
             continue
-        h, _ = await _run_turn(
-            h,
-            q,
-            registry,
-            chat_fn,
-            call_fn,
-            is_rpc=False,
-            bypass_state=bypass_state,
-            history_limit=history_limit,
-            max_steps=active_max_steps,
-            max_tokens=cli_max_tokens,
-            redact_secrets=active_secrets,
-        )
+        try:
+            h, _ = await _run_turn(
+                h,
+                q,
+                registry,
+                chat_fn,
+                call_fn,
+                is_rpc=False,
+                bypass_state=bypass_state,
+                history_limit=history_limit,
+                max_steps=active_max_steps,
+                max_tokens=cli_max_tokens,
+                redact_secrets=active_secrets,
+            )
+        except asyncio.CancelledError:
+            show("Запрос отменён.")
+            return
 
 
 def _apply_set_api_key(msg: dict, cfg: dict, active_secrets: set[str]) -> bool:
@@ -727,6 +749,9 @@ async def _run_rpc(
                 turn_state: dict = {
                     "stream_id": None,
                     "partial_content": [],
+                    "cancelled_assistant_id": None,
+                    "cancelled_assistant_content": "",
+                    "cancelled_assistant_tool_calls": [],
                     "history": h,
                     "cancelled": False,
                 }
@@ -764,6 +789,7 @@ async def _run_rpc(
                         h = turn_state.get("history", h)
                         ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
                         open_sid = turn_state.get("stream_id")
+                        cancelled_aid = turn_state.get("cancelled_assistant_id")
                         if open_sid:
                             partial = "".join(turn_state.get("partial_content") or [])
                             _emit(
@@ -772,6 +798,22 @@ async def _run_rpc(
                                     "id": open_sid,
                                     "content": partial or "[Запрос отменён пользователем]",
                                     "tool_calls": [],
+                                    "finish_reason": "cancelled",
+                                    "history_bytes": _history_bytes(h),
+                                    "history_limit": active_history_limit,
+                                }
+                            )
+                        elif cancelled_aid:
+                            _emit(
+                                {
+                                    "event": "assistant",
+                                    "id": cancelled_aid,
+                                    "content": turn_state.get(
+                                        "cancelled_assistant_content", ""
+                                    ),
+                                    "tool_calls": turn_state.get(
+                                        "cancelled_assistant_tool_calls", []
+                                    ),
                                     "finish_reason": "cancelled",
                                     "history_bytes": _history_bytes(h),
                                     "history_limit": active_history_limit,

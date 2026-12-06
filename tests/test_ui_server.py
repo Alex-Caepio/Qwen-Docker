@@ -5702,3 +5702,302 @@ class TestP0ServerAssessmentSecurityAndCancelFixes:
         finally:
             isolated_controller.remove_subscriber(q)
 
+
+class TestP1ServerAssessmentAndSyncFixes:
+    """P1 regression tests for set_bypass, assessment_cancel RPC, metadata, reducer, and OpenAPI cancel."""
+
+    def test_p1_set_bypass_preserves_pending_approval_when_allow_bypass_false(
+        self, isolated_controller
+    ):
+        class _RecordingPipe:
+            closed = False
+
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.append(data)
+                return len(data)
+
+            def flush(self):
+                pass
+
+        pipe = _RecordingPipe()
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+            isolated_controller._session["phase"] = "idle"
+            isolated_controller._client_proc = types.SimpleNamespace(stdin=pipe)
+
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "approval_request",
+                "id": "call_mut",
+                "name": "assessment_run",
+                "arguments": {"mode": "api"},
+                "allow_bypass": False,
+            },
+        )
+        st_byp, _ = isolated_controller.set_bypass_permissions(True)
+        assert st_byp == 200
+        state = isolated_controller.get_state()
+        assert state["session"]["flags"]["bypass_permissions"] is True
+        assert state["session"]["phase"] == "waiting_approval"
+        assert state["pending_approval"] is not None
+        assert state["pending_approval"]["id"] == "call_mut"
+        assert state["pending_approval"]["allow_bypass"] is False
+        assert json.loads(pipe.lines[-1]) == {"cmd": "set_bypass", "enabled": True}
+
+        # Non-mutating / allow_bypass=True still clears pending_approval when enabled
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "approval_request",
+                "id": "call_read",
+                "name": "assessment_run",
+                "arguments": {"mode": "http"},
+                "allow_bypass": True,
+            },
+        )
+        st_byp2, _ = isolated_controller.set_bypass_permissions(True)
+        assert st_byp2 == 200
+        state2 = isolated_controller.get_state()
+        assert state2["pending_approval"] is None
+        assert state2["session"]["phase"] == "running_tool"
+
+    def test_p1_rpc_assessment_cancel_event_and_sse_metadata_sync(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            written: list[dict] = []
+            write_done = threading.Event()
+
+            class _Pipe:
+                closed = False
+
+                def write(self, data):
+                    written.append(json.loads(data))
+                    write_done.set()
+                    return len(data)
+
+                def flush(self):
+                    pass
+
+            with isolated_controller._lock:
+                isolated_controller._session_gen = 7
+                isolated_controller._session["status"] = "running"
+                isolated_controller._client_proc = types.SimpleNamespace(stdin=_Pipe())
+
+            entered = threading.Event()
+            seen_cancel: list[bool] = []
+
+            def fake_api_runner(_body, _scope, *, cancel_event=None):
+                entered.set()
+                assert cancel_event is not None and cancel_event.wait(timeout=2.0)
+                seen_cancel.append(cancel_event.is_set())
+                return {
+                    "results": [{"scenario": "ssrf_probe", "status": "cancelled", "detail": "Отменено"}],
+                    "findings": [
+                        {
+                            "rule": "api.ssrf-surface",
+                            "severity": "low",
+                            "title": "SSRF",
+                            "evidence": "POST /items",
+                            "recommendation": "Validate",
+                            "method": "POST",
+                        }
+                    ],
+                    "requests": 1,
+                    "method": "POST",
+                }
+
+            monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", fake_api_runner)
+
+            # Pre-queued cancel via "type" for request_id="req-pre" stays scoped to that request_id
+            isolated_controller._handle_rpc_event(
+                7, {"type": "assessment_cancel", "request_id": "req-wrong"}
+            )
+            isolated_controller._handle_rpc_event(
+                7,
+                {
+                    "event": "assessment_request",
+                    "request_id": "req-live",
+                    "args": {
+                        "mode": "api",
+                        "url": "https://app.example.com/items",
+                        "checks": ["ssrf_probe"],
+                        "parameter": "cb",
+                        "parameter_location": "query",
+                        "field": "webhook",
+                    },
+                },
+            )
+            assert entered.wait(timeout=2.0)
+            # Mismatched request_id must NOT cancel "req-live"
+            isolated_controller._handle_rpc_event(
+                7, {"event": "assessment_cancel", "request_id": "req-other"}
+            )
+            time.sleep(0.03)
+            assert not seen_cancel
+
+            # Matching request_id cancels cleanly and syncs SSE metadata
+            isolated_controller._handle_rpc_event(
+                7, {"event": "assessment_cancel", "request_id": "req-live"}
+            )
+            assert write_done.wait(timeout=2.0)
+            assert seen_cancel == [True]
+            assert not isolated_controller._assessment_lock.locked()
+            assert written[-1]["payload"]["status"] == "cancelled"
+            assert written[-1]["payload"]["cancelled"] is True
+
+            # Verify access metadata (other_url redacted, include_unauth, parameter, parameter_location, field) + finding method
+            monkeypatch.setattr(
+                "qwen_ui_server.controller.run_access_comparison",
+                lambda _b, _s, *, cancel_event=None: {
+                    "results": [{"scenario": "access", "status": "clear", "detail": "ok"}],
+                    "findings": [],
+                    "requests": 3,
+                    "method": "GET",
+                },
+            )
+            st_acc, _ = isolated_controller.run_http_assessment(
+                {
+                    "mode": "access",
+                    "access_kind": "object",
+                    "url": "https://app.example.com/items/1",
+                    "other_url": "https://bob:other-pw-999@app.example.com/items/2?token=other-qsec-888&tab=1",
+                    "include_unauth": True,
+                    "parameter": "item_id",
+                    "parameter_location": "query",
+                    "owner": {"authorization": "Bearer o1"},
+                    "other": {"authorization": "Bearer o2"},
+                },
+                source="chat",
+            )
+            assert st_acc == 200
+
+            finished_events = []
+            while True:
+                try:
+                    ev_name, raw = q.get_nowait()
+                except queue.Empty:
+                    break
+                if ev_name == "assessment_finished":
+                    finished_events.append(json.loads(raw))
+            ev_api = finished_events[0]
+            assert ev_api["parameter"] == "cb"
+            assert ev_api["parameter_location"] == "query"
+            assert ev_api["field"] == "webhook"
+            assert ev_api["findings"][0]["method"] == "POST"
+
+            ev_acc = finished_events[1]
+            assert ev_acc["other_url"] == "https://***@app.example.com/items/2?token=***&tab=1"
+            assert ev_acc["include_unauth"] is True
+            assert ev_acc["parameter"] == "item_id"
+            assert ev_acc["parameter_location"] == "query"
+            assert "other-pw-999" not in json.dumps(ev_acc)
+            assert "other-qsec-888" not in json.dumps(ev_acc)
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_p1_rpc_reducer_on_cancelled_cleans_trailing_unresolved_tool_calls(
+        self, isolated_controller
+    ):
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 4
+            isolated_controller._session["status"] = "running"
+            isolated_controller._session["phase"] = "waiting_approval"
+            isolated_controller._messages = [
+                {"id": "u1", "role": "user", "content": "scan target", "ts": "2026-01-01T00:00:00Z"},
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "content": "Running step 1",
+                    "tool_calls": [
+                        {"id": "tc_done", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "tc_abort", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                    ],
+                    "streaming": False,
+                    "ts": "2026-01-01T00:00:01Z",
+                },
+                {
+                    "id": "tc_done",
+                    "role": "tool",
+                    "name": "a",
+                    "approved": True,
+                    "auto_approved": False,
+                    "content": "ok",
+                    "ts": "2026-01-01T00:00:02Z",
+                },
+                {
+                    "id": "a2",
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "tc_orphan", "type": "function", "function": {"name": "c", "arguments": "{}"}},
+                    ],
+                    "streaming": False,
+                    "ts": "2026-01-01T00:00:03Z",
+                },
+            ]
+            isolated_controller._pending_approval = {
+                "id": "tc_orphan",
+                "name": "c",
+                "arguments": {},
+                "allow_bypass": False,
+            }
+
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            while not q.empty():
+                q.get_nowait()
+            isolated_controller._handle_rpc_event(
+                4, {"event": "cancelled", "message": "Отменено"}
+            )
+            ev_names = []
+            while not q.empty():
+                ev_names.append(q.get_nowait()[0])
+            assert "state" in ev_names
+            state = isolated_controller.get_state()
+            assert state["pending_approval"] is None
+            assert state["session"]["phase"] == "idle"
+            # Empty trailing assistant placeholder popped; user prompt kept; tc_abort stripped, tc_done kept
+            assert [m["id"] for m in state["messages"]] == ["u1", "a1", "tc_done"]
+            assert [tc["id"] for tc in state["messages"][1]["tool_calls"]] == ["tc_done"]
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+    def test_p1_controller_parse_openapi_forwards_cancel_event(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        pre_cancel = threading.Event()
+        pre_cancel.set()
+
+        from qwen_ui_server import controller as ctrl_mod
+
+        called = []
+
+        def fake_fetch(spec_url, scope_text, *, base_url="", cancel_event=None):
+            called.append((spec_url, cancel_event))
+            if cancel_event is not None and cancel_event.is_set():
+                raise ctrl_mod.AssessmentCancelled("Проверка отменена")
+            return {"endpoints": [], "spec_summary": {}}
+
+        monkeypatch.setattr(ctrl_mod, "fetch_and_parse_openapi_spec", fake_fetch)
+        st, payload = isolated_controller.parse_openapi(
+            {"spec_url": "https://app.example.com/openapi.json"},
+            cancel_event=pre_cancel,
+        )
+        assert st == 499
+        assert "отмен" in payload["error"].lower()
+        assert called == [("https://app.example.com/openapi.json", pre_cancel)]
+
+

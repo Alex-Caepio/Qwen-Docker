@@ -1604,6 +1604,24 @@ def test_active_and_access_diagnostics_owasp_cwe_and_zero_secrets(monkeypatch):
         assert sec not in dumped
 
     mode["kind"] = "access"
+    res_acc_diff = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/users/7?api_key=leak",
+            "include_unauth": False,
+            "owner": {"authorization": "Bearer owner-tok"},
+            "other": {"authorization": "Bearer other-tok"},
+        },
+        "## Разрешённые цели\n- https://staging.example.org/api/\n",
+    )
+    diff_diag = res_acc_diff["results"][0]["diagnostics"]
+    assert diff_diag["path"] == "/api/users/7"
+    assert diff_diag["status"] == 403
+    assert diff_diag["baseline_vs_probe"]["baseline_status"] == 200
+    assert diff_diag["baseline_vs_probe"]["probe_status"] == 403
+    assert diff_diag["baseline_vs_probe"]["added_keys"] == ["denied_reason", "extra_err"]
+    assert diff_diag["baseline_vs_probe"]["removed_keys"] == ["owner_only", "secret_note"]
+    assert diff_diag["baseline_vs_probe"]["changed_keys"] == ["role"]
+
     res_acc = run_access_comparison(
         {
             "url": "https://staging.example.org/api/users/7?api_key=leak",
@@ -1615,12 +1633,9 @@ def test_active_and_access_diagnostics_owasp_cwe_and_zero_secrets(monkeypatch):
     )
     acc_diag = res_acc["results"][0]["diagnostics"]
     assert acc_diag["path"] == "/api/users/7"
-    assert acc_diag["status"] == 403
+    assert acc_diag["status"] == 200
     assert acc_diag["baseline_vs_probe"]["baseline_status"] == 200
-    assert acc_diag["baseline_vs_probe"]["probe_status"] == 403
-    assert acc_diag["baseline_vs_probe"]["added_keys"] == ["denied_reason", "extra_err"]
-    assert acc_diag["baseline_vs_probe"]["removed_keys"] == ["owner_only", "secret_note"]
-    assert acc_diag["baseline_vs_probe"]["changed_keys"] == ["role"]
+    assert acc_diag["baseline_vs_probe"]["probe_status"] == 200
     assert res_acc["findings"][0]["owasp_api"] == "API2:2023"
     assert res_acc["findings"][0]["cwe"] == "CWE-287"
     for sec in ("owner-tok", "other-tok", "owner-secret-val", "unauth-secret-val"):
@@ -1878,5 +1893,256 @@ def test_p0_unified_sensitive_headers_blocked_on_http_and_stripped_in_unauth_acc
     assert "authorization" not in unauth_call
     assert unauth_call["x-view"] == "compact"
     assert all(r["status"] == "clear" for r in res["results"])
+
+
+def test_p1_fetch_10s_deadline_converts_5s_timeout_to_assessment_timed_out(monkeypatch):
+    from urllib.error import URLError
+
+    open_calls = []
+
+    class TimeoutClient:
+        def open(self, request, timeout):
+            assert timeout == 5.0
+            open_calls.append(request)
+            raise URLError(TimeoutError("5s socket connect/read timed out"))
+
+    @contextmanager
+    def opener():
+        yield TimeoutClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    res = run_assessment(
+        {"url": "https://staging.example.org/search?q=ok", "parameter": "q", "scenarios": ["cors", "trace"]},
+        "## Разрешённые цели\n- https://staging.example.org/search\n",
+        request_deadline_seconds=10.0,
+        deadline_seconds=30.0,
+    )
+    assert len(open_calls) == 1
+    assert [r["status"] for r in res["results"]] == ["error", "error"]
+    assert res["results"][0]["detail"] == res["results"][1]["detail"]
+
+
+def test_p1_resolve_and_validate_host_dns_cancel_and_timeout(monkeypatch):
+    import socket
+    import threading
+    import time as real_time
+
+    from qwen_ui_server.http_client import RequestCancelledError, resolve_and_validate_host
+
+    release_dns = threading.Event()
+    started_dns = threading.Event()
+
+    def slow_getaddrinfo(*_args, **_kwargs):
+        started_dns.set()
+        release_dns.wait(timeout=2.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
+    try:
+        cancel_ev = threading.Event()
+        timer = threading.Timer(0.04, cancel_ev.set)
+        timer.start()
+        t0 = real_time.monotonic()
+        with pytest.raises(RequestCancelledError):
+            resolve_and_validate_host("slow.example.com", 80, cancel_event=cancel_ev)
+        assert real_time.monotonic() - t0 < 0.8
+        assert started_dns.is_set()
+        timer.join(timeout=1.0)
+
+        t1 = real_time.monotonic()
+        with pytest.raises(TimeoutError):
+            resolve_and_validate_host("slow.example.com", 80, timeout=0.06)
+        assert real_time.monotonic() - t1 < 0.8
+    finally:
+        release_dns.set()
+
+
+def test_p1_setup_vars_embedded_json_post_setup_ip_and_max_http_requests(monkeypatch):
+    import socket
+
+    raw_subst = assessment_runner._substitute_json_text(
+        '{"auth":"Bearer {{tok}}","id":"{{num}}","raw_n":{{num}}}',
+        {"tok": 'ab"cd', "num": "7"},
+        {"tok": 'ab"cd', "num": 7},
+    )
+    assert json.loads(raw_subst) == {"auth": 'Bearer ab"cd', "id": "7", "raw_n": 7}
+
+    # Post-setup resolved private IP literal in SCOPE.md succeeds cleanly
+    connected_addrs = []
+
+    class FakeSocket:
+        def __init__(self, *_a, **_kw):
+            self.calls = 0
+
+        def settimeout(self, *_a):
+            pass
+
+        def setsockopt(self, *_a):
+            pass
+
+        def connect(self, addr):
+            connected_addrs.append(addr)
+
+        def sendall(self, _data):
+            pass
+
+        def makefile(self, _mode, *_a, **_kw):
+            if len(connected_addrs) == 1:
+                body = b'{"ep":"users"}'
+            else:
+                body = b"<html>ok</html>"
+            return io.BytesIO(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + (f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode())
+                + body
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host if host == "10.0.0.5" else "93.184.216.34", port))],
+    )
+    monkeypatch.setattr(socket, "socket", FakeSocket)
+
+    res_setup_ip = run_assessment(
+        {
+            "url": "http://10.0.0.5/api/{{ep}}",
+            "scenarios": ["headers"],
+            "setup_request": {
+                "url": "http://10.0.0.5/api/token",
+                "extract": {"ep": "ep"},
+            },
+        },
+        "## Разрешённые цели\n- http://10.0.0.5/api/\n",
+    )
+    assert connected_addrs == [("10.0.0.5", 80), ("10.0.0.5", 80)]
+    assert res_setup_ip["results"][0]["status"] in ("clear", "finding")
+
+    # MAX_HTTP_REQUESTS=8 enforced when setup_request + all 8 scenarios run
+    monkeypatch.undo()
+    sent_count = {"n": 0}
+
+    class CountClient:
+        def open(self, request, timeout):
+            sent_count["n"] += 1
+            if sent_count["n"] == 1:
+                return FakeResponse(200, {"Content-Type": "application/json"}, b'{"qval":"seed"}')
+            return FakeResponse(200, {"Content-Type": "text/html"}, b"<html>ok</html>")
+
+    @contextmanager
+    def count_opener():
+        yield CountClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", count_opener)
+    res_budget = run_assessment(
+        {
+            "url": "https://staging.example.org/search?q={{qv}}",
+            "parameter": "q",
+            "scenarios": list(assessment_runner.SCENARIOS),
+            "setup_request": {
+                "url": "https://staging.example.org/seed",
+                "extract": {"qv": "qval"},
+            },
+        },
+        "## Разрешённые цели\n- https://staging.example.org/\n",
+    )
+    assert sent_count["n"] == assessment_runner.MAX_HTTP_REQUESTS == 8
+    assert res_budget["requests"] == 8
+    assert res_budget["results"][-1]["status"] == "inconclusive"
+
+
+def test_p1_access_comparison_post_override_skip_error_capture_and_bvp_pairs(monkeypatch):
+    calls = []
+    mode = {"case": "post_no_override"}
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append((request.get_method(), request.full_url, dict(request.header_items())))
+            auth = request.headers.get("Authorization", "")
+            path = urlsplit(request.full_url).path
+            if mode["case"] == "post_no_override":
+                if auth == "Bearer owner":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"ok":true}')
+                return FakeResponse(403, {"Content-Type": "application/json"}, b'{"err":"denied"}')
+            if mode["case"] == "step4_err":
+                if len(calls) == 1:
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"id":1}')
+                if len(calls) == 2:
+                    return FakeResponse(403, {"Content-Type": "application/json"}, b'{"err":"no"}')
+                if len(calls) == 3:
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"id":2,"other_only":1}')
+                raise OSError("step 4 failed")
+            if mode["case"] == "cross_bola":
+                if path.endswith("/1") and auth == "Bearer owner":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"id":1,"role":"owner"}')
+                if path.endswith("/2"):
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"id":2,"item":"secret"}')
+                return FakeResponse(403, {"Content-Type": "application/json"}, b'{"err":"no"}')
+            return FakeResponse(403, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = (
+        "## Разрешённые цели\n- https://staging.example.org/api/\n"
+        "## Разрешённые изменения\n- https://staging.example.org/api/items/1\n"
+    )
+
+    # 1. POST access_kind="function" skips redundant POST+X-HTTP-Method-Override: POST
+    res_no_ov = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/items/1",
+            "access_kind": "function",
+            "request_method": "POST",
+            "body": '{"a":1}',
+            "parameter_location": "json",
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        scope,
+    )
+    assert [c[0] for c in calls] == ["POST", "POST", "GET"]
+    assert res_no_ov["requests"] == 3
+    assert all(obs["role"] != "other_method_override" for obs in res_no_ov["comparison"])
+
+    # 2. Step 4 error captures step 3 (resp_other_own = 200) instead of remaining stuck on step 2 (403)
+    calls.clear()
+    mode["case"] = "step4_err"
+    res_err4 = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/items/1",
+            "other_url": "https://staging.example.org/api/items/2",
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        scope,
+    )
+    assert res_err4["results"][0]["status"] == "error"
+    assert res_err4["results"][0]["diagnostics"]["status"] == 200
+
+    # 3. Cross-ID BOLA finding populates baseline_vs_probe from tested pair (other_own vs owner_on_other)
+    calls.clear()
+    mode["case"] = "cross_bola"
+    res_bola = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/items/1",
+            "other_url": "https://staging.example.org/api/items/2",
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        scope,
+    )
+    bvp_bola = res_bola["results"][0]["diagnostics"]["baseline_vs_probe"]
+    assert res_bola["findings"][0]["rule"] == "active.access-comparison"
+    assert bvp_bola["baseline_status"] == 200
+    assert bvp_bola["probe_status"] == 200
+    assert bvp_bola["added_keys"] == []
+
 
 

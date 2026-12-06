@@ -2183,8 +2183,8 @@ def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
     asyncio.run(_rpc_malformed())
 
 
-def test_p0_mutating_gating_ollama_history_and_redaction_isolation(monkeypatch):
-    """P0 regressions: access/ssrf_probe gating, Ollama dict arguments, pre-clip redaction, and turn isolation."""
+def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
+    """P0 regressions: access/ssrf_probe gating, dict arguments in OpenAI history, pre-clip redaction, and turn isolation."""
     from qwen_client import history as qhistory
 
     events: list[dict] = []
@@ -2472,6 +2472,74 @@ def test_p0_mutating_gating_ollama_history_and_redaction_isolation(monkeypatch):
             await disp_race.close()
 
     asyncio.run(_run_deny_race())
+
+
+def test_p1_timeout_emits_assessment_cancel_schema_sync_and_cred_helpers(monkeypatch):
+    """P1 fixes: timeout emits assessment_cancel, _SETUP_REQUEST_SCHEMA/mode match runner, and body/account/custom_headers helpers handle edge cases."""
+    events: list[dict] = []
+    monkeypatch.setattr(assessment_tools, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc_protocol, "_rpc_emit", events.append)
+
+    # 1) ASSESSMENT_RPC_TIMEOUT emits {"event": "assessment_cancel", "request_id": req_id}
+    async def _test_timeout_cancel():
+        pipe = _TestPipeReader()
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+        try:
+            out, is_err = await assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "http", "url": "https://example.org/slow", "scenarios": ["headers"]},
+                ("rpc", 0),
+                dispatcher=disp,
+                timeout=0.05,
+            )
+            assert is_err is True and "TimeoutError" in out
+            assert disp._pending_assessments == {}
+            req_ev = next(e for e in events if e.get("event") == "assessment_request")
+            cancel_ev = next(e for e in events if e.get("event") == "assessment_cancel")
+            assert cancel_ev["request_id"] == req_ev["request_id"]
+        finally:
+            await disp.close()
+
+    asyncio.run(_test_timeout_cancel())
+
+    # 2) _SETUP_REQUEST_SCHEMA includes method/headers/json_body and mode includes "assessment"
+    params = assessment_tools.TOOL_DEFINITIONS["assessment_run"]["function"]["parameters"]
+    props = params["properties"]
+    assert props["mode"]["enum"] == ["http", "assessment", "access", "api"]
+    assert props["delay_ms"] == {"type": "integer", "minimum": 0, "maximum": 2000}
+    setup_props = props["setup_request"]["properties"]
+    for key in ("method", "request_method", "headers", "custom_headers", "json_body", "body", "extract"):
+        assert key in setup_props
+
+    # 3) _extract_body_keys does not treat base64 strings ending in '=' or '==' as form keys
+    assert assessment_tools._extract_body_keys("eyJhIjoxfQ==") == []
+    assert assessment_tools._extract_body_keys("SGVsbG8gd29ybGQ=") == []
+    assert assessment_tools._extract_body_keys("Basic c2VjcmV0=") == []
+    assert assessment_tools._extract_body_keys("email=a%40b.test&role=user") == ["email", "role"]
+
+    # 4) _account_has_creds ignores benign Accept and checks _SECRET_HEADER_WORDS; has_custom_headers inspects owner/other raw_request
+    assert assessment_tools._account_has_creds({"custom_headers": {"Accept": "application/json"}}) is False
+    assert assessment_tools._account_has_creds(
+        {"raw_request": "GET /me HTTP/1.1\r\nHost: example.org\r\nAccept: application/json\r\n\r\n"}
+    ) is False
+    assert assessment_tools._account_has_creds(
+        {"raw_request": "GET /me HTTP/1.1\r\nHost: example.org\r\nX-Session-Token: s123\r\n\r\n"}
+    ) is True
+
+    pub = assessment_tools.public_assessment_args(
+        {
+            "mode": "access",
+            "url": "https://example.org/item",
+            "owner": {"raw_request": "GET /item HTTP/1.1\r\nHost: example.org\r\nX-Tenant-Id: t1\r\n\r\n"},
+            "other": {"raw_request": "GET /item HTTP/1.1\r\nHost: example.org\r\nX-Session-Token: secret-o\r\n\r\n"},
+        }
+    )
+    assert pub["has_custom_headers"] is True
+    assert pub["has_owner_creds"] is False
+    assert pub["has_other_creds"] is True
+    assert "secret-o" not in json.dumps(pub, ensure_ascii=False)
+
 
 
 

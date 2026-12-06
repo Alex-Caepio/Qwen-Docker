@@ -426,7 +426,14 @@ def test_api_checks_report_inconclusive_for_blocked_or_rate_limited_http_statuse
         "readback_url": READBACK,
         "authorization": f"Bearer {jwt_token()}",
     }, MUTATION_SCOPE)
-    assert all(item["status"] == "inconclusive" for item in result["results"])
+    if code == 429:
+        for item in result["results"]:
+            if item["scenario"] == "rate_limit":
+                assert item["status"] == "clear"
+            else:
+                assert item["status"] == "inconclusive"
+    else:
+        assert all(item["status"] == "inconclusive" for item in result["results"])
     assert result["findings"] == []
 
 
@@ -736,7 +743,7 @@ def test_graphql_type_fallback_suggestions_and_batching(monkeypatch):
             if "a1:" in q:
                 if mode["block_alias"]:
                     return Response(status=400, body=b'{"errors":[{"message":"aliases disabled"}]}')
-                return Response(body=b'{"data":{"a1":"Query","a2":"Query","a3":"Query"}}')
+                return Response(body=json.dumps({"data": {f"a{i}": "Query" for i in range(1, 13)}}).encode())
             return Response(status=400, body=b"{}")
 
     @contextmanager
@@ -1377,7 +1384,7 @@ def test_live_threading_server_api_assessment_all_checks():
                 elif "qwenAuditInvalidField" in q:
                     self._send_json(200, {"errors": [{"message": 'Did you mean "items"?'}]})
                 elif "a1:" in q:
-                    self._send_json(200, {"data": {"a1": "Query", "a2": "Query", "a3": "Query"}})
+                    self._send_json(200, {"data": {f"a{i}": "Query" for i in range(1, 13)}})
                 else:
                     self._send_json(400, {"errors": [{"message": "unknown"}]})
                 return
@@ -1865,6 +1872,332 @@ paths:
     assert requested_urls == [yaml_url, URL]
     assert res_yaml["results"][0]["status"] == "finding"
     assert [f["rule"] for f in res_yaml["findings"]] == ["api.openapi-exposed"]
+
+
+def test_p1_rate_limit_post_method_immediate_429_and_small_page_cap(monkeypatch):
+    calls = []
+    mode = {"kind": "post_missing"}
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            if mode["kind"] == "post_missing":
+                return Response(status=200, body=b'{"ok":true}')
+            if mode["kind"] == "immediate_429":
+                return Response(status=429, body=b'{"error":"slow down"}')
+            if mode["kind"] == "capped_25":
+                from urllib.parse import parse_qs, urlsplit
+                lim = parse_qs(urlsplit(request.full_url).query).get("limit", ["5"])[0]
+                n = 25 if lim == "10000" else 5
+                resp = Response(status=200, body=json.dumps({"items": [{"id": i} for i in range(n)]}).encode())
+                resp.headers["X-RateLimit-Limit"] = "100"
+                return resp
+            return Response(status=200, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    res_post = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "json_body": '{"query":"x"}',
+            "checks": ["rate_limit"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert len(calls) == 4
+    assert all(c.get_method() == "POST" for c in calls)
+    assert res_post["method"] == "POST"
+    assert res_post["findings"][0]["method"] == "POST"
+
+    calls.clear()
+    mode["kind"] = "immediate_429"
+    res_429 = run_api_assessment({"url": URL, "checks": ["rate_limit"]}, SCOPE)
+    assert res_429["requests"] == 1
+    assert res_429["results"][0]["status"] == "clear"
+    assert res_429["findings"] == []
+
+    calls.clear()
+    mode["kind"] = "capped_25"
+    res_cap = run_api_assessment({"url": f"{URL}?limit=5", "checks": ["rate_limit"]}, SCOPE)
+    assert res_cap["results"][0]["status"] == "clear"
+    assert res_cap["findings"] == []
+
+
+def test_p1_ssrf_query_with_json_body_post_canary_and_no_generic_validation_fp(monkeypatch):
+    calls = []
+    mode = {"kind": "generic_422"}
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            from urllib.parse import parse_qs, urlsplit
+            q_val = parse_qs(urlsplit(request.full_url).query).get("cb", [""])[0]
+            if mode["kind"] == "generic_422":
+                if q_val.startswith("ftp://"):
+                    return Response(status=422, body=b'{"detail":[{"msg":"invalid field format"}]}')
+                return Response(status=200, body=b'{"ok":true}')
+            if q_val.startswith("ftp://"):
+                return Response(status=400, body=b'{"error":"unsupported scheme"}')
+            return Response(status=200, body=b'{"fetched":true}')
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    res_no_fp = run_api_assessment(
+        {
+            "url": f"{URL}?cb=https://staging.example.org/cb",
+            "request_method": "POST",
+            "parameter_location": "query",
+            "parameter": "cb",
+            "json_body": '{"note":"keep"}',
+            "checks": ["ssrf_probe"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert len(calls) == 2
+    assert all(c.get_method() == "POST" for c in calls)
+    assert res_no_fp["results"][0]["status"] == "clear"
+    assert res_no_fp["findings"] == []
+
+    calls.clear()
+    mode["kind"] = "scheme_diff"
+    res_post_q = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "parameter_location": "query",
+            "parameter": "cb",
+            "checks": ["ssrf_probe"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert all(c.get_method() == "POST" for c in calls)
+    assert res_post_q["findings"][0]["rule"] == "api.ssrf-surface"
+    assert res_post_q["findings"][0]["method"] == "POST"
+
+
+def test_p1_graphql_alias_threshold_jwt_none_detail_and_executed_method(monkeypatch):
+    mode = {"kind": "gql_3_only"}
+
+    class Client:
+        def open(self, request, timeout):
+            if mode["kind"] == "gql_3_only":
+                payload = json.loads(request.data)
+                if isinstance(payload, list):
+                    return Response(status=400, body=b'{"errors":[{"message":"batch disabled"}]}')
+                q = payload.get("query", "")
+                if "__schema" in q:
+                    return Response(status=400, body=b'{"errors":[{"message":"off"}]}')
+                if "__type(" in q:
+                    return Response(status=400, body=b'{"errors":[{"message":"off"}]}')
+                if "user_" in q:
+                    return Response(status=400, body=b'{"errors":[{"message":"no suggestions"}]}')
+                if "a1:" in q:
+                    return Response(status=200, body=b'{"data":{"a1":"Query","a2":"Query","a3":"Query"}}')
+                return Response(status=400, body=b"{}")
+            if mode["kind"] == "jwt_429":
+                if request.headers.get("Authorization"):
+                    return Response(status=200, body=b'{"user":"alice"}')
+                return Response(status=429, body=b'{"error":"rate limited"}')
+            payload = json.loads(request.data)
+            return Response(status=200, body=json.dumps({"data": payload}).encode())
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    res_gql3 = run_api_assessment({"url": URL, "checks": ["graphql_schema"]}, MUTATION_SCOPE)
+    assert res_gql3["findings"] == []
+    assert res_gql3["results"][0]["status"] == "clear"
+
+    mode["kind"] = "jwt_429"
+    res_jwt = run_api_assessment(
+        {"url": URL, "checks": ["jwt_none"], "authorization": f"Bearer {jwt_token()}"},
+        SCOPE,
+    )
+    assert res_jwt["results"][0]["status"] == "inconclusive"
+    assert "нет базового 2xx" not in res_jwt["results"][0]["detail"]
+    assert "не завершена" in res_jwt["results"][0]["detail"]
+
+    mode["kind"] = "ma_post_default"
+    res_ma = run_api_assessment(
+        {"url": URL, "checks": ["mass_assignment"], "json_body": '{"name":"seed"}'},
+        MUTATION_SCOPE,
+    )
+    assert res_ma["method"] == "POST"
+    assert res_ma["findings"][0]["method"] == "POST"
+
+
+def test_p1_openapi_yaml_block_markdown_merge_refs_security_servers_and_partial_paths(monkeypatch):
+    from qwen_ui_server import openapi_assessment
+    from qwen_ui_server.assessment_runner import AssessmentCancelled
+
+    monkeypatch.setattr(openapi_assessment, "_pyyaml", None)
+
+    markdown_bullets = "\n".join(f"        * bullet item {i} and *bold{i}*" for i in range(45))
+    yaml_spec = f"""openapi: 3.1.0
+info:
+  title: Merged API
+  version: 3.1.0
+servers:
+  - url: https://api.example.org/v1
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  x-common-op: &common_op
+    summary: Shared merged endpoint summary
+    responses:
+      200:
+        description: ok
+  schemas:
+    BaseItem:
+      type: object
+      properties:
+        id:
+          type: integer
+    "My Schema":
+      $ref: "#/components/schemas/BaseItem"
+      properties:
+        extra:
+          type: string
+    StringPrim:
+      allOf:
+        - type: string
+          example: hello_allof
+paths:
+  /public-items:
+    security:
+      - {{}}
+    get:
+      description: |
+        # Heading inside block scalar
+        ---
+        ### Another section
+{markdown_bullets}
+      parameters:
+        -   name: active
+            in: query
+            schema:
+              type: boolean
+              example: true
+        -   name: label
+            in: query
+            schema:
+              $ref: "#/components/schemas/StringPrim"
+      responses:
+        200:
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/My%20Schema"
+  /doc-{{id}}.pdf:
+    servers:
+      - url: https://files.example.org/cdn/v2
+    post:
+      <<: *common_op
+      security:
+        - {{}}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                file_name:
+                  type: string
+                  example: "hello world & more"
+"""
+    parsed = openapi_assessment.parse_openapi_spec(yaml_spec)
+    assert len(parsed["endpoints"]) == 2
+    assert parsed["spec_summary"]["security_schemes"] == [
+        {"name": "bearerAuth", "type": "http", "scheme": "bearer"},
+        {"name": "apiKeyAuth", "type": "apiKey", "in": "header", "param_name": "X-API-Key"},
+    ]
+
+    ep_pub = next(ep for ep in parsed["endpoints"] if ep["path"] == "/public-items")
+    assert ep_pub["sample_query"] == {"active": "true", "label": "hello_allof"}
+    assert ep_pub["response_fields"] == ["extra", "id"]
+
+    ep_doc = next(ep for ep in parsed["endpoints"] if ep["path"] == "/doc-{id}.pdf")
+    assert ep_doc["summary"] == "Shared merged endpoint summary"
+    assert ep_doc["url"] == "https://files.example.org/cdn/v2/doc-{id}.pdf"
+    assert ep_doc["requires_auth"] is False
+    assert ep_doc["sample_body"] == "file_name=hello+world+%26+more"
+
+    # match_openapi_operation handles per-op base-path stripping & partial-segment template
+    m_doc = openapi_assessment.match_openapi_operation(
+        parsed, "https://files.example.org/cdn/v2/doc-42.pdf", "POST"
+    )
+    assert m_doc["matched"] is True
+    assert m_doc["operation"]["path"] == "/doc-{id}.pdf"
+
+    # cancel_event aborts fetch_and_parse_openapi_spec before network
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(AssessmentCancelled):
+        openapi_assessment.fetch_and_parse_openapi_spec(
+            "https://staging.example.org/openapi.yaml",
+            SCOPE + "- https://staging.example.org/openapi.yaml\n",
+            cancel_event=cancel_ev,
+        )
+
+
+def test_p1_yaml_seq_merge_preserves_explicit_keys_in_all_orders(monkeypatch):
+    from qwen_ui_server import openapi_assessment
+
+    monkeypatch.setattr(openapi_assessment, "_pyyaml", None)
+    spec_text = """openapi: 3.0.3
+info:
+  title: Merge Seq Order
+  version: 1.0.0
+components:
+  x-base-param: &base_param
+    name: default_name
+    in: query
+    required: false
+paths:
+  /search:
+    get:
+      parameters:
+        - name: custom_before
+          <<: *base_param
+        - <<: *base_param
+          name: custom_after
+        - name: custom_middle
+          <<: *base_param
+          required: true
+        - <<: *base_param
+      responses:
+        200:
+          description: ok
+"""
+    parsed = openapi_assessment.parse_openapi_spec(spec_text)
+    params = parsed["endpoints"][0]["parameters"]
+    assert [(p["name"], p["in"], p["required"]) for p in params] == [
+        ("custom_before", "query", False),
+        ("custom_after", "query", False),
+        ("custom_middle", "query", True),
+        ("default_name", "query", False),
+    ]
+
+
 
 
 

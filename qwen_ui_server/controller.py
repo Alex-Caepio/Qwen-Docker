@@ -19,6 +19,7 @@ import uuid
 from qwen_common import _SENSITIVE_QUERY_KEYS
 
 from .assessment_runner import (
+    AssessmentCancelled,
     AssessmentInputError,
     AssessmentTimedOut,
     ResponseTooLarge,
@@ -340,7 +341,7 @@ def _sanitize_assessment_output(
                     item.get("recommendation") or "", extra_secrets
                 ),
             }
-            for tag_key in ("owasp_api", "cwe"):
+            for tag_key in ("owasp_api", "cwe", "method"):
                 tag_val = item.get(tag_key)
                 if isinstance(tag_val, str):
                     clean_tag = _clean_assessment_single_line(
@@ -382,6 +383,31 @@ def _build_assessment_meta(
         if mode == "api" and isinstance(raw_checks, list)
         else []
     )
+    raw_param = body.get("parameter")
+    parameter = (
+        _sanitize_assessment_text(raw_param.strip(), extra_secrets)[:64]
+        if isinstance(raw_param, str) and raw_param.strip()
+        else ""
+    )
+    raw_loc = body.get("parameter_location")
+    norm_loc = raw_loc.strip().lower() if isinstance(raw_loc, str) else ""
+    parameter_location = norm_loc if norm_loc in ("query", "json", "form") else ""
+    raw_field = body.get("field")
+    field = (
+        _sanitize_assessment_text(raw_field.strip(), extra_secrets)[:64]
+        if isinstance(raw_field, str) and raw_field.strip()
+        else ""
+    )
+    other_url = (
+        _sanitize_sse_url(body.get("other_url"), extra_secrets, limit=2048)
+        if mode == "access"
+        else ""
+    )
+    include_unauth = (
+        bool(body.get("include_unauth"))
+        if mode == "access" and isinstance(body.get("include_unauth"), bool)
+        else False
+    )
     return {
         "run_id": run_id,
         "source": source,
@@ -390,6 +416,11 @@ def _build_assessment_meta(
         "access_kind": access_kind,
         "scenarios": scenarios,
         "checks": checks,
+        "parameter": parameter,
+        "parameter_location": parameter_location,
+        "field": field,
+        "other_url": other_url,
+        "include_unauth": include_unauth,
     }
 
 
@@ -536,6 +567,9 @@ class AppController:
         self._assessment_cancel_event = threading.Event()
         self._active_assessment: dict | None = None
         self._pending_assessment_cancel: str | None = None
+        self._cancelled_rpc_requests: collections.deque[tuple[int, str]] = (
+            collections.deque(maxlen=64)
+        )
         self._assessment_rpc_ctx = threading.local()
         self._assessment_tool_token = secrets.token_urlsafe(24)
         self._event_bus = EventBus()
@@ -826,6 +860,7 @@ class AppController:
         *,
         source: str | None = None,
         session_gen: int | None = None,
+        request_id: str | None = None,
     ) -> bool:
         """Cancel an in-flight (not yet completed) assessment under self._lock."""
         active = self._active_assessment
@@ -838,10 +873,14 @@ class AppController:
                 act_gen = active.get("session_gen")
                 if act_gen is None or act_gen != session_gen:
                     return False
+            if request_id is not None and active.get("request_id") != request_id:
+                return False
             active["cancel_event"].set()
             self._assessment_cancel_event.set()
             return True
         if self._assessment_lock.locked():
+            if request_id is not None:
+                return False
             if source is None:
                 self._pending_assessment_cancel = "all"
                 return True
@@ -868,6 +907,8 @@ class AppController:
             return 400, {"error": "Неизвестный режим проверки."}
         if not self._assessment_lock.acquire(blocking=False):
             return 409, {"error": "Другая проверка уже выполняется."}
+        eff_gen: int | None = None
+        rpc_req_id = getattr(self._assessment_rpc_ctx, "request_id", None)
         try:
             run_id = uuid.uuid4().hex
             run_cancel_event = threading.Event()
@@ -929,6 +970,21 @@ class AppController:
                     pre_cancelled = True
                 if (
                     norm_source == "chat"
+                    and eff_gen is not None
+                    and rpc_req_id
+                    and (eff_gen, rpc_req_id) in self._cancelled_rpc_requests
+                ):
+                    pre_cancelled = True
+                    self._cancelled_rpc_requests = collections.deque(
+                        (
+                            item
+                            for item in self._cancelled_rpc_requests
+                            if item != (eff_gen, rpc_req_id)
+                        ),
+                        maxlen=64,
+                    )
+                if (
+                    norm_source == "chat"
                     and rpc_gen is not None
                     and rpc_gen != self._session_gen
                 ):
@@ -943,6 +999,7 @@ class AppController:
                     "run_id": run_id,
                     "source": norm_source,
                     "session_gen": eff_gen,
+                    "request_id": rpc_req_id if norm_source == "chat" else None,
                     "cancel_event": run_cancel_event,
                     "completed": False,
                 }
@@ -1084,6 +1141,15 @@ class AppController:
             with self._lock:
                 self._active_assessment = None
                 self._pending_assessment_cancel = None
+                if eff_gen is not None and rpc_req_id:
+                    self._cancelled_rpc_requests = collections.deque(
+                        (
+                            item
+                            for item in self._cancelled_rpc_requests
+                            if item != (eff_gen, rpc_req_id)
+                        ),
+                        maxlen=64,
+                    )
             self._assessment_lock.release()
 
     def cancel_http_assessment(self) -> dict:
@@ -1105,7 +1171,9 @@ class AppController:
         """Return the canonical assessment catalog from the runner."""
         return copy.deepcopy(get_assessment_catalog())
 
-    def parse_openapi(self, body: dict) -> tuple[int, dict]:
+    def parse_openapi(
+        self, body: dict, *, cancel_event: threading.Event | None = None
+    ) -> tuple[int, dict]:
         """Parse an OpenAPI/Swagger spec from text or an explicitly scoped URL."""
         if self._shutdown_event.is_set():
             return 503, {"error": "Сервер завершает работу"}
@@ -1149,7 +1217,10 @@ class AppController:
                     spec_url,
                     scope_text,
                     base_url=base_url,
+                    cancel_event=cancel_event or self._shutdown_event,
                 )
+        except AssessmentCancelled as exc:
+            return 499, {"error": _sanitize_assessment_text(str(exc), known_secrets)}
         except (AssessmentInputError, SSRFBlockedError, ResponseTooLarge, ValueError) as exc:
             return 400, {"error": _sanitize_assessment_text(str(exc), known_secrets)}
         except AssessmentTimedOut as exc:
@@ -1806,14 +1877,39 @@ class AppController:
 
     def _handle_rpc_event(self, gen: int, ev: dict) -> None:
         if isinstance(ev, dict):
-            event_name = ev.get("event")
+            event_name = ev.get("event") or ev.get("type")
             if event_name == "assessment_request":
                 self._handle_assessment_request_event(gen, ev)
                 return
             if event_name == "assessment_catalog_request":
                 self._handle_assessment_catalog_request_event(gen, ev)
                 return
+            if event_name == "assessment_cancel":
+                self._handle_assessment_cancel_event(gen, ev)
+                return
         self._rpc_reducer.handle_event(gen, ev)
+
+    def _handle_assessment_cancel_event(self, gen: int, ev: dict) -> None:
+        """Cancel an in-flight or queued chat assessment matching (gen, request_id)."""
+        request_id = ev.get("request_id")
+        if not isinstance(request_id, str) or not request_id.strip():
+            return
+        with self._lock:
+            if gen != self._session_gen or self._shutdown_event.is_set():
+                return
+            key = (gen, request_id)
+            if key not in self._cancelled_rpc_requests:
+                self._cancelled_rpc_requests.append(key)
+            cancelled = self._cancel_active_assessment_unlocked(
+                source="chat",
+                session_gen=gen,
+                request_id=request_id,
+            )
+            if cancelled:
+                self._append_log_unlocked(
+                    "assessment",
+                    "Запрошена отмена активной проверки из чата (таймаут/отмена клиента).",
+                )
 
     def _handle_assessment_catalog_request_event(self, gen: int, ev: dict) -> None:
         """Reply to a chat assessment_catalog_request RPC event on container stdin."""
@@ -1871,6 +1967,7 @@ class AppController:
                 if gen != self._session_gen or self._shutdown_event.is_set():
                     return
             self._assessment_rpc_ctx.session_gen = gen
+            self._assessment_rpc_ctx.request_id = request_id
             try:
                 status, payload = self.run_http_assessment(args, source="chat")
             except Exception as exc:
@@ -1880,6 +1977,7 @@ class AppController:
                 }
             finally:
                 self._assessment_rpc_ctx.session_gen = None
+                self._assessment_rpc_ctx.request_id = None
             self._send_rpc_cmd(
                 {
                     "cmd": "assessment_result",
@@ -2109,6 +2207,7 @@ class AppController:
                     self._session["status"] == "running"
                     and enabled
                     and self._pending_approval is not None
+                    and self._pending_approval.get("allow_bypass", True) is not False
                 ):
                     pa = self._pending_approval
                     call_id = pa.get("id")

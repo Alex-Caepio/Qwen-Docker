@@ -17,21 +17,40 @@ import {
   sanitizeSpecSummary,
 } from "./modules/assessment_helpers.js";
 
+function fnv1aHex(text) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const s = String(text ?? "");
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code + i;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
 export function toSarif(report) {
   const assets = Array.isArray(report?.assets) ? report.assets : [];
   const findings = Array.isArray(report?.findings) ? report.findings : [];
   const checks = Array.isArray(report?.checks) ? report.checks : [];
-  const assetNameById = new Map(assets.map((asset) => [asset?.id, asset?.name || ""]));
+  const validFindings = findings.filter((item) => item && typeof item === "object");
+  const assetNameById = new Map(
+    assets
+      .filter((asset) => asset && typeof asset === "object")
+      .map((asset) => [asset.id, typeof asset.name === "string" ? asset.name : ""])
+  );
 
   const ruleMap = new Map();
-  for (const item of findings) {
-    if (!item || typeof item !== "object") continue;
-    const ruleId = String(item.rule || "UNKNOWN");
+  for (const item of validFindings) {
+    const ruleId = String(item.rule || "UNKNOWN").trim() || "UNKNOWN";
     let entry = ruleMap.get(ruleId);
     if (!entry) {
+      const shortDesc = typeof item.title === "string" && item.title.trim() ? item.title.trim() : ruleId;
       entry = {
         id: ruleId,
-        shortDescription: String(item.title || ruleId),
+        shortDescription: shortDesc,
         tags: new Set(),
       };
       ruleMap.set(ruleId, entry);
@@ -54,13 +73,19 @@ export function toSarif(report) {
   });
 
   const levels = { critical: "error", high: "error", medium: "warning", low: "note", info: "none" };
-  const results = findings.map((item) => {
+  const results = validFindings.map((item) => {
+    const ruleId = String(item.rule || "UNKNOWN").trim() || "UNKNOWN";
+    const assetName = assetNameById.get(item.assetId) || "";
+    const rawSeverity = typeof item.severity === "string" ? item.severity.trim().toLowerCase() : "";
     const props = {
-      asset: assetNameById.get(item.assetId) || "",
-      status: item.status || "",
-      recommendation: item.recommendation || "",
+      asset: assetName,
+      status: typeof item.status === "string" ? item.status : "",
+      recommendation: typeof item.recommendation === "string" ? item.recommendation : "",
       source: typeof item.source === "string" ? item.source : "",
     };
+    if (Object.hasOwn(SEVERITIES, rawSeverity)) {
+      props.severity = rawSeverity;
+    }
     const targetUrl = sanitizeNonSecretUrl(item.target_url || "");
     if (targetUrl) props.target_url = targetUrl;
     const method = sanitizeCheckMethod(item.method || "");
@@ -70,10 +95,32 @@ export function toSarif(report) {
     const cwe = sanitizeFindingTag(item.cwe, 48);
     if (cwe) props.cwe = cwe;
 
+    const titleText = typeof item.title === "string" ? item.title.trim() : "";
+    const evidenceText = typeof item.evidence === "string" ? item.evidence.trim() : "";
+    const messageText = [titleText, evidenceText].filter(Boolean).join("\n") || ruleId;
+    const artifactUri =
+      targetUrl ||
+      (assetName && /^https?:\/\//i.test(assetName)
+        ? sanitizeNonSecretUrl(assetName) || assetName
+        : assetName
+          ? `asset://${encodeURIComponent(assetName)}`
+          : "assessment://target");
+    const location = {
+      physicalLocation: {
+        artifactLocation: { uri: artifactUri },
+      },
+      ...(assetName ? { logicalLocations: [{ name: assetName, kind: "asset" }] } : {}),
+    };
+    const fingerprintInput = [ruleId, method, targetUrl || assetName, titleText, evidenceText].join("\u0000");
+
     return {
-      ruleId: item.rule,
-      level: levels[item.severity] || "warning",
-      message: { text: `${item.title}\n${item.evidence}` },
+      ruleId,
+      level: levels[rawSeverity] || "warning",
+      message: { text: messageText },
+      locations: [location],
+      partialFingerprints: {
+        "qwenAssessment/v1": fnv1aHex(fingerprintInput),
+      },
       properties: props,
     };
   });

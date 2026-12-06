@@ -380,6 +380,13 @@ class MockElement {
     this.listeners.get(type).push(fn);
   }
 
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+
   dispatchEvent(ev) {
     const eventObj =
       ev && typeof ev === "object"
@@ -550,8 +557,14 @@ function installMockDom({
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    },
     dispatchEvent(ev) {
-      for (const fn of docListeners.get(ev.type) || []) fn(ev);
+      for (const fn of [...(docListeners.get(ev.type) || [])]) fn(ev);
     },
   };
 
@@ -606,8 +619,14 @@ function installMockDom({
       if (!winListeners.has(type)) winListeners.set(type, []);
       winListeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    },
     dispatchEvent(ev) {
-      for (const fn of winListeners.get(ev.type) || []) fn(ev);
+      for (const fn of [...(winListeners.get(ev.type) || [])]) fn(ev);
     },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     requestAnimationFrame: (cb) => setTimeout(cb, 0),
@@ -736,12 +755,16 @@ import {
   buildApiHeaders,
   connectSSE,
   createSseFrameParser,
+  fetchState,
   getAuthToken,
   getCsrfToken,
   initAuthToken,
+  isCookielessMode,
   readJsonResponse,
   resetTransportStateForTest,
+  setCookielessMode,
   submitReauthToken,
+  verifyCookieRejection,
 } from "../web/modules/transport.js";
 import {
   flushStreamingUpdates,
@@ -773,6 +796,7 @@ import {
   renderHeader,
   renderHealth,
   renderMcpTools,
+  renderPhaseBanner,
   renderSessionAndBudget,
 } from "../web/modules/views.js";
 import {
@@ -820,8 +844,12 @@ import {
 import {
   findMatchingAsset,
   normalizeChatAssessmentEvent,
+  parseOpenApiSpecRequest,
   readJsonFile,
   sanitizeNonSecretPath,
+  sanitizeSpecSummary,
+  stripSecretsFromCustomHeaders,
+  stripSecretsFromRawRequest,
 } from "../web/modules/assessment_helpers.js";
 import {
   DEFAULT_STATE,
@@ -1059,6 +1087,7 @@ function installAssessmentDom(env) {
     ["assessment-openapi-panel", "details"],
     ["assessment-openapi-spec", "textarea", {}, "assessment-openapi-panel"],
     ["assessment-openapi-file", "input", { type: "file" }, "assessment-openapi-panel"],
+    ["assessment-openapi-url", "input", { type: "url" }, "assessment-openapi-panel"],
     ["assessment-openapi-base-url", "input", { type: "url" }, "assessment-openapi-panel"],
     ["assessment-openapi-parse", "button", {}, "assessment-openapi-panel"],
     ["assessment-openapi-message", "p", {}, "assessment-openapi-panel"],
@@ -1097,6 +1126,7 @@ function installAssessmentDom(env) {
     ["assessment-active-start-queue", "button", {}, "assessment-active-fields"],
     ["assessment-active-pause-queue", "button", {}, "assessment-active-fields"],
     ["assessment-active-resume-queue", "button", {}, "assessment-active-fields"],
+    ["assessment-active-cancel", "button", { type: "button", disabled: true }, "assessment-active-fields"],
     ["assessment-active-cancel-queue", "button", { disabled: true }, "assessment-active-fields"],
     ["assessment-active-message", "p"],
     ["assessment-active-results", "ol"],
@@ -1114,6 +1144,7 @@ function installAssessmentDom(env) {
     ["assessment-access-other-cookie", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-include-unauth", "input", { type: "checkbox" }, "assessment-access-fields"],
     ["assessment-access-delay", "input", { type: "number", value: "250" }, "assessment-access-fields"],
+    ["assessment-access-cancel", "button", { type: "button", disabled: true }, "assessment-access-fields"],
     ["assessment-access-message", "p"],
     ["assessment-access-results", "ol"],
     ["assessment-api-form", "form"],
@@ -1130,6 +1161,7 @@ function installAssessmentDom(env) {
     ["assessment-api-field", "input", { type: "text" }, "assessment-api-fields"],
     ["assessment-api-readback-url", "input", { type: "url" }, "assessment-api-fields"],
     ["assessment-api-delay", "input", { type: "number", value: "250" }, "assessment-api-fields"],
+    ["assessment-api-cancel", "button", { type: "button", disabled: true }, "assessment-api-fields"],
     ["assessment-api-message", "p"],
     ["assessment-api-results", "ol"],
     ["assessment-import", "button"],
@@ -1391,6 +1423,60 @@ describe("assessment_exports.js", () => {
     assert.ok(!html.includes("secret123"));
     assert.ok(!html.includes("api_key=leak"));
   });
+
+  it("toSarif handles null/malformed reports, consistent UNKNOWN rule fallback, locations, partialFingerprints, and sarifFindings round-trip", () => {
+    const emptySarif = toSarif(null);
+    assert.equal(emptySarif.version, "2.1.0");
+    assert.deepEqual(emptySarif.runs[0].tool.driver.rules, []);
+    assert.deepEqual(emptySarif.runs[0].results, []);
+    assert.equal(emptySarif.runs[0].properties.checkCount, 0);
+    assert.equal(emptySarif.runs[0].properties.findingCount, 0);
+
+    const malformed = {
+      version: 1,
+      assets: [{ id: "a1", name: "https://api.example.org", scope: "" }],
+      findings: [
+        null,
+        "not-an-object",
+        {
+          id: "f-min",
+          assetId: "a1",
+          source: "active",
+          rule: "   ",
+          severity: "high",
+          title: "",
+          evidence: "",
+          recommendation: "Enforce strict auth checks",
+          target_url: "https://api.example.org/v1/admin?token=secret-tok&role=admin",
+          method: "post",
+          status: "open",
+        },
+      ],
+      checks: [],
+    };
+    const sarif = toSarif(malformed);
+    assert.equal(sarif.runs[0].tool.driver.rules.length, 1);
+    assert.equal(sarif.runs[0].tool.driver.rules[0].id, "UNKNOWN");
+    assert.equal(sarif.runs[0].results.length, 1);
+
+    const res = sarif.runs[0].results[0];
+    assert.equal(res.ruleId, "UNKNOWN");
+    assert.equal(res.level, "error");
+    assert.equal(res.message.text.includes("undefined"), false);
+    assert.equal(res.locations[0].physicalLocation.artifactLocation.uri, "https://api.example.org/v1/admin?token=%5BREDACTED%5D&role=admin");
+    assert.equal(res.locations[0].logicalLocations[0].name, "https://api.example.org");
+    assert.equal(res.locations[0].logicalLocations[0].kind, "asset");
+    assert.ok(typeof res.partialFingerprints?.["qwenAssessment/v1"] === "string" && res.partialFingerprints["qwenAssessment/v1"].length > 0);
+    assert.equal(res.properties.severity, "high");
+
+    const parsed = sarifFindings(sarif);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].rule, "UNKNOWN");
+    assert.equal(parsed[0].severity, "high");
+    assert.equal(parsed[0].recommendation, "Enforce strict auth checks");
+    assert.equal(parsed[0].method, "POST");
+    assert.equal(parsed[0].target_url, "https://api.example.org/v1/admin?token=%5BREDACTED%5D&role=admin");
+  });
 });
 
 describe("markdown.js", () => {
@@ -1549,6 +1635,72 @@ describe("state.js, flags.js & security_hints.js", () => {
     assert.equal(store.activeAssessment, null);
     assert.equal(store.lastAssessmentEvent?.event, "assessment_finished");
     assert.equal(seenEvents.length, 2);
+  });
+
+  it("applyIncrementalEvent enforces monotonic lastAssessmentSeq independently of lastStateSeq and clears on mismatched or missing run_id", () => {
+    assert.equal(
+      applyIncrementalEvent("assessment_started", {
+        state_seq: 10,
+        run_id: "run-10",
+        source: "chat",
+        mode: "api",
+        url: "https://staging.example.org/api/orders",
+        status: "running",
+      }),
+      true
+    );
+    assert.equal(store.lastAssessmentSeq, 10);
+    assert.equal(store.activeAssessment?.run_id, "run-10");
+
+    // Stale assessment event with smaller state_seq is rejected
+    assert.equal(
+      applyIncrementalEvent("assessment_started", {
+        state_seq: 9,
+        run_id: "run-9",
+        source: "chat",
+        mode: "http",
+        url: "https://staging.example.org/stale",
+        status: "running",
+      }),
+      false
+    );
+    assert.equal(store.activeAssessment?.run_id, "run-10");
+
+    // Independent chat state_seq below lastAssessmentSeq is still accepted
+    assert.equal(
+      applyState({
+        state_seq: 5,
+        session: { status: "running", phase: "running_tool" },
+        messages: [],
+      }),
+      true
+    );
+    assert.equal(store.lastStateSeq, 5);
+
+    // assessment_finished for a different run_id must not clear activeAssessment for run-10
+    assert.equal(
+      applyIncrementalEvent("assessment_finished", {
+        state_seq: 11,
+        run_id: "other-run",
+        source: "chat",
+        mode: "api",
+        status: "completed",
+      }),
+      true
+    );
+    assert.equal(store.activeAssessment?.run_id, "run-10");
+
+    // assessment_finished without run_id clears activeAssessment cleanly
+    assert.equal(
+      applyIncrementalEvent("assessment_finished", {
+        state_seq: 12,
+        source: "chat",
+        mode: "api",
+        status: "completed",
+      }),
+      true
+    );
+    assert.equal(store.activeAssessment, null);
   });
 
   it("preserveActiveStreamDeltas keeps longer active streamed content across stale snapshot polls", () => {
@@ -1843,6 +1995,59 @@ describe("transport.js", () => {
     assert.equal(received[0].payload.run_id, "chat-sse-1");
     peerChannel.close();
   });
+
+  it("verifyCookieRejection switches cookielessMode on 401/403 and fetchState deduplicates concurrent requests", async () => {
+    domEnv.restore();
+    domEnv = installMockDom({ search: "", cookieEnabled: true });
+    installWorkbenchElements(domEnv);
+    resetTransportStateForTest();
+    initAuthToken();
+    assert.equal(isCookielessMode(), false);
+
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ error: "Auth required" }), { status: 401 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+    const rejected = await verifyCookieRejection();
+    assert.deepEqual(rejected, { rejected: true, reachable: true });
+    setCookielessMode(true);
+    assert.equal(isCookielessMode(), true);
+
+    resetTransportStateForTest();
+    setCookielessMode(false);
+    let stateFetchCount = 0;
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") {
+        stateFetchCount += 1;
+        if (stateFetchCount === 1) await firstGate;
+        return new Response(
+          JSON.stringify({ state_seq: stateFetchCount, csrf_token: `csrf-${stateFetchCount}` }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const p1 = fetchState({ quiet: true });
+    const p2 = fetchState({ quiet: true });
+    assert.equal(stateFetchCount, 1);
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, true);
+    assert.equal(r2, true);
+    assert.equal(getCsrfToken(), "csrf-1");
+
+    const r3 = await fetchState({ quiet: true });
+    assert.equal(stateFetchCount, 2);
+    assert.equal(r3, true);
+    assert.equal(getCsrfToken(), "csrf-2");
+  });
 });
 
 describe("messages.js", () => {
@@ -2116,6 +2321,38 @@ describe("messages.js", () => {
     assert.match(card.textContent, /role, is_admin \(всего 3\)/);
     assert.match(card.textContent, /deadbeef1234/);
     assert.match(card.textContent, /owner: HTTP 200 \(95 Б\)/);
+  });
+
+  it("renderMessages redacts secret query parameters in assessment_run url and other_url", () => {
+    store.state.messages = [
+      {
+        id: "t-assess-secret-urls",
+        role: "tool",
+        name: "assessment_run",
+        arguments: {
+          mode: "access",
+          request_method: "GET",
+          url: "https://staging.example.org/api/orders/1?api_key=leak-primary&view=full",
+          other_url: "https://staging.example.org/api/orders/2?token=leak-other&tab=items",
+          openapi_url: "https://staging.example.org/openapi.json?secret=leak-spec&v=1",
+        },
+        content: JSON.stringify({
+          requests: 2,
+          mode: "access",
+          results: [{ scenario: "access", status: "clear", detail: "HTTP 403" }],
+          findings: [],
+        }),
+        approved: true,
+      },
+    ];
+    renderMessages();
+    const card = els.messagesList.children[0];
+    assert.equal(card.textContent.includes("leak-primary"), false);
+    assert.equal(card.textContent.includes("leak-other"), false);
+    assert.equal(card.textContent.includes("leak-spec"), false);
+    assert.match(card.querySelector(".tool-arg-preview").textContent, /api_key=%5BREDACTED%5D/);
+    assert.match(card.textContent, /secret=%5BREDACTED%5D/);
+    assert.match(card.textContent, /Другой URL: https:\/\/staging\.example\.org\/api\/orders\/2\?token=%5BREDACTED%5D&tab=items/);
   });
 });
 
@@ -2628,6 +2865,19 @@ describe("views.js", () => {
       assert.equal(els.composerKeyWarning.hidden, true);
       assert.equal(els.composerSendBtn.disabled, false);
     }
+  });
+
+  it("renderPhaseBanner surfaces active chat assessment mode during running_tool phase", () => {
+    store.state.session = { status: "running", phase: "running_tool" };
+    store.activeAssessment = {
+      run_id: "chat-run-42",
+      source: "chat",
+      mode: "api",
+      url: "https://staging.example.org/api/orders",
+    };
+    renderPhaseBanner();
+    assert.equal(els.phaseBanner.hidden, false);
+    assert.match(els.phaseBannerSub.textContent, /проверка \(api\)/i);
   });
 });
 
@@ -4521,6 +4771,44 @@ describe("assessment.js", () => {
     assert.equal(normChat.comparison.length, 1);
     assert.equal(normChat.spec_summary.endpoint_count, 5);
 
+    // 2b. normalizeChatAssessmentEvent forwards full retest metadata (mode, parameter, parameter_location, field, other_url, include_unauth)
+    const chatRetestNorm = normalizeChatAssessmentEvent({
+      source: "chat",
+      mode: "api",
+      url: "https://staging.example.org/api/orders/1?api_key=leak-chat-1",
+      parameter: "order.status",
+      parameter_location: "json",
+      field: "role",
+      access_kind: "object",
+      other_url: "https://staging.example.org/api/orders/2?token=leak-chat-2",
+      include_unauth: true,
+      checks: ["mass_assignment"],
+      requests: 3,
+      results: [{ scenario: "mass_assignment", status: "finding", detail: "Accepted extra field" }],
+      findings: [
+        {
+          rule: "api.mass-assignment",
+          severity: "medium",
+          title: "BOPLA from chat",
+          evidence: "role field modified",
+          recommendation: "Enforce allowlist",
+        },
+      ],
+      timestamp: "2026-12-06T12:05:00.000Z",
+    });
+    assert.equal(chatRetestNorm.findings.length, 1);
+    assert.equal(chatRetestNorm.findings[0].method, "POST");
+    assert.equal(chatRetestNorm.findings[0].parameter, "order.status");
+    assert.equal(chatRetestNorm.findings[0].parameter_location, "json");
+    assert.equal(chatRetestNorm.findings[0].field, "role");
+    assert.equal(chatRetestNorm.findings[0].access_kind, "object");
+    assert.equal(
+      chatRetestNorm.findings[0].other_url,
+      "https://staging.example.org/api/orders/2?token=%5BREDACTED%5D"
+    );
+    assert.equal(chatRetestNorm.findings[0].include_unauth, true);
+    assert.deepEqual(chatRetestNorm.findings[0].checks, ["mass_assignment"]);
+
     // 3. UI renders clear/finding detail + diagnostics + comparison in active/history panels and preserves across asset switches
     globalThis.fetch = async (url) => {
       if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-p2" }), { status: 200 });
@@ -5114,5 +5402,567 @@ describe("assessment.js", () => {
       sanitizeNonSecretPath("/callback?x-api-key=secret123&sid=abc&view=full"),
       "/callback?x-api-key=%5BREDACTED%5D&sid=%5BREDACTED%5D&view=full"
     );
+  });
+
+  it("P1 single-run cancel buttons abort fetch and wait for cancelAssessment before unlocking, and cancelAssessment/parseOpenApiSpecRequest retry stale CSRF on 403", async () => {
+    initAuthToken();
+    // Seed cached CSRF token so cancelAssessment hits a stale-CSRF 403 on first POST
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ csrf_token: "csrf-stale-0" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    await apiGet("/api/state");
+
+    // 1. Stale CSRF 403 retry in cancelAssessment and parseOpenApiSpecRequest
+    let cancelAttempts = 0;
+    let stateRefreshes = 0;
+    const cancelRes = await cancelAssessment({
+      fetchImpl: async (url, init = {}) => {
+        if (url === "/api/state") {
+          stateRefreshes += 1;
+          return new Response(JSON.stringify({ csrf_token: `csrf-refreshed-${stateRefreshes}` }), { status: 200 });
+        }
+        cancelAttempts += 1;
+        if (cancelAttempts === 1) {
+          assert.equal(init.headers["X-Qwen-CSRF"], "csrf-stale-0");
+          return new Response(JSON.stringify({ error: "Invalid CSRF" }), { status: 403 });
+        }
+        assert.equal(init.headers["X-Qwen-CSRF"], "csrf-refreshed-1");
+        return new Response(JSON.stringify({ ok: true, cancelling: true }), { status: 200 });
+      },
+    });
+    assert.deepEqual(cancelRes, { ok: true, cancelling: true });
+    assert.equal(cancelAttempts, 2);
+
+    let parseAttempts = 0;
+    const parsedSpec = await parseOpenApiSpecRequest(
+      { spec_text: '{"openapi":"3.0.1"}' },
+      {
+        fetchImpl: async (url, init = {}) => {
+          if (url === "/api/state") {
+            stateRefreshes += 1;
+            return new Response(JSON.stringify({ csrf_token: `csrf-refreshed-${stateRefreshes}` }), { status: 200 });
+          }
+          parseAttempts += 1;
+          if (parseAttempts === 1) {
+            assert.equal(init.headers["X-Qwen-CSRF"], "csrf-refreshed-1");
+            return new Response(JSON.stringify({ error: "Stale CSRF" }), { status: 403 });
+          }
+          assert.equal(init.headers["X-Qwen-CSRF"], "csrf-refreshed-2");
+          return new Response(JSON.stringify({ ok: true, endpoints: [], spec_summary: {} }), { status: 200 });
+        },
+      }
+    );
+    assert.equal(parsedSpec.ok, true);
+    assert.equal(parseAttempts, 2);
+
+    // 2. Single-run cancel buttons (active, access, api) and queue cancel wait for /api/assessment/cancel
+    let activeRunSignal = null;
+    let releaseCancelGate = null;
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-single-cancel" }), { status: 200 });
+      }
+      if (url === "/api/events") {
+        return new Response("", { status: 200 });
+      }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url === "/api/assessment/cancel") {
+        await new Promise((resolve) => {
+          releaseCancelGate = resolve;
+        });
+        return new Response(JSON.stringify({ ok: true, cancelling: true }), { status: 200 });
+      }
+      if (url === "/api/assessment/run") {
+        activeRunSignal = init.signal || null;
+        return await new Promise((_, reject) => {
+          if (activeRunSignal) {
+            if (activeRunSignal.aborted) {
+              reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+              return;
+            }
+            activeRunSignal.addEventListener("abort", () => {
+              reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+            });
+          }
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    initAssessmentPage({ initAuth: true, enableLiveSync: false });
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // 2a. Active single-run cancel
+    const activeSubmitBtn = domEnv.byId.get("assessment-active-form").querySelector('button[type="submit"]');
+    const accessSubmitBtn = domEnv.byId.get("assessment-access-form").querySelector('button[type="submit"]');
+    const apiSubmitBtn = domEnv.byId.get("assessment-api-form").querySelector('button[type="submit"]');
+    domEnv.byId.get("assessment-active-url").value = "https://staging.example.org/search";
+    domEnv.byId.get("assessment-active-form").dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 10));
+    const activeCancelBtn = domEnv.byId.get("assessment-active-cancel");
+    assert.equal(activeCancelBtn.disabled, false);
+    assert.equal(activeSubmitBtn.disabled, true);
+    activeCancelBtn.click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(activeRunSignal?.aborted, true);
+    assert.equal(activeCancelBtn.disabled, true);
+    assert.equal(activeSubmitBtn.disabled, true);
+    releaseCancelGate();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(activeSubmitBtn.disabled, false);
+    assert.match(domEnv.byId.get("assessment-active-message").textContent, /отмен/i);
+
+    // 2b. Access single-run cancel
+    releaseCancelGate = null;
+    domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/orders/1";
+    domEnv.byId.get("assessment-access-form").dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 10));
+    const accessCancelBtn = domEnv.byId.get("assessment-access-cancel");
+    assert.equal(accessCancelBtn.disabled, false);
+    assert.equal(accessSubmitBtn.disabled, true);
+    accessCancelBtn.click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(activeRunSignal?.aborted, true);
+    assert.equal(accessSubmitBtn.disabled, true);
+    releaseCancelGate();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(accessSubmitBtn.disabled, false);
+
+    // 2c. API single-run cancel
+    releaseCancelGate = null;
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/users";
+    const apiBox = domEnv.byId.get("assessment-api-checks-box");
+    const firstApiCb = apiBox.querySelector('input[type="checkbox"]');
+    firstApiCb.checked = true;
+    domEnv.byId.get("assessment-api-form").dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 10));
+    const apiCancelBtn = domEnv.byId.get("assessment-api-cancel");
+    assert.equal(apiCancelBtn.disabled, false);
+    assert.equal(apiSubmitBtn.disabled, true);
+    apiCancelBtn.click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(activeRunSignal?.aborted, true);
+    assert.equal(apiSubmitBtn.disabled, true);
+    releaseCancelGate();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(apiSubmitBtn.disabled, false);
+
+    // 2d. Queue cancel awaits cancelAssessment() before clearing busy state
+    releaseCancelGate = null;
+    domEnv.byId.get("assessment-active-queue").value =
+      "https://staging.example.org/q1\nhttps://staging.example.org/q2";
+    domEnv.byId.get("assessment-active-start-queue").click();
+    await new Promise((r) => setTimeout(r, 10));
+    const qCancelBtn = domEnv.byId.get("assessment-active-cancel-queue");
+    assert.equal(qCancelBtn.disabled, false);
+    qCancelBtn.click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(domEnv.byId.get("assessment-active-start-queue").disabled, true);
+    releaseCancelGate();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(domEnv.byId.get("assessment-active-start-queue").disabled, false);
+  });
+
+  it("P1 strips secrets from raw requests/headers, enforces MAX_CHECKS/finding limits & verified guard, and rejects SARIF import if asset is deleted mid-read", async () => {
+    const cleanedRaw = stripSecretsFromRawRequest(
+      "POST /api/users HTTP/1.1\nHost: api.example.org\nAuthorization: Bearer top-secret\nCookie: sid=abc\nX-Api-Key: secret-key\nContent-Type: application/json\n\n{\"name\":\"alice\"}"
+    );
+    assert.equal(cleanedRaw.includes("top-secret"), false);
+    assert.equal(cleanedRaw.includes("sid=abc"), false);
+    assert.equal(cleanedRaw.includes("secret-key"), false);
+    assert.match(cleanedRaw, /^POST \/api\/users HTTP\/1\.1/);
+    assert.match(cleanedRaw, /Content-Type: application\/json/);
+    assert.match(cleanedRaw, /\{"name":"alice"\}/);
+
+    const cleanedHeaders = stripSecretsFromCustomHeaders(
+      "Authorization: Bearer abc\nCookie: c=1\nProxy-Authorization: Basic xyz\nX-CSRF-Custom: csrf-1\nX-XSRF: xsrf-1\nX-Credential: cred-1\nX-Passphrase: p1\nAccept: application/json\nX-Custom-Trace: trace-1"
+    );
+    assert.equal(cleanedHeaders.includes("Bearer abc"), false);
+    assert.equal(cleanedHeaders.includes("Cookie:"), false);
+    assert.equal(cleanedHeaders.includes("Proxy-Authorization:"), false);
+    assert.equal(cleanedHeaders.includes("csrf-1"), false);
+    assert.equal(cleanedHeaders.includes("xsrf-1"), false);
+    assert.equal(cleanedHeaders.includes("cred-1"), false);
+    assert.equal(cleanedHeaders.includes("p1"), false);
+    assert.equal(cleanedHeaders, "Accept: application/json\nX-Custom-Trace: trace-1");
+
+    // Pre-seed MAX_CHECKS - 1 entries + open finding so next check tests MAX_CHECKS cap and empty outcomes guard
+    const seededChecks = Array.from({ length: MAX_CHECKS - 1 }, (_, idx) => ({
+      assetId: "a1",
+      kind: "active",
+      at: `2026-12-06T12:${String(idx % 60).padStart(2, "0")}:00.000Z`,
+      count: 0,
+      summary: `old-${idx}`,
+      outcomes: [{ scenario: "headers", status: "clear", detail: "ok" }],
+    }));
+    const seededReport = {
+      version: 1,
+      assets: [{ id: "a1", name: "https://staging.example.org", scope: "" }],
+      findings: [
+        {
+          id: "f-open-1",
+          assetId: "a1",
+          source: "active",
+          rule: "active.csp",
+          severity: "medium",
+          title: "Missing CSP",
+          evidence: "GET /app",
+          recommendation: "Add CSP",
+          target_url: "https://staging.example.org/app",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+        },
+      ],
+      checks: seededChecks,
+    };
+    domEnv.sessionStore.setItem("qwen-ui-assessment-v1", JSON.stringify({ report: seededReport, assetId: "a1" }));
+
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-sec" }), { status: 200 });
+      }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url === "/api/assessment/run") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            requests: 1,
+            results: [],
+            findings: [
+              {
+                rule: "active.oversized",
+                severity: "low",
+                title: "T".repeat(250),
+                evidence: "E".repeat(1600),
+                recommendation: "R".repeat(950),
+                target_url: "https://staging.example.org/app?token=leak-url",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    initAssessmentPage({ initAuth: true, enableLiveSync: false });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Populate raw & custom header fields and enable auto-clear after 200 response
+    domEnv.byId.get("assessment-active-raw").value =
+      "GET /app HTTP/1.1\nAuthorization: Bearer raw-secret\nAccept: text/html";
+    domEnv.byId.get("assessment-access-raw").value =
+      "GET /orders/1 HTTP/1.1\nCookie: sid=access-secret\nAccept: application/json";
+    domEnv.byId.get("assessment-api-raw").value =
+      "POST /api HTTP/1.1\nX-Api-Key: api-secret\nContent-Type: application/json";
+    domEnv.byId.get("assessment-api-headers").value =
+      "X-Auth-Token: leak\nX-Client-Version: 2.1";
+    domEnv.byId.get("assessment-auto-clear-secrets").checked = true;
+
+    domEnv.byId.get("assessment-active-url").value = "https://staging.example.org/app";
+    domEnv.byId.get("assessment-active-form").dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Active HTTP 200 auto-clear sanitized active-raw; #assessment-clear-secrets sanitizes access/api raw & api-headers too
+    assert.equal(domEnv.byId.get("assessment-active-raw").value.includes("raw-secret"), false);
+    assert.match(domEnv.byId.get("assessment-active-raw").value, /Accept: text\/html/);
+    domEnv.byId.get("assessment-clear-secrets").click();
+    assert.equal(domEnv.byId.get("assessment-access-raw").value.includes("access-secret"), false);
+    assert.equal(domEnv.byId.get("assessment-api-raw").value.includes("api-secret"), false);
+    assert.equal(domEnv.byId.get("assessment-api-headers").value, "X-Client-Version: 2.1");
+
+    const afterRun = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    // Checks reach MAX_CHECKS, and submitting another active check enforces the MAX_CHECKS limit
+    assert.equal(afterRun.report.checks.length, MAX_CHECKS);
+    domEnv.byId.get("assessment-active-form").dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(domEnv.byId.get("assessment-active-message").textContent, /Отчёт вмещает до 300 проверок/);
+    // Open finding did NOT flip to verified when results/outcomes was empty
+    const openFinding = afterRun.report.findings.find((f) => f.id === "f-open-1");
+    assert.equal(openFinding.status, "open");
+    // New finding fields clamped & secret query redacted
+    const clampedFinding = afterRun.report.findings.find((f) => f.rule === "active.oversized");
+    assert.ok(clampedFinding.title.length <= 180);
+    assert.ok(clampedFinding.evidence.length <= 1400);
+    assert.ok(clampedFinding.recommendation.length <= 800);
+    assert.equal(clampedFinding.target_url.includes("leak-url"), false);
+
+    // Delete asset mid-SARIF file read -> import must abort without adding orphaned findings
+    let releaseSarifRead;
+    const sarifGate = new Promise((resolve) => {
+      releaseSarifRead = resolve;
+    });
+    const sarifInput = domEnv.byId.get("assessment-sarif-file");
+    sarifInput.files = [
+      {
+        name: "late.sarif",
+        size: 120,
+        text: () => sarifGate,
+      },
+    ];
+    const prevCount = afterRun.report.findings.length;
+    sarifInput.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 5));
+    domEnv.byId.get("assessment-delete-asset").click();
+    releaseSarifRead(
+      JSON.stringify({
+        version: "2.1.0",
+        runs: [{ results: [{ ruleId: "xss", level: "error", message: { text: "XSS\ndetail" } }] }],
+      })
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    const afterDeletedImport = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(afterDeletedImport.report.assets.length, 0);
+    assert.equal(afterDeletedImport.report.findings.length, 0);
+    assert.equal(afterDeletedImport.report.findings.some((f) => f.rule === "xss"), false);
+    assert.ok(domEnv.byId.get("assessment-import-message").textContent.length > 0);
+  });
+
+  it("P1 OpenAPI URL mode enforces mutual exclusion, disables parse in-flight, keeps base paths & {id} templates, handles dict sample_query & form sample_body", async () => {
+    const sanitizedSpec = sanitizeSpecSummary({
+      title: "Orders",
+      version: "1.0",
+      server_urls: ["/v2", "/internal?api_key=leak", "javascript:alert(1)"],
+      endpoints: [],
+    });
+    assert.deepEqual(sanitizedSpec.server_urls, ["/v2", "/internal?api_key=%5BREDACTED%5D"]);
+
+    let releaseParse;
+    const parseCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-openapi-p1" }), { status: 200 });
+      }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url === "/api/assessment/openapi-parse") {
+        parseCalls.push(JSON.parse(init.body));
+        await new Promise((resolve) => {
+          releaseParse = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            spec_summary: {
+              title: "Users API",
+              version: "2.0",
+              server_urls: ["/v2"],
+            },
+            endpoints: [
+              {
+                method: "POST",
+                path: "/users/{id}/profile",
+                url: "/users/{id}/profile",
+                summary: "Update user profile",
+                sample_query: { expand: "roles", limit: "20" },
+                request_content_type: "application/x-www-form-urlencoded",
+                sample_body: "name=alice&role=user",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    initAssessmentPage({ initAuth: true, enableLiveSync: false });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const specTextarea = domEnv.byId.get("assessment-openapi-spec");
+    const specUrlInput = domEnv.byId.get("assessment-openapi-url");
+    const parseBtn = domEnv.byId.get("assessment-openapi-parse");
+    specTextarea.value = '{"openapi":"3.0.1"}';
+    specUrlInput.value = "https://staging.example.org/openapi.json";
+    parseBtn.click();
+    await new Promise((r) => setTimeout(r, 5));
+    // Mutual exclusion blocks sending both spec_text and spec_url
+    assert.equal(parseCalls.length, 0);
+    assert.ok(domEnv.byId.get("assessment-openapi-message").textContent.length > 0);
+
+    // Selecting a file clears spec_url
+    const specFileInput = domEnv.byId.get("assessment-openapi-file");
+    specFileInput.files = [{ name: "api.json", size: 20, text: async () => '{"openapi":"3.0.1"}' }];
+    specFileInput.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(specUrlInput.value, "");
+
+    // Use URL mode with base URL path + disabled button guard while request is in flight
+    specTextarea.value = "";
+    specUrlInput.value = "https://staging.example.org/openapi.json";
+    domEnv.byId.get("assessment-openapi-base-url").value = "https://staging.example.org/v2";
+    parseBtn.click();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(parseBtn.disabled, true);
+    assert.equal(parseCalls.length, 1);
+    assert.equal(parseCalls[0].spec_url, "https://staging.example.org/openapi.json");
+    assert.equal(Object.hasOwn(parseCalls[0], "spec_text"), false);
+    releaseParse();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(parseBtn.disabled, false);
+
+    // Form-encoded sample_body routes to api-raw (keeping api-json-body empty), base path & {id} template preserved, hints shown
+    domEnv.byId.get("assessment-openapi-fill-api").click();
+    assert.match(domEnv.byId.get("assessment-api-url").value, /^https:\/\/staging\.example\.org\/v2\/users\/(\{id\}|%7Bid%7D)\/profile/);
+    assert.match(domEnv.byId.get("assessment-openapi-message").textContent, /\{id\}/);
+    assert.equal(domEnv.byId.get("assessment-api-json-body").value, "");
+    assert.match(domEnv.byId.get("assessment-api-raw").value, /Content-Type: application\/x-www-form-urlencoded/);
+    assert.match(domEnv.byId.get("assessment-api-raw").value, /name=alice&role=user/);
+
+    // Dict sample_query fills query string on active-url and form sample_body fills active-body
+    domEnv.byId.get("assessment-openapi-fill-active").click();
+    const filledActiveUrl = domEnv.byId.get("assessment-active-url").value;
+    assert.match(filledActiveUrl, /expand=roles&limit=20/);
+    assert.equal(domEnv.byId.get("assessment-active-body").value, "name=alice&role=user");
+  });
+
+  it("P1 handles SSE heartbeat/watchdog, bfcache pageshow/visibility recovery, teardown cleanup, cancelled chat skip, start dedup, and ui remote sync banner", async () => {
+    const timers = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let fakeTimerId = 10000;
+    const clearedIds = new Set();
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay >= 1000) {
+        const id = ++fakeTimerId;
+        timers.push({ id, fn, delay, args });
+        return id;
+      }
+      return origSetTimeout(fn, delay, ...args);
+    };
+    globalThis.clearTimeout = (id) => {
+      if (typeof id === "number" && id > 10000) {
+        clearedIds.add(id);
+        return;
+      }
+      origClearTimeout(id);
+    };
+
+    try {
+      let sseConnections = 0;
+      let stateCalls = 0;
+      let sseControllers = [];
+      globalThis.fetch = async (url) => {
+        if (url === "/api/state") {
+          stateCalls += 1;
+          return new Response(JSON.stringify({ csrf_token: `csrf-live-${stateCalls}`, state_seq: stateCalls }), {
+            status: 200,
+          });
+        }
+        if (url === "/api/assessment/catalog" || url === "/api/scope") {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url === "/api/events") {
+          sseConnections += 1;
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              sseControllers.push(controller);
+              const started = {
+                state_seq: 1,
+                run_id: "chat-dedup-1",
+                source: "chat",
+                mode: "api",
+                url: "https://staging.example.org/api/orders?api_key=leak-sse",
+                status: "running",
+              };
+              const cancelled = {
+                state_seq: 2,
+                run_id: "chat-cancelled-1",
+                source: "chat",
+                mode: "api",
+                url: "https://staging.example.org/api/orders",
+                status: "cancelled",
+                cancelled: true,
+                results: [{ scenario: "jwt_none", status: "clear", detail: "HTTP 401" }],
+                findings: [],
+                requests: 1,
+              };
+              const remoteUi = {
+                state_seq: 3,
+                run_id: "ui-remote-1",
+                source: "ui",
+                mode: "active",
+                url: "https://staging.example.org/home",
+                status: "completed",
+                results: [{ scenario: "headers", status: "clear", detail: "ok" }],
+                findings: [],
+                requests: 1,
+              };
+              controller.enqueue(
+                encoder.encode(
+                  `event: heartbeat\ndata: {}\n\n` +
+                    `event: assessment_started\ndata: ${JSON.stringify(started)}\n\n` +
+                    `event: assessment_started\ndata: ${JSON.stringify(started)}\n\n` +
+                    `event: assessment_finished\ndata: ${JSON.stringify(cancelled)}\n\n` +
+                    `event: assessment_finished\ndata: ${JSON.stringify(remoteUi)}\n\n` +
+                    `event: resync\ndata: {}\n\n`
+                )
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response("{}", { status: 200 });
+      };
+
+      initAssessmentPage({ initAuth: true, enableLiveSync: true });
+      await new Promise((r) => origSetTimeout(r, 25));
+
+      assert.ok(sseConnections >= 1);
+      // Cancelled chat run not persisted; remote UI run didn't add a duplicate check
+      const savedRaw = domEnv.sessionStore.getItem("qwen-ui-assessment-v1");
+      const saved = savedRaw ? JSON.parse(savedRaw) : null;
+      assert.equal(saved?.report?.checks?.length || 0, 0);
+      assert.match(domEnv.byId.get("assessment-sync-message").textContent, /соседней вкладки|другой вкладке|активной/i);
+      assert.equal(domEnv.byId.get("assessment-sync-message").textContent.includes("leak-sse"), false);
+
+      // Fire an un-cleared heartbeat/connect watchdog timer -> triggers reconnect
+      const activeTimer = timers.find((t) => !clearedIds.has(t.id) && t.delay >= 5000);
+      assert.ok(activeTimer);
+      const prevConns = sseConnections;
+      activeTimer.fn();
+      await new Promise((r) => origSetTimeout(r, 15));
+      assert.ok(sseConnections >= prevConns);
+
+      // visibilitychange & bfcache pageshow trigger recovery
+      const beforeRecoveryConns = sseConnections;
+      const beforeRecoveryStates = stateCalls;
+      domEnv.doc.hidden = false;
+      Object.defineProperty(domEnv.doc, "visibilityState", {
+        configurable: true,
+        writable: true,
+        value: "visible",
+      });
+      domEnv.doc.dispatchEvent({ type: "visibilitychange" });
+      domEnv.win.dispatchEvent({ type: "pageshow", persisted: true });
+      await new Promise((r) => origSetTimeout(r, 15));
+      assert.ok(sseConnections > beforeRecoveryConns || stateCalls > beforeRecoveryStates);
+
+      // Teardown removes listeners so subsequent pageshow/visibilitychange do nothing
+      teardownAssessmentPageForTest();
+      const postTeardownConns = sseConnections;
+      const postTeardownStates = stateCalls;
+      domEnv.doc.dispatchEvent({ type: "visibilitychange" });
+      domEnv.win.dispatchEvent({ type: "pageshow", persisted: true });
+      await new Promise((r) => origSetTimeout(r, 15));
+      assert.equal(sseConnections, postTeardownConns);
+      assert.equal(stateCalls, postTeardownStates);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 });

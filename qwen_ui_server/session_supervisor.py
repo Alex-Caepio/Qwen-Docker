@@ -791,7 +791,9 @@ class SessionSupervisor:
                             ctrl._redact_session_line(line, eff_key, extra_secrets),
                         )
                         continue
-                    if isinstance(event, dict) and "event" in event:
+                    if isinstance(event, dict) and (
+                        "event" in event or event.get("type") == "assessment_cancel"
+                    ):
                         ctrl._handle_rpc_event(gen, event)
                     else:
                         ctrl.append_log(
