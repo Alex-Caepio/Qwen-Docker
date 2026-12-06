@@ -2,10 +2,29 @@
 
 from __future__ import annotations
 
+from html.parser import HTMLParser
 from pathlib import Path
 import re
 
 from tests.conftest import REPO_ROOT
+
+
+class _AssessmentHtmlInspector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.csp_metas: list[str] = []
+        self.inline_styles: list[str] = []
+        self.inline_handlers: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if "style" in attr_map:
+            self.inline_styles.append(tag)
+        for k in attr_map:
+            if k.lower().startswith("on"):
+                self.inline_handlers.append((tag, k))
+        if tag.lower() == "meta" and (attr_map.get("http-equiv") or "").lower() == "content-security-policy":
+            self.csp_metas.append(attr_map.get("content") or "")
 
 
 def test_assessment_files_exist():
@@ -16,6 +35,36 @@ def test_assessment_files_exist():
         assert path.stat().st_size > 0
 
 
+def test_assessment_html_csp_and_no_inline_handlers():
+    """web/assessment.html enforces strict CSP parity and contains no inline handlers/styles."""
+    html = (REPO_ROOT / "web" / "assessment.html").read_text(encoding="utf-8")
+    inspector = _AssessmentHtmlInspector()
+    inspector.feed(html)
+    assert not inspector.inline_styles, f"Inline style= found on: {inspector.inline_styles}"
+    assert not inspector.inline_handlers, f"Inline on*= handlers found: {inspector.inline_handlers}"
+    assert inspector.csp_metas, "Missing <meta http-equiv='Content-Security-Policy'> in web/assessment.html"
+    csp = inspector.csp_metas[0]
+    for directive in (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+    ):
+        assert directive in csp, f"Missing {directive!r} in assessment.html CSP"
+    assert '<script type="module" src="/assessment.js"></script>' in html
+    for elem_id in (
+        "assessment-theme-toggle",
+        "assessment-reset-draft",
+        "assessment-rename-asset",
+        "assessment-delete-asset",
+        "assessment-severity-bar",
+        "assessment-severity-filter",
+    ):
+        assert f'id="{elem_id}"' in html, f"Missing #{elem_id} in web/assessment.html"
+
+
 def test_index_html_preserves_open_assessment():
     """web/index.html preserves #open-assessment link pointing to /assessment."""
     html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
@@ -24,8 +73,10 @@ def test_index_html_preserves_open_assessment():
 
 
 def test_styles_css_preserves_assessment_styles():
-    """web/styles.css preserves .assessment-* CSS classes."""
-    css = (REPO_ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+    """web/styles/assessment.css preserves .assessment-* CSS classes and styles.css imports it."""
+    entry_css = (REPO_ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+    assert "/styles/assessment.css" in entry_css
+    css = (REPO_ROOT / "web" / "styles" / "assessment.css").read_text(encoding="utf-8")
     for cls in (".assessment-page", ".assessment-shell", ".assessment-grid", ".assessment-panel"):
         assert cls in css, f"Missing assessment CSS rule for {cls}"
 

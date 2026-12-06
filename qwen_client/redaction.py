@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import email.utils
 import json
 import math
+import random
 import httpx
 
 from qwen_common import (
+    _SENSITIVE_HEADER_NAMES,
     redact_secret,
     redact_url_credentials,
     sanitize_headers,
 )
 
-_SENSITIVE_HEADER_LOWER = frozenset(
-    {"authorization", "proxy-authorization", "x-api-key", "api-key"}
-)
+_SENSITIVE_HEADER_LOWER = _SENSITIVE_HEADER_NAMES
 
 
 def _redact_secret(text, secret=None) -> str:
@@ -66,8 +68,8 @@ def _request_still_sensitive(req) -> bool:
         for k, v in (headers.items() if hasattr(headers, "items") else []):
             kl = str(k).lower()
             if kl in _SENSITIVE_HEADER_LOWER:
-                sv = str(v).strip()
-                if sv and sv not in ("***", "Bearer ***"):
+                sv = str(v).strip().lower()
+                if sv and sv not in ("***", "bearer ***", "basic ***", "token ***"):
                     return True
     raw_url = str(getattr(req, "url", "") or "")
     if raw_url and redact_url_credentials(raw_url) != raw_url:
@@ -161,7 +163,7 @@ def _raise_ollama_error(r, detail, label: str = "Ollama", api_key: str = ""):
 
 
 def _retry_delay_seconds(resp, default_delay: float) -> float:
-    """Return numeric Retry-After seconds capped at 30s, or default_delay."""
+    """Return Retry-After seconds (numeric or HTTP-date) capped at 30s, or jittered default."""
     headers = getattr(resp, "headers", None) if resp is not None else None
     raw = None
     if headers is not None and hasattr(headers, "get"):
@@ -174,13 +176,26 @@ def _retry_delay_seconds(resp, default_delay: float) -> float:
                     raw = v
                     break
     if raw is not None:
+        raw_str = str(raw).strip()
         try:
-            val = float(str(raw).strip())
+            val = float(raw_str)
             if math.isfinite(val) and val >= 0:
                 return min(val, 30.0)
         except (TypeError, ValueError):
-            pass
-    return default_delay
+            try:
+                dt = email.utils.parsedate_to_datetime(raw_str)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                    if math.isfinite(delta):
+                        return max(0.0, min(delta, 30.0))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    base = max(0.0, float(default_delay))
+    if base <= 0:
+        return 0.0
+    return min(30.0, base * random.uniform(0.8, 1.2))
 
 
 __all__ = [

@@ -1,6 +1,6 @@
 import { MAX_LOGS } from "./constants.js";
 import { els } from "./dom.js";
-import { formatBytes, formatTimestamp } from "./utils.js";
+import { formatBytes, formatTimestamp, isSafeHttpUrl } from "./utils.js";
 import { isScrolledNearBottom } from "./messages.js";
 import { store } from "./state.js";
 
@@ -89,6 +89,26 @@ export function getTopOpenModal() {
   return null;
 }
 
+export function syncBackgroundInertness() {
+  const modalOpen = hasOpenModal();
+  const sidebarOpen = isMobileSidebarOpen();
+  const shell =
+    els.appShell || (typeof document !== "undefined" ? document.querySelector(".app-shell") : null);
+  if (shell) {
+    shell.inert = modalOpen;
+  }
+  const topbar =
+    els.topbar || (typeof document !== "undefined" ? document.querySelector(".topbar") : null);
+  if (topbar) {
+    topbar.inert = !modalOpen && sidebarOpen;
+  }
+  const mainPane =
+    els.mainPane || (typeof document !== "undefined" ? document.querySelector(".main-pane") : null);
+  if (mainPane) {
+    mainPane.inert = !modalOpen && sidebarOpen;
+  }
+}
+
 export function isScopeModalDirty() {
   if (!els.scopeModal || els.scopeModal.hidden || !els.scopeEditorTextarea) return false;
   return els.scopeEditorTextarea.value !== scopeOriginalContent;
@@ -104,6 +124,7 @@ export function openModal(modalEl) {
     modalPrevFocus.set(modalEl, document.activeElement);
   }
   modalEl.hidden = false;
+  syncBackgroundInertness();
 
   if (modalEl === els.logsModal) {
     store.unreadLogsCount = 0;
@@ -144,6 +165,7 @@ export function closeModal(modalEl, { force = false } = {}) {
   }
 
   modalEl.hidden = true;
+  syncBackgroundInertness();
   const prev = modalPrevFocus.get(modalEl);
   modalPrevFocus.delete(modalEl);
   if (prev && prev.isConnected && isElementVisibleForFocus(prev) && typeof prev.focus === "function") {
@@ -158,20 +180,25 @@ export function updateScopeStats() {
   const bytes = new TextEncoder().encode(text).length;
   const lines = text ? text.split("\n").length : 0;
   els.scopeEditorStats.textContent = `${formatBytes(bytes)} байт • ${lines} строк`;
+  if (els.scopeSaveBtn) {
+    els.scopeSaveBtn.disabled = Boolean(store.inFlight.scopeSave) || !isScopeModalDirty();
+  }
 }
 
 export function openScopeModal() {
+  if (!store.initialStateLoaded) return;
   const initialText = store.state.scope.content || "";
   scopeOriginalContent = initialText;
   if (els.scopeEditorTextarea) {
     els.scopeEditorTextarea.value = initialText;
   }
-  updateScopeStats();
   openModal(els.scopeModal);
+  updateScopeStats();
 }
 
 export function syncScopeOriginalContent(savedContent) {
   scopeOriginalContent = String(savedContent ?? "");
+  updateScopeStats();
 }
 
 export function isMobileSidebarOpen() {
@@ -194,6 +221,7 @@ export function syncSidebarAccessibility() {
     if (els.sidebarBackdrop) els.sidebarBackdrop.hidden = true;
     if (els.sidebarToggleBtn) els.sidebarToggleBtn.setAttribute("aria-expanded", "false");
   }
+  syncBackgroundInertness();
 }
 
 export function initSidebarResponsiveness() {
@@ -364,16 +392,24 @@ function updateLogsFilterTabs(sources) {
 
   if (nextKey !== renderedFilterKey) {
     renderedFilterKey = nextKey;
+    const hadFocusInTabs = Boolean(
+      typeof document !== "undefined" &&
+        document.activeElement &&
+        els.logsFilterBar.contains(document.activeElement)
+    );
+    let activeTabBtn = null;
     const buttons = sourceList.map((src) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.dataset.logSource = src;
       btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-controls", "logs-stream");
       const active = store.activeLogFilter === src;
       btn.className = `filter-tab ${active ? "is-active" : ""}`.trim();
       btn.setAttribute("aria-selected", active ? "true" : "false");
       btn.tabIndex = active ? 0 : -1;
       btn.textContent = src === "all" ? "Все" : src;
+      if (active) activeTabBtn = btn;
       btn.addEventListener("click", () => {
         if (store.activeLogFilter === src) return;
         store.activeLogFilter = src;
@@ -401,6 +437,9 @@ function updateLogsFilterTabs(sources) {
       return btn;
     });
     els.logsFilterBar.replaceChildren(...buttons);
+    if (hadFocusInTabs && activeTabBtn && typeof activeTabBtn.focus === "function") {
+      activeTabBtn.focus();
+    }
     return;
   }
 
@@ -415,12 +454,19 @@ function updateLogsFilterTabs(sources) {
 export function appendLogToLogsModal(entry) {
   if (!els.logsModal || els.logsModal.hidden || !entry) return;
   const src = entry.source || "server";
-  const sources = new Set(["all"]);
-  for (const l of store.state.logs) {
-    if (l?.source) sources.add(l.source);
+  if (!(store.logSources instanceof Set) || store.logSources.size === 0) {
+    store.logSources = new Set(["all"]);
   }
-  if (!sources.has(store.activeLogFilter)) store.activeLogFilter = "all";
-  updateLogsFilterTabs(sources);
+  const prevSize = store.logSources.size;
+  if (entry.source) {
+    store.logSources.add(entry.source);
+  }
+  if (!store.logSources.has(store.activeLogFilter)) {
+    store.activeLogFilter = "all";
+  }
+  if (store.logSources.size !== prevSize || !renderedFilterKey) {
+    updateLogsFilterTabs(store.logSources);
+  }
 
   if (store.activeLogFilter === "all" || src === store.activeLogFilter) {
     appendSingleLogLine(els.logsStream, entry, Boolean(els.logsAutoscroll?.checked));
@@ -431,6 +477,43 @@ export function appendLogToLogsModal(entry) {
   }
 }
 
+function findIncrementalTailItems(items, lastSeq, lastTailKey) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  if (lastSeq > 0) {
+    const newItems = [];
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const s = Number(items[i]?.seq);
+      if (Number.isFinite(s) && s > lastSeq) {
+        newItems.push(items[i]);
+      } else if (Number.isFinite(s) && s > 0) {
+        break;
+      }
+    }
+    newItems.reverse();
+    if (
+      newItems.length < MAX_LOGS &&
+      (newItems.length > 0 || buildLogTailKey(items[items.length - 1]) === lastTailKey)
+    ) {
+      return newItems;
+    }
+    return null;
+  }
+
+  if (lastTailKey) {
+    const minIdx = Math.max(0, items.length - MAX_LOGS);
+    for (let i = items.length - 1; i >= minIdx; i -= 1) {
+      if (buildLogTailKey(items[i]) === lastTailKey) {
+        const deltaCount = items.length - 1 - i;
+        if (deltaCount < MAX_LOGS) {
+          return items.slice(i + 1);
+        }
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 export function renderLogsModal({ forceFull = false } = {}) {
   if (!els.logsStream || !els.logsBuildStatus) return;
   const building = Boolean(store.state.health.docker.building);
@@ -438,15 +521,18 @@ export function renderLogsModal({ forceFull = false } = {}) {
     ? "Идёт сборка Docker-образа qwen-caido:1..."
     : "Поток событий контейнеров, сборки Docker и сервера";
 
-  const sources = new Set(["all"]);
-  for (const entry of store.state.logs) {
-    if (entry?.source) sources.add(entry.source);
+  if (!(store.logSources instanceof Set) || store.logSources.size === 0 || forceFull) {
+    const sources = new Set(["all"]);
+    for (const entry of store.state.logs) {
+      if (entry?.source) sources.add(entry.source);
+    }
+    store.logSources = sources;
   }
-  if (!sources.has(store.activeLogFilter)) {
+  if (!store.logSources.has(store.activeLogFilter)) {
     store.activeLogFilter = "all";
     forceFull = true;
   }
-  updateLogsFilterTabs(sources);
+  updateLogsFilterTabs(store.logSources);
 
   const filtered =
     store.activeLogFilter === "all"
@@ -462,25 +548,16 @@ export function renderLogsModal({ forceFull = false } = {}) {
 
   let incrementalApplied = false;
   if (canIncremental) {
-    const newItems = [];
-    if (logsRenderState.lastSeq > 0) {
-      for (const item of filtered) {
-        const s = Number(item?.seq);
-        if (Number.isFinite(s) && s > logsRenderState.lastSeq) {
-          newItems.push(item);
-        }
+    const newItems = findIncrementalTailItems(
+      filtered,
+      logsRenderState.lastSeq,
+      logsRenderState.lastTailKey
+    );
+    if (newItems !== null) {
+      for (const item of newItems) {
+        appendSingleLogLine(els.logsStream, item, Boolean(els.logsAutoscroll?.checked));
       }
-      if (
-        newItems.length < MAX_LOGS &&
-        (newItems.length > 0 ||
-          (filtered[filtered.length - 1] &&
-            buildLogTailKey(filtered[filtered.length - 1]) === logsRenderState.lastTailKey))
-      ) {
-        for (const item of newItems) {
-          appendSingleLogLine(els.logsStream, item, Boolean(els.logsAutoscroll?.checked));
-        }
-        incrementalApplied = true;
-      }
+      incrementalApplied = true;
     }
   }
 
@@ -512,7 +589,7 @@ export function appendLogToCaidoModal(entry) {
   const seq = Number(entry?.seq);
   if (Number.isFinite(seq) && seq > 0) caidoRenderState.lastSeq = seq;
   caidoRenderState.lastTailKey = buildLogTailKey(entry);
-  caidoRenderState.count += 1;
+  caidoRenderState.count = Math.min(MAX_LOGS, caidoRenderState.count + 1);
 }
 
 export function renderCaidoLoginLogs({ forceFull = false } = {}) {
@@ -535,11 +612,15 @@ export function renderCaidoLoginLogs({ forceFull = false } = {}) {
   if (
     !forceFull &&
     caidoRenderState.epoch === store.logEpoch &&
-    caidoRenderState.lastSeq > 0 &&
-    caidoRenderState.count > 0
+    caidoRenderState.count > 0 &&
+    toShow.length >= caidoRenderState.count
   ) {
-    const newItems = toShow.filter((item) => Number(item?.seq) > caidoRenderState.lastSeq);
-    if (newItems.length > 0) {
+    const newItems = findIncrementalTailItems(
+      toShow,
+      caidoRenderState.lastSeq,
+      caidoRenderState.lastTailKey
+    );
+    if (newItems !== null) {
       for (const item of newItems) {
         appendSingleLogLine(els.caidoLoginLogs, item, wasNearBottom);
       }
@@ -589,17 +670,11 @@ export function renderCaidoLoginModal({ forceFull = false } = {}) {
 
   if (els.caidoUrlRow) els.caidoUrlRow.hidden = !hasUrl;
   if (hasUrl && els.caidoAuthUrl && els.caidoAuthUrlText) {
-    let safe = false;
-    try {
-      const parsed = new URL(String(cl.url).trim());
-      safe = parsed.protocol === "http:" || parsed.protocol === "https:";
-    } catch (_) {
-      safe = false;
-    }
-    if (safe) {
+    const trimmedUrl = String(cl.url).trim();
+    if (isSafeHttpUrl(trimmedUrl)) {
       els.caidoAuthUrl.hidden = false;
       els.caidoAuthUrlText.hidden = true;
-      els.caidoAuthUrl.href = String(cl.url).trim();
+      els.caidoAuthUrl.href = trimmedUrl;
       els.caidoAuthUrl.textContent = cl.url;
     } else {
       els.caidoAuthUrl.hidden = true;

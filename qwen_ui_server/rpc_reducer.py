@@ -1,0 +1,640 @@
+"""RPC event reducer and bounded chat history helpers for AppController."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from typing import TYPE_CHECKING, Callable
+import uuid
+
+from .constants import MAX_MESSAGES, MAX_TOOL_OUTPUT_CHARS, now_iso, redact_secret
+
+if TYPE_CHECKING:
+    from .controller import AppController
+
+
+def new_assistant_message(
+    msg_id: str,
+    *,
+    content: str = "",
+    tool_calls: list | None = None,
+    streaming: bool = False,
+    usage: dict | None = None,
+    finish_reason: str | None = None,
+) -> dict:
+    """Build a JSON-serializable assistant chat message dict."""
+    msg: dict = {
+        "id": msg_id,
+        "role": "assistant",
+        "content": content,
+        "tool_calls": list(tool_calls or []),
+        "streaming": streaming,
+        "ts": now_iso(),
+    }
+    if usage is not None:
+        msg["usage"] = dict(usage)
+    if finish_reason is not None:
+        msg["finish_reason"] = finish_reason
+    return msg
+
+
+def truncate_tool_output(output: str) -> str:
+    """Bound stored tool output length at MAX_TOOL_OUTPUT_CHARS."""
+    if len(output) <= MAX_TOOL_OUTPUT_CHARS:
+        return output
+    suffix = "\n...[вывод инструмента обрезан]"
+    keep = max(0, MAX_TOOL_OUTPUT_CHARS - len(suffix))
+    return output[:keep] + suffix
+
+
+def sync_history_limit_unlocked(session: dict, ev: dict) -> None:
+    """Sync session history_limit from an RPC event when positive integer."""
+    raw_limit = ev.get("history_limit")
+    if raw_limit is None or isinstance(raw_limit, bool):
+        return
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError):
+        return
+    if limit > 0:
+        session["history_limit"] = limit
+
+
+def sync_history_bytes_unlocked(
+    session: dict, ev: dict, *, default_zero: bool = False
+) -> None:
+    """Sync session history_bytes from an RPC event when non-negative integer."""
+    raw_bytes = ev.get("history_bytes")
+    if raw_bytes is None:
+        if default_zero:
+            session["history_bytes"] = 0
+        return
+    if isinstance(raw_bytes, bool):
+        return
+    try:
+        val = int(raw_bytes)
+    except (TypeError, ValueError):
+        return
+    if val >= 0:
+        session["history_bytes"] = val
+
+
+class RpcEventReducer:
+    """Applies container RPC stdout events to AppController state under ctrl._lock."""
+
+    def __init__(self, ctrl: AppController) -> None:
+        self._ctrl = ctrl
+        self._handlers: dict[str, Callable[[int, dict], tuple | None]] = {
+            "mcp_ready": self._on_mcp_ready,
+            "ready": self._on_ready,
+            "bypass_changed": self._on_bypass_changed,
+            "tool_start": self._on_tool_start,
+            "status": self._on_status,
+            "assistant_start": self._on_assistant_start,
+            "assistant_delta": self._on_assistant_delta,
+            "assistant": self._on_assistant,
+            "approval_request": self._on_approval_request,
+            "tool_result": self._on_tool_result,
+            "history_limit": self._on_history_limit,
+            "history_cleared": self._on_history_cleared,
+            "cancelled": self._on_cancelled,
+            "retry": self._on_retry,
+            "error": self._on_error,
+            "api_key_status": self._on_api_key_status,
+            "warning": self._on_warning,
+        }
+
+    def find_message_unlocked(
+        self, msg_id: str, *, streaming_only_if_empty: bool = False
+    ) -> dict | None:
+        """Return the message matching msg_id under ctrl._lock, or None."""
+        for msg in self._ctrl._messages:
+            if msg.get("id") != msg_id:
+                continue
+            if (
+                msg_id == ""
+                and streaming_only_if_empty
+                and msg.get("streaming") is not True
+            ):
+                continue
+            return msg
+        return None
+
+    def finalize_streaming_messages_unlocked(self) -> None:
+        """Clear streaming flag on any partial messages when session stops or fails."""
+        self._ctrl._streaming_msg_by_id.clear()
+        for msg in self._ctrl._messages:
+            if msg.get("streaming"):
+                msg["streaming"] = False
+
+    def append_message_unlocked(self, msg: dict) -> bool:
+        """Append message under ctrl._lock and enforce MAX_MESSAGES retention."""
+        ctrl = self._ctrl
+        ctrl._messages.append(msg)
+        if len(ctrl._messages) <= MAX_MESSAGES:
+            return False
+        excess = len(ctrl._messages) - MAX_MESSAGES
+        dropped = ctrl._messages[:excess]
+        del ctrl._messages[:excess]
+        for old in dropped:
+            old_id = old.get("id")
+            if isinstance(old_id, str) and ctrl._streaming_msg_by_id.get(old_id) is old:
+                ctrl._streaming_msg_by_id.pop(old_id, None)
+        return True
+
+    def handle_event(self, gen: int, ev: dict) -> None:
+        """Validate generation and reduce one parsed RPC event onto controller state."""
+        etype = ev.get("event")
+        handler = self._handlers.get(str(etype)) if etype is not None else None
+        if handler is None:
+            return
+        handoff_args: tuple | None = None
+        with self._ctrl._lock:
+            if gen != self._ctrl._session_gen:
+                return
+            handoff_args = handler(gen, ev)
+        if handoff_args is not None:
+            self._complete_ready_handoff(gen, ev, *handoff_args)
+
+    def _on_mcp_ready(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        label = str(ev.get("label") or "MCP")
+        tools = list(ev.get("tools") or [])
+        ctrl._session["mcp_servers"][label] = tools
+        merged: list[str] = []
+        for tlist in ctrl._session["mcp_servers"].values():
+            for tname in tlist:
+                if tname not in merged:
+                    merged.append(tname)
+        ctrl._session["tools"] = merged
+        ctrl._state_seq += 1
+        ctrl._append_log_unlocked("mcp", f"{label}: {', '.join(tools)}")
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _on_ready(self, _gen: int, ev: dict) -> tuple | None:
+        ctrl = self._ctrl
+        ctrl._session["phase"] = "idle"
+        ctrl._session["last_error"] = None
+        if isinstance(ev.get("tools"), list):
+            ctrl._session["tools"] = list(ev["tools"])
+        post_lock_bypass: bool | None = None
+        pending_bypass = ctrl._pending_bypass_override
+        ctrl._pending_bypass_override = None
+        if pending_bypass is not None:
+            ctrl._session["flags"]["bypass_permissions"] = pending_bypass
+            if (
+                "bypass_permissions" not in ev
+                or bool(ev["bypass_permissions"]) != pending_bypass
+            ):
+                post_lock_bypass = pending_bypass
+        elif "bypass_permissions" in ev:
+            ctrl._session["flags"]["bypass_permissions"] = bool(ev["bypass_permissions"])
+        sync_history_limit_unlocked(ctrl._session, ev)
+        scope_changed = bool(ctrl._scope.get("dirty_since_session"))
+        ctrl._scope["dirty_since_session"] = False
+        active_prov = str(
+            ctrl._session["flags"].get("provider") or "ollama"
+        ).strip().lower()
+        eff_key, _ = ctrl._effective_api_key_unlocked(active_prov)
+        post_lock_proc = ctrl._client_proc
+        post_lock_api_key: tuple[str, str] | None = (
+            (active_prov, eff_key)
+            if (
+                post_lock_proc is not None
+                and active_prov in ("aimlapi", "openai")
+                and eff_key
+            )
+            else None
+        )
+        if post_lock_api_key is None and post_lock_bypass is None:
+            ctrl._session["status"] = "running"
+            ctrl._append_log_unlocked("session", "Сессия готова к работе.")
+            ctrl._state_seq += 1
+            if scope_changed:
+                ctrl._emit_domain_unlocked("scope")
+            ctrl._emit_domain_unlocked("session_status")
+            return None
+
+        ctrl._state_seq += 1
+        if scope_changed:
+            ctrl._emit_domain_unlocked("scope")
+        ctrl._emit_domain_unlocked("session_status")
+        return (
+            post_lock_proc,
+            active_prov,
+            post_lock_api_key,
+            post_lock_bypass,
+            scope_changed,
+        )
+
+    def _complete_ready_handoff(
+        self,
+        gen: int,
+        ev: dict,
+        post_lock_proc: subprocess.Popen | None,
+        active_prov: str,
+        initial_api_key: tuple[str, str] | None,
+        initial_bypass: bool | None,
+        scope_changed: bool,
+    ) -> None:
+        """Sync API key and bypass settings with container while still in 'starting'."""
+        ctrl = self._ctrl
+        pending_key = initial_api_key
+        sent_key = initial_api_key[1] if initial_api_key is not None else ""
+        pending_bypass = initial_bypass
+
+        for _ in range(16):
+            if pending_key is not None:
+                ok_key, err_key = ctrl._send_rpc_cmd(
+                    {
+                        "cmd": "set_api_key",
+                        "provider": pending_key[0],
+                        "api_key": pending_key[1],
+                    },
+                    expected_gen=gen,
+                    expected_proc=post_lock_proc,
+                )
+                with ctrl._lock:
+                    if gen != ctrl._session_gen:
+                        return
+                    if not ok_key:
+                        err_msg = err_key or "Ошибка передачи API-ключа контейнеру сессии"
+                        ctrl._append_log_unlocked("error", err_msg)
+                        ctrl._session["status"] = "error"
+                        ctrl._session["last_error"] = err_msg
+                        ctrl._state_seq += 1
+                        if scope_changed:
+                            ctrl._emit_domain_unlocked("scope")
+                        ctrl._emit_domain_unlocked("session_status")
+                        return
+                    sent_key = pending_key[1]
+                    pending_key = None
+
+            if pending_bypass is not None:
+                ok_byp, err_byp = ctrl._send_rpc_cmd(
+                    {"cmd": "set_bypass", "enabled": pending_bypass},
+                    expected_gen=gen,
+                    expected_proc=post_lock_proc,
+                )
+                with ctrl._lock:
+                    if gen != ctrl._session_gen:
+                        return
+                    if not ok_byp:
+                        err_msg = err_byp or "Ошибка синхронизации set_bypass при запуске"
+                        ctrl._append_log_unlocked("error", err_msg)
+                        ctrl._session["last_error"] = err_msg
+                        if "bypass_permissions" in ev:
+                            ctrl._session["flags"]["bypass_permissions"] = bool(
+                                ev["bypass_permissions"]
+                            )
+                        ctrl._pending_bypass_override = None
+                        pending_bypass = None
+                    else:
+                        confirmed_byp = pending_bypass
+                        pending_bypass = None
+                        if (
+                            ctrl._pending_bypass_override is not None
+                            and ctrl._pending_bypass_override != confirmed_byp
+                        ):
+                            pending_bypass = ctrl._pending_bypass_override
+                            ctrl._pending_bypass_override = None
+                            ctrl._session["flags"]["bypass_permissions"] = pending_bypass
+
+            with ctrl._lock:
+                if gen != ctrl._session_gen:
+                    return
+                if ctrl._pending_bypass_override is not None:
+                    pending_bypass = ctrl._pending_bypass_override
+                    ctrl._pending_bypass_override = None
+                    ctrl._session["flags"]["bypass_permissions"] = pending_bypass
+                if active_prov in ("aimlapi", "openai") and post_lock_proc is not None:
+                    cur_key, _ = ctrl._effective_api_key_unlocked(active_prov)
+                    if cur_key != sent_key:
+                        pending_key = (active_prov, cur_key)
+                if pending_key is None and pending_bypass is None:
+                    ctrl._session["status"] = "running"
+                    ctrl._append_log_unlocked("session", "Сессия готова к работе.")
+                    ctrl._state_seq += 1
+                    if scope_changed:
+                        ctrl._emit_domain_unlocked("scope")
+                    ctrl._emit_domain_unlocked("session_status")
+                    return
+
+    def _on_bypass_changed(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        ctrl._session["flags"]["bypass_permissions"] = bool(ev.get("enabled"))
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _on_tool_start(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        call_id = ev.get("id")
+        args = ev.get("arguments")
+        if call_id is not None and isinstance(args, dict):
+            ctrl._pending_args_by_id[str(call_id)] = args
+        ctrl._session["phase"] = "running_tool"
+        ctrl._state_seq += 1
+        if ev.get("auto_approved"):
+            ctrl._append_log_unlocked("tool", f"Запуск {ev.get('name')} (Bypass)")
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _on_status(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        ctrl._session["phase"] = str(ev.get("state") or "idle")
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _on_assistant_start(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        msg_id = str(ev.get("id") or uuid.uuid4())
+        existing = ctrl._streaming_msg_by_id.get(msg_id)
+        if existing is None:
+            existing = self.find_message_unlocked(msg_id)
+        trimmed = False
+        if existing is None:
+            msg = new_assistant_message(msg_id, streaming=True)
+            trimmed = self.append_message_unlocked(msg)
+        else:
+            msg = existing
+            msg["streaming"] = True
+        ctrl._streaming_msg_by_id[msg_id] = msg
+        ctrl._session["phase"] = "streaming"
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("state" if trimmed else "message", msg=msg)
+
+    def _on_assistant_delta(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        msg_id = str(ev.get("id") or "")
+        raw_delta = ev.get("delta")
+        delta = "" if raw_delta is None else str(raw_delta)
+        msg = ctrl._streaming_msg_by_id.get(msg_id)
+        if msg is None:
+            msg = self.find_message_unlocked(msg_id, streaming_only_if_empty=True)
+        if msg is None:
+            msg = new_assistant_message(msg_id, streaming=True)
+            self.append_message_unlocked(msg)
+        msg["content"] = (msg.get("content") or "") + delta
+        msg["streaming"] = True
+        ctrl._streaming_msg_by_id[msg_id] = msg
+        ctrl._session["phase"] = "streaming"
+        ctrl._state_seq += 1
+        delta_seq = ctrl._state_seq
+        if not ctrl._shutdown_event.is_set():
+            delta_payload = json.dumps(
+                {"id": msg_id, "delta": delta, "state_seq": delta_seq},
+                ensure_ascii=False,
+            )
+            ctrl._publish_unlocked("assistant_delta", delta_payload, state_seq=delta_seq)
+
+    def _on_assistant(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        sync_history_bytes_unlocked(ctrl._session, ev)
+        sync_history_limit_unlocked(ctrl._session, ev)
+        msg_id = str(ev.get("id") or "")
+        content = str(ev.get("content") or "")
+        tool_calls = list(ev.get("tool_calls") or [])
+        raw_usage = ev.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else None
+        raw_fr = ev.get("finish_reason")
+        finish_reason = str(raw_fr) if raw_fr is not None else None
+
+        existing = ctrl._streaming_msg_by_id.pop(msg_id, None)
+        if existing is None:
+            existing = self.find_message_unlocked(msg_id, streaming_only_if_empty=True)
+        trimmed = False
+        if existing is not None:
+            existing["content"] = content
+            existing["tool_calls"] = tool_calls
+            existing["streaming"] = False
+            existing["ts"] = now_iso()
+            if usage is not None:
+                existing["usage"] = usage
+            if finish_reason is not None:
+                existing["finish_reason"] = finish_reason
+            final_msg = existing
+        else:
+            final_msg = new_assistant_message(
+                msg_id or str(uuid.uuid4()),
+                content=content,
+                tool_calls=tool_calls,
+                streaming=False,
+                usage=usage,
+                finish_reason=finish_reason,
+            )
+            trimmed = self.append_message_unlocked(final_msg)
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("state" if trimmed else "message", msg=final_msg)
+
+    def _on_approval_request(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        call_id = str(ev.get("id") or uuid.uuid4())
+        name = str(ev.get("name") or "")
+        args = ev.get("arguments")
+        if not isinstance(args, dict):
+            args = {}
+        ctrl._session["phase"] = "waiting_approval"
+        ctrl._pending_approval = {
+            "id": call_id,
+            "name": name,
+            "arguments": args,
+        }
+        ctrl._pending_args_by_id[call_id] = args
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _on_tool_result(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        call_id = str(ev.get("id") or uuid.uuid4())
+        name = str(ev.get("name") or "")
+        approved = bool(ev.get("approved"))
+        auto_approved = bool(ev.get("auto_approved"))
+        raw_output = str(ev.get("output") or "")
+        output = truncate_tool_output(raw_output)
+        args = ctrl._pending_args_by_id.pop(call_id, None)
+        if (
+            ctrl._pending_approval is not None
+            and ctrl._pending_approval.get("id") == call_id
+        ):
+            if args is None:
+                args = ctrl._pending_approval.get("arguments")
+            ctrl._pending_approval = None
+        if (
+            ctrl._session["phase"] == "waiting_approval"
+            and ctrl._pending_approval is None
+        ):
+            ctrl._session["phase"] = "thinking"
+        msg: dict = {
+            "id": call_id,
+            "role": "tool",
+            "name": name,
+            "approved": approved,
+            "auto_approved": auto_approved,
+            "content": output,
+            "ts": now_iso(),
+        }
+        if args is not None:
+            msg["arguments"] = args
+        trimmed = self.append_message_unlocked(msg)
+        health_changed = False
+        if name.startswith("browser_") and (
+            "credentials.cc" in raw_output
+            or (
+                "Permission denied" in raw_output
+                and "Target page, context or browser has been closed" in raw_output
+            )
+        ):
+            eff_sec_cur = ctrl._session.get("effective_security")
+            sandbox_err = (
+                f"Chromium sandbox заблокирован. "
+                f"{ctrl._sandbox_recovery_hint(eff_sec_cur)} и перезапустите сессию."
+            )
+            ctrl._session["last_error"] = sandbox_err
+            if eff_sec_cur == "apparmor":
+                ctrl._docker_apparmor_ok = False
+                if isinstance(ctrl._health.get("docker"), dict):
+                    ctrl._health["docker"]["apparmor_loaded"] = False
+                    health_changed = True
+            ctrl._append_log_unlocked("error", sandbox_err)
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("state" if trimmed else "message", msg=msg)
+        if health_changed:
+            ctrl._emit_domain_unlocked("health")
+
+    def _on_history_limit(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        sync_history_bytes_unlocked(ctrl._session, ev)
+        sync_history_limit_unlocked(ctrl._session, ev)
+        notice = str(ev.get("message") or "Лимит истории. Начни заново через /new.")
+        ctrl._session["last_error"] = notice
+        limit_msg = {
+            "id": str(uuid.uuid4()),
+            "role": "error",
+            "content": notice,
+            "ts": now_iso(),
+        }
+        trimmed = self.append_message_unlocked(limit_msg)
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("state" if trimmed else "message", msg=limit_msg)
+
+    def _on_history_cleared(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        ctrl._messages = []
+        ctrl._streaming_msg_by_id.clear()
+        ctrl._pending_approval = None
+        ctrl._pending_args_by_id.clear()
+        sync_history_bytes_unlocked(ctrl._session, ev, default_zero=True)
+        sync_history_limit_unlocked(ctrl._session, ev)
+        ctrl._session["last_error"] = None
+        ctrl._scope["dirty_since_session"] = False
+        ctrl._state_seq += 1
+        ctrl._append_log_unlocked("session", "История чата очищена (/new).")
+        ctrl._emit_domain_unlocked("state")
+
+    def _on_cancelled(self, _gen: int, _ev: dict) -> None:
+        ctrl = self._ctrl
+        had_streaming = bool(ctrl._streaming_msg_by_id) or any(
+            m.get("streaming") for m in ctrl._messages
+        )
+        self.finalize_streaming_messages_unlocked()
+        ctrl._pending_approval = None
+        ctrl._pending_args_by_id.clear()
+        ctrl._session["phase"] = "idle"
+        ctrl._state_seq += 1
+        ctrl._append_log_unlocked("session", "Текущий шаг отменён.")
+        ctrl._emit_domain_unlocked("state" if had_streaming else "session_status")
+
+    def _on_error(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        sync_history_bytes_unlocked(ctrl._session, ev)
+        sync_history_limit_unlocked(ctrl._session, ev)
+        removed_partial = False
+        raw_err_id = ev.get("id")
+        if raw_err_id is not None:
+            err_id = str(raw_err_id)
+            cached_msg = ctrl._streaming_msg_by_id.get(err_id)
+            if cached_msg is not None and cached_msg.get("streaming") is True:
+                ctrl._streaming_msg_by_id.pop(err_id, None)
+            prev_len = len(ctrl._messages)
+            ctrl._messages = [
+                m
+                for m in ctrl._messages
+                if not (m.get("id") == err_id and m.get("streaming") is True)
+            ]
+            removed_partial = len(ctrl._messages) != prev_len
+        if ctrl._session["phase"] in (
+            "thinking",
+            "streaming",
+            "running_tool",
+            "waiting_approval",
+        ):
+            ctrl._session["phase"] = "idle"
+            self.finalize_streaming_messages_unlocked()
+        ctrl._pending_approval = None
+        ctrl._pending_args_by_id.clear()
+        err_msg = self._redact_text_unlocked(
+            str(ev.get("message") or "Неизвестная ошибка")
+        )
+        ctrl._session["last_error"] = err_msg
+        err_entry = {
+            "id": str(uuid.uuid4()),
+            "role": "error",
+            "content": err_msg,
+            "ts": now_iso(),
+        }
+        trimmed = self.append_message_unlocked(err_entry)
+        ctrl._state_seq += 1
+        ctrl._append_log_unlocked("error", err_msg)
+        ctrl._emit_domain_unlocked(
+            "state" if (removed_partial or trimmed) else "message",
+            msg=err_entry,
+        )
+
+    def _on_api_key_status(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        key_set = bool(ev.get("api_key_set"))
+        llm_health = dict(ctrl._health.get("llm") or {})
+        llm_health["api_key_set"] = key_set
+        if not key_set and llm_health.get("provider") in ("aimlapi", "openai"):
+            llm_health["key_source"] = "none"
+        ctrl._health["llm"] = llm_health
+        ctrl._state_seq += 1
+        ctrl._append_log_unlocked(
+            "session",
+            "API-ключ передан контейнеру сессии."
+            if key_set
+            else "API-ключ в контейнере сессии очищен.",
+        )
+        ctrl._emit_domain_unlocked("health")
+
+    def _redact_text_unlocked(self, text: str) -> str:
+        eff_key, _ = self._ctrl._effective_api_key_unlocked()
+        return redact_secret(
+            text,
+            eff_key,
+            extra_secrets=self._ctrl._all_known_secrets_unlocked(),
+        )
+
+    def _on_warning(self, _gen: int, ev: dict) -> None:
+        warn_msg = self._redact_text_unlocked(str(ev.get("message") or "").strip())
+        if warn_msg:
+            self._ctrl._append_log_unlocked("warning", warn_msg)
+
+    def _on_retry(self, _gen: int, ev: dict) -> None:
+        reason = self._redact_text_unlocked(str(ev.get("reason") or "").strip())
+        attempt = ev.get("attempt")
+        max_retries = ev.get("max_retries")
+        delay = ev.get("delay")
+        parts: list[str] = []
+        if attempt is not None and max_retries is not None:
+            parts.append(f"попытка {attempt}/{max_retries}")
+        elif attempt is not None:
+            parts.append(f"попытка {attempt}")
+        if delay is not None:
+            parts.append(f"ожидание {delay}с")
+        meta = f" ({', '.join(parts)})" if parts else ""
+        msg = (
+            f"Повторный запрос LLM{meta}: {reason}"
+            if reason
+            else f"Повторный запрос LLM{meta}."
+        )
+        self._ctrl._append_log_unlocked("warning", msg)

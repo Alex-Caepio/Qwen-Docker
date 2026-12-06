@@ -1,9 +1,17 @@
-(() => {
-  "use strict";
+export const MAX_ARTIFACT_BYTES = 512 * 1024;
 
-  const MAX_INPUT_LENGTH = 512 * 1024;
+export function utf8ByteLength(text) {
+  const value = String(text ?? "");
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(value).length;
+  }
+  if (typeof Buffer !== "undefined") {
+    return Buffer.byteLength(value, "utf8");
+  }
+  return new Blob([value]).size;
+}
 
-  function finding(rule, severity, title, evidence, recommendation) {
+function finding(rule, severity, title, evidence, recommendation) {
     return { rule, severity, title, evidence, recommendation };
   }
 
@@ -227,17 +235,18 @@
     });
   }
 
-  function run(kind, input) {
-    if (typeof input !== "string" || !input.trim()) throw new Error("Добавьте материал для проверки.");
-    if (input.length > MAX_INPUT_LENGTH) throw new Error("Максимальный размер материала — 524 288 символов.");
-    switch (kind) {
-      case "http": return checkHttp(input);
-      case "docker": return checkDocker(input);
-      case "dependencies": return checkDependencies(input);
-      case "source": return checkSource(input);
-      default: throw new Error("Выберите поддерживаемый вид проверки.");
-    }
+export function run(kind, input) {
+  if (typeof input !== "string" || !input.trim()) throw new Error("Добавьте материал для проверки.");
+  if (utf8ByteLength(input) > MAX_ARTIFACT_BYTES) {
+    throw new Error("Максимальный размер материала — 512 КиБ.");
   }
+  switch (kind) {
+    case "http": return checkHttp(input);
+    case "docker": return checkDocker(input);
+    case "dependencies": return checkDependencies(input);
+    case "source": return checkSource(input);
+    default: throw new Error("Выберите поддерживаемый вид проверки.");
+  }
+}
 
-  globalThis.QwenAssessmentChecks = { run };
-})();
+globalThis.QwenAssessmentChecks = { MAX_ARTIFACT_BYTES, utf8ByteLength, run };

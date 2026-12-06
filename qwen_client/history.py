@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import json
 
+from qwen_common import decode_utf8_bounded
 from qwen_client.config import HISTORY_COMPACT_PREFIX
 
 
 def _history_bytes(h) -> int:
     """Return serialized UTF-8 byte length of conversation history."""
     return len(json.dumps(h, ensure_ascii=False).encode("utf-8"))
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _truncate_utf8_chars(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return decode_utf8_bounded(raw[:max_bytes], truncated=True)
 
 
 def _estimate_tokens(obj) -> int:
@@ -45,16 +57,51 @@ def _estimate_tools_bytes(tools_or_registry) -> int:
         return 0
 
 
-def _compact_history_if_needed(h, history_limit: int, *, tools=None):
-    """Compact older messages oldest-first when history exceeds history_limit."""
+def _effective_limits(
+    history_limit: int, *, tools=None, token_limit: int | None = None
+) -> tuple[int, int]:
+    """Return (effective_byte_limit, effective_token_limit) accounting for tool schemas."""
+    tools_bytes = _estimate_tools_bytes(tools)
+    extra_tools_overhead = max(0, tools_bytes - 8192)
+    effective_byte_limit = max(1024, int(history_limit) - extra_tools_overhead)
+    if token_limit is not None:
+        effective_token_limit = max(512, int(token_limit) - (extra_tools_overhead // 2))
+    elif int(history_limit) >= 100000:
+        # Cloud models (e.g. 128k context gpt-4o-mini) can hit token limit before 240KB ASCII.
+        effective_token_limit = min(105000, max(1024, (effective_byte_limit * 9) // 10))
+    else:
+        effective_token_limit = max(512, (effective_byte_limit * 9) // 10)
+    return effective_byte_limit, effective_token_limit
+
+
+def _history_over_budget(
+    h, effective_byte_limit: int, effective_token_limit: int
+) -> bool:
+    return (
+        _history_bytes(h) > effective_byte_limit
+        or _estimate_tokens(h) > effective_token_limit
+    )
+
+
+def _compact_history_if_needed(
+    h, history_limit: int, *, tools=None, token_limit: int | None = None
+):
+    """Compact older messages oldest-first when history exceeds byte or token budget."""
     if not h:
         return h
 
-    tools_bytes = _estimate_tools_bytes(tools)
-    extra_tools_overhead = max(0, tools_bytes - 8192)
-    effective_limit = max(1024, int(history_limit) - extra_tools_overhead)
+    effective_limit, effective_token_limit = _effective_limits(
+        history_limit, tools=tools, token_limit=token_limit
+    )
 
-    if _history_bytes(h) <= effective_limit:
+    if not _history_over_budget(h, effective_limit, effective_token_limit):
+        return h
+
+    # Stage 0: strip dead reasoning_content from history entries if present.
+    for msg in h[1:]:
+        if isinstance(msg, dict) and "reasoning_content" in msg:
+            msg.pop("reasoning_content", None)
+    if not _history_over_budget(h, effective_limit, effective_token_limit):
         return h
 
     # Stage 1: shrink older tool outputs in h[1:-4], stopping once under budget.
@@ -65,12 +112,12 @@ def _compact_history_if_needed(h, history_limit: int, *, tools=None):
             content = msg.get("content")
             if (
                 not isinstance(content, str)
-                or len(content) <= 400
+                or _utf8_len(content) <= 400
                 or content.startswith(HISTORY_COMPACT_PREFIX)
             ):
                 continue
-            msg["content"] = HISTORY_COMPACT_PREFIX + content[:300]
-            if _history_bytes(h) <= effective_limit:
+            msg["content"] = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(content, 300)
+            if not _history_over_budget(h, effective_limit, effective_token_limit):
                 return h
 
     # Stage 2: shrink older large assistant/user messages in h[1:-2].
@@ -81,12 +128,12 @@ def _compact_history_if_needed(h, history_limit: int, *, tools=None):
             content = msg.get("content")
             if (
                 not isinstance(content, str)
-                or len(content) <= 600
+                or _utf8_len(content) <= 600
                 or content.startswith(HISTORY_COMPACT_PREFIX)
             ):
                 continue
-            msg["content"] = HISTORY_COMPACT_PREFIX + content[:400]
-            if _history_bytes(h) <= effective_limit:
+            msg["content"] = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(content, 400)
+            if not _history_over_budget(h, effective_limit, effective_token_limit):
                 return h
 
     # Stage 3: shrink remaining tool outputs (e.g. recent multi-tool bursts).
@@ -96,16 +143,16 @@ def _compact_history_if_needed(h, history_limit: int, *, tools=None):
         content = msg.get("content")
         if (
             not isinstance(content, str)
-            or len(content) <= 300
+            or _utf8_len(content) <= 300
             or content.startswith(HISTORY_COMPACT_PREFIX)
         ):
             continue
-        msg["content"] = HISTORY_COMPACT_PREFIX + content[:200]
-        if _history_bytes(h) <= effective_limit:
+        msg["content"] = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(content, 200)
+        if not _history_over_budget(h, effective_limit, effective_token_limit):
             return h
 
     # Stage 4: drop oldest complete conversation turns after h[0] while preserving valid roles.
-    while len(h) > 2 and _history_bytes(h) > effective_limit:
+    while len(h) > 2 and _history_over_budget(h, effective_limit, effective_token_limit):
         last_user_idx = None
         for idx in range(len(h) - 1, 0, -1):
             if isinstance(h[idx], dict) and h[idx].get("role") == "user":

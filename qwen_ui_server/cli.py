@@ -61,8 +61,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--bypass-permissions",
         dest="bypass_permissions",
         action="store_true",
-        default=True,
-        help="Авто-подтверждение вызовов инструментов (включено по умолчанию)",
+        default=False,
+        help="Авто-подтверждение вызовов инструментов (отключено по умолчанию)",
     )
     parser.add_argument(
         "--no-bypass",
@@ -75,6 +75,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=VALID_SECURITY_MODES,
         default="auto",
         help="Режим изоляции (auto, apparmor, unconfined, seccomp)",
+    )
+    parser.add_argument(
+        "--require-apparmor",
+        action="store_true",
+        default=False,
+        help="Требовать загруженный профиль AppArmor qwen-browser (fail-closed)",
     )
     parser.add_argument(
         "--provider",
@@ -147,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
         "security": args.security,
         "bypass_permissions": bool(args.bypass_permissions),
     }
+    if args.require_apparmor:
+        initial_flags["require_apparmor"] = True
     if args.provider is not None:
         initial_flags["provider"] = args.provider
     if args.model is not None:
@@ -188,7 +196,9 @@ def main(argv: list[str] | None = None) -> int:
         if not ok and err:
             print(f"Предупреждение: автозапуск сессии не выполнен: {err}", file=sys.stderr)
     if not args.no_open:
-        _open_browser_async(url)
+        bootstrap_code = controller.issue_bootstrap_code()
+        browser_url = f"http://127.0.0.1:{controller.port}/?code={bootstrap_code}"
+        _open_browser_async(browser_url)
 
     try:
         httpd.serve_forever()

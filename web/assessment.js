@@ -1,8 +1,12 @@
-(() => {
-  "use strict";
+import { THEME_STORAGE_KEY } from "./modules/constants.js";
+import {
+  MAX_ARTIFACT_BYTES,
+  run as runAssessmentChecks,
+  utf8ByteLength,
+} from "./assessment_checks.js";
 
+function initAssessmentPage() {
   const STORAGE_KEY = "qwen-ui-assessment-v1";
-  const MAX_ARTIFACT_BYTES = 512 * 1024;
   const MAX_REPORT_BYTES = 4 * 1024 * 1024;
   const MAX_ASSETS = 40;
   const MAX_FINDINGS = 400;
@@ -13,6 +17,13 @@
     medium: "Средний",
     low: "Низкий",
     info: "Информация",
+  };
+  const SEVERITY_BADGES = {
+    critical: "badge badge-red",
+    high: "badge badge-red",
+    medium: "badge badge-amber",
+    low: "badge badge-cyan",
+    info: "badge badge-neutral",
   };
   const STATUSES = {
     open: "Открыта",
@@ -42,10 +53,13 @@
   const reportFile = el("report-file");
   const sarifFile = el("sarif-file");
   const artifactFile = el("artifact-file");
+  const severityFilterEl = el("severity-filter");
   let report = { version: 1, assets: [], findings: [], checks: [] };
   let assetId = "";
+  let severityFilter = "all";
   let artifactRevision = 0;
   let reportRevision = 0;
+  let hasUnexportedChanges = false;
 
   const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
   const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -54,10 +68,32 @@
   const validDate = (value) => typeof value === "string" && value.length === 24 &&
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
 
+  function hasReportData() {
+    return report.assets.length > 0 || report.findings.length > 0 || report.checks.length > 0;
+  }
+
+  function applyTheme(theme) {
+    const normalized = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = normalized;
+    const toggleBtn = el("theme-toggle");
+    if (toggleBtn) {
+      const nextLabel = normalized === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
+      toggleBtn.setAttribute("aria-label", nextLabel);
+      toggleBtn.title = nextLabel;
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    } catch {
+      // The audit still works when browser storage is disabled.
+    }
+  }
+
   function message(target, text = "", error = false) {
     const node = el(`${target}-message`);
+    if (!node) return;
     node.textContent = text;
     node.dataset.error = String(error);
+    node.setAttribute("role", error ? "alert" : "status");
   }
 
   function checkedReport(data) {
@@ -102,8 +138,9 @@
     return { version: 1, assets, findings, checks };
   }
 
-  function save() {
+  function save({ markUnexported = true } = {}) {
     reportRevision += 1;
+    hasUnexportedChanges = markUnexported && hasReportData();
     try {
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ report, assetId }));
     } catch {
@@ -115,6 +152,8 @@
 
   function selectAsset(next) {
     assetId = next;
+    severityFilter = "all";
+    if (severityFilterEl) severityFilterEl.value = "all";
     artifactRevision += 1;
     artifact.value = "";
     artifactFile.value = "";
@@ -133,20 +172,50 @@
     if (!asset) assetSelect.append(new Option("Нет активов", ""));
     assetSelect.value = assetId;
     assetSelect.disabled = !asset;
+    el("rename-asset").disabled = !asset;
+    el("delete-asset").disabled = !asset;
     el("scope-note").hidden = !asset?.scope;
     el("scope-note").textContent = asset?.scope || "";
     el("check-fields").disabled = !asset;
     el("active-fields").disabled = !asset;
     el("manual").hidden = !asset;
     el("import").disabled = !asset;
-    el("export").disabled = report.assets.length === 0;
+    el("export").disabled = !hasReportData();
+    el("reset-draft").disabled = !hasReportData();
     el("format").textContent = CHECKS[kindSelect.value][1];
 
-    const findings = report.findings.filter((item) => item.assetId === assetId);
-    findings.sort((a, b) => Object.keys(SEVERITIES).indexOf(a.severity) - Object.keys(SEVERITIES).indexOf(b.severity));
-    el("findings").replaceChildren(...findings.map(findingRow));
-    el("findings-empty").hidden = findings.length > 0;
-    el("findings-empty").textContent = asset ? "Находок пока нет." : "Сначала добавьте актив.";
+    const allFindings = report.findings.filter((item) => item.assetId === assetId);
+    const severityOrder = Object.keys(SEVERITIES);
+    allFindings.sort((a, b) => severityOrder.indexOf(a.severity) - severityOrder.indexOf(b.severity));
+
+    const counts = Object.fromEntries(severityOrder.map((sev) => [sev, 0]));
+    for (const item of allFindings) {
+      if (Object.hasOwn(counts, item.severity)) counts[item.severity] += 1;
+    }
+    const summaryBadges = severityOrder
+      .filter((sev) => counts[sev] > 0)
+      .map((sev) => {
+        const badge = document.createElement("span");
+        badge.className = SEVERITY_BADGES[sev];
+        badge.textContent = `${SEVERITIES[sev]}: ${counts[sev]}`;
+        return badge;
+      });
+    el("severity-summary").replaceChildren(...summaryBadges);
+    el("severity-bar").hidden = allFindings.length === 0;
+    if (severityFilterEl) severityFilterEl.value = severityFilter;
+
+    const visibleFindings =
+      severityFilter === "all"
+        ? allFindings
+        : allFindings.filter((item) => item.severity === severityFilter);
+
+    el("findings").replaceChildren(...visibleFindings.map(findingRow));
+    el("findings-empty").hidden = visibleFindings.length > 0;
+    el("findings-empty").textContent = !asset
+      ? "Сначала добавьте актив."
+      : allFindings.length === 0
+        ? "Находок пока нет."
+        : "По выбранному уровню критичности находок нет.";
 
     const checks = report.checks.filter((item) => item.assetId === assetId).reverse();
     el("history").replaceChildren(...checks.map(({ kind, count, at, summary, outcomes = [] }) => {
@@ -179,6 +248,10 @@
     const recommendation = document.createElement("p");
     recommendation.textContent = finding.recommendation;
     recommendation.hidden = !finding.recommendation;
+
+    const controls = document.createElement("div");
+    controls.className = "assessment-actions assessment-finding-controls";
+
     const label = document.createElement("label");
     label.className = "assessment-actions assessment-finding-status";
     label.textContent = "Повторная проверка";
@@ -193,7 +266,26 @@
       save();
     });
     label.append(status);
-    row.append(title, metadata, evidence, recommendation, label);
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "btn btn-danger-outline btn-xs";
+    deleteBtn.textContent = "Удалить";
+    deleteBtn.setAttribute("aria-label", `Удалить находку: ${finding.title}`);
+    deleteBtn.addEventListener("click", () => {
+      if (
+        typeof window.confirm === "function" &&
+        !window.confirm(`Удалить находку «${finding.title}»?`)
+      ) {
+        return;
+      }
+      report.findings = report.findings.filter((item) => item.id !== finding.id);
+      save();
+      render();
+    });
+
+    controls.append(label, deleteBtn);
+    row.append(title, metadata, evidence, recommendation, controls);
     return row;
   }
 
@@ -261,16 +353,35 @@
     }
   }
 
+  let initialTheme = "dark";
   try {
-    document.documentElement.dataset.theme = localStorage.getItem("qwen-ui-theme") === "light" ? "light" : "dark";
+    initialTheme = localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
   } catch {
     // The audit still works when browser storage is disabled.
   }
+  applyTheme(initialTheme);
+
+  el("theme-toggle")?.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(next);
+  });
+  window.addEventListener("storage", (event) => {
+    if (event.key === THEME_STORAGE_KEY && (event.newValue === "light" || event.newValue === "dark")) {
+      applyTheme(event.newValue);
+    }
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (!hasUnexportedChanges) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
+
   try {
     const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY));
     if (saved) {
       report = checkedReport(saved.report);
       assetId = report.assets.find(({ id }) => id === saved.assetId)?.id || report.assets[0]?.id || "";
+      hasUnexportedChanges = hasReportData();
     }
   } catch {
     message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
@@ -297,7 +408,51 @@
   assetSelect.addEventListener("change", () => {
     selectAsset(assetSelect.value);
     message("scope");
+    save({ markUnexported: hasUnexportedChanges });
+    render();
+  });
+
+  el("rename-asset").addEventListener("click", () => {
+    const asset = report.assets.find((item) => item.id === assetId);
+    if (!asset || typeof window.prompt !== "function") return;
+    const raw = window.prompt("Новое название или адрес актива:", asset.name);
+    if (raw === null) return;
+    const nextName = raw.trim();
+    if (!nextName) return message("scope", "Укажите название актива.", true);
+    if (nextName.length > 160) return message("scope", "Название актива не должно превышать 160 символов.", true);
+    if (report.assets.some((item) => item.id !== asset.id && item.name === nextName)) {
+      return message("scope", "Актив с таким названием уже есть.", true);
+    }
+    const prevName = asset.name;
+    asset.name = nextName;
+    if (!el("active-url").value || el("active-url").value === prevName) {
+      el("active-url").value = /^https?:\/\//i.test(nextName) ? nextName : "";
+    }
+    message("scope", "Название актива обновлено.");
     save();
+    render();
+  });
+
+  el("delete-asset").addEventListener("click", () => {
+    const asset = report.assets.find((item) => item.id === assetId);
+    if (!asset) return;
+    if (
+      typeof window.confirm === "function" &&
+      !window.confirm(`Удалить актив «${asset.name}» и все его находки и историю?`)
+    ) {
+      return;
+    }
+    report.assets = report.assets.filter((item) => item.id !== asset.id);
+    report.findings = report.findings.filter((item) => item.assetId !== asset.id);
+    report.checks = report.checks.filter((item) => item.assetId !== asset.id);
+    selectAsset(report.assets[0]?.id || "");
+    message("scope", "Актив удалён.");
+    save();
+    render();
+  });
+
+  severityFilterEl?.addEventListener("change", () => {
+    severityFilter = severityFilterEl.value || "all";
     render();
   });
   el("active-form").addEventListener("submit", async (event) => {
@@ -379,9 +534,11 @@
     if (!assetId) return;
     const kind = kindSelect.value;
     try {
-      if (new Blob([artifact.value]).size > MAX_ARTIFACT_BYTES) throw new Error("Максимальный размер материала — 512 КиБ.");
+      if (utf8ByteLength(artifact.value) > MAX_ARTIFACT_BYTES) {
+        throw new Error("Максимальный размер материала — 512 КиБ.");
+      }
       if (report.checks.length >= MAX_CHECKS) throw new Error(`Отчёт вмещает до ${MAX_CHECKS} проверок.`);
-      const items = globalThis.QwenAssessmentChecks.run(kind, artifact.value);
+      const items = runAssessmentChecks(kind, artifact.value);
       if (items.length > MAX_FINDINGS) throw new Error(`Одна проверка может добавить до ${MAX_FINDINGS} находок.`);
       const added = addFindings(items, assetId, kind);
       report.checks.push({ assetId, kind, at: new Date().toISOString(), count: items.length });
@@ -447,7 +604,7 @@
       report = imported;
       selectAsset(report.assets[0]?.id || "");
       message("scope");
-      if (save()) message("report", "Отчёт открыт.");
+      if (save({ markUnexported: false })) message("report", "Отчёт открыт.");
       render();
     } catch (error) {
       message("report", error.message, true);
@@ -461,6 +618,32 @@
     link.href = url;
     link.download = `qwen-assessment-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
+    hasUnexportedChanges = false;
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
-})();
+
+  el("reset-draft").addEventListener("click", () => {
+    if (!hasReportData()) return;
+    if (
+      typeof window.confirm === "function" &&
+      !window.confirm("Сбросить весь черновик аудита (активы, находки и историю проверок)?")
+    ) {
+      return;
+    }
+    report = { version: 1, assets: [], findings: [], checks: [] };
+    selectAsset("");
+    hasUnexportedChanges = false;
+    try {
+      sessionStorage.removeItem(STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+    message("scope");
+    message("report", "Черновик сброшен.");
+    render();
+  });
+}
+
+if (typeof document !== "undefined") {
+  initAssessmentPage();
+}

@@ -9,10 +9,13 @@ import subprocess
 import threading
 import time
 from typing import Callable
+import urllib.parse
 
 from .constants import (
+    BASE_DIR,
     CLIENT_RESOURCE_FLAGS,
     COMMON_DOCKER_FLAGS,
+    IMAGE_NAME,
     LOGIN_RESOURCE_FLAGS,
     SHELL_RESOURCE_FLAGS,
     VALID_PROVIDERS,
@@ -130,11 +133,11 @@ def cleanup_session_resources(
                 try:
                     client_proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
                     client_proc.stdin.flush()
-                except OSError:
+                except (OSError, ValueError):
                     pass
                 try:
                     client_proc.stdin.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
             try:
                 client_proc.wait(timeout=2.5)
@@ -153,6 +156,19 @@ def cleanup_session_resources(
         except Exception as exc:
             if log_fn:
                 log_fn("session", f"Ошибка остановки процесса клиента: {exc}")
+        finally:
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(client_proc, stream_name, None)
+                if stream is None:
+                    continue
+                close_fn = getattr(stream, "close", None)
+                if not callable(close_fn):
+                    continue
+                try:
+                    if not getattr(stream, "closed", False):
+                        close_fn()
+                except (OSError, ValueError):
+                    pass
     elif client_name:
         docker_rm_force(client_name, timeout=5.0)
 
@@ -190,8 +206,15 @@ def build_shell_container_cmd(
     ipc_vol: str,
     net_mode: str,
     shell_image: str,
+    base_dir: Path | None = None,
 ) -> list[str]:
     """Build `docker run -d` command for the serve-shell container."""
+    seccomp_path = (base_dir if base_dir is not None else BASE_DIR) / "seccomp.json"
+    sec_opts = (
+        ["--security-opt", f"seccomp={seccomp_path}"]
+        if seccomp_path.is_file()
+        else []
+    )
     return [
         "docker",
         "run",
@@ -202,6 +225,7 @@ def build_shell_container_cmd(
         *SHELL_RESOURCE_FLAGS,
         "--network",
         net_mode,
+        *sec_opts,
         "-v",
         f"{ipc_vol}:/ipc",
         "-v",
@@ -209,6 +233,88 @@ def build_shell_container_cmd(
         shell_image,
         "serve-shell",
     ]
+
+
+def sanitize_cli_base_url(raw_url: str) -> str:
+    """Strip userinfo, query parameters, and fragments before passing URL on CLI argv."""
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if not parsed.scheme or not parsed.hostname:
+        return cleaned
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+def ensure_profiles_volume(
+    image_name: str,
+    *,
+    volume_name: str = "qwen-profiles",
+) -> tuple[bool, str]:
+    """Create qwen-profiles owned by UID 10001 if missing so --login works under tmpfs /state."""
+    try:
+        inspect_res = subprocess.run(
+            ["docker", "volume", "inspect", volume_name],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if inspect_res.returncode == 0:
+            return True, ""
+        create_res = subprocess.run(
+            ["docker", "volume", "create", volume_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if create_res.returncode != 0:
+            err = (create_res.stderr or create_res.stdout or "volume create failed").strip()
+            return False, err
+        chown_res = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--cap-drop",
+                "ALL",
+                "--cap-add",
+                "CHOWN",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "0:0",
+                "--entrypoint",
+                "chown",
+                "-v",
+                f"{volume_name}:/state/profiles",
+                image_name,
+                "10001:10001",
+                "/state/profiles",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if chown_res.returncode != 0:
+            err = (chown_res.stderr or chown_res.stdout or "chown failed").strip()
+            return False, err
+        return True, ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
 
 
 def build_client_container_cmd(
@@ -223,13 +329,33 @@ def build_client_container_cmd(
     apparmor_enabled: bool,
     selinux_enforcing: bool,
     client_image: str,
+    pass_api_key_via_env: bool = False,
+    require_apparmor: bool | None = None,
     log_fn: Callable[[str, str], None] | None = None,
 ) -> list[str]:
     """Build `docker run` command for the RPC client container."""
     ro_opt = "ro,z" if selinux_enforcing else "ro"
-    eff_sec = resolve_security_mode(
-        base_dir, str(flags.get("security", "auto")), apparmor_loaded
+    req_sec = str(flags.get("security", "auto") or "auto").strip().lower()
+    eff_sec = resolve_security_mode(base_dir, req_sec, apparmor_loaded)
+
+    env_req_aa = (os.getenv("QWEN_REQUIRE_APPARMOR") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
+    must_apparmor = (
+        bool(flags.get("require_apparmor")) or env_req_aa
+        if require_apparmor is None
+        else bool(require_apparmor)
+    )
+    if must_apparmor and (
+        eff_sec != "apparmor" or not apparmor_loaded or not apparmor_enabled
+    ):
+        raise RuntimeError(
+            "Требуется профиль AppArmor 'qwen-browser' (require_apparmor=true), но он не загружен или AppArmor отключён"
+        )
+
     has_browser_seccomp = (base_dir / "browser-seccomp.json").is_file()
     seccomp_profile = (
         base_dir / "browser-seccomp.json"
@@ -250,15 +376,43 @@ def build_client_container_cmd(
         ]
         if apparmor_enabled:
             sec_opts += ["--security-opt", "apparmor=unconfined"]
+        if req_sec == "auto" and log_fn:
+            log_fn(
+                "session",
+                "Внимание: профиль AppArmor 'qwen-browser' не загружен — режим auto использует browser-seccomp с apparmor=unconfined.",
+            )
     else:
         sec_opts = [
             "--security-opt",
             f"seccomp={base_dir / 'seccomp.json'}",
         ]
 
+    if client_image == IMAGE_NAME and log_fn:
+        log_fn(
+            "session",
+            f"Внимание: используется устаревший fallback-образ {IMAGE_NAME} вместо раздельных образов client/shell.",
+        )
+
     provider = str(flags.get("provider") or "ollama").strip().lower()
     if provider not in VALID_PROVIDERS:
         provider = "ollama"
+
+    use_caido = bool(flags.get("caido"))
+    use_login = bool(flags.get("login"))
+    if use_caido:
+        state_mounts = ["-v", "qwen-state:/state"]
+    elif use_login:
+        state_mounts = [
+            "--tmpfs",
+            "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m",
+            "-v",
+            "qwen-profiles:/state/profiles",
+        ]
+    else:
+        state_mounts = [
+            "--tmpfs",
+            "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m",
+        ]
 
     cmd = [
         "docker",
@@ -274,8 +428,7 @@ def build_client_container_cmd(
         *sec_opts,
         "-v",
         f"{ipc_vol}:/ipc:ro",
-        "-v",
-        "qwen-state:/state",
+        *state_mounts,
         "-v",
         f"{scope_path}:/app/SCOPE.md:{ro_opt}",
         "-e",
@@ -306,9 +459,10 @@ def build_client_container_cmd(
         "PYTHONUNBUFFERED=1",
     ]
 
-    key_env = provider_env_key_name(provider)
-    if key_env:
-        cmd += ["-e", key_env]
+    if pass_api_key_via_env:
+        key_env = provider_env_key_name(provider)
+        if key_env:
+            cmd += ["-e", key_env]
 
     cert_ok, cert_warn = check_caido_cert_readable(caido_cert_path)
     if cert_ok:
@@ -345,7 +499,7 @@ def build_client_container_cmd(
     for flag in ("caido", "network", "proxy", "login"):
         if flags.get(flag):
             cmd.append(f"--{flag}")
-    if flags.get("bypass_permissions", True):
+    if flags.get("bypass_permissions", False):
         cmd.append("--bypass-permissions")
     else:
         cmd.append("--no-bypass")
@@ -354,9 +508,10 @@ def build_client_container_cmd(
     model = str(flags.get("model") or "").strip()
     if model:
         cmd += ["--model", model]
-    base_url = str(flags.get("base_url") or "").strip()
-    if base_url:
-        cmd += ["--base-url", base_url]
+    raw_base_url = str(flags.get("base_url") or "").strip()
+    cli_base_url = sanitize_cli_base_url(raw_base_url) if raw_base_url else ""
+    if cli_base_url:
+        cmd += ["--base-url", cli_base_url]
     return cmd
 
 
@@ -366,12 +521,16 @@ def build_child_env(
     model: str,
     base_url: str,
     api_key_override: str | None,
+    pass_api_key_via_env: bool = False,
 ) -> dict[str, str]:
-    """Prepare child environment forwarding only active-provider secrets and LLM vars."""
+    """Prepare child environment forwarding LLM config (and key only when explicitly enabled)."""
     child_env = os.environ.copy()
     child_env["LLM_PROVIDER"] = provider
     child_env["LLM_MODEL"] = model.strip()
-    child_env["LLM_BASE_URL"] = base_url.strip()
+    cleaned_url = base_url.strip()
+    child_env["LLM_BASE_URL"] = (
+        sanitize_cli_base_url(cleaned_url) if cleaned_url else ""
+    )
 
     explicit_hist = (os.getenv("LLM_HISTORY_LIMIT") or "").strip()
     if explicit_hist:
@@ -379,13 +538,13 @@ def build_child_env(
     else:
         child_env["LLM_HISTORY_LIMIT"] = str(history_limit_for_provider(provider))
 
-    # Strip unrelated provider keys from host copy before passing to docker run.
+    # Strip provider keys from host copy (all keys unless legacy env forwarding requested).
     active_key_var = provider_env_key_name(provider)
-    for env_name in ("AIMLAPI_API_KEY", "OPENAI_API_KEY"):
-        if env_name != active_key_var:
+    for env_name in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY"):
+        if not pass_api_key_via_env or env_name != active_key_var:
             child_env.pop(env_name, None)
 
-    if active_key_var:
+    if pass_api_key_via_env and active_key_var:
         eff_key, _ = resolve_api_key(
             provider, session_override=api_key_override or "", env=os.environ
         )

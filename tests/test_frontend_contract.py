@@ -20,6 +20,8 @@ EXPECTED_MODULES = (
     "utils.js",
     "markdown.js",
     "state.js",
+    "flags.js",
+    "security_hints.js",
     "transport.js",
     "messages.js",
     "modals.js",
@@ -117,6 +119,7 @@ class TestIndexHtmlCspAndA11y:
         assert "style-src 'self'" in csp
         assert "object-src 'none'" in csp
         assert "base-uri 'none'" in csp
+        assert "form-action 'self'" in csp
 
         assert len(parser.scripts) == 1
         main_script = parser.scripts[0]
@@ -124,9 +127,46 @@ class TestIndexHtmlCspAndA11y:
         assert main_script["attrs"].get("type") == "module"
         assert main_script["attrs"].get("src") in ("/app.js", "app.js")
         assert parser.api_key_in_form, "#llm-api-key-input should be wrapped in a <form>"
-        for required_id in ("open-assessment", "llm-key-form", "toast-polite", "toast-assertive", "jump-to-bottom-btn"):
+        for required_id in (
+            "open-assessment",
+            "llm-key-form",
+            "toast-polite",
+            "toast-assertive",
+            "jump-to-bottom-btn",
+            "auth-error-banner",
+            "reauth-form",
+            "reauth-token-input",
+            "cancel-turn-btn",
+        ):
             assert f'id="{required_id}"' in html, f"Missing #{required_id} in web/index.html"
         assert 'aria-busy=' in html
+        assert re.search(r'id="edit-scope-btn"[^>]*\bdisabled\b', html)
+        assert re.search(r'id="empty-scope-btn"[^>]*\bdisabled\b', html)
+        assert not re.search(r'id="flag-bypass"[^>]*\bchecked\b', html)
+        assert re.search(r'id="flag-bypass-warning"[^>]*\bhidden\b', html)
+        assert re.search(r'id="composer-bypass-btn"[^>]*aria-pressed="false"', html)
+        assert "Применить (/new)" not in html
+        assert "для применения в активном чате" not in html
+        assert "Сбросить чат (/new)" in html
+
+        # Stage 4 modular styles & workbench a11y/UX
+        for css_href in ("/styles/tokens.css", "/styles/base.css", "/styles/workbench.css"):
+            assert f'href="{css_href}"' in html, f"Missing stylesheet link {css_href} in web/index.html"
+        assert '<h1 class="brand-title">' in html
+        for elem_id in (
+            "app-shell",
+            "topbar",
+            "main-pane",
+            "build-no-cache",
+            "flag-model-clear-btn",
+            "empty-error-banner",
+            "empty-error-dismiss",
+        ):
+            assert f'id="{elem_id}"' in html, f"Missing Stage 4 #{elem_id} in web/index.html"
+        assert re.search(r'id="open-logs-btn"[^>]*aria-label=', html)
+        assert re.search(r'id="context-budget-bar"[^>]*aria-label=', html)
+        assert re.search(r'id="logs-stream"[^>]*tabindex="0"', html)
+        assert re.search(r'id="caido-login-logs"[^>]*tabindex="0"', html)
 
 
 class TestEsModuleGraphAndJsContracts:
@@ -138,11 +178,44 @@ class TestEsModuleGraphAndJsContracts:
         for mod_name in EXPECTED_MODULES:
             assert (modules_dir / mod_name).is_file(), f"Missing web/modules/{mod_name}"
 
-        resolved = _collect_js_imports(WEB_DIR / "app.js")
+        resolved_main = _collect_js_imports(WEB_DIR / "app.js")
         for mod_name in EXPECTED_MODULES:
-            assert (modules_dir / mod_name).resolve() in resolved, (
+            assert (modules_dir / mod_name).resolve() in resolved_main, (
                 f"Module web/modules/{mod_name} is not reachable from web/app.js"
             )
+        resolved = resolved_main | _collect_js_imports(WEB_DIR / "assessment.js")
+        assert (WEB_DIR / "assessment_checks.js").resolve() in resolved
+
+        exports_by_file: dict[Path, set[str]] = {}
+        for js_path in resolved:
+            src = js_path.read_text(encoding="utf-8")
+            exported = set(
+                re.findall(
+                    r"export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)",
+                    src,
+                )
+            )
+            for grp in re.findall(r"export\s*\{([^}]+)\}", src):
+                for item in grp.split(","):
+                    parts = item.strip().split()
+                    if parts:
+                        exported.add(parts[-1])
+            exports_by_file[js_path] = exported
+
+        for js_path in resolved:
+            src = js_path.read_text(encoding="utf-8")
+            for syms, rel in re.findall(
+                r"import\s*\{([^}]+)\}\s*from\s*['\"](\.[^'\"]+)['\"]", src, re.S
+            ):
+                target = (js_path.parent / rel).resolve()
+                for raw in syms.split(","):
+                    cleaned = raw.strip()
+                    if not cleaned:
+                        continue
+                    orig = cleaned.split()[0]
+                    assert orig in exports_by_file[target], (
+                        f"Missing export {orig!r} in {target.name} imported by {js_path.name}"
+                    )
 
     def test_constants_and_backend_alignment(self):
         import qwen_common
@@ -171,23 +244,152 @@ class TestEsModuleGraphAndJsContracts:
         assert "closest(" in combined
         assert "confirm_base_url" in combined
         actions_js = js_sources["actions.js"]
+        constants_js = js_sources["constants.js"]
+        flags_js = js_sources["flags.js"]
+        messages_js = js_sources["messages.js"]
+        modals_js = js_sources["modals.js"]
+        security_hints_js = js_sources["security_hints.js"]
+        state_js = js_sources["state.js"]
+        transport_js = js_sources["transport.js"]
+        utils_js = js_sources["utils.js"]
+        views_js = js_sources["views.js"]
+
         assert 'provider === "ollama"' in actions_js
         assert 'isApproveKey' in actions_js
         # Ensure Enter is NOT part of isApproveKey
         approve_line = [line for line in actions_js.splitlines() if "const isApproveKey" in line]
         assert approve_line and "Enter" not in approve_line[0]
 
+        # Stage 1 regressions:
+        # 1. No unconditional confirm_base_url: true on quiet unconfirmed custom base_url refreshes,
+        #    and send provider on POST /api/llm/key + per-provider key status rendering
+        assert re.search(r"\bAPPROVAL_SHORTCUT_DEBOUNCE_MS\s*=\s*350\b", constants_js)
+        assert "getBaseUrlConfirmationState" in flags_js
+        assert "confirmedBaseUrls" in state_js and "confirmedBaseUrls" in flags_js
+        assert "api_keys_set" in flags_js and "key_sources" in flags_js
+        assert re.search(r"if\s*\(\s*quiet\s*&&\s*isCustomUrl\s*&&\s*!isConfirmed\s*\)", actions_js)
+        assert "if (!quiet || (isCustomUrl && isConfirmed))" in actions_js
+        assert 'apiPost("/api/llm/key", { provider, api_key: key })' in actions_js
+        assert 'apiPost("/api/llm/key", { provider, api_key: "" })' in actions_js
+
+        # 2. assistant_delta state_seq deduplication and streaming aria-busy
+        assert "lastDeltaSeq" in state_js
+        assert "payload.state_seq" in messages_js
+        assert "data?.state_seq" in transport_js
+        assert 'setAttribute("aria-busy", "true")' in messages_js
+
+        # 3. Approval shortcut container allowance (<details id="approval-json-details">), Esc, 350ms debounce
+        assert "allowContainers" in utils_js
+        assert "allowContainers: [els.approvalJsonDetails]" in actions_js
+        assert "APPROVAL_SHORTCUT_DEBOUNCE_MS" in actions_js
+        assert "if (hasPendingApproval" in actions_js
+
+        # 4. SCOPE.md initialStateLoaded guards & caidoRenderState MAX_LOGS cap
+        assert "if (!store.initialStateLoaded) return;" in modals_js
+        assert "caidoRenderState.count = Math.min(MAX_LOGS, caidoRenderState.count + 1);" in modals_js
+        assert "els.editScopeBtn.disabled = !loaded;" in views_js
+        assert "els.emptyScopeBtn.disabled = !store.initialStateLoaded;" in messages_js
+
+        # Stage 2 regressions:
+        # 1. Safe-by-default bypass_permissions: false + confirm_base_url on session start
+        assert re.search(r"\bbypass_permissions:\s*false\b", constants_js)
+        assert "requestPayload.confirm_base_url = true;" in actions_js
+        assert "window.confirm(" in actions_js
+
+        # 2. No ?token= in SSE URLs, ?code= cleanup, fetch ReadableStream SSE parser, persistent auth recovery
+        assert "/api/events?token=" not in combined
+        assert "buildSseUrl" not in combined
+        assert 'params.delete("token")' in transport_js
+        assert 'params.delete("code")' in transport_js
+        assert "createSseFrameParser" in transport_js
+        assert "connectFetchSSE" in transport_js
+        assert "getReader" in transport_js
+        assert "res.status === 401 || res.status === 403" in transport_js
+        assert "store.authFailed" in transport_js and "authFailed: false" in state_js
+        assert "renderAuthBanner" in views_js
+        assert "submitReauthToken" in actions_js
+
+        # Stage 3 regressions:
+        # 1. O(N) markdown inline parsing context, nested-link guard, in-place stream block patching, lightweight message hash
+        markdown_js = js_sources["markdown.js"]
+        assert "buildInlineContext" in markdown_js
+        assert "firstUnmatchedBacktickPos" in markdown_js
+        assert "rangeNoClose" in markdown_js
+        assert "inLink" in markdown_js and "ch === \"[\" && !inLink" in markdown_js
+        assert "tryPatchTrailingBlockInPlace" in messages_js
+        assert "hashTextSampled" in messages_js
+        assert "JSON.stringify([" not in messages_js
+
+        # 2. Approval dock memoization + incremental log sources + tail-fingerprint diffing
+        assert "lastRenderedApprovalKey" in state_js and "lastRenderedApprovalKey" in views_js
+        assert "store.logSources" in state_js and "store.logSources" in modals_js
+        assert "findIncrementalTailItems" in modals_js
+
+        # 3. Incremental SSE domain events, transient reconnect backoff, #43 verifier fixes, cancel turn
+        assert "SSE_TRANSIENT_BACKOFF_MS" in constants_js and "SSE_TRANSIENT_BACKOFF_MS" in transport_js
+        assert "handleSseDisconnect" in transport_js
+        assert "applyIncrementalEvent" in state_js and "applyIncrementalEvent" in transport_js
+        for ev_name in ("health", "scope", "session_status", "caido_login", "message"):
+            assert f'"{ev_name}"' in state_js and f'"{ev_name}"' in transport_js
+        assert "const isDefaultUrl = normUrl === defaultUrl;" in flags_js
+        assert '!path.startsWith("/api/llm/models")' not in transport_js
+        assert 'apiPost("/api/chat/cancel"' in actions_js
+        assert "cancelTurnBtn" in views_js and "cancelTurnBtn" in actions_js
+
+        # Stage 4 regressions:
+        # 1. Decoupled DOM-free state/flags/security_hints + URL helper deduplication
+        assert "dom.js" not in state_js and "els." not in state_js
+        assert "isApparmorMissing" in security_hints_js and "getSecurityHint" in security_hints_js
+        assert "isSafeHttpUrl" in modals_js and "new URL(" not in modals_js
+
+        # 2. Inertness, WAI-ARIA tabs, inline errors, clear button, scope dirty Save guard, --no-cache build
+        assert "syncBackgroundInertness" in modals_js and ".inert =" in modals_js
+        assert 'setAttribute("aria-controls"' in modals_js
+        assert 'setAttribute("aria-label"' in markdown_js
+        assert "isScopeModalDirty()" in modals_js and "scopeSaveBtn" in modals_js
+        assert "flagModelClearBtn" in views_js and "flagModelClearBtn" in actions_js
+        assert "renderEmptyErrorBanner" in views_js and "mobileErrorDismissedKey" in state_js
+        assert "no_cache" in actions_js
+
+        # 3. Assessment ES module parity & unified 512 KiB UTF-8 byte limit
+        assessment_js = (WEB_DIR / "assessment.js").read_text(encoding="utf-8")
+        assessment_checks_js = (WEB_DIR / "assessment_checks.js").read_text(encoding="utf-8")
+        assert "export function run" in assessment_checks_js
+        assert "utf8ByteLength" in assessment_checks_js and "utf8ByteLength" in assessment_js
+        assert "MAX_ARTIFACT_BYTES" in assessment_checks_js and "MAX_ARTIFACT_BYTES" in assessment_js
+        assert "THEME_STORAGE_KEY" in assessment_js
+        assert "beforeunload" in assessment_js
+        assert 'role", error ? "alert" : "status"' in assessment_js
+
     def test_styles_css_required_fixes(self):
-        css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
-        assert ".phase-streaming" in css
-        assert "prefers-reduced-motion" in css
-        assert ".approval-card" in css
+        entry_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+        styles_dir = WEB_DIR / "styles"
+        assert styles_dir.is_dir(), "Missing web/styles/ modular directory"
+        for sheet in ("tokens.css", "base.css", "workbench.css", "assessment.css"):
+            assert (styles_dir / sheet).is_file(), f"Missing web/styles/{sheet}"
+            assert f"/styles/{sheet}" in entry_css
+
+        combined_css = "\n".join(
+            (styles_dir / sheet).read_text(encoding="utf-8")
+            for sheet in ("tokens.css", "base.css", "workbench.css", "assessment.css")
+        )
+        assert ".phase-streaming" in combined_css
+        assert "prefers-reduced-motion" in combined_css
+        assert ".approval-card" in combined_css
+        assert ".empty-error-mobile" in combined_css
+        assert ".assessment-severity-bar" in combined_css
 
     def test_js_syntax_and_markdown_checks(self):
-        """Check JS syntax via node --check (when available) plus Python structural checks."""
+        """Check JS syntax via node --check and unit tests via node --test (fail if CI=true and node missing)."""
         js_files = sorted(WEB_DIR.rglob("*.js"))
         assert js_files, "No JS files found under web/"
+        unit_test_file = REPO_ROOT / "tests" / "test_web_unit.mjs"
+        assert unit_test_file.is_file(), "Missing tests/test_web_unit.mjs"
+
         node = shutil.which("node")
+        if os.environ.get("CI") == "true" and not node:
+            pytest.fail("node is required in CI to run JS syntax and unit tests")
+
         for js_file in js_files:
             text = js_file.read_text(encoding="utf-8")
             assert text.strip(), f"Empty JS file: {js_file}"
@@ -209,3 +411,8 @@ class TestEsModuleGraphAndJsContracts:
             probe = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
             if probe.returncode != 0 and "document is not defined" not in probe.stderr:
                 pytest.fail(f"Unexpected error importing markdown.js in node: {probe.stderr}")
+
+            unit_proc = subprocess.run([node, "--test", str(unit_test_file)], capture_output=True, text=True, check=False)
+            assert unit_proc.returncode == 0, (
+                f"node --test {unit_test_file} failed:\n{unit_proc.stdout}\n{unit_proc.stderr}"
+            )

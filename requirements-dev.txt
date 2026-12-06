@@ -1,0 +1,5 @@
+# Development, testing, and static analysis dependencies
+-r requirements-shell.txt
+pytest>=8.0
+ruff>=0.6
+mypy>=1.10

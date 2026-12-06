@@ -181,7 +181,7 @@ export function isEditableTarget(el) {
   return tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT";
 }
 
-export function isInteractiveTarget(el, { allowButtons = [] } = {}) {
+export function isInteractiveTarget(el, { allowButtons = [], allowContainers = [] } = {}) {
   if (!el || typeof el !== "object") return false;
   if (isEditableTarget(el)) return true;
   if (typeof el.closest !== "function") return false;
@@ -190,6 +190,16 @@ export function isInteractiveTarget(el, { allowButtons = [] } = {}) {
   );
   if (!hit) return false;
   if (allowButtons.includes(hit)) return false;
+  if (
+    allowContainers.some(
+      (container) =>
+        container &&
+        (hit === container ||
+          (typeof container.contains === "function" && container.contains(hit)))
+    )
+  ) {
+    return false;
+  }
   return true;
 }
 

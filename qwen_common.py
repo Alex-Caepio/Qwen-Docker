@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import urllib.parse
+from pathlib import Path
 from typing import Iterable, Mapping
 
 VALID_PROVIDERS = ("ollama", "aimlapi", "openai")
@@ -40,9 +42,19 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "key",
         "api_key",
         "apikey",
+        "api-key",
+        "x-api-key",
         "token",
         "access_token",
         "auth",
+        "auth_token",
+        "refresh_token",
+        "id_token",
+        "oauth_token",
+        "jwt",
+        "session",
+        "session_id",
+        "authorization",
         "secret",
         "password",
         "passwd",
@@ -53,10 +65,36 @@ _SENSITIVE_QUERY_KEYS = frozenset(
     }
 )
 _SENSITIVE_HEADER_NAMES = frozenset(
-    {"authorization", "proxy-authorization", "x-api-key", "api-key"}
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "cookie",
+        "set-cookie",
+    }
 )
-_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
-_EMBEDDED_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
+_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_?&.=/-])"
+    r"((?:['\"]?(?:proxy-)?authorization['\"]?\s*[:=]\s*['\"]?\s*)(?:(?:Bearer|Basic|Token)\s+)?)"
+    r"([^\s\"',;}{\r\n]+)",
+    re.IGNORECASE,
+)
+_KEY_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_?&.=/-])"
+    r"((?:['\"]?(?:x-api-key|api-key|x-auth-token)['\"]?\s*[:=]\s*['\"]?))"
+    r"([^\s\"',;}{\r\n]+)",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_?&.=/-])"
+    r"((?:['\"]?(?:set-)?cookie['\"]?\s*[:=]\s*['\"]?))"
+    r"([^\"'\r\n}]+)",
+    re.IGNORECASE,
+)
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"'\)\]]+")
 
 
 def default_ollama_history_limit(
@@ -152,6 +190,32 @@ def validate_base_url(url: str, *, allow_userinfo: bool = False) -> bool:
     except ValueError:
         return False
     return True
+
+
+def is_loopback_host(hostname: str | None) -> bool:
+    """Return True if hostname is localhost or a loopback IP address."""
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def should_send_api_key(url: str) -> bool:
+    """Allow sending stored API keys only over HTTPS or loopback HTTP."""
+    if not validate_base_url(url):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return True
+    if scheme == "http" and is_loopback_host(parsed.hostname):
+        return True
+    return False
 
 
 def normalize_caido_url(
@@ -334,6 +398,10 @@ def resolve_llm_config(
     )
     active_model = resolve_model(prov, model, env=source)
     active_base_url = resolve_base_url(prov, base_url, env=source)
+    if not validate_base_url(active_base_url):
+        raise ValueError(
+            "Invalid LLM base URL (expected http:// or https:// without userinfo)"
+        )
     api_key, key_source = resolve_api_key(
         prov, session_override=session_api_key, env=source
     )
@@ -435,14 +503,19 @@ def redact_url_credentials(url: str) -> str:
 
 
 def sanitize_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
-    """Return a copy of headers with sensitive authorization/API-key headers masked."""
+    """Return a copy of headers with sensitive authorization/API-key/cookie headers masked."""
     if not headers:
         return {}
     out: dict[str, str] = {}
     for k, v in headers.items():
-        if str(k).lower() in _SENSITIVE_HEADER_NAMES:
-            if str(k).lower() == "authorization" and str(v).lower().startswith("bearer "):
-                out[str(k)] = "Bearer ***"
+        kl = str(k).lower()
+        if kl in _SENSITIVE_HEADER_NAMES:
+            if kl in ("authorization", "proxy-authorization"):
+                parts = str(v).strip().split(None, 1)
+                if len(parts) == 2 and parts[0].lower() in ("bearer", "basic", "token"):
+                    out[str(k)] = f"{parts[0].capitalize()} ***"
+                else:
+                    out[str(k)] = "***"
             else:
                 out[str(k)] = "***"
         else:
@@ -457,13 +530,16 @@ def redact_secret(
     extra_secrets: Iterable[str] = (),
     min_secret_len: int = 4,
 ) -> str:
-    """Redact Bearer tokens, URL credentials/query secrets, and explicit keys from text."""
+    """Redact auth tokens/headers, cookies, URL creds/query secrets, and explicit keys."""
     s = "" if text is None else str(text)
     if not s:
         return s
 
     s = _EMBEDDED_URL_RE.sub(lambda m: redact_url_credentials(m.group(0)), s)
     s = _BEARER_RE.sub(r"\1***", s)
+    s = _AUTH_HEADER_RE.sub(r"\1***", s)
+    s = _KEY_HEADER_RE.sub(r"\1***", s)
+    s = _COOKIE_HEADER_RE.sub(r"\1***", s)
 
     candidates: list[str] = []
     if secret:
@@ -475,3 +551,46 @@ def redact_secret(
         if len(sec) >= min_secret_len:
             s = s.replace(sec, "***")
     return s
+
+
+def decode_utf8_bounded(data: bytes, *, truncated: bool = False) -> str:
+    """Decode UTF-8 bytes without splitting an incomplete trailing multi-byte char."""
+    if not data:
+        return ""
+    buf = data
+    if truncated:
+        n = len(buf)
+        idx = n - 1
+        cont = 0
+        while idx >= 0 and cont < 3 and (buf[idx] & 0xC0) == 0x80:
+            idx -= 1
+            cont += 1
+        if idx >= 0:
+            lead = buf[idx]
+            expected = 1
+            if 0xC2 <= lead <= 0xDF:
+                expected = 2
+            elif 0xE0 <= lead <= 0xEF:
+                expected = 3
+            elif 0xF0 <= lead <= 0xF4:
+                expected = 4
+            if expected > 1 and (n - idx) < expected:
+                buf = buf[:idx]
+    return buf.decode("utf-8", errors="replace")
+
+
+def default_auth_home(
+    app_dir: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    state_auth_dir: str | Path = "/state/auth",
+) -> str:
+    """Return auth state directory honoring CAIDO_AUTH_HOME, /state/auth, or <app_dir>/.auth."""
+    environ = os.environ if env is None else env
+    env_home = (environ.get("CAIDO_AUTH_HOME") or "").strip()
+    if env_home:
+        return env_home
+    if Path(state_auth_dir).exists():
+        return str(state_auth_dir)
+    base_dir = Path(app_dir) if app_dir is not None else Path(__file__).resolve().parent
+    return str((base_dir / ".auth").resolve())

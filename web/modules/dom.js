@@ -3,6 +3,9 @@ export function $(id) {
 }
 
 const ELEMENT_ID_MAP = {
+  appShell: "app-shell",
+  topbar: "topbar",
+  mainPane: "main-pane",
   sidebarToggleBtn: "sidebar-toggle-btn",
   sidebarCloseBtn: "sidebar-close-btn",
   sidebarBackdrop: "sidebar-backdrop",
@@ -40,9 +43,11 @@ const ELEMENT_ID_MAP = {
   healthDockerDetail: "health-docker-detail",
   buildImageBtn: "build-image-btn",
   buildImageBtnText: "build-image-btn-text",
+  buildNoCache: "build-no-cache",
 
   flagProvider: "flag-provider",
   flagModel: "flag-model",
+  flagModelClearBtn: "flag-model-clear-btn",
   llmModelList: "llm-model-list",
   refreshModelsBtn: "refresh-models-btn",
   llmModelHint: "llm-model-hint",
@@ -93,6 +98,13 @@ const ELEMENT_ID_MAP = {
   phaseBannerTitle: "phase-banner-title",
   phaseBannerSub: "phase-banner-sub",
   phaseBannerTimer: "phase-banner-timer",
+  cancelTurnBtn: "cancel-turn-btn",
+
+  authErrorBanner: "auth-error-banner",
+  authErrorDetail: "auth-error-detail",
+  reauthForm: "reauth-form",
+  reauthTokenInput: "reauth-token-input",
+  reauthSubmitBtn: "reauth-submit-btn",
 
   apparmorBanner: "apparmor-banner",
   apparmorIconInfo: "apparmor-icon-info",
@@ -107,6 +119,9 @@ const ELEMENT_ID_MAP = {
 
   chatScroll: "chat-scroll",
   emptyState: "empty-state",
+  emptyErrorBanner: "empty-error-banner",
+  emptyErrorText: "empty-error-text",
+  emptyErrorDismiss: "empty-error-dismiss",
   emptyStatusHint: "empty-status-hint",
   emptyStartBtn: "empty-start-btn",
   emptyBuildBtn: "empty-build-btn",

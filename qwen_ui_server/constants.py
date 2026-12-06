@@ -45,12 +45,16 @@ SHELL_IMAGE_NAME = "qwen-caido-shell:1"
 
 DEFAULT_PORT = 8765
 MAX_LOGS = 1000
+MAX_MESSAGES = 500
+MAX_TOOL_OUTPUT_CHARS = 65536
+MAX_SSE_SUBSCRIBERS = 32
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 
 WATCH_FILES = (
     "Dockerfile",
     "requirements.txt",
+    "requirements-shell.txt",
     "qwen_common.py",
     "client.py",
     "shell.py",
@@ -60,13 +64,16 @@ WATCH_FILES = (
     "package.json",
     "package-lock.json",
     "qwen_client/__init__.py",
+    "qwen_client/app.py",
     "qwen_client/config.py",
     "qwen_client/history.py",
-    "qwen_client/redaction.py",
-    "qwen_client/providers.py",
+    "qwen_client/http_transport.py",
     "qwen_client/mcp_tools.py",
+    "qwen_client/providers.py",
+    "qwen_client/redaction.py",
     "qwen_client/rpc.py",
-    "qwen_client/app.py",
+    "qwen_client/rpc_protocol.py",
+    "qwen_client/tool_guardrails.py",
 )
 
 COMMON_DOCKER_FLAGS = (
@@ -116,6 +123,7 @@ CSP_POLICY = (
     "connect-src 'self'; "
     "object-src 'none'; "
     "base-uri 'none'; "
+    "form-action 'self'; "
     "frame-ancestors 'none'"
 )
 
@@ -124,6 +132,8 @@ SECURITY_HEADERS: dict[str, str] = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Opener-Policy": "same-origin",
 }
 
 STATIC_ROUTES: dict[str, tuple[str, str]] = {
@@ -137,6 +147,7 @@ STATIC_ROUTES: dict[str, tuple[str, str]] = {
 }
 
 ALLOWED_MODULE_RE = re.compile(r"^[A-Za-z0-9_.-]+\.js$")
+ALLOWED_STYLE_RE = re.compile(r"^[a-z0-9_]+\.css$")
 
 URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
 CODE_LABELED_RE = re.compile(

@@ -1,448 +1,70 @@
-"""Async RPC stdin dispatcher, approval gating, conversation turns, and CLI/RPC loops."""
+"""Conversation turn runner, interactive CLI (/bypass, /scope, /new, /quit), and RPC loop."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-import json
-import queue
 import sys
 import threading
 import uuid
 import httpx
 
-from qwen_common import DEFAULT_CLOUD_MAX_TOOL_STEPS, MAX_TOOL_STEPS, resolve_llm_config
+from qwen_common import (
+    DEFAULT_CLOUD_MAX_TOOL_STEPS,
+    MAX_TOOL_STEPS,
+    redact_secret,
+    redact_url_credentials,
+)
 from qwen_client.config import (
     HISTORY_LIMIT,
+    SCOPE_MAX_BYTES,
+    _DEFAULT_SCOPE_READER,
     _emit,
     _read_scope,
     _resolve_bypass_state,
     _resolve_llm_config,
-    _sanitize_text,
     _write_stream_delta,
     _write_stream_end,
+    cap_scope_for_history,
     format_system_prompt,
     show,
 )
 from qwen_client.history import (
     _compact_history_if_needed,
+    _effective_limits,
     _history_bytes,
+    _history_over_budget,
     ensure_valid_history_tail,
+)
+from qwen_client.rpc_protocol import (
+    _AsyncLineReader,
+    _AsyncStdinDispatcher,
+    _apply_set_bypass,
+    _read_rpc_command,
+    _wait_for_approval,
+)
+from qwen_client.tool_guardrails import (
+    _build_redaction_secrets,
+    _get_read_scope_fn,
+    _handle_tool_call,
+    _invoke_call_fn,
+    _read_caido_access_token,
+    _tool_start_args,
+    _validate_tool_args,
+    _validate_tool_target_url,
 )
 
 
-_ORIG_READ_SCOPE = _read_scope
-
-
-def _get_read_scope_fn():
-    client_mod = sys.modules.get("client")
-    if client_mod is not None:
-        fn = getattr(client_mod, "_read_scope", None)
-        if callable(fn) and fn is not _ORIG_READ_SCOPE:
-            return fn
-    return _read_scope
-
-
-class _AsyncLineReader:
-    """Read lines from a text stream on demand without blocking the event loop."""
-
-    def __init__(self, stream) -> None:
-        self._stream = stream
-        self._loop = asyncio.get_running_loop()
-        self._req: queue.Queue = queue.Queue()
-        # Daemon thread avoids hanging asyncio.run shutdown if cancelled mid-read.
-        self._thread = threading.Thread(target=self._worker, daemon=True)
-        self._thread.start()
-
-    def _worker(self) -> None:
-        while True:
-            fut = self._req.get()
-            if fut is None:
-                return
-            try:
-                line = self._stream.readline()
-            except Exception as exc:
-                self._dispatch(fut, exc, True)
-            else:
-                self._dispatch(fut, line, False)
-
-    def _dispatch(self, fut, value, is_exc: bool) -> None:
-        try:
-            self._loop.call_soon_threadsafe(self._resolve, fut, value, is_exc)
-        except RuntimeError:
-            return
-
-    @staticmethod
-    def _resolve(fut, value, is_exc: bool) -> None:
-        if not fut.done():
-            if is_exc:
-                fut.set_exception(value)
-            else:
-                fut.set_result(value)
-
-    async def readline(self) -> str:
-        """Await the next line ('' on EOF) from the underlying stream."""
-        fut = self._loop.create_future()
-        self._req.put(fut)
-        return await fut
-
-    def close(self) -> None:
-        """Signal the reader worker to exit once idle."""
-        self._req.put(None)
-
-
-async def _read_rpc_command(reader):
-    """Read the next non-blank JSON object command from stdin, or None on EOF."""
-    while True:
-        line = await reader.readline()
-        if line == "":
-            return None
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            msg = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            return {"_parse_error": str(exc)}
-        if not isinstance(msg, dict):
-            return {"_parse_error": "Expected JSON object"}
-        return msg
-
-
-def _apply_set_bypass(msg: dict, bypass_state: dict | None) -> bool:
-    """Apply set_bypass RPC message to mutable state and emit bypass_changed."""
-    enabled = bool(msg.get("enabled"))
-    if bypass_state is not None:
-        bypass_state["enabled"] = enabled
-    _emit({"event": "bypass_changed", "enabled": enabled})
-    return enabled
-
-
-class _AsyncStdinDispatcher:
-    """Background stdin reader dispatching RPC commands via asyncio.Queue."""
-
-    def __init__(
-        self,
-        reader,
-        bypass_state: dict,
-        *,
-        get_history_stats=None,
-    ) -> None:
-        self._reader = reader
-        self._bypass_state = bypass_state
-        self._get_history_stats = get_history_stats
-        self.cmd_queue: asyncio.Queue[dict | None] = asyncio.Queue()
-        self.approval_queue: asyncio.Queue[dict | None] = asyncio.Queue()
-        self.bypass_event = asyncio.Event()
-        self.quit_event = asyncio.Event()
-        self.eof_event = asyncio.Event()
-        self._active_turn_task: asyncio.Task | None = None
-        self._active_cancel_event: threading.Event | None = None
-        self._task: asyncio.Task | None = None
-
-    def start(self) -> None:
-        if self._task is None:
-            self._task = asyncio.create_task(self._reader_loop())
-
-    def set_active_turn(
-        self,
-        turn_task: asyncio.Task | None,
-        cancel_event: threading.Event | None = None,
-    ) -> None:
-        self._active_turn_task = turn_task
-        self._active_cancel_event = cancel_event
-
-    async def _reader_loop(self) -> None:
-        try:
-            while True:
-                msg = await _read_rpc_command(self._reader)
-                if msg is None:
-                    self.eof_event.set()
-                    await self.cmd_queue.put(None)
-                    await self.approval_queue.put(None)
-                    return
-
-                if "_parse_error" in msg:
-                    hb, hl = (
-                        self._get_history_stats()
-                        if callable(self._get_history_stats)
-                        else (0, HISTORY_LIMIT)
-                    )
-                    _emit(
-                        {
-                            "event": "error",
-                            "message": msg["_parse_error"],
-                            "history_bytes": hb,
-                            "history_limit": hl,
-                        }
-                    )
-                    continue
-
-                cmd = msg.get("cmd")
-                if cmd == "set_bypass":
-                    _apply_set_bypass(msg, self._bypass_state)
-                    self.bypass_event.set()
-                    continue
-
-                if cmd == "quit":
-                    self.quit_event.set()
-                    if self._active_cancel_event is not None:
-                        self._active_cancel_event.set()
-                    if (
-                        self._active_turn_task is not None
-                        and not self._active_turn_task.done()
-                    ):
-                        self._active_turn_task.cancel()
-                    await self.approval_queue.put(None)
-                    await self.cmd_queue.put(None)
-                    return
-
-                if cmd == "approval":
-                    await self.approval_queue.put(msg)
-                    continue
-
-                await self.cmd_queue.put(msg)
-        except asyncio.CancelledError:
-            return
-
-    async def next_command(self) -> dict | None:
-        """Return next main command from queue, or None on quit/EOF."""
-        if self.quit_event.is_set():
-            return None
-        return await self.cmd_queue.get()
-
-    async def wait_for_approval_reply(self, call_id: str) -> bool | None:
-        """Wait for matching approval command or immediate bypass/quit notification."""
-        while True:
-            if self.quit_event.is_set() or self.eof_event.is_set():
-                return None
-            if self._bypass_state.get("enabled"):
-                return True
-            self.bypass_event.clear()
-            if self._bypass_state.get("enabled"):
-                return True
-
-            app_task = asyncio.create_task(self.approval_queue.get())
-            bypass_task = asyncio.create_task(self.bypass_event.wait())
-            quit_task = asyncio.create_task(self.quit_event.wait())
-            try:
-                done, pending = await asyncio.wait(
-                    {app_task, bypass_task, quit_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                for task in (app_task, bypass_task, quit_task):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(
-                    app_task, bypass_task, quit_task, return_exceptions=True
-                )
-
-            if quit_task in done or self.quit_event.is_set():
-                return None
-            if bypass_task in done and self._bypass_state.get("enabled"):
-                return True
-            if app_task in done:
-                msg = app_task.result()
-                if msg is None:
-                    return None
-                if msg.get("cmd") == "approval" and msg.get("id") == call_id:
-                    return bool(msg.get("allow"))
-
-    async def close(self) -> None:
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-
-
-async def _wait_for_approval(
-    reader,
-    history_bytes: int,
-    call_id: str,
-    name: str,
-    args: dict,
-    bypass_state: dict | None = None,
-    history_limit: int = HISTORY_LIMIT,
-) -> bool | None:
-    """Emit approval_request and wait for matching approval/set_bypass command."""
-    _emit({"event": "status", "state": "waiting_approval"})
-    _emit({"event": "approval_request", "id": call_id, "name": name, "arguments": args})
-
-    if isinstance(reader, _AsyncStdinDispatcher) or hasattr(
-        reader, "wait_for_approval_reply"
-    ):
-        return await reader.wait_for_approval_reply(call_id)
-
-    while True:
-        msg = await _read_rpc_command(reader)
-        if msg is None:
-            return None
-        if "_parse_error" in msg:
-            _emit(
-                {
-                    "event": "error",
-                    "message": msg["_parse_error"],
-                    "history_bytes": history_bytes,
-                    "history_limit": history_limit,
-                }
-            )
-            continue
-        cmd = msg.get("cmd")
-        if cmd == "quit":
-            return None
-        if cmd == "set_bypass":
-            if _apply_set_bypass(msg, bypass_state):
-                return True
-            continue
-        if cmd == "approval" and msg.get("id") == call_id:
-            return bool(msg.get("allow"))
-
-
-def _validate_tool_args(tool_name: str, raw_args) -> tuple[dict | None, str | None]:
-    """Validate and normalize tool arguments, rejecting _raw/malformed JSON."""
-    if raw_args is None:
-        return {}, None
-    if isinstance(raw_args, dict):
-        if "_raw" in raw_args:
-            snippet = _sanitize_text(str(raw_args.get("_raw") or ""))[:200]
-            return None, (
-                f"Ошибка: некорректные JSON-аргументы для инструмента {tool_name}: {snippet}"
-            )
-        return raw_args, None
-    if isinstance(raw_args, str):
-        stripped = raw_args.strip()
-        if not stripped:
-            return {}, None
-        try:
-            parsed = json.loads(stripped)
-        except ValueError:
-            return None, (
-                f"Ошибка: некорректные JSON-аргументы для инструмента {tool_name}: "
-                f"{_sanitize_text(raw_args)[:200]}"
-            )
-        if not isinstance(parsed, dict):
-            return None, (
-                f"Ошибка: аргументы инструмента {tool_name} должны быть JSON-объектом."
-            )
-        return parsed, None
-    return None, f"Ошибка: некорректный тип аргументов для инструмента {tool_name}."
-
-
-async def _invoke_call_fn(call_fn, name: str, args: dict) -> tuple[str, bool]:
-    """Invoke call_fn supporting both str and (str, is_error) return values."""
-    res = await call_fn(name, args)
-    if isinstance(res, tuple) and len(res) == 2:
-        return str(res[0]), bool(res[1])
-    return str(res), False
-
-
-async def _handle_tool_call(
-    c,
-    step: int,
-    idx: int,
-    registry: dict,
-    call_fn,
+def _call_chat_fn(
+    chat_fn,
+    h,
+    registry,
+    on_delta,
     *,
-    is_rpc: bool,
-    reader,
-    history_bytes: int,
-    bypass_state: dict | None = None,
-    history_limit: int = HISTORY_LIMIT,
+    cancel_event=None,
+    on_retry=None,
 ):
-    """Approve and execute a single tool call, returning (tool_message, should_quit)."""
-    if bypass_state is None:
-        bypass_state = {"enabled": True}
-    if not isinstance(c, dict):
-        c = {}
-    fn = c.get("function") if isinstance(c.get("function"), dict) else {}
-    n = str(fn.get("name") or "")
-    raw_args = fn.get("arguments")
-    call_id = c.get("id") or f"call_{step}_{idx}"
-    c["id"] = call_id
-    c.setdefault("type", "function")
-    if not is_rpc:
-        show(json.dumps(fn, ensure_ascii=False))
-
-    approved = False
-    auto_approved = False
-    is_error = False
-
-    if n not in registry:
-        out = f"Ошибка: неизвестный инструмент {n!r}"
-        is_error = True
-    else:
-        args, args_error = _validate_tool_args(n, raw_args)
-        if args_error is not None:
-            out = args_error
-            is_error = True
-        else:
-            # Re-check bypass_state immediately before executing every tool call.
-            if bypass_state.get("enabled"):
-                allow = True
-                auto_approved = True
-                if is_rpc:
-                    _emit(
-                        {
-                            "event": "tool_start",
-                            "id": call_id,
-                            "name": n,
-                            "arguments": args,
-                            "auto_approved": True,
-                        }
-                    )
-                else:
-                    show("[Bypass] Авто-разрешение: " + n)
-            elif is_rpc:
-                allow = await _wait_for_approval(
-                    reader,
-                    history_bytes,
-                    call_id,
-                    n,
-                    args,
-                    bypass_state=bypass_state,
-                    history_limit=history_limit,
-                )
-                if allow is None:
-                    return None, True
-            else:
-                try:
-                    allow = input("Разрешить? [y/N] ").strip().lower() == "y"
-                except (EOFError, KeyboardInterrupt):
-                    return None, True
-
-            if allow:
-                approved = True
-                if is_rpc:
-                    _emit({"event": "status", "state": "running_tool"})
-                try:
-                    out, is_error = await _invoke_call_fn(call_fn, n, args)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    out = str(exc) or type(exc).__name__
-                    is_error = True
-            else:
-                out = "Отказано"
-
-    if is_rpc:
-        _emit(
-            {
-                "event": "tool_result",
-                "id": call_id,
-                "name": n,
-                "approved": approved,
-                "auto_approved": auto_approved,
-                "is_error": bool(is_error),
-                "output": out,
-            }
-        )
-    else:
-        show(out)
-    return dict(role="tool", tool_name=n, tool_call_id=call_id, content=out), False
-
-
-def _call_chat_fn(chat_fn, h, registry, on_delta, *, cancel_event=None):
-    """Invoke chat_fn forwarding on_delta / cancel_event only if accepted."""
+    """Invoke chat_fn forwarding on_delta / cancel_event / on_retry only if accepted."""
     try:
         sig = inspect.signature(chat_fn)
     except (TypeError, ValueError):
@@ -455,6 +77,8 @@ def _call_chat_fn(chat_fn, h, registry, on_delta, *, cancel_event=None):
         kwargs["on_delta"] = on_delta
     if cancel_event is not None and ("cancel_event" in params or has_varkw):
         kwargs["cancel_event"] = cancel_event
+    if on_retry is not None and ("on_retry" in params or has_varkw):
+        kwargs["on_retry"] = on_retry
 
     if kwargs and ("on_delta" in kwargs):
         return chat_fn(h, registry, **kwargs)
@@ -468,8 +92,48 @@ def _call_chat_fn(chat_fn, h, registry, on_delta, *, cancel_event=None):
     if len(positional) >= 3 or any(
         p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
     ):
-        return chat_fn(h, registry, on_delta, **({k: v for k, v in kwargs.items() if k != "on_delta"}))
+        extra = {k: v for k, v in kwargs.items() if k != "on_delta"}
+        return chat_fn(h, registry, on_delta, **extra)
     return chat_fn(h, registry)
+
+
+def _prepare_turn_scope(
+    h: list,
+    text: str,
+    history_limit: int,
+    *,
+    is_rpc: bool,
+) -> tuple[list, str]:
+    """Load and bound SCOPE.md into system prompt, returning (updated_history, raw_scope)."""
+    scope_fn = _get_read_scope_fn()
+    raw_scope = scope_fn()
+    scope_truncated_at_read = (
+        (scope_fn is _read_scope and _DEFAULT_SCOPE_READER.last_truncated)
+        or f"[SCOPE.md truncated to {SCOPE_MAX_BYTES} bytes]" in raw_scope
+    )
+    fitted_scope, scope_truncated_for_limit = cap_scope_for_history(
+        raw_scope, history_limit, user_text=text
+    )
+    if scope_truncated_at_read or scope_truncated_for_limit:
+        warn_msg = (
+            f"Предупреждение: SCOPE.md усечён до {len(fitted_scope.encode('utf-8'))} "
+            f"байт для соблюдения лимита истории ({history_limit} байт)."
+            if scope_truncated_for_limit
+            else f"Предупреждение: SCOPE.md превысил SCOPE_MAX_BYTES ({SCOPE_MAX_BYTES}) и был усечён."
+        )
+        if is_rpc:
+            _emit({"event": "warning", "message": warn_msg})
+            print(warn_msg, file=sys.stderr, flush=True)
+        else:
+            show(warn_msg)
+
+    system_prompt = format_system_prompt(fitted_scope)
+    if not h:
+        h = [dict(role="system", content=system_prompt)]
+    elif isinstance(h[0], dict) and h[0].get("role") == "system":
+        h[0]["content"] = system_prompt
+    h.append(dict(role="user", content=text))
+    return h, raw_scope
 
 
 async def _run_turn(
@@ -485,35 +149,37 @@ async def _run_turn(
     history_limit: int = HISTORY_LIMIT,
     max_steps: int | None = None,
     cancel_event: threading.Event | None = None,
+    redact_secrets=(),
+    turn_state: dict | None = None,
 ):
     """Run one conversation turn (up to max_steps iterations) for CLI or RPC."""
     if bypass_state is None:
-        bypass_state = {"enabled": True}
+        bypass_state = {"enabled": False}
     active_max_steps = MAX_TOOL_STEPS if max_steps is None else max_steps
     prev_len = len(h)
 
-    scope_fn = _get_read_scope_fn()
-    system_prompt = format_system_prompt(scope_fn())
-    if not h:
-        h = [dict(role="system", content=system_prompt)]
-    elif isinstance(h[0], dict) and h[0].get("role") == "system":
-        h[0]["content"] = system_prompt
+    h, raw_scope = _prepare_turn_scope(h, text, history_limit, is_rpc=is_rpc)
+    if turn_state is not None:
+        turn_state["history"] = h
 
-    h.append(dict(role="user", content=text))
-
+    on_retry = (lambda info: _emit({"event": "retry", **info})) if is_rpc else None
     last_step_had_tools = False
     completed_all_steps = True
+
     for step in range(active_max_steps):
         last_step_had_tools = False
         _compact_history_if_needed(h, history_limit, tools=registry)
-        history_bytes = _history_bytes(h)
-        if history_bytes > history_limit:
+        effective_byte_limit, effective_token_limit = _effective_limits(
+            history_limit, tools=registry
+        )
+        if _history_over_budget(h, effective_byte_limit, effective_token_limit):
+            ensure_valid_history_tail(h, "Лимит истории. Начни заново через /new.")
             if is_rpc:
                 _emit(
                     {
                         "event": "history_limit",
                         "message": "Лимит истории. Начни заново через /new.",
-                        "history_bytes": history_bytes,
+                        "history_bytes": _history_bytes(h),
                         "history_limit": history_limit,
                     }
                 )
@@ -522,14 +188,21 @@ async def _run_turn(
             completed_all_steps = False
             break
 
+        step_base_len = len(h)
         stream_id = f"step_{step}_{uuid.uuid4().hex[:8]}"
         streamed = [False]
+        if turn_state is not None:
+            turn_state["stream_id"] = stream_id if is_rpc else None
+            turn_state["partial_content"] = []
+
         if is_rpc:
             _emit({"event": "status", "state": "thinking"})
             _emit({"event": "assistant_start", "id": stream_id})
 
             def on_delta(delta, sid=stream_id):
                 if delta:
+                    if turn_state is not None:
+                        turn_state["partial_content"].append(delta)
                     _emit({"event": "assistant_delta", "id": sid, "delta": delta})
         else:
 
@@ -539,28 +212,52 @@ async def _run_turn(
                     _write_stream_delta(delta)
 
         try:
-            m = await asyncio.to_thread(
-                _call_chat_fn,
-                chat_fn,
-                h,
-                registry,
-                on_delta,
-                cancel_event=cancel_event,
-            )
+            if inspect.iscoroutinefunction(chat_fn):
+                m = await _call_chat_fn(
+                    chat_fn,
+                    h,
+                    registry,
+                    on_delta,
+                    cancel_event=cancel_event,
+                    on_retry=on_retry,
+                )
+            else:
+                m = await asyncio.to_thread(
+                    _call_chat_fn,
+                    chat_fn,
+                    h,
+                    registry,
+                    on_delta,
+                    cancel_event=cancel_event,
+                    on_retry=on_retry,
+                )
+                if inspect.isawaitable(m):
+                    m = await m
         except asyncio.CancelledError:
+            if step == 0:
+                del h[prev_len:]
+            else:
+                del h[step_base_len:]
+                ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
             raise
         except Exception as exc:
             if not is_rpc and not isinstance(exc, (httpx.HTTPError, ValueError)):
                 if streamed[0]:
                     _write_stream_end()
                 raise
-            err_msg = str(exc) or type(exc).__name__
+            err_msg = redact_secret(
+                str(exc) or type(exc).__name__,
+                extra_secrets=_build_redaction_secrets(redact_secrets),
+            )
             if step == 0:
                 h = h[:prev_len]
             else:
                 ensure_valid_history_tail(
                     h, f"[Запрос прерван из-за ошибки: {err_msg}]"
                 )
+            if turn_state is not None:
+                turn_state["stream_id"] = None
+                turn_state["history"] = h
             if is_rpc:
                 _emit(
                     {
@@ -578,46 +275,80 @@ async def _run_turn(
             completed_all_steps = False
             break
 
-        h.append(m)
         content = m.get("content") or ""
         tool_calls = m.get("tool_calls") or []
+        hist_msg: dict = {
+            "role": m.get("role") or "assistant",
+            "content": content,
+        }
+        if tool_calls:
+            hist_msg["tool_calls"] = tool_calls
+        h.append(hist_msg)
+
+        if turn_state is not None:
+            turn_state["stream_id"] = None
+
         if is_rpc:
-            _emit(
-                {
-                    "event": "assistant",
-                    "id": stream_id,
-                    "content": content,
-                    "tool_calls": tool_calls,
-                    "history_bytes": _history_bytes(h),
-                    "history_limit": history_limit,
-                }
-            )
+            assistant_ev: dict = {
+                "event": "assistant",
+                "id": stream_id,
+                "content": content,
+                "tool_calls": tool_calls,
+                "history_bytes": _history_bytes(h),
+                "history_limit": history_limit,
+            }
+            if m.get("finish_reason"):
+                assistant_ev["finish_reason"] = m["finish_reason"]
+            if isinstance(m.get("usage"), dict):
+                assistant_ev["usage"] = m["usage"]
+            _emit(assistant_ev)
         else:
             if streamed[0]:
                 _write_stream_end()
             elif content:
                 show(content)
 
+        if m.get("truncated") or m.get("finish_reason") in ("length", "max_tokens"):
+            trunc_msg = (
+                "Предупреждение: ответ модели был обрезан по лимиту генерации "
+                f"(finish_reason={m.get('finish_reason')})."
+            )
+            if is_rpc:
+                _emit({"event": "warning", "message": trunc_msg})
+                print(trunc_msg, file=sys.stderr, flush=True)
+            else:
+                show(trunc_msg)
+
         if not tool_calls:
             completed_all_steps = False
             break
 
-        for idx, c in enumerate(tool_calls):
-            tool_msg, should_quit = await _handle_tool_call(
-                c,
-                step,
-                idx,
-                registry,
-                call_fn,
-                is_rpc=is_rpc,
-                reader=reader,
-                history_bytes=_history_bytes(h),
-                bypass_state=bypass_state,
-                history_limit=history_limit,
-            )
-            if should_quit:
-                return h, True
-            h.append(tool_msg)
+        try:
+            for idx, c in enumerate(tool_calls):
+                tool_msg, should_quit = await _handle_tool_call(
+                    c,
+                    step,
+                    idx,
+                    registry,
+                    call_fn,
+                    is_rpc=is_rpc,
+                    reader=reader,
+                    history_bytes=_history_bytes(h),
+                    bypass_state=bypass_state,
+                    history_limit=history_limit,
+                    scope_text=raw_scope,
+                    redact_secrets=redact_secrets,
+                )
+                if should_quit:
+                    return h, True
+                h.append(tool_msg)
+        except asyncio.CancelledError:
+            del h[step_base_len:]
+            if step == 0:
+                del h[prev_len:]
+            else:
+                ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
+            raise
         last_step_had_tools = True
 
     if completed_all_steps and active_max_steps > 0 and last_step_had_tools:
@@ -665,19 +396,38 @@ async def _run_cli(
         except Exception:
             active_max_steps = MAX_TOOL_STEPS
     show(
-        "/new очищает историю, /quit завершает чат. Сеть Bash "
+        "/new очищает историю, /bypass переключает авто-разрешение, "
+        "/scope показывает SCOPE.md, /quit завершает чат. Сеть Bash "
         + ("включена" if getattr(cur, "network", False) else "выключена")
     )
     h: list = []
     while True:
         try:
-            q = input("> ")
+            q = await asyncio.to_thread(input, "> ")
         except (EOFError, KeyboardInterrupt):
             return
-        if q == "/quit":
+        cmd_text = q.strip()
+        if not cmd_text:
+            continue
+        if cmd_text == "/quit":
             return
-        if q == "/new":
+        if cmd_text == "/new":
             h = []
+            show("История очищена.")
+            continue
+        if cmd_text == "/bypass":
+            bypass_state["enabled"] = not bool(bypass_state.get("enabled"))
+            show(
+                "Авто-разрешение инструментов: "
+                + ("ВКЛ" if bypass_state["enabled"] else "ВЫКЛ")
+            )
+            continue
+        if cmd_text == "/scope":
+            scope_fn = _get_read_scope_fn()
+            if scope_fn is _read_scope:
+                _DEFAULT_SCOPE_READER._reset_cache()
+            scope_text = scope_fn().strip()
+            show(scope_text if scope_text else "SCOPE.md не задан или пуст.")
             continue
         h, _ = await _run_turn(
             h,
@@ -690,6 +440,25 @@ async def _run_cli(
             history_limit=history_limit,
             max_steps=active_max_steps,
         )
+
+
+def _apply_set_api_key(msg: dict, cfg: dict, active_secrets: set[str]) -> bool:
+    """Update cfg['api_key'] when provider matches active provider, without echoing key."""
+    req_prov = str(msg.get("provider") or "").strip().lower()
+    active_prov = str(cfg.get("provider") or "").strip().lower()
+    raw_key = msg.get("api_key")
+    new_key = "" if raw_key is None else str(raw_key).strip()
+    if active_prov != "ollama" and req_prov == active_prov:
+        old_key = str(cfg.get("api_key") or "").strip()
+        if old_key:
+            active_secrets.add(old_key)
+        if new_key:
+            active_secrets.add(new_key)
+        cfg["api_key"] = new_key
+        cfg["api_key_source"] = "rpc" if new_key else "none"
+    api_key_set = bool(cfg.get("api_key"))
+    _emit({"event": "api_key_status", "api_key_set": api_key_set})
+    return api_key_set
 
 
 async def _run_rpc(
@@ -705,10 +474,15 @@ async def _run_rpc(
     """Run the JSON Lines RPC command loop with async stdin dispatching."""
     bypass_state = _resolve_bypass_state(cur, bypass_state)
     try:
-        cfg = dict(llm_config) if llm_config is not None else _resolve_llm_config(cur)
+        cfg = llm_config if llm_config is not None else _resolve_llm_config(cur)
     except ValueError as exc:
         _emit({"event": "error", "message": str(exc)})
         return
+
+    active_secrets: set[str] = set()
+    initial_key = str(cfg.get("api_key") or "").strip()
+    if initial_key:
+        active_secrets.add(initial_key)
 
     active_history_limit = (
         cfg["history_limit"] if history_limit is None else history_limit
@@ -725,6 +499,7 @@ async def _run_rpc(
         )
 
     scope_fn = _get_read_scope_fn()
+    ready_scope = scope_fn()
     _emit(
         {
             "event": "ready",
@@ -735,12 +510,12 @@ async def _run_rpc(
             "bypass_permissions": bool(bypass_state["enabled"]),
             "provider": cfg["provider"],
             "model": cfg["model"],
-            "base_url": cfg["base_url"],
+            "base_url": redact_url_credentials(cfg["base_url"]),
             "api_key_set": bool(cfg["api_key"]),
             "history_limit": active_history_limit,
             "max_steps": active_max_steps,
             "tools": list(registry.keys()),
-            "scope": scope_fn(),
+            "scope": ready_scope,
         }
     )
 
@@ -760,8 +535,12 @@ async def _run_rpc(
             cmd = msg.get("cmd")
             if cmd == "quit":
                 return
-            if cmd == "set_bypass":
-                _apply_set_bypass(msg, bypass_state)
+            if cmd == "set_api_key":
+                _apply_set_api_key(msg, cfg, active_secrets)
+                continue
+            if cmd == "cancel":
+                dispatcher.cancel_event.clear()
+                _emit({"event": "status", "state": "idle"})
                 continue
             if cmd == "new":
                 h = []
@@ -774,6 +553,7 @@ async def _run_rpc(
                 )
                 continue
             if cmd == "prompt":
+                dispatcher.cancel_event.clear()
                 text = msg.get("text")
                 text = (
                     ""
@@ -781,6 +561,7 @@ async def _run_rpc(
                     else (text if isinstance(text, str) else str(text))
                 )
                 cancel_ev = threading.Event()
+                turn_state: dict = {"stream_id": None, "partial_content": [], "history": h}
                 turn_task = asyncio.create_task(
                     _run_turn(
                         h,
@@ -794,6 +575,8 @@ async def _run_rpc(
                         history_limit=active_history_limit,
                         max_steps=active_max_steps,
                         cancel_event=cancel_ev,
+                        redact_secrets=tuple(active_secrets),
+                        turn_state=turn_state,
                     )
                 )
                 dispatcher.set_active_turn(turn_task, cancel_ev)
@@ -802,6 +585,34 @@ async def _run_rpc(
                 except asyncio.CancelledError:
                     if dispatcher.quit_event.is_set():
                         return
+                    if dispatcher.cancel_event.is_set() or cancel_ev.is_set():
+                        dispatcher.cancel_event.clear()
+                        h = turn_state.get("history", h)
+                        ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
+                        open_sid = turn_state.get("stream_id")
+                        if open_sid:
+                            partial = "".join(turn_state.get("partial_content") or [])
+                            _emit(
+                                {
+                                    "event": "assistant",
+                                    "id": open_sid,
+                                    "content": partial or "[Запрос отменён пользователем]",
+                                    "tool_calls": [],
+                                    "finish_reason": "cancelled",
+                                    "history_bytes": _history_bytes(h),
+                                    "history_limit": active_history_limit,
+                                }
+                            )
+                        _emit(
+                            {
+                                "event": "cancelled",
+                                "message": "Запрос отменён",
+                                "history_bytes": _history_bytes(h),
+                                "history_limit": active_history_limit,
+                            }
+                        )
+                        _emit({"event": "status", "state": "idle"})
+                        continue
                     raise
                 finally:
                     dispatcher.set_active_turn(None, None)
@@ -824,13 +635,20 @@ async def _run_rpc(
 __all__ = [
     "_AsyncLineReader",
     "_AsyncStdinDispatcher",
+    "_apply_set_api_key",
     "_apply_set_bypass",
+    "_build_redaction_secrets",
     "_call_chat_fn",
+    "_get_read_scope_fn",
     "_handle_tool_call",
+    "_invoke_call_fn",
+    "_read_caido_access_token",
     "_read_rpc_command",
     "_run_cli",
     "_run_rpc",
     "_run_turn",
+    "_tool_start_args",
     "_validate_tool_args",
+    "_validate_tool_target_url",
     "_wait_for_approval",
 ]

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
 from mcp import ClientSession
 
 from qwen_common import normalize_caido_url
@@ -16,6 +15,7 @@ from qwen_client.config import (
     TOOL_CALL_TIMEOUT,
     TOOL_OUTPUT_MAX_CHARS,
     _emit,
+    get_client_override,
     show,
 )
 
@@ -123,12 +123,7 @@ async def add_mcp_server(
     streams = await asyncio.wait_for(
         stack.enter_async_context(transport), timeout=timeout
     )
-    client_mod = sys.modules.get("client")
-    session_cls = ClientSession
-    if client_mod is not None:
-        mod_cs = getattr(client_mod, "ClientSession", ClientSession)
-        if mod_cs is not _ORIG_CLIENT_SESSION:
-            session_cls = mod_cs
+    session_cls = get_client_override("ClientSession", ClientSession, _ORIG_CLIENT_SESSION)
     session = await asyncio.wait_for(
         stack.enter_async_context(session_cls(*streams)), timeout=timeout
     )
@@ -152,12 +147,12 @@ async def add_mcp_server(
                 ),
             )
 
+    if not names:
+        raise RuntimeError(f"{label}: не найдено разрешённых инструментов")
     if is_rpc:
         _emit({"event": "mcp_ready", "label": label, "tools": names})
     else:
         show(label + " " + ", ".join(names))
-    if not names:
-        raise RuntimeError(f"{label}: не найдено разрешённых инструментов")
     return names
 
 
@@ -180,24 +175,26 @@ async def call_mcp_tool(
     except asyncio.TimeoutError:
         if check_or_test:
             raise
+        reconnect_note = ""
         if reconnect_cb is not None:
             try:
                 await reconnect_cb(name)
-            except Exception:
-                pass
+            except Exception as rec_exc:
+                reconnect_note = f" (переподключение не удалось: {rec_exc})"
         return (
-            f"Ошибка: превышен таймаут выполнения инструмента {name} ({int(timeout)}s)",
+            f"Ошибка: превышен таймаут выполнения инструмента {name} ({int(timeout)}s){reconnect_note}",
             True,
         )
     except Exception as exc:
         if check_or_test:
             raise
+        reconnect_note = ""
         if reconnect_cb is not None:
             try:
                 await reconnect_cb(name)
-            except Exception:
-                pass
-        return f"Ошибка выполнения инструмента {name}: {exc}", True
+            except Exception as rec_exc:
+                reconnect_note = f" (переподключение не удалось: {rec_exc})"
+        return f"Ошибка выполнения инструмента {name}: {exc}{reconnect_note}", True
 
     output, is_error = format_mcp_result(result)
     if is_error and check_or_test:

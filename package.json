@@ -1,6 +1,10 @@
 {
   "name": "Qwen",
   "private": true,
+  "scripts": {
+    "check": "find web -name '*.js' | sort | xargs -n1 node --check",
+    "test": "node --test tests/test_web_unit.mjs"
+  },
   "dependencies": {
     "@playwright/mcp": "0.0.86"
   }

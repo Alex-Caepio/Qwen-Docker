@@ -8,6 +8,7 @@ import {
   scheduleFrame,
 } from "./utils.js";
 import {
+  renderInlineMarkdown,
   renderMarkdown,
   renderMarkdownBlock,
   splitMarkdownBlocks,
@@ -41,19 +42,67 @@ export function updateJumpToBottomVisibility() {
   els.jumpToBottomBtn.hidden = !(hasMessages && canScroll && !nearBottom);
 }
 
+const HAS_PLAIN_TEXT_SPECIAL_RE = /[\\`*_\[\]~<>]/;
+
+function hashTextSampled(text) {
+  const s = String(text ?? "");
+  const len = s.length;
+  let h = 2166136261 >>> 0;
+  if (len <= 4096) {
+    for (let i = 0; i < len; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return `${len}:${h.toString(36)}`;
+  }
+  for (let i = 0; i < 1024; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const midEnd = len - 1024;
+  const step = Math.max(1, Math.floor((midEnd - 1024) / 1024));
+  for (let i = 1024; i < midEnd; i += step) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  for (let i = midEnd; i < len; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return `${len}:${h.toString(36)}`;
+}
+
+function fastValueKey(val, depth = 0) {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string") return `s(${hashTextSampled(val)})`;
+  if (typeof val !== "object") return String(val);
+  if (depth >= 4) return "obj";
+  if (Array.isArray(val)) {
+    const len = val.length;
+    if (len > 32) {
+      return `a(${len}:${fastValueKey(val[0], depth + 1)},${fastValueKey(val[len - 1], depth + 1)})`;
+    }
+    return `[${val.map((item) => fastValueKey(item, depth + 1)).join(",")}]`;
+  }
+  const keys = Object.keys(val).sort();
+  return `{${keys.map((k) => `${k}:${fastValueKey(val[k], depth + 1)}`).join(",")}}`;
+}
+
 function buildMessageFingerprint(msg) {
-  return JSON.stringify([
-    msg.id,
-    msg.role,
-    msg.content,
+  return [
+    msg.id ?? "",
+    msg.role ?? "",
+    hashTextSampled(msg.content),
     msg.name || "",
-    msg.approved,
-    Boolean(msg.auto_approved),
+    msg.approved === undefined ? "" : String(msg.approved),
+    msg.auto_approved ? "1" : "0",
     msg.ts || "",
-    Boolean(msg.streaming),
-    msg.arguments || null,
-    msg.tool_calls || null,
-  ]);
+    msg.streaming ? "1" : "0",
+    msg.finish_reason || "",
+    fastValueKey(msg.usage),
+    fastValueKey(msg.arguments),
+    fastValueKey(msg.tool_calls),
+  ].join("\u0000");
 }
 
 export function cancelScheduledStreamingFlush() {
@@ -122,10 +171,102 @@ function appendStreamingCaret(mdRoot, caret) {
   mdRoot.appendChild(caret);
 }
 
+function tryPatchTrailingBlockInPlace(prevEntry, nextBlock, mdRoot) {
+  if (!prevEntry || !nextBlock || !prevEntry.el || prevEntry.el.parentNode !== mdRoot) {
+    return false;
+  }
+  if (
+    prevEntry.type === "code" &&
+    nextBlock.type === "code" &&
+    (prevEntry.lang || "") === (nextBlock.lang || "")
+  ) {
+    const codeEl = prevEntry.el.querySelector("pre > code");
+    if (!codeEl) return false;
+    const prevCode = prevEntry.codeText || "";
+    const nextCode = nextBlock.codeText || "";
+    if (nextCode.startsWith(prevCode)) {
+      const delta = nextCode.slice(prevCode.length);
+      if (delta) {
+        const last = codeEl.lastChild;
+        if (last && last.nodeType === 3) {
+          last.nodeValue += delta;
+        } else {
+          codeEl.appendChild(document.createTextNode(delta));
+        }
+      }
+    } else {
+      codeEl.textContent = nextCode;
+    }
+    prevEntry.raw = nextBlock.raw;
+    prevEntry.codeText = nextCode;
+    return true;
+  }
+
+  if (
+    prevEntry.type === "paragraph" &&
+    nextBlock.type === "paragraph" &&
+    prevEntry.el.tagName === "P"
+  ) {
+    const prevLines = prevEntry.pLines || [];
+    const nextLines = nextBlock.pLines || [];
+    if (prevLines.length === 0 || nextLines.length < prevLines.length) {
+      return false;
+    }
+    for (let i = 0; i < prevLines.length - 1; i += 1) {
+      if (prevLines[i] !== nextLines[i]) {
+        return false;
+      }
+    }
+
+    const lastIdx = prevLines.length - 1;
+    const prevLast = prevLines[lastIdx];
+    const nextLast = nextLines[lastIdx];
+
+    if (nextLines.length === prevLines.length) {
+      if (
+        nextLast.startsWith(prevLast) &&
+        !HAS_PLAIN_TEXT_SPECIAL_RE.test(prevLast) &&
+        !HAS_PLAIN_TEXT_SPECIAL_RE.test(nextLast.slice(prevLast.length))
+      ) {
+        const tail = nextLast.slice(prevLast.length);
+        if (tail) {
+          const lastNode = prevEntry.el.lastChild;
+          if (lastNode && lastNode.nodeType === 3) {
+            lastNode.nodeValue += tail;
+          } else {
+            prevEntry.el.appendChild(document.createTextNode(tail));
+          }
+        }
+      } else {
+        prevEntry.el.replaceChildren();
+        nextLines.forEach((pl, i) => {
+          if (i > 0) prevEntry.el.appendChild(document.createElement("br"));
+          renderInlineMarkdown(pl, prevEntry.el);
+        });
+      }
+      prevEntry.raw = nextBlock.raw;
+      prevEntry.pLines = nextLines;
+      return true;
+    }
+
+    if (nextLast === prevLast) {
+      for (let i = prevLines.length; i < nextLines.length; i += 1) {
+        prevEntry.el.appendChild(document.createElement("br"));
+        renderInlineMarkdown(nextLines[i], prevEntry.el);
+      }
+      prevEntry.raw = nextBlock.raw;
+      prevEntry.pLines = nextLines;
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Incrementally update an assistant message's Markdown body during streaming,
- * preserving earlier completed top-level blocks (text selection, scroll, copy buttons)
- * and re-rendering only the trailing changed block(s).
+ * preserving earlier completed top-level blocks and patching open trailing
+ * code/paragraph blocks in-place to preserve scroll and text selection.
  */
 function renderAssistantBodyIncremental(entry, content, isStreaming) {
   const bodyContainer = entry.bodyContainer;
@@ -136,8 +277,19 @@ function renderAssistantBodyIncremental(entry, content, isStreaming) {
     detachCaret(entry.caretEl);
     entry.mdRoot = null;
     entry.mdBlocks = [];
+    entry.lastRenderedText = "";
+    entry.lastRenderedStreaming = false;
     bodyContainer.replaceChildren();
     bodyContainer.hidden = true;
+    return;
+  }
+
+  if (
+    entry.mdRoot &&
+    entry.mdRoot.parentNode === bodyContainer &&
+    entry.lastRenderedText === text &&
+    entry.lastRenderedStreaming === isStreaming
+  ) {
     return;
   }
 
@@ -159,6 +311,8 @@ function renderAssistantBodyIncremental(entry, content, isStreaming) {
   if (!hasText) {
     entry.mdBlocks = [];
     entry.mdRoot.replaceChildren();
+    entry.lastRenderedText = text;
+    entry.lastRenderedStreaming = isStreaming;
     if (isStreaming) {
       appendStreamingCaret(entry.mdRoot, entry.caretEl);
     }
@@ -188,6 +342,14 @@ function renderAssistantBodyIncremental(entry, content, isStreaming) {
     keepCount += 1;
   }
 
+  if (
+    keepCount < prevBlocks.length &&
+    keepCount < nextBlocks.length &&
+    tryPatchTrailingBlockInPlace(prevBlocks[keepCount], nextBlocks[keepCount], entry.mdRoot)
+  ) {
+    keepCount += 1;
+  }
+
   // Remove stale trailing DOM nodes from keepCount onward
   while (entry.mdBlocks.length > keepCount) {
     const removed = entry.mdBlocks.pop();
@@ -201,9 +363,19 @@ function renderAssistantBodyIncremental(entry, content, isStreaming) {
     const el = renderMarkdownBlock(block);
     if (el) {
       entry.mdRoot.appendChild(el);
-      entry.mdBlocks.push({ raw: block.raw, el });
+      entry.mdBlocks.push({
+        raw: block.raw,
+        type: block.type,
+        lang: block.lang || "",
+        codeText: block.codeText || "",
+        pLines: block.pLines || null,
+        el,
+      });
     }
   }
+
+  entry.lastRenderedText = text;
+  entry.lastRenderedStreaming = isStreaming;
 
   if (isStreaming) {
     appendStreamingCaret(entry.mdRoot, entry.caretEl);
@@ -246,7 +418,22 @@ function updateAssistantCardNode(entry, msg, { bodyOnly = false } = {}) {
   }
 
   if (!bodyOnly) {
-    entry.meta.textContent = formatTimestamp(msg.ts);
+    const metaParts = [];
+    const tsText = formatTimestamp(msg.ts);
+    if (tsText) metaParts.push(tsText);
+    if (!isStreaming && msg.usage && typeof msg.usage === "object") {
+      const total = Number(msg.usage.total_tokens);
+      const comp = Number(msg.usage.completion_tokens);
+      if (Number.isFinite(total) && total > 0) {
+        metaParts.push(`${total} tok`);
+      } else if (Number.isFinite(comp) && comp > 0) {
+        metaParts.push(`${comp} tok`);
+      }
+    }
+    if (!isStreaming && msg.finish_reason && msg.finish_reason !== "stop") {
+      metaParts.push(String(msg.finish_reason));
+    }
+    entry.meta.textContent = metaParts.join(" • ");
     renderAssistantToolCalls(entry.toolCallsContainer, msg.tool_calls);
   }
   renderAssistantBodyIncremental(entry, msg.content, isStreaming);
@@ -517,6 +704,17 @@ export function flushStreamingUpdates() {
 
 export function handleAssistantDelta(payload) {
   if (!payload || typeof payload !== "object") return;
+
+  const rawSeq = Number(payload.state_seq);
+  const hasSeq = Number.isFinite(rawSeq) && rawSeq > 0;
+  const knownSeq = Math.max(store.lastStateSeq || 0, store.lastDeltaSeq || 0);
+  if (hasSeq) {
+    if (knownSeq > 0 && rawSeq <= knownSeq) {
+      return;
+    }
+    store.lastDeltaSeq = rawSeq;
+  }
+
   const rawId = payload.id === undefined || payload.id === null ? "" : String(payload.id).trim();
 
   let msg = null;
@@ -554,6 +752,9 @@ export function handleAssistantDelta(payload) {
 
   const prevPhase = store.state.session.phase;
   store.state.session.phase = "streaming";
+  if (els.messagesList) {
+    els.messagesList.setAttribute("aria-busy", "true");
+  }
   if (prevPhase !== "streaming") {
     messageCallbacks.onPhaseChange();
   }
@@ -594,6 +795,9 @@ export function renderMessages() {
     if (els.emptyBuildBtn) {
       els.emptyBuildBtn.hidden = !imgMissing;
       els.emptyBuildBtn.disabled = Boolean(store.state.health.docker.building || store.inFlight.build);
+    }
+    if (els.emptyScopeBtn) {
+      els.emptyScopeBtn.disabled = !store.initialStateLoaded;
     }
     if (els.emptyPrompts) els.emptyPrompts.hidden = st !== "running";
     if (els.emptyStatusHint) {

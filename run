@@ -1,12 +1,78 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-cd "$(dirname "$SCRIPT_PATH")"
+resolve_realpath() {
+    local target="$1"
+    local resolved=""
+    if resolved="$(readlink -f "$target" 2>/dev/null)" && [[ -n "$resolved" ]]; then
+        printf '%s\n' "$resolved"
+        return 0
+    fi
+    local dir=""
+    local base=""
+    local hops=0
+    while [[ -L "$target" ]]; do
+        hops=$((hops + 1))
+        if [[ $hops -gt 40 ]]; then
+            return 1
+        fi
+        dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P)" || return 1
+        target="$(readlink "$target")" || return 1
+        [[ "$target" == /* ]] || target="$dir/$target"
+    done
+    dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P)" || return 1
+    base="$(basename "$target")"
+    if [[ "$dir" == "/" ]]; then
+        printf '/%s\n' "$base"
+    else
+        printf '%s/%s\n' "$dir" "$base"
+    fi
+}
+
+resolve_script_dir() {
+    local src="${1:-${BASH_SOURCE[0]}}"
+    local resolved=""
+    resolved="$(resolve_realpath "$src")"
+    dirname "$resolved"
+}
+
+SCRIPT_DIR="$(resolve_script_dir "${BASH_SOURCE[0]}")"
+cd "$SCRIPT_DIR"
 
 SHELL_IMAGE_DEFAULT="qwen-caido-shell:1"
 CLIENT_IMAGE_DEFAULT="qwen-caido-client:1"
 LEGACY_IMAGE="qwen-caido:1"
+
+usage() {
+    cat <<'EOF'
+Использование: run [флаги]
+
+Запускает изолированные Docker-контейнеры Qwen (serve-shell + client).
+
+Флаги:
+  --caido               Включить MCP-сервер Caido и прокси браузера
+  --caido-login         Авторизовать caido-mcp-server в Caido и выйти
+  --network             Включить сеть Docker bridge для контейнера Bash
+  --proxy               Направить трафик браузера через прокси Caido без MCP Caido
+  --login               Использовать постоянный профиль браузера (logged-in)
+  --check               Проверить окружение и запуск браузера без LLM
+  --test                Проверить выполнение команды через LLM
+  --rpc                 Запустить JSON-RPC режим (для qwen-ui)
+  --bypass-permissions  Включить авто-подтверждение инструментов (по умолчанию выключено)
+  --no-bypass           Явно отключить авто-подтверждение инструментов (по умолчанию)
+  --require-apparmor    Запретить откат на apparmor=unconfined (fail-closed)
+  --provider <id>       Провайдер LLM: ollama, aimlapi, openai
+  --model <id>          Идентификатор модели LLM
+  --base-url <url>      Base URL OpenAI-compatible/Ollama API
+  -h, --help            Показать эту справку и выйти
+
+Переменные окружения:
+  QWEN_SECURITY         Режим изоляции: auto (по умолч.), apparmor, unconfined, seccomp
+  QWEN_REQUIRE_APPARMOR 1/true — требовать загруженный профиль AppArmor qwen-browser
+  QWEN_IMAGE            Единый образ для client и shell (переопределяет split-образы)
+  QWEN_XAUTH            Абсолютный путь к читаемому xauth-файлу для X11 (предпочтительно ACL u:10001:r)
+EOF
+}
 
 is_world_readable() {
     local p="$1"
@@ -21,31 +87,107 @@ is_world_readable() {
     [[ $(( 8#$mode & 8#004 )) -ne 0 ]]
 }
 
+has_posix_acl_read_uid() {
+    local p="$1"
+    local uid="${2:-10001}"
+    local acl_out=""
+    local line=""
+    local perms=""
+    command -v getfacl >/dev/null 2>&1 || return 1
+    acl_out="$(getfacl -p -c -n "$p" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^(user:${uid}|group:${uid}):([rwx-]{3})([[:space:]]+#effective:([rwx-]{3}))?$ ]]; then
+            perms="${BASH_REMATCH[4]:-${BASH_REMATCH[2]}}"
+            if [[ "$perms" == *r* ]]; then
+                return 0
+            fi
+        fi
+    done <<< "$acl_out"
+    return 1
+}
+
+is_container_readable() {
+    local p="$1"
+    is_world_readable "$p" || has_posix_acl_read_uid "$p" 10001
+}
+
 net=none
 sec_mode="${QWEN_SECURITY:-auto}"
 active_provider="${LLM_PROVIDER:-ollama}"
 is_caido_login=0
+has_caido=0
+has_login=0
+require_apparmor=0
+case "$(printf '%s' "${QWEN_REQUIRE_APPARMOR:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) require_apparmor=1 ;;
+esac
 extra=()
+forward_args=()
 
 args=("$@")
 idx=0
 while [[ $idx -lt $# ]]; do
     arg="${args[$idx]}"
     case "$arg" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
         --network)
             net=bridge
+            forward_args+=("$arg")
             ;;
         --caido-login)
             is_caido_login=1
+            forward_args+=("$arg")
+            ;;
+        --caido)
+            has_caido=1
+            forward_args+=("$arg")
+            ;;
+        --login)
+            has_login=1
+            forward_args+=("$arg")
+            ;;
+        --require-apparmor)
+            require_apparmor=1
+            ;;
+        --proxy|--check|--test|--rpc|--bypass-permissions|--no-bypass)
+            forward_args+=("$arg")
             ;;
         --provider)
-            if [[ $((idx + 1)) -lt $# ]]; then
-                idx=$((idx + 1))
-                active_provider="${args[$idx]}"
+            if [[ $((idx + 1)) -ge $# || -z "${args[$((idx + 1))]}" ]]; then
+                echo "Ошибка: флаг --provider требует значение." >&2
+                exit 2
             fi
+            forward_args+=("$arg")
+            idx=$((idx + 1))
+            active_provider="${args[$idx]}"
+            forward_args+=("$active_provider")
             ;;
         --provider=*)
             active_provider="${arg#--provider=}"
+            if [[ -z "$active_provider" ]]; then
+                echo "Ошибка: флаг --provider требует значение." >&2
+                exit 2
+            fi
+            forward_args+=("$arg")
+            ;;
+        --model|--base-url)
+            if [[ $((idx + 1)) -ge $# ]]; then
+                echo "Ошибка: флаг $arg требует значение." >&2
+                exit 2
+            fi
+            forward_args+=("$arg")
+            idx=$((idx + 1))
+            forward_args+=("${args[$idx]}")
+            ;;
+        --model=*|--base-url=*)
+            forward_args+=("$arg")
+            ;;
+        *)
+            echo "Ошибка: неизвестный флаг или аргумент '$arg'. Используйте --help." >&2
+            exit 2
             ;;
     esac
     idx=$((idx + 1))
@@ -55,6 +197,13 @@ active_provider="$(printf '%s' "$active_provider" | tr '[:upper:]' '[:lower:]')"
 if [[ -z "$active_provider" ]]; then
     active_provider="ollama"
 fi
+case "$active_provider" in
+    ollama|aimlapi|openai) ;;
+    *)
+        echo "Ошибка: недопустимый провайдер '$active_provider' (допустимо: ollama, aimlapi, openai)." >&2
+        exit 2
+        ;;
+esac
 
 case "$sec_mode" in
     auto|apparmor|unconfined|seccomp) ;;
@@ -63,6 +212,46 @@ case "$sec_mode" in
         exit 2
         ;;
 esac
+
+if [[ $require_apparmor -eq 1 && ( "$sec_mode" == "unconfined" || "$sec_mode" == "seccomp" ) ]]; then
+    echo "Ошибка: --require-apparmor / QWEN_REQUIRE_APPARMOR=1 несовместим с режимом '$sec_mode'." >&2
+    exit 2
+fi
+
+if [[ $is_caido_login -eq 0 && ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
+    echo "Ошибка: отсутствует seccomp.json для изолированного контейнера shell." >&2
+    exit 1
+fi
+case "$sec_mode" in
+    apparmor|unconfined)
+        if [[ ! -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
+            echo "Ошибка: отсутствует browser-seccomp.json для режима $sec_mode." >&2
+            exit 1
+        fi
+        ;;
+    seccomp)
+        if [[ ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
+            echo "Ошибка: отсутствует seccomp.json для режима seccomp." >&2
+            exit 1
+        fi
+        ;;
+    auto)
+        if [[ $is_caido_login -eq 1 || ! -f "$SCRIPT_DIR/browser-seccomp.json" ]] && [[ ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
+            echo "Ошибка: отсутствует seccomp.json для режима auto." >&2
+            exit 1
+        fi
+        ;;
+esac
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "Ошибка: команда 'docker' не найдена в PATH." >&2
+    exit 1
+fi
+if ! docker_sec_opts=$(docker info --format '{{json .SecurityOptions}}' 2>&1); then
+    echo "Ошибка: нет доступа к Docker daemon." >&2
+    echo "$docker_sec_opts" >&2
+    exit 1
+fi
 
 if [[ -n "${QWEN_IMAGE:-}" ]]; then
     shell_image="$QWEN_IMAGE"
@@ -93,6 +282,9 @@ if [[ $is_caido_login -eq 0 ]] && ! docker image inspect "$shell_image" >/dev/nu
     echo "Ошибка: образ shell '$shell_image' не найден. Запустите ./qwen-ui или соберите образы через docker build." >&2
     exit 1
 fi
+if [[ "$client_image" == "$LEGACY_IMAGE" ]] || [[ $is_caido_login -eq 0 && "$shell_image" == "$LEGACY_IMAGE" ]]; then
+    echo "Внимание: используется единый fallback-образ '$LEGACY_IMAGE' (client и pentest-утилиты в одном контейнере) вместо раздельных $CLIENT_IMAGE_DEFAULT / $SHELL_IMAGE_DEFAULT." >&2
+fi
 
 if [[ -d SCOPE.md ]]; then
     echo "Ошибка: SCOPE.md является директорией, а не файлом. Удалите её и повторите запуск." >&2
@@ -105,15 +297,14 @@ if [[ ! -e SCOPE.md ]]; then
         : > SCOPE.md
     fi
     chmod 0644 SCOPE.md
-elif [[ ! -r SCOPE.md ]] || ! is_world_readable SCOPE.md; then
+elif [[ ! -r SCOPE.md ]] || ! is_container_readable SCOPE.md; then
     chmod a+r SCOPE.md 2>/dev/null || true
-    if ! is_world_readable SCOPE.md; then
-        echo "Ошибка: файл SCOPE.md должен быть читаем для UID 10001 (chmod a+r SCOPE.md)." >&2
+    if ! is_container_readable SCOPE.md; then
+        echo "Ошибка: файл SCOPE.md должен быть читаем для UID 10001 (chmod a+r SCOPE.md или setfacl -m u:10001:r SCOPE.md)." >&2
         exit 1
     fi
 fi
 
-docker_sec_opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
 ro_opt=ro
 if [[ "$docker_sec_opts" == *"name=selinux"* ]] || [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null || echo 0)" == "1" ]]; then
     ro_opt=ro,z
@@ -129,9 +320,9 @@ elif [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)" == 
 fi
 
 aa_loaded=0
-if [[ "$sec_mode" == "auto" && $aa_enabled -eq 1 && $is_caido_login -eq 0 ]]; then
-    if [[ -r /sys/kernel/security/apparmor/profiles ]]; then
-        if grep -Eq '^[[:space:]]*qwen-browser([[:space:]]|$)' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+if [[ ( "$sec_mode" == "auto" || "$sec_mode" == "apparmor" || $require_apparmor -eq 1 ) && $aa_enabled -eq 1 && $is_caido_login -eq 0 ]]; then
+    if aa_profiles_out=$(cat /sys/kernel/security/apparmor/profiles 2>/dev/null); then
+        if grep -Eq '^[[:space:]]*qwen-browser([[:space:]]|$)' <<<"$aa_profiles_out"; then
             aa_loaded=1
         fi
     else
@@ -151,50 +342,58 @@ if [[ "$sec_mode" == "auto" && $aa_enabled -eq 1 && $is_caido_login -eq 0 ]]; th
     fi
 fi
 
+if [[ $require_apparmor -eq 1 && $is_caido_login -eq 0 ]]; then
+    if [[ $aa_enabled -eq 0 ]]; then
+        echo "Ошибка: включён --require-apparmor / QWEN_REQUIRE_APPARMOR=1, но AppArmor в Docker не активен." >&2
+        exit 1
+    fi
+    if [[ $aa_loaded -eq 0 ]]; then
+        echo "Ошибка: включён --require-apparmor / QWEN_REQUIRE_APPARMOR=1, но профиль AppArmor 'qwen-browser' не загружен." >&2
+        if [[ -f /etc/apparmor.d/abi/4.0 ]]; then
+            echo "Выполните: sudo apparmor_parser -r -W \"$SCRIPT_DIR/qwen-browser.apparmor\"" >&2
+        fi
+        exit 1
+    fi
+fi
+
 sec_opts=()
 case "$sec_mode" in
     apparmor)
-        if [[ ! -f "$PWD/browser-seccomp.json" ]]; then
-            echo "Ошибка: отсутствует browser-seccomp.json для режима apparmor." >&2
-            exit 1
-        fi
-        sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json" --security-opt apparmor=qwen-browser)
+        sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json" --security-opt apparmor=qwen-browser)
         ;;
     unconfined)
-        if [[ ! -f "$PWD/browser-seccomp.json" ]]; then
-            echo "Ошибка: отсутствует browser-seccomp.json для режима unconfined." >&2
-            exit 1
-        fi
-        sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json")
+        sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json")
         if [[ $aa_enabled -eq 1 ]]; then
             sec_opts+=(--security-opt apparmor=unconfined)
         fi
         ;;
     seccomp)
-        sec_opts=(--security-opt "seccomp=$PWD/seccomp.json")
+        sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
         ;;
     auto)
         if [[ $is_caido_login -eq 1 ]]; then
-            sec_opts=(--security-opt "seccomp=$PWD/seccomp.json")
-        elif [[ $aa_loaded -eq 1 ]] && [[ -f "$PWD/browser-seccomp.json" ]]; then
-            sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json" --security-opt apparmor=qwen-browser)
-        elif [[ -f "$PWD/browser-seccomp.json" ]]; then
-            sec_opts=(--security-opt "seccomp=$PWD/browser-seccomp.json")
+            sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
+        elif [[ $aa_loaded -eq 1 ]] && [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
+            sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json" --security-opt apparmor=qwen-browser)
+        elif [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
+            sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json")
             if [[ $aa_enabled -eq 1 ]]; then
                 sec_opts+=(--security-opt apparmor=unconfined)
                 if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] && [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
                     echo "Внимание: apparmor_restrict_unprivileged_userns=1, а профиль AppArmor 'qwen-browser' не загружен — Chromium может не запуститься." >&2
                     if [[ -f /etc/apparmor.d/abi/4.0 ]]; then
-                        echo "Выполните: sudo apparmor_parser -r -W \"$PWD/qwen-browser.apparmor\"" >&2
+                        echo "Выполните: sudo apparmor_parser -r -W \"$SCRIPT_DIR/qwen-browser.apparmor\"" >&2
                     else
                         echo "Примечание: qwen-browser.apparmor требует AppArmor 4.0+ (abi/4.0 отсутствует на этом хосте)." >&2
                     fi
                 else
                     echo "Внимание: профиль AppArmor 'qwen-browser' не загружен — режим auto использует browser-seccomp с apparmor=unconfined." >&2
                 fi
+            else
+                echo "Внимание: AppArmor в Docker не активен — режим auto использует browser-seccomp без профиля qwen-browser." >&2
             fi
         else
-            sec_opts=(--security-opt "seccomp=$PWD/seccomp.json")
+            sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
         fi
         ;;
 esac
@@ -204,11 +403,11 @@ if [[ -e caido.crt ]]; then
         echo "Ошибка: caido.crt должен быть обычным файлом PEM, а не директорией." >&2
         exit 1
     fi
-    if ! is_world_readable caido.crt; then
-        echo "Ошибка: файл caido.crt должен быть читаем для UID 10001 (выполните: chmod a+r caido.crt)." >&2
+    if ! is_container_readable caido.crt; then
+        echo "Ошибка: файл caido.crt должен быть читаем для UID 10001 (выполните: chmod a+r caido.crt или setfacl -m u:10001:r caido.crt)." >&2
         exit 1
     fi
-    extra+=(-v "$PWD/caido.crt:/ca.crt:$ro_opt")
+    extra+=(-v "$SCRIPT_DIR/caido.crt:/ca.crt:$ro_opt")
 fi
 
 if [[ -n "${QWEN_XAUTH:-}" ]]; then
@@ -224,16 +423,19 @@ if [[ -n "${QWEN_XAUTH:-}" ]]; then
         echo "Ошибка: QWEN_XAUTH должен указывать на существующий файл, а не директорию: $QWEN_XAUTH" >&2
         exit 1
     fi
-    if ! is_world_readable "$QWEN_XAUTH"; then
-        echo "Ошибка: файл QWEN_XAUTH должен быть читаем для UID 10001 (chmod a+r): $QWEN_XAUTH" >&2
+    if ! is_container_readable "$QWEN_XAUTH"; then
+        echo "Ошибка: файл QWEN_XAUTH должен быть читаем для UID 10001 (setfacl -m u:10001:r или chmod a+r): $QWEN_XAUTH" >&2
         exit 1
     fi
-    resolved_xauth="$(readlink -f "$QWEN_XAUTH" 2>/dev/null || printf '%s' "$QWEN_XAUTH")"
+    if is_world_readable "$QWEN_XAUTH"; then
+        echo "Внимание: файл QWEN_XAUTH доступен для чтения всем локальным пользователям (o+r): $QWEN_XAUTH. На многопользовательских хостах используйте POSIX ACL (chmod 600 + setfacl -m u:10001:r)." >&2
+    fi
+    resolved_xauth="$(resolve_realpath "$QWEN_XAUTH" 2>/dev/null || printf '%s' "$QWEN_XAUTH")"
     if [[ -n "${HOME:-}" && "$resolved_xauth" == "${HOME%/}/.Xauthority" ]]; then
         echo "Внимание: QWEN_XAUTH указывает на основной ~/.Xauthority; рекомендуется использовать отдельный изолированный xauth-файл." >&2
     fi
 
-    if [[ "$DISPLAY" =~ ^(:|unix:)(/tmp/\.X11-unix/X)?([0-9]+)(\.[0-9]+)?$ ]]; then
+    if [[ "$DISPLAY" =~ ^(:|unix/?:)(/tmp/\.X11-unix/X)?([0-9]+)(\.[0-9]+)?$ ]]; then
         disp_num="${BASH_REMATCH[3]}"
         x11_sock="/tmp/.X11-unix/X${disp_num}"
         if [[ ! -S "$x11_sock" ]]; then
@@ -264,6 +466,19 @@ case "$active_provider" in
     *)       ;;
 esac
 
+state_mounts=()
+if [[ $has_caido -eq 1 || $is_caido_login -eq 1 ]]; then
+    state_mounts=(-v qwen-state:/state)
+elif [[ $has_login -eq 1 ]]; then
+    if ! docker volume inspect qwen-profiles >/dev/null 2>&1; then
+        docker volume create qwen-profiles >/dev/null
+        docker run --rm --user 0:0 --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges -v qwen-profiles:/state/profiles --entrypoint chown "$client_image" 10001:10001 /state/profiles >/dev/null
+    fi
+    state_mounts=(--tmpfs "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m" -v qwen-profiles:/state/profiles)
+else
+    state_mounts=(--tmpfs "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m")
+fi
+
 ipc=""
 cid=""
 client_name="qwen-client-$$-$(date +%s)"
@@ -272,10 +487,20 @@ shell_name="qwen-shell-$$-$(date +%s)"
 cleanup() {
     local cur_cid="$cid"
     local cur_ipc="$ipc"
+    local attempt
     cid=""
     ipc=""
     if [[ -n $cur_cid ]]; then docker rm -f "$cur_cid" >/dev/null 2>&1 || true; fi
-    if [[ -n $cur_ipc ]]; then docker volume rm "$cur_ipc" >/dev/null 2>&1 || true; fi
+    if [[ -n $cur_ipc ]]; then
+        for attempt in 1 2 3; do
+            if docker volume rm "$cur_ipc" >/dev/null 2>&1; then
+                break
+            fi
+            if [[ $attempt -lt 3 ]]; then
+                sleep 0.25
+            fi
+        done
+    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -284,19 +509,19 @@ if [[ -t 0 && -t 1 ]]; then tty_flag=(-it); fi
 
 if [[ $is_caido_login -eq 1 ]]; then
     docker run --rm "${tty_flag[@]}" --name "$client_name" "${common[@]}" \
-        --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m --memory "${QWEN_CLIENT_MEMORY:-1g}" --cpus "${QWEN_CLIENT_CPUS:-1}" \
+        --tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=256m" --memory "${QWEN_CLIENT_MEMORY:-1g}" --cpus "${QWEN_CLIENT_CPUS:-1}" \
         --network host ${sec_opts[@]+"${sec_opts[@]}"} \
-        -v qwen-state:/state -e CAIDO_URL ${extra[@]+"${extra[@]}"} "$client_image" "$@"
+        "${state_mounts[@]}" -e CAIDO_URL ${extra[@]+"${extra[@]}"} "$client_image" ${forward_args[@]+"${forward_args[@]}"}
     exit $?
 fi
 
 ipc=$(docker volume create)
 cid="$shell_name"
-new_cid=$(docker run -d --rm --name "$shell_name" "${common[@]}" "${shell_caps[@]}" --network "$net" -v "$ipc:/ipc" -v qwen-data:/data "$shell_image" serve-shell)
+new_cid=$(docker run -d --rm --name "$shell_name" "${common[@]}" "${shell_caps[@]}" --network "$net" --security-opt "seccomp=$SCRIPT_DIR/seccomp.json" -v "$ipc:/ipc" -v qwen-data:/data "$shell_image" serve-shell)
 if [[ -n "$new_cid" ]]; then
     cid="$new_cid"
 fi
 
 docker run --rm "${tty_flag[@]}" --name "$client_name" "${common[@]}" "${client_caps[@]}" --network host ${sec_opts[@]+"${sec_opts[@]}"} \
-    -v "$ipc:/ipc:ro" -v qwen-state:/state -v "$PWD/SCOPE.md:/app/SCOPE.md:$ro_opt" \
-    "${env_args[@]}" ${extra[@]+"${extra[@]}"} "$client_image" "$@"
+    -v "$ipc:/ipc:ro" "${state_mounts[@]}" -v "$SCRIPT_DIR/SCOPE.md:/app/SCOPE.md:$ro_opt" \
+    "${env_args[@]}" ${extra[@]+"${extra[@]}"} "$client_image" ${forward_args[@]+"${forward_args[@]}"}

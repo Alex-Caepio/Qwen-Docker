@@ -9,17 +9,21 @@ import queue
 import secrets
 import socket
 import sys
+import traceback
 import urllib.parse
 
 from .constants import (
     ALLOWED_MODULE_RE,
+    ALLOWED_STYLE_RE,
     DEFAULT_PORT,
     MAX_REQUEST_BODY_BYTES,
+    MAX_SSE_SUBSCRIBERS,
     SECURITY_HEADERS,
     STATIC_ROUTES,
     now_iso,
+    redact_secret,
 )
-from .controller import AppController
+from .controller import AppController, TooManySubscribersError
 
 
 class QwenUIHandler(BaseHTTPRequestHandler):
@@ -94,6 +98,27 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             allowed.update({"127.0.0.1", "localhost"})
         return allowed
 
+    def _allowed_host_netlocs(self) -> set[str]:
+        allowed = set(self._allowed_origin_netlocs())
+        try:
+            sock_port = int(self.server.server_address[1])
+        except (AttributeError, IndexError, TypeError, ValueError):
+            sock_port = None
+        if sock_port is not None:
+            allowed.update({f"127.0.0.1:{sock_port}", f"localhost:{sock_port}"})
+            if sock_port == 80:
+                allowed.update({"127.0.0.1", "localhost"})
+        return allowed
+
+    def _is_valid_host(self) -> bool:
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1:
+            return False
+        val = hosts[0].strip().lower()
+        if not val:
+            return False
+        return val in self._allowed_host_netlocs()
+
     def _is_same_origin_post(self, *, require_origin: bool = False) -> bool:
         allowed = self._allowed_origin_netlocs()
         origin = self.headers.get("Origin")
@@ -165,7 +190,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        if body:
+        if body and getattr(self, "command", None) != "HEAD":
             self.wfile.write(body)
 
     def _send_json(
@@ -182,6 +207,30 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             extra_headers=extra_headers,
         )
 
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        try:
+            shortmsg, _ = self.responses[code]
+        except KeyError:
+            shortmsg = "Error"
+        if message is None:
+            message = shortmsg
+        self.log_error("code %d, message %s", code, message)
+        self.close_connection = True
+        if code < 200 or code in (204, 205, 304):
+            self._send_bytes(
+                code,
+                "application/json; charset=utf-8",
+                b"",
+                close_conn=True,
+            )
+            return
+        self._send_json(code, {"error": str(message or shortmsg)})
+
     def _read_json_body(self) -> tuple[dict | None, str | None, int]:
         if self.headers.get("Transfer-Encoding"):
             return (
@@ -189,14 +238,18 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 "Transfer-Encoding не поддерживается; используйте Content-Length",
                 411,
             )
-        raw_len = self.headers.get("Content-Length")
+        raw_lens = self.headers.get_all("Content-Length") or []
+        if len(raw_lens) > 1:
+            return None, "Дублирующийся заголовок Content-Length", 400
+        if not raw_lens:
+            return {}, None, 200
+        raw_len = raw_lens[0].strip()
         if not raw_len:
             return {}, None, 200
-        try:
-            length = int(raw_len)
-        except ValueError:
+        if not raw_len.isascii() or not raw_len.isdigit():
             return None, "Некорректный заголовок Content-Length", 400
-        if length < 0 or length > MAX_REQUEST_BODY_BYTES:
+        length = int(raw_len)
+        if length > MAX_REQUEST_BODY_BYTES:
             return None, "Размер тела запроса превышает лимит", 413
         if length == 0:
             return {}, None, 200
@@ -227,25 +280,110 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             )
         self._send_bytes(200, content_type, data, extra_headers=headers)
 
+    def _handle_unexpected_error(self, method: str, exc: Exception) -> None:
+        self.close_connection = True
+        traceback.print_exc(file=sys.stderr)
+        try:
+            path_only = urllib.parse.urlsplit(self.path).path
+            known_secrets = tuple(
+                s
+                for s in (
+                    getattr(self.controller, "token", ""),
+                    getattr(self.controller, "cookie_token", ""),
+                    getattr(self.controller, "csrf_token", ""),
+                )
+                if s
+            )
+            detail = redact_secret(
+                f"{type(exc).__name__}: {exc}",
+                extra_secrets=known_secrets,
+            )
+            redact_fn = getattr(self.controller, "redact_text", None)
+            if callable(redact_fn):
+                detail = redact_fn(detail)
+            self.controller.append_log(
+                "error", f"HTTP 500 ({method} {path_only}): {detail}"
+            )
+        except Exception:
+            pass
+        try:
+            self._send_json(500, {"error": "Внутренняя ошибка сервера"})
+        except OSError:
+            pass
+
     def do_GET(self) -> None:
         try:
+            if not self._is_valid_host():
+                self._send_json(403, {"error": "Forbidden: invalid Host"})
+                return
             self._handle_get()
         except (BrokenPipeError, ConnectionResetError):
             raise
-        except Exception:
-            self.close_connection = True
-            try:
-                self._send_json(500, {"error": "Внутренняя ошибка сервера"})
-            except OSError:
-                pass
+        except Exception as exc:
+            self._handle_unexpected_error("GET", exc)
+
+    def do_HEAD(self) -> None:
+        try:
+            if not self._is_valid_host():
+                self._send_json(403, {"error": "Forbidden: invalid Host"})
+                return
+            if urllib.parse.urlsplit(self.path).path == "/api/events":
+                self._send_json(
+                    405,
+                    {"error": "Method not allowed"},
+                    extra_headers={"Allow": "GET"},
+                )
+                return
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as exc:
+            self._handle_unexpected_error("HEAD", exc)
+
+    def do_OPTIONS(self) -> None:
+        try:
+            if not self._is_valid_host():
+                self._send_json(403, {"error": "Forbidden: invalid Host"})
+                return
+            self._send_bytes(
+                204,
+                "text/plain; charset=utf-8",
+                b"",
+                extra_headers={"Allow": "GET, HEAD, POST, OPTIONS"},
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as exc:
+            self._handle_unexpected_error("OPTIONS", exc)
 
     def _handle_get(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         query_token = (params.get("token") or [""])[0]
+        query_code = (params.get("code") or [""])[0]
 
         if path in ("/", "/index.html"):
+            if query_code:
+                is_head = getattr(self, "command", "GET") == "HEAD"
+                code_ok = (
+                    self.controller.has_bootstrap_code(query_code)
+                    if is_head
+                    else self.controller.consume_bootstrap_code(query_code)
+                )
+                if not code_ok:
+                    self._send_bytes(
+                        403,
+                        "text/plain; charset=utf-8",
+                        b"Forbidden: invalid or expired bootstrap code\n",
+                    )
+                    return
+                self._serve_web_file(
+                    "index.html",
+                    "text/html; charset=utf-8",
+                    set_cookie=not is_head,
+                )
+                return
             if query_token:
                 if not self._token_ok(query_token):
                     self._send_bytes(
@@ -285,6 +423,16 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 return
             self._serve_web_file(
                 f"modules/{mod_name}", "application/javascript; charset=utf-8"
+            )
+            return
+
+        if path.startswith("/styles/"):
+            style_name = path[len("/styles/") :]
+            if not ALLOWED_STYLE_RE.fullmatch(style_name):
+                self._send_json(404, {"error": "Not found"})
+                return
+            self._serve_web_file(
+                f"styles/{style_name}", "text/css; charset=utf-8"
             )
             return
 
@@ -336,7 +484,14 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
-        q, snap = self.controller.subscribe_with_snapshot()
+        max_subs = getattr(self.server, "max_sse_subscribers", MAX_SSE_SUBSCRIBERS)
+        try:
+            q, snap = self.controller.subscribe_with_snapshot(
+                max_subscribers=max_subs
+            )
+        except TooManySubscribersError as exc:
+            self._send_json(503, {"error": str(exc)})
+            return
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -397,15 +552,14 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            if not self._is_valid_host():
+                self._send_json(403, {"error": "Forbidden: invalid Host"})
+                return
             self._handle_post()
         except (BrokenPipeError, ConnectionResetError):
             raise
-        except Exception:
-            self.close_connection = True
-            try:
-                self._send_json(500, {"error": "Внутренняя ошибка сервера"})
-            except OSError:
-                pass
+        except Exception as exc:
+            self._handle_unexpected_error("POST", exc)
 
     def _handle_post(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
@@ -423,11 +577,26 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/session/start":
-            ok, msg = self.controller.start_session(body)
-            if not ok:
-                self._send_json(400, {"error": msg})
+            ctrl = self.controller
+            custom_start = (
+                "start_session" in ctrl.__dict__
+                or type(ctrl).start_session is not AppController.start_session
+            )
+            if custom_start:
+                ok, msg = ctrl.start_session(
+                    body,
+                    confirm_base_url=body.get("confirm_base_url") is True,
+                )
+                status_code = 200 if ok else 400
+            else:
+                status_code, msg = ctrl.start_session_with_status(
+                    body,
+                    confirm_base_url=body.get("confirm_base_url") is True,
+                )
+            if status_code != 200:
+                self._send_json(status_code, {"error": msg})
                 return
-            self._send_json(200, {"ok": True, "state": self.controller.get_state()})
+            self._send_json(200, {"ok": True, "state": ctrl.get_state()})
             return
 
         if path == "/api/session/stop":
@@ -443,7 +612,10 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/llm/key":
-            status, payload = self.controller.set_api_key(body.get("api_key", ""))
+            status, payload = self.controller.set_api_key(
+                body.get("api_key", ""),
+                provider=body.get("provider"),
+            )
             self._send_json(status, payload)
             return
 
@@ -474,6 +646,11 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self._send_json(status, payload)
             return
 
+        if path == "/api/chat/cancel":
+            status, payload = self.controller.cancel_turn()
+            self._send_json(status, payload)
+            return
+
         if path == "/api/scope":
             content = body.get("content")
             if not isinstance(content, str):
@@ -494,7 +671,11 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/build":
-            status, payload = self.controller.start_build()
+            raw_no_cache = body.get("no_cache", False)
+            if not isinstance(raw_no_cache, bool):
+                self._send_json(400, {"error": "Поле no_cache должно быть булевым"})
+                return
+            status, payload = self.controller.start_build(no_cache=raw_no_cache)
             self._send_json(status, payload)
             return
 
@@ -515,6 +696,7 @@ class QwenUIHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
+    max_sse_subscribers = MAX_SSE_SUBSCRIBERS
 
     def __init__(
         self,

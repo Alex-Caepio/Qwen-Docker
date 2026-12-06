@@ -2,12 +2,12 @@
 set -euo pipefail
 umask 077
 
-mkdir -p "$HOME" /tmp/snapshots
+mkdir -p "$HOME"
 if [[ ${1:-} == serve-shell ]]; then
-    exec socat UNIX-LISTEN:/ipc/mcp,mode=600 EXEC:"/venv/bin/python /app/shell.py"
+    exec socat UNIX-LISTEN:/ipc/mcp,mode=600,fork,unlink-early EXEC:"/venv/bin/python /app/shell.py"
 fi
 
-mkdir -p /state/profiles /state/auth
+mkdir -p /tmp/snapshots /state/profiles /state/auth
 
 has_login=0
 has_caido_login=0
@@ -19,6 +19,10 @@ for arg in "$@"; do
 done
 
 if [[ $has_login -eq 1 && $has_caido_login -eq 0 ]]; then
+    if [[ ! -w /state/profiles ]]; then
+        echo "Ошибка: каталог /state/profiles недоступен для записи UID $(id -u). Проверьте права тома qwen-profiles." >&2
+        exit 1
+    fi
     mkdir -p /state/profiles/logged-in
     exec 9>"/state/profiles/logged-in.lock"
     if ! flock -n 9; then

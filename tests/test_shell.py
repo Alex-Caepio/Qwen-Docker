@@ -69,3 +69,90 @@ class TestShellBashTool:
             time.sleep(0.1)
             with pytest.raises(ProcessLookupError):
                 os.kill(bg_pid, 0)
+
+    @pytest.mark.parametrize("bad_timeout", ["inf", "-inf", "nan", "Infinity"])
+    def test_non_finite_shell_timeout_falls_back_to_default(
+        self, tmp_path, monkeypatch, bad_timeout
+    ):
+        """Non-finite QWEN_SHELL_TIMEOUT values are ignored in favor of SHELL_TIMEOUT."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", bad_timeout)
+        seen_timeouts = []
+
+        class _FakeProc:
+            pid = 999999
+            stdout = None
+
+            def wait(self, timeout=None):
+                seen_timeouts.append(timeout)
+                return 0
+
+            def poll(self):
+                return 0
+
+        monkeypatch.setattr(shell.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+        monkeypatch.setattr(shell.os, "getpgid", lambda _pid: 999999)
+        res = shell.bash("echo ok")
+        assert res.startswith("exit=0\n")
+        assert seen_timeouts == [shell.SHELL_TIMEOUT]
+
+    def test_minimal_env_allowlist_strips_api_keys_and_secrets(self, tmp_path, monkeypatch):
+        """shell.bash passes only safe allowlisted env vars and strips API keys / BASH_ENV."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-leak-check")
+        monkeypatch.setenv("AIMLAPI_API_KEY", "aiml-leak-check")
+        monkeypatch.setenv("BASH_ENV", str(tmp_path / "nonexistent_rc"))
+        res = shell.bash("env")
+        assert res.startswith("exit=0\n")
+        assert "PATH=" in res
+        assert "sk-leak-check" not in res
+        assert "aiml-leak-check" not in res
+        assert "OPENAI_API_KEY" not in res
+        assert "AIMLAPI_API_KEY" not in res
+        assert "BASH_ENV" not in res
+
+    def test_timeout_preserves_partial_output_when_detached_child_holds_stdout(
+        self, tmp_path, monkeypatch
+    ):
+        """Incremental read1 capture preserves partial output even if a setsid child holds stdout open."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "0.4")
+        pid_file = tmp_path / "detached.pid"
+        py_script = tmp_path / "spawn.py"
+        py_script.write_text(
+            "import os, sys, time\n"
+            "p = os.fork()\n"
+            "if p == 0:\n"
+            "    os.setsid()\n"
+            "    with open(sys.argv[1], 'w') as f:\n"
+            "        f.write(str(os.getpid()))\n"
+            "    time.sleep(15)\n"
+            "else:\n"
+            "    print('partial-before-hang', flush=True)\n"
+            "    time.sleep(15)\n",
+            encoding="utf-8",
+        )
+        cmd = f'python3 "{py_script}" "{pid_file}"'
+        try:
+            res = shell.bash(cmd)
+            assert res.startswith("exit=124\n")
+            assert "partial-before-hang" in res
+            assert "[timeout" in res
+        finally:
+            if pid_file.is_file():
+                try:
+                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_kill_all_active_pgids_never_blocks_on_lock(self, monkeypatch):
+        """_kill_all_active_pgids uses atomic snapshot without acquiring _ACTIVE_PGIDS_LOCK."""
+        killed = []
+        monkeypatch.setattr(shell, "_kill_pgid", lambda pgid, sig: killed.append((pgid, sig)))
+        shell._register_pgid(424242)
+        try:
+            with shell._ACTIVE_PGIDS_LOCK:
+                shell._kill_all_active_pgids()
+            assert (424242, signal.SIGKILL) in killed
+        finally:
+            shell._unregister_pgid(424242)
