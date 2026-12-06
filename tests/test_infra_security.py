@@ -34,11 +34,26 @@ class TestSeccompProfiles:
 
     @pytest.mark.parametrize("filename", ("seccomp.json", "browser-seccomp.json"))
     def test_valid_seccomp_structure(self, filename: str):
-        """Both seccomp profiles parse as JSON with SCMP_ACT_ERRNO default action."""
-        data = _load_json(REPO_ROOT / filename)
+        """Both seccomp profiles parse as JSON with SCMP_ACT_ERRNO, ENOSYS defaultErrnoRet, and trailing newline."""
+        raw_text = (REPO_ROOT / filename).read_text(encoding="utf-8")
+        assert raw_text.endswith("\n"), f"{filename} must end with a trailing newline"
+        data = json.loads(raw_text)
         assert data.get("defaultAction") == "SCMP_ACT_ERRNO"
+        assert data.get("defaultErrnoRet") == 38
         assert isinstance(data.get("archMap"), list) and data["archMap"]
         assert isinstance(data.get("syscalls"), list) and data["syscalls"]
+
+    @pytest.mark.parametrize("filename", ("seccomp.json", "browser-seccomp.json"))
+    def test_seccomp_forbids_unconditional_setns(self, filename: str):
+        """Neither seccomp.json nor browser-seccomp.json may allow setns without CAP_SYS_ADMIN."""
+        data = _load_json(REPO_ROOT / filename)
+        for rule in _iter_allowed_rules(data):
+            names = set(rule.get("names", []))
+            caps = set((rule.get("includes") or {}).get("caps") or [])
+            if "setns" in names:
+                assert "CAP_SYS_ADMIN" in caps, (
+                    f"{filename} must not allow setns without CAP_SYS_ADMIN: {rule}"
+                )
 
     def test_seccomp_forbids_user_namespaces(self):
         """seccomp.json must NOT allow unshare/setns or unmasked clone without CAP_SYS_ADMIN."""
@@ -83,27 +98,60 @@ class TestSeccompProfiles:
                     f"{filename} must not allow ptrace without CAP_SYS_PTRACE: {rule}"
                 )
 
+    @pytest.mark.parametrize("filename", ("seccomp.json", "browser-seccomp.json"))
+    def test_seccomp_restricts_socket_address_families(self, filename: str):
+        """Both seccomp profiles constrain socket() to AF_UNIX/AF_INET/AF_INET6/AF_NETLINK and deny PACKET/ALG/VSOCK."""
+        data = _load_json(REPO_ROOT / filename)
+        allow_families: set[int] = set()
+        deny_families: set[int] = set()
+        for rule in data.get("syscalls", []):
+            if "socket" not in rule.get("names", []):
+                continue
+            args = rule.get("args") or []
+            if rule.get("action") == "SCMP_ACT_ALLOW":
+                assert args, f"{filename} must not allow socket() unconditionally: {rule}"
+                for arg in args:
+                    if arg.get("index") == 0 and arg.get("op") == "SCMP_CMP_EQ":
+                        allow_families.add(int(arg["value"]))
+            elif rule.get("action") == "SCMP_ACT_ERRNO":
+                for arg in args:
+                    if arg.get("index") == 0 and arg.get("op") == "SCMP_CMP_EQ":
+                        deny_families.add(int(arg["value"]))
+        assert {1, 2, 10, 16}.issubset(allow_families)
+        assert {17, 38, 40}.issubset(deny_families)
+        assert not (allow_families & deny_families)
+
 
 class TestAppArmorProfile:
-    """Assertions for qwen-browser.apparmor."""
+    """Assertions for qwen-browser.apparmor and AppArmor 3.x fallback qwen-browser-aa3.apparmor."""
 
-    def test_no_duplicate_signal_rules_and_denies_ptrace(self):
-        """qwen-browser.apparmor deduplicates signal rules and denies intra-container ptrace."""
+    @pytest.mark.parametrize("profile_name", ("qwen-browser.apparmor", "qwen-browser-aa3.apparmor"))
+    def test_no_duplicate_signal_rules_and_denies_ptrace_and_raw_packet(self, profile_name: str):
+        """AppArmor profiles deduplicate signal rules and deny ptrace, packet, and raw network sockets."""
         lines = [
             line.strip()
-            for line in (REPO_ROOT / "qwen-browser.apparmor").read_text(encoding="utf-8").splitlines()
+            for line in (REPO_ROOT / profile_name).read_text(encoding="utf-8").splitlines()
         ]
         signal_unconfined = [line for line in lines if line == "signal (receive) peer=unconfined,"]
         assert len(signal_unconfined) == 1, (
-            f"Expected exactly 1 'signal (receive) peer=unconfined,' rule, found {len(signal_unconfined)}"
+            f"Expected exactly 1 'signal (receive) peer=unconfined,' rule in {profile_name}, found {len(signal_unconfined)}"
         )
         assert "deny ptrace," in lines
+        assert "deny network packet," in lines
+        assert "deny network raw," in lines
         assert not any(line.startswith("ptrace ") for line in lines)
 
-    def test_apparmor_profile_name_present(self):
-        """Profile defines qwen-browser."""
-        text = (REPO_ROOT / "qwen-browser.apparmor").read_text(encoding="utf-8")
-        assert re.search(r"\bprofile\s+qwen-browser\b", text)
+    def test_apparmor_profile_name_present_and_aa3_fallback_omits_abi4_userns(self):
+        """Both profiles define qwen-browser, and aa3 fallback omits abi/4.0 and userns."""
+        aa4_text = (REPO_ROOT / "qwen-browser.apparmor").read_text(encoding="utf-8")
+        assert re.search(r"\bprofile\s+qwen-browser\b", aa4_text)
+        assert "abi <abi/4.0>," in aa4_text
+        assert "userns," in aa4_text
+
+        aa3_text = (REPO_ROOT / "qwen-browser-aa3.apparmor").read_text(encoding="utf-8")
+        assert re.search(r"\bprofile\s+qwen-browser\b", aa3_text)
+        assert "abi <abi/4.0>" not in aa3_text
+        assert "userns," not in aa3_text
 
 
 class TestShellScripts:
@@ -131,6 +179,17 @@ class TestShellScripts:
             f"{script_name} missing bash shebang: {first_line!r}"
         )
         assert os.access(script_path, os.X_OK), f"{script_name} must be executable"
+
+    def test_shell_helpers_syntax_and_launcher_deduplication(self):
+        """shell_helpers.sh passes bash -n and is sourced by run, run-aa, and qwen-ui without duplicating resolve_realpath."""
+        helpers_path = REPO_ROOT / "shell_helpers.sh"
+        assert helpers_path.is_file()
+        proc = subprocess.run(["bash", "-n", str(helpers_path)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"bash -n failed for shell_helpers.sh: {proc.stderr}"
+        for name in ("run", "run-aa", "qwen-ui"):
+            src = (REPO_ROOT / name).read_text(encoding="utf-8")
+            assert "shell_helpers.sh" in src, f"{name} must source shell_helpers.sh"
+            assert "resolve_realpath()" not in src, f"{name} must not duplicate resolve_realpath()"
 
 
 class TestRepoMetadataAndDockerfile:
@@ -172,10 +231,14 @@ class TestRepoMetadataAndDockerfile:
         assert "FROM base AS shell" in text
         assert "FROM base AS client" in text
         assert "FROM client AS full" in text
+        shell_stage = text.split("FROM base AS shell", 1)[1].split("FROM base AS client", 1)[0]
+        assert "qwen_common.py" in shell_stage, "shell stage must copy qwen_common.py required by shell.py"
         assert "caido-check.py" in text
         assert "qwen_common.py" in text
         assert "qwen_client" in text
         assert "requirements.txt" in text
+        assert "useradd -l -M" in text
+        assert "chmod a-s" in text
         assert re.search(r"chmod\s+(?:0?755|\+x)\s+/app/start|COPY\s+--chmod=0?755\s+.*start", text), (
             "Dockerfile must ensure /app/start is executable"
         )
@@ -294,10 +357,16 @@ class TestRepoMetadataAndDockerfile:
         assert snap_idx > serve_idx, "/tmp/snapshots should be created after serve-shell branch"
 
     def test_dockerfile_layer_cache_ordering_and_npm_cleanup(self):
-        """Dockerfile installs Go tools before caido.patch and cleans /tmp/home/.npm."""
+        """Dockerfile strips Go symbols, installs Go tools before caido.patch, orders caido-mcp-server after npm ci, and cleans /tmp/home/.npm."""
         text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
         assert text.index("go install ") < text.index("COPY caido.patch")
+        assert "-trimpath" in text
+        assert '-ldflags="-s -w"' in text
         assert "rm -rf /tmp/home/.npm" in text
+        client_stage = text.split("FROM base AS client", 1)[1].split("FROM client AS full", 1)[0]
+        assert client_stage.index("npm ci") < client_stage.index("COPY --from=builder /caido-mcp-server")
+        full_stage = text.split("FROM client AS full", 1)[1]
+        assert "chmod 0755 /app/start" not in full_stage
 
     def test_qwen_ui_no_build_validates_qwen_image_and_shell_image(self, tmp_path):
         """qwen-ui --no-build checks QWEN_IMAGE and both split client/shell images."""
@@ -309,6 +378,7 @@ class TestRepoMetadataAndDockerfile:
         ui_copy = app_dir / "qwen-ui"
         ui_copy.write_text((REPO_ROOT / "qwen-ui").read_text(encoding="utf-8"), encoding="utf-8")
         os.chmod(ui_copy, 0o755)
+        (app_dir / "shell_helpers.sh").write_text((REPO_ROOT / "shell_helpers.sh").read_text(encoding="utf-8"), encoding="utf-8")
         (app_dir / "ui_server.py").write_text("# stub\n", encoding="utf-8")
 
         mock_docker = bin_dir / "docker"
@@ -379,6 +449,7 @@ class TestRepoMetadataAndDockerfile:
         run_copy = app_dir / "run"
         run_copy.write_text((REPO_ROOT / "run").read_text(encoding="utf-8"), encoding="utf-8")
         os.chmod(run_copy, 0o755)
+        (app_dir / "shell_helpers.sh").write_text((REPO_ROOT / "shell_helpers.sh").read_text(encoding="utf-8"), encoding="utf-8")
         for policy in ("seccomp.json", "browser-seccomp.json"):
             (app_dir / policy).write_text((REPO_ROOT / policy).read_text(encoding="utf-8"), encoding="utf-8")
         (app_dir / "SCOPE.md").write_text("# test\n", encoding="utf-8")
@@ -482,6 +553,7 @@ def _setup_mock_launcher_env(tmp_path: Path, *, docker_script: str, getfacl_scri
         dst = app_dir / script_name
         dst.write_text((REPO_ROOT / script_name).read_text(encoding="utf-8"), encoding="utf-8")
         os.chmod(dst, 0o755)
+    (app_dir / "shell_helpers.sh").write_text((REPO_ROOT / "shell_helpers.sh").read_text(encoding="utf-8"), encoding="utf-8")
     for policy in ("seccomp.json", "browser-seccomp.json", "qwen-browser.apparmor"):
         (app_dir / policy).write_text((REPO_ROOT / policy).read_text(encoding="utf-8"), encoding="utf-8")
     (app_dir / "SCOPE.md").write_text("# test\n", encoding="utf-8")
@@ -567,16 +639,18 @@ class TestStage2SecurityHardening:
             "PROFILES_INIT_MARKER": str(marker),
         }
 
-        # 1. Default isolated mode: tmpfs /state only, no qwen-state, no qwen-profiles
+        # 1. Default isolated mode: tmpfs /state (with noexec) only, no qwen-state, no qwen-profiles
         res_iso = subprocess.run(["bash", str(app_dir / "run"), "--check"], env=base_env, capture_output=True, text=True, check=False)
         assert res_iso.returncode == 0, res_iso.stderr
-        client_iso = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1 --check" in l][-1]
-        assert "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m" in client_iso
+        logged_iso = docker_log.read_text(encoding="utf-8").splitlines()
+        assert any(l.startswith("volume create --label qwen.ephemeral=1 qwen-ipc-") for l in logged_iso)
+        client_iso = [l for l in logged_iso if "qwen-caido-client:1 --check" in l][-1]
+        assert "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m" in client_iso
         assert "qwen-state:/state" not in client_iso
         assert "qwen-profiles:/state/profiles" not in client_iso
         assert "apparmor" in res_iso.stderr.lower()
 
-        # 2. --login without --caido: initializes qwen-profiles with chown 10001:10001 + mounts tmpfs /state + qwen-profiles
+        # 2. --login without --caido: initializes qwen-profiles with hardened chown helper + mounts tmpfs /state (noexec) + qwen-profiles
         docker_log.unlink()
         res_login = subprocess.run(
             ["bash", str(app_dir / "run"), "--login", "--check"],
@@ -587,9 +661,15 @@ class TestStage2SecurityHardening:
         )
         assert res_login.returncode == 0, res_login.stderr
         logged_login = docker_log.read_text(encoding="utf-8").splitlines()
-        assert any("entrypoint chown" in l and "10001:10001 /state/profiles" in l for l in logged_login)
+        assert any(
+            "entrypoint chown" in l
+            and "10001:10001 /state/profiles" in l
+            and "--read-only" in l
+            and "--network none" in l
+            for l in logged_login
+        )
         client_login = [l for l in logged_login if "qwen-caido-client:1 --login --check" in l][-1]
-        assert "/state:rw,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=64m" in client_login
+        assert "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m" in client_login
         assert "qwen-profiles:/state/profiles" in client_login
         assert "qwen-state:/state" not in client_login
 
@@ -834,7 +914,20 @@ class TestStage2SecurityHardening:
         assert "/tmp/.X11-unix/X99887" in res_acl.stderr
         assert "всем локальным пользователям (o+r)" not in res_acl.stderr
 
-        # Masked ACL (#effective:---) on 0600 QWEN_XAUTH is rejected
+        # Masked ACL (#effective:---) on 0600 SCOPE.md is rejected without silently running chmod a+r
+        res_scope_masked = subprocess.run(
+            ["bash", str(app_dir / "run"), "--check"],
+            env={**base_env, "MOCK_ACL_MODE": "masked"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_scope_masked.returncode == 1
+        assert "SCOPE.md должен быть читаем для UID 10001" in res_scope_masked.stderr
+        assert (os.stat(app_dir / "SCOPE.md").st_mode & 0o004) == 0
+
+        # Masked ACL (#effective:---) on 0600 QWEN_XAUTH is rejected (with readable SCOPE.md)
+        os.chmod(app_dir / "SCOPE.md", 0o644)
         res_masked = subprocess.run(
             ["bash", str(app_dir / "run"), "--check"],
             env={**base_env, "MOCK_ACL_MODE": "masked", "QWEN_XAUTH": str(xauth_file), "DISPLAY": "unix/:99887"},
@@ -868,7 +961,7 @@ class TestStage3PortabilityAndExecution:
     """Stage 3 tests for launcher portability, start execution, policy delta, and AppArmor syntax."""
 
     def test_browser_seccomp_policy_delta_against_seccomp(self):
-        """browser-seccomp.json differs from seccomp.json ONLY by Chromium sandbox userns/chroot rules."""
+        """browser-seccomp.json differs from seccomp.json ONLY by minimal Chromium sandbox clone/unshare/chroot rules."""
         base_rules = {
             json.dumps(r, sort_keys=True)
             for r in _iter_allowed_rules(_load_json(REPO_ROOT / "seccomp.json"))
@@ -881,26 +974,53 @@ class TestStage3PortabilityAndExecution:
         removed = [json.loads(s) for s in (base_rules - browser_rules)]
 
         assert {tuple(sorted(r.get("names", []))) for r in added} == {
-            ("clone", "setns", "unshare"),
+            ("clone",),
+            ("unshare",),
             ("chroot",),
         }
         assert {tuple(sorted(r.get("names", []))) for r in removed} == {("chroot",)}
 
+        # Verify added clone and unshare rules disallow mount/ipc/uts/cgroup (and time on unshare) namespaces
+        disallowed_clone_bits = 0x04000000 | 0x08000000 | 0x02000000 | 0x00020000
+        disallowed_unshare_bits = disallowed_clone_bits | 0x00000080
+        clone_rules = [r for r in added if r.get("names") == ["clone"]]
+        unshare_rules = [r for r in added if r.get("names") == ["unshare"]]
+        assert len(clone_rules) == 2
+        assert len(unshare_rules) == 1
+        for cr in clone_rules:
+            assert any(
+                arg.get("op") == "SCMP_CMP_MASKED_EQ"
+                and (arg.get("value", 0) & disallowed_clone_bits) == disallowed_clone_bits
+                and arg.get("valueTwo") == 0
+                for arg in cr.get("args") or []
+            ), f"clone rule must mask out NEWNS/NEWIPC/NEWUTS/NEWCGROUP: {cr}"
+        assert any(
+            arg.get("op") == "SCMP_CMP_MASKED_EQ"
+            and arg.get("index") == 0
+            and (arg.get("value", 0) & disallowed_unshare_bits) == disallowed_unshare_bits
+            and arg.get("valueTwo") == 0
+            for arg in unshare_rules[0].get("args") or []
+        ), f"unshare rule must mask out NEWNS/NEWIPC/NEWUTS/NEWCGROUP/NEWTIME: {unshare_rules[0]}"
+
     @pytest.mark.skipif(
-        _apparmor_parser_bin() is None or not Path("/etc/apparmor.d/abi/4.0").is_file(),
-        reason="apparmor_parser or /etc/apparmor.d/abi/4.0 not available on host",
+        _apparmor_parser_bin() is None,
+        reason="apparmor_parser not available on host",
     )
     def test_apparmor_profile_syntax_valid(self):
-        """qwen-browser.apparmor compiles cleanly under apparmor_parser -Q --skip-cache."""
+        """AppArmor profiles compile cleanly under apparmor_parser -Q --skip-cache."""
         parser = _apparmor_parser_bin()
         assert parser is not None
-        proc = subprocess.run(
-            [parser, "-Q", "--skip-cache", str(REPO_ROOT / "qwen-browser.apparmor")],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, f"apparmor_parser failed: {proc.stderr}"
+        profiles = [REPO_ROOT / "qwen-browser-aa3.apparmor"]
+        if Path("/etc/apparmor.d/abi/4.0").is_file():
+            profiles.append(REPO_ROOT / "qwen-browser.apparmor")
+        for profile in profiles:
+            proc = subprocess.run(
+                [parser, "-Q", "--skip-cache", str(profile)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"apparmor_parser failed for {profile.name}: {proc.stderr}"
 
     def test_portable_symlink_resolution_and_non_linux_hints(self, tmp_path):
         """run/run-aa/qwen-ui resolve symlinks even when readlink -f fails, and qwen-ui gates Linux hints."""
@@ -1111,6 +1231,30 @@ class TestStage3PortabilityAndExecution:
         assert f"SSL={ca_bundle}" in cenv
         assert f"NODE={ca_crt}" in cenv
 
+        # Multi-cert CRLF /ca.crt imports all certificates cleanly
+        certutil_log.unlink()
+        ca_crt.write_text(
+            "-----BEGIN CERTIFICATE-----\r\nC1\r\n-----END CERTIFICATE-----\r\n"
+            "-----BEGIN CERTIFICATE-----\r\nC2\r\n-----END CERTIFICATE-----\r\n",
+            encoding="utf-8",
+        )
+        res_multi = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
+        assert res_multi.returncode == 0, res_multi.stderr
+        cu_multi = certutil_log.read_text(encoding="utf-8")
+        assert "-n Caido " in cu_multi
+        assert "-n Caido-1 " in cu_multi
+
+        # Corrupted / non-PEM /ca.crt fails with clear diagnostic
+        ca_crt.write_text("NOT A PEM CERT\n", encoding="utf-8")
+        res_bad_pem = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
+        assert res_bad_pem.returncode == 1
+        assert "PEM" in res_bad_pem.stderr
+
+        ca_crt.write_text("-----BEGIN CERTIFICATE-----\nTRUNCATED\n", encoding="utf-8")
+        res_trunc_pem = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
+        assert res_trunc_pem.returncode == 1
+        assert "PEM" in res_trunc_pem.stderr
+
         # --login flock contention fails with exit 1 when lock is held
         lock_path = state_dir / "profiles" / "logged-in.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1142,15 +1286,25 @@ class TestStage4DevExAndTooling:
         assert "tests" in ((tool.get("pytest") or {}).get("ini_options") or {}).get("testpaths", [])
 
     def test_ci_workflow_enforces_real_mcp_js_tests_shellcheck_and_docker_build(self):
-        """CI installs requirements-dev/shell (real mcp), fails on missing node/shellcheck, runs npm test and docker build."""
+        """CI enforces least privilege, concurrency, JSON/mypy checks, real deps, shellcheck, JS tests, and shell+client Docker builds."""
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert "permissions:\n  contents: read" in ci_text
+        assert "concurrency:" in ci_text
+        assert "cancel-in-progress: true" in ci_text
         assert "requirements-dev.txt" in ci_text or "requirements-shell.txt" in ci_text
         assert "ruff check" in ci_text
+        assert "mypy --follow-imports=silent qwen_common.py caido-check.py" in ci_text
+        assert "jq empty seccomp.json browser-seccomp.json" in ci_text
         assert "shellcheck is required in CI" in ci_text
         assert "node is required in CI" in ci_text
         assert "npm run check" in ci_text
         assert "npm test" in ci_text
         assert "docker build --target shell" in ci_text
+        assert "docker build --target client" in ci_text
+        assert "type=gha" in ci_text
+        assert "import shell, qwen_common, mcp, httpx" in ci_text
+        assert "import client, qwen_common, qwen_client.app, mcp, httpx" in ci_text
+        assert "shell_helpers.sh" in ci_text
 
     def test_qwen_ui_force_rebuild_and_no_build_env_sync(self, tmp_path):
         """--rebuild / QWEN_FORCE_REBUILD=1 triggers --no-cache docker build and exports QWEN_FORCE_REBUILD=1."""
@@ -1201,3 +1355,336 @@ class TestStage4DevExAndTooling:
         assert len(builds) == 2
         assert all("--no-cache" in b for b in builds)
         assert "REBUILD=1" in py_log.read_text(encoding="utf-8")
+
+    def test_client_network_defaults_to_bridge_and_rewrites_loopback_urls(self, tmp_path):
+        """run defaults client and --caido-login to bridge + host.docker.internal while keeping host opt-in."""
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=seccomp,profile=builtin\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"create\" ]]; then echo 'mock-ipc'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"-d\" ]]; then echo 'mock-cid'; exit 0; fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        py_log = tmp_path / "py_net.log"
+        mock_py = bin_dir / "python3"
+        mock_py.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf 'NET=%s\\nARGS=%s\\n' \"${QWEN_CLIENT_NETWORK:-}\" \"$*\" > \"$PY_LOG\"\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_py, 0o755)
+        docker_log = tmp_path / "docker.log"
+        base_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:/bin:/usr/bin",
+            "DOCKER_LOG": str(docker_log),
+            "PY_LOG": str(py_log),
+        }
+
+        # Invalid QWEN_CLIENT_NETWORK rejected early with exit 2 in both run and qwen-ui
+        bad_run = subprocess.run(
+            ["bash", str(app_dir / "run")],
+            env={**base_env, "QWEN_CLIENT_NETWORK": "macvlan"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_run.returncode == 2
+        assert not docker_log.exists()
+
+        bad_ui = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--no-build"],
+            env={**base_env, "QWEN_CLIENT_NETWORK": "macvlan"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_ui.returncode == 2
+
+        # Default bridge mode rewrites loopback URLs and --base-url to host.docker.internal
+        res_bridge = subprocess.run(
+            [
+                "bash",
+                str(app_dir / "run"),
+                "--caido",
+                "--provider",
+                "openai",
+                "--base-url",
+                "http://127.0.0.1:4000/v1",
+                "--check",
+            ],
+            env={
+                **base_env,
+                "OLLAMA_URL": "http://localhost.:11435",
+                "CAIDO_URL": "http://[::1]:8081",
+                "OPENAI_BASE_URL": "https://api.openai.com/v1",
+                "LLM_BASE_URL": "http://127.0.0.1:5000",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bridge.returncode == 0, res_bridge.stderr
+        client_cmd = [
+            l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l
+        ][-1]
+        assert "--network bridge" in client_cmd
+        assert "--network host" not in client_cmd
+        assert "--add-host=host.docker.internal:host-gateway" in client_cmd
+        assert "OLLAMA_URL=http://host.docker.internal:11435" in client_cmd
+        assert "CAIDO_URL=http://host.docker.internal:8081" in client_cmd
+        assert "LLM_BASE_URL=http://host.docker.internal:5000" in client_cmd
+        assert "--base-url http://host.docker.internal:4000/v1" in client_cmd
+        assert "OPENAI_BASE_URL=http://host.docker.internal" not in client_cmd
+        assert "host.docker.internal" in res_bridge.stderr
+
+        # --caido-login defaults to bridge + host.docker.internal:8080
+        docker_log.unlink()
+        res_login = subprocess.run(
+            ["bash", str(app_dir / "run"), "--caido-login"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_login.returncode == 0, res_login.stderr
+        login_cmd = docker_log.read_text(encoding="utf-8").splitlines()[-1]
+        assert "--network bridge" in login_cmd
+        assert "--add-host=host.docker.internal:host-gateway" in login_cmd
+        assert "CAIDO_URL=http://host.docker.internal:8080" in login_cmd
+
+        # Explicit opt-in --host-network keeps --network host and strips flag from container/ui argv
+        docker_log.unlink()
+        res_host = subprocess.run(
+            ["bash", str(app_dir / "run"), "--host-network", "--base-url=http://127.0.0.1:4000/v1", "--check"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_host.returncode == 0, res_host.stderr
+        host_cmd = [
+            l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l
+        ][-1]
+        assert "--network host" in host_cmd
+        assert "--add-host=host.docker.internal:host-gateway" not in host_cmd
+        assert "--host-network" not in host_cmd
+        assert "--base-url=http://127.0.0.1:4000/v1" in host_cmd
+        assert "--network host" in res_host.stderr
+
+        # qwen-ui --host-network exports QWEN_CLIENT_NETWORK=host without forwarding flag to ui_server.py
+        res_ui_host = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--no-build", "--host-network", "--port", "0"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ui_host.returncode == 0, res_ui_host.stderr
+        py_out = py_log.read_text(encoding="utf-8")
+        assert "NET=host" in py_out
+        assert "--host-network" not in py_out
+
+    def test_wave2_launcher_hardening_x11_apparmor_complain_and_scope_symlink(self, tmp_path):
+        """Verify X11 socket skips :z + warns, symlink SCOPE.md rejected, empty --model/--base-url rejected, AppArmor complain excluded, and ::ffff:127.0.0.1 rewritten."""
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then\n"
+            "  if [[ -n \"${MOCK_SELINUX:-}\" ]]; then echo '[\"name=selinux\",\"name=seccomp,profile=builtin\"]';\n"
+            "  elif [[ -n \"${MOCK_AA_ENABLED:-}\" ]]; then echo '[\"name=apparmor\",\"name=seccomp,profile=builtin\"]';\n"
+            "  else echo '[\"name=seccomp,profile=builtin\"]'; fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"create\" ]]; then echo 'mock-ipc'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"-d\" ]]; then echo 'mock-cid'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"$*\" == *\"apparmor=qwen-browser --entrypoint true\"* ]]; then exit 1; fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        (app_dir / "run-aa").write_text((REPO_ROOT / "run-aa").read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(app_dir / "run-aa", 0o755)
+        (app_dir / "qwen-browser-aa3.apparmor").write_text(
+            (REPO_ROOT / "qwen-browser-aa3.apparmor").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+        # Mock aa-status reporting qwen-browser in complain mode only
+        mock_aa = bin_dir / "aa-status"
+        mock_aa.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf '1 profiles are in enforce mode.\\n   /usr/bin/other\\n1 profiles are in complain mode.\\n   qwen-browser\\n'\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_aa, 0o755)
+
+        mock_py = bin_dir / "python3"
+        mock_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(mock_py, 0o755)
+
+        docker_log = tmp_path / "docker.log"
+        base_env = {**os.environ, "PATH": f"{bin_dir}:/bin:/usr/bin", "DOCKER_LOG": str(docker_log)}
+
+        # Empty --model / --base-url rejected in run
+        for bad in (["--model", ""], ["--base-url="], ["--model="]):
+            r_bad = subprocess.run(["bash", str(app_dir / "run"), *bad], env=base_env, capture_output=True, text=True, check=False)
+            assert r_bad.returncode == 2
+
+        # IPv4-mapped IPv6 loopback ::ffff:127.0.0.1 rewritten to host.docker.internal
+        r_v6m = subprocess.run(
+            ["bash", str(app_dir / "run"), "--check"],
+            env={**base_env, "CAIDO_URL": "http://[::ffff:127.0.0.1]:8080"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_v6m.returncode == 0, r_v6m.stderr
+        assert "CAIDO_URL=http://host.docker.internal:8080" in docker_log.read_text(encoding="utf-8")
+
+        # Symlink SCOPE.md is rejected before running containers
+        (app_dir / "SCOPE.md").unlink()
+        (app_dir / "SCOPE.md").symlink_to(tmp_path / "nonexistent")
+        r_sym = subprocess.run(["bash", str(app_dir / "run"), "--check"], env=base_env, capture_output=True, text=True, check=False)
+        assert r_sym.returncode == 1
+        assert "символической ссылкой" in r_sym.stderr
+        (app_dir / "SCOPE.md").unlink()
+        (app_dir / "SCOPE.md").write_text("# ok\n", encoding="utf-8")
+        os.chmod(app_dir / "SCOPE.md", 0o644)
+
+        # Verify run script mounts $x11_sock as :ro (never :z), checks UID 10001 ownership, and includes X11 hijack warning
+        run_src = (REPO_ROOT / "run").read_text(encoding="utf-8")
+        assert '"$x11_sock:$x11_sock:ro"' in run_src
+        assert '"$x11_sock:$x11_sock:$ro_opt"' not in run_src
+        assert "Xephyr" in run_src
+        assert "is_uid_mode_readable" in run_src
+
+        # If /sys/kernel/security/apparmor/profiles is unreadable (or doesn't enforce qwen-browser),
+        # complain-only aa-status + sec_mode=apparmor / run-aa fail closed in both run and qwen-ui
+        aa_profiles = Path("/sys/kernel/security/apparmor/profiles")
+        host_enforcing = False
+        try:
+            for line in aa_profiles.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip().startswith("qwen-browser") and "(complain)" not in line:
+                    host_enforcing = True
+        except OSError:
+            pass
+        if not host_enforcing:
+            r_aa = subprocess.run(
+                ["bash", str(app_dir / "run-aa"), "--check"],
+                env={**base_env, "MOCK_AA_ENABLED": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_aa.returncode == 1
+            assert "qwen-browser" in r_aa.stderr
+
+            r_ui_aa = subprocess.run(
+                ["bash", str(app_dir / "qwen-ui"), "--no-build", "--security", "apparmor", "--port", "0"],
+                env={**base_env, "MOCK_AA_ENABLED": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_ui_aa.returncode == 1
+            assert "qwen-browser" in r_ui_aa.stderr
+
+    def test_qwen_ui_stage_targeted_rebuild_custom_images_and_provider_case(self, tmp_path):
+        """qwen-ui honors QWEN_SHELL_IMAGE/QWEN_CLIENT_IMAGE, rebuilds only stale stage, and watches qwen_client recursively."""
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=seccomp,profile=builtin\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" && \"${3:-}\" == \"-f\" ]]; then\n"
+            "  img=\"${5:-}\"\n"
+            "  if [[ \"$img\" == \"custom-shell:2\" || \"$img\" == \"custom-client:2\" ]]; then\n"
+            "    echo \"${MOCK_IMG_TS:-2026-01-01T00:00:00Z}\"\n"
+            "    exit 0\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then\n"
+            "  img=\"${3:-}\"\n"
+            "  [[ \"$img\" == \"custom-shell:2\" || \"$img\" == \"custom-client:2\" ]] && exit 0\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        for f in ("Dockerfile", "requirements-shell.txt", "requirements.txt", "qwen_common.py", "client.py", "shell.py", "start", "caido-check.py", "caido.patch", "package.json"):
+            p = app_dir / f
+            p.write_text("# stub\n", encoding="utf-8")
+            os.utime(p, (1700000000, 1700000000))
+        sub = app_dir / "qwen_client" / "nested"
+        sub.mkdir(parents=True)
+        nested_py = sub / "extra.py"
+        nested_py.write_text("# newer\n", encoding="utf-8")
+        os.utime(nested_py, (1800000000, 1800000000))
+
+        py_log = tmp_path / "py_ui.log"
+        # Use real python3 for timestamp parsing, capture ui_server.py invocation
+        real_py = shutil.which("python3") or "/usr/bin/python3"
+        mock_py = bin_dir / "python3"
+        mock_py.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"${1:-}\" == \"-c\" ]]; then exec " + real_py + " \"$@\"; fi\n"
+            "printf '%s\\n' \"$*\" > \"$PY_LOG\"\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_py, 0o755)
+        docker_log = tmp_path / "docker.log"
+        base_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:/bin:/usr/bin",
+            "DOCKER_LOG": str(docker_log),
+            "PY_LOG": str(py_log),
+            "QWEN_SHELL_IMAGE": "custom-shell:2",
+            "QWEN_CLIENT_IMAGE": "custom-client:2",
+        }
+
+        # Case-insensitive --provider works, invalid LLM_PROVIDER fails
+        bad_env_prov = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--no-build"],
+            env={**base_env, "LLM_PROVIDER": "invalid"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_env_prov.returncode == 2
+
+        # Newer nested qwen_client file rebuilds ONLY custom-client:2 (not custom-shell:2)
+        res_client_only = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--provider", "OpenAI", "--port", "0"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_client_only.returncode == 0, res_client_only.stderr
+        builds = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if l.startswith("build ")]
+        assert len(builds) == 1
+        assert "--target client -t custom-client:2 ." in builds[0]
+        assert "--provider openai" in py_log.read_text(encoding="utf-8")
+
+        # Unparseable image timestamp warns and triggers rebuild instead of silent echo 0
+        docker_log.unlink()
+        os.utime(nested_py, (1700000000, 1700000000))
+        res_bad_ts = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--port", "0"],
+            env={**base_env, "MOCK_IMG_TS": "not-a-timestamp"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad_ts.returncode == 0, res_bad_ts.stderr
+        assert "не удалось разобрать время сборки" in res_bad_ts.stderr
+        builds2 = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if l.startswith("build ")]
+        assert len(builds2) == 2

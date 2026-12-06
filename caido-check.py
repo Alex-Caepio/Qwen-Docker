@@ -27,11 +27,10 @@ def _resolve_ssl_verify() -> ssl.SSLContext | bool:
             raise OSError(f"SSL_CERT_FILE не найден: {env_cert}")
         return ssl.create_default_context(cafile=env_cert)
     fallback = Path("/ca.crt")
-    if fallback.is_file():
-        try:
-            return ssl.create_default_context(cafile=str(fallback))
-        except OSError:
-            pass
+    if fallback.exists() or fallback.is_symlink():
+        if not fallback.is_file():
+            raise OSError(f"Сертификат /ca.crt не является обычным файлом: {fallback}")
+        return ssl.create_default_context(cafile=str(fallback))
     return True
 
 
@@ -90,6 +89,8 @@ def diagnose(home: str | Path, url: str | None = None) -> int:
                 if r.status_code != 200:
                     print(label, "HTTP", r.status_code)
                     all_ok = False
+                    if label == "Проект" and r.status_code in (401, 403):
+                        break
                     continue
 
                 try:
@@ -115,15 +116,24 @@ def diagnose(home: str | Path, url: str | None = None) -> int:
                         info = ext.get("CAIDO") if isinstance(ext, dict) else None
                         info = info if isinstance(info, dict) else {}
                         codes = [str(info.get(k) or "") for k in ("code", "reason")]
-                        print(
-                            label,
-                            " ".join(
-                                c
-                                for c in codes
-                                if re.fullmatch(r"[A-Z_0-9]{1,64}", c)
-                            )
-                            or "ошибка GraphQL без кода",
-                        )
+                        code_parts = [
+                            c for c in codes if re.fullmatch(r"[A-Z_0-9]{1,64}", c)
+                        ]
+                        if not code_parts and isinstance(ext, dict):
+                            top_code = str(ext.get("code") or "")
+                            if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", top_code):
+                                code_parts.append(top_code)
+                        if code_parts:
+                            print(label, " ".join(code_parts))
+                        else:
+                            raw_msg = err.get("message")
+                            if isinstance(raw_msg, str) and raw_msg.strip():
+                                safe_msg = " ".join(
+                                    redact_secret(raw_msg, token).split()
+                                )[:200]
+                                print(label, f"ошибка GraphQL: {safe_msg}")
+                            else:
+                                print(label, "ошибка GraphQL без кода")
                     continue
 
                 data = obj.get("data")

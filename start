@@ -52,12 +52,44 @@ if [[ -e /ca.crt ]]; then
         echo "Ошибка: файл /ca.crt смонтирован, но недоступен для чтения UID $(id -u). Сделайте caido.crt читаемым для всех (chmod a+r caido.crt)." >&2
         exit 1
     fi
+    if [[ ! -s /ca.crt ]] || ! grep -Eq '^-----BEGIN CERTIFICATE-----[[:space:]]*$' /ca.crt || ! grep -Eq '^-----END CERTIFICATE-----[[:space:]]*$' /ca.crt; then
+        echo "Ошибка: файл /ca.crt не содержит корректный PEM-сертификат (ожидается блок BEGIN/END CERTIFICATE)." >&2
+        exit 1
+    fi
     db="$HOME/.pki/nssdb"
     mkdir -p "$db"
     if [[ ! -f "$db/cert9.db" ]]; then
         certutil -N --empty-password -d "sql:$db"
     fi
-    certutil -A -d "sql:$db" -n Caido -t 'C,,' -i /ca.crt
+    ca_split_dir="/tmp/ca-split-$$"
+    rm -rf "$ca_split_dir"
+    mkdir -p "$ca_split_dir"
+    awk -v outdir="$ca_split_dir" '
+        { sub(/\r$/, "") }
+        /^-----BEGIN CERTIFICATE-----$/ { in_cert=1; idx++; fn=sprintf("%s/cert-%03d.pem", outdir, idx) }
+        in_cert { print > fn }
+        /^-----END CERTIFICATE-----$/ { if (in_cert) { close(fn); in_cert=0 } }
+        END { if (idx == 0 || in_cert) exit 1 }
+    ' /ca.crt || {
+        rm -rf "$ca_split_dir"
+        echo "Ошибка: повреждённый или незавершённый PEM-блок в /ca.crt." >&2
+        exit 1
+    }
+    cert_idx=0
+    for cert_file in "$ca_split_dir"/cert-*.pem; do
+        [[ -f "$cert_file" ]] || continue
+        cert_nick="Caido"
+        if [[ $cert_idx -gt 0 ]]; then
+            cert_nick="Caido-$cert_idx"
+        fi
+        if ! certutil -A -d "sql:$db" -n "$cert_nick" -t 'C,,' -i "$cert_file"; then
+            rm -rf "$ca_split_dir"
+            echo "Ошибка: не удалось импортировать сертификат из /ca.crt в NSS DB (проверьте PEM-формат caido.crt)." >&2
+            exit 1
+        fi
+        cert_idx=$((cert_idx + 1))
+    done
+    rm -rf "$ca_split_dir"
     mkdir -p "$HOME/.local/share/pki"
     ln -sfn "$db" "$HOME/.local/share/pki/nssdb"
 

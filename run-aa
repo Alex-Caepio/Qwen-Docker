@@ -1,45 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-resolve_realpath() {
-    local target="$1"
-    local resolved=""
-    if resolved="$(readlink -f "$target" 2>/dev/null)" && [[ -n "$resolved" ]]; then
-        printf '%s\n' "$resolved"
-        return 0
-    fi
-    local dir=""
-    local base=""
-    local hops=0
-    while [[ -L "$target" ]]; do
-        hops=$((hops + 1))
-        if [[ $hops -gt 40 ]]; then
-            return 1
-        fi
-        dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P)" || return 1
-        target="$(readlink "$target")" || return 1
-        [[ "$target" == /* ]] || target="$dir/$target"
+_qwen_bootstrap_dir() {
+    local src="$1" dir="" link="" hops=0
+    while [[ -L "$src" ]]; do
+        hops=$((hops + 1)); [[ $hops -le 40 ]] || return 1
+        dir="$(cd -P "$(dirname "$src")" 2>/dev/null && pwd -P)" || return 1
+        link="$(readlink "$src")" || return 1
+        [[ "$link" == /* ]] && src="$link" || src="$dir/$link"
     done
-    dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P)" || return 1
-    base="$(basename "$target")"
-    if [[ "$dir" == "/" ]]; then
-        printf '/%s\n' "$base"
+    cd -P "$(dirname "$src")" 2>/dev/null && pwd -P
+}
+
+dir="$(_qwen_bootstrap_dir "${BASH_SOURCE[0]}")"
+if [[ ! -r "$dir/shell_helpers.sh" ]]; then
+    echo "Ошибка: отсутствует $dir/shell_helpers.sh" >&2
+    exit 1
+fi
+# shellcheck source=shell_helpers.sh
+source "$dir/shell_helpers.sh"
+
+if ! qwen_has_apparmor_abi4; then
+    if qwen_apparmor_restricts_userns; then
+        echo "Примечание: qwen-browser.apparmor требует AppArmor 4.0+ (/etc/apparmor.d/abi/4.0 не найден)." >&2
     else
-        printf '%s/%s\n' "$dir" "$base"
+        echo "Примечание: /etc/apparmor.d/abi/4.0 не найден; для AppArmor 3.x используйте $dir/qwen-browser-aa3.apparmor." >&2
     fi
-}
-
-resolve_script_dir() {
-    local src="${1:-${BASH_SOURCE[0]}}"
-    local resolved=""
-    resolved="$(resolve_realpath "$src")"
-    dirname "$resolved"
-}
-
-dir="$(resolve_script_dir "${BASH_SOURCE[0]}")"
-
-if [[ ! -f /etc/apparmor.d/abi/4.0 ]]; then
-    echo "Примечание: qwen-browser.apparmor требует AppArmor 4.0+ (/etc/apparmor.d/abi/4.0 не найден)." >&2
 fi
 
-exec env QWEN_SECURITY=apparmor "$dir/run" "$@"
+exec env QWEN_SECURITY=apparmor QWEN_REQUIRE_APPARMOR=1 "$dir/run" --require-apparmor "$@"

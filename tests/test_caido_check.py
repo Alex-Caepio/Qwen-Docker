@@ -177,3 +177,77 @@ class TestCaidoCheck:
         assert secret not in captured.out
         assert secret not in captured.err
         assert "ConnectError: failed with ***" in captured.out
+
+    def test_invalid_fallback_ca_crt_fails_explicitly(
+        self, caido_check, tmp_path, monkeypatch, capsys
+    ):
+        """Invalid or unreadable /ca.crt raises instead of silently falling back to verify=True."""
+        _write_token(tmp_path, {"accessToken": "tok-secret"})
+        bad_ca = tmp_path / "ca.crt"
+        bad_ca.write_text("CORRUPT CERT DATA", encoding="utf-8")
+
+        real_path = Path
+
+        def fake_path(arg):
+            if str(arg) == "/ca.crt":
+                return bad_ca
+            return real_path(arg)
+
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+        monkeypatch.setattr(caido_check, "Path", fake_path)
+        with pytest.raises(OSError):
+            caido_check._resolve_ssl_verify()
+        assert caido_check.diagnose(tmp_path, "https://127.0.0.1:8080") == 1
+        assert "TLS" in capsys.readouterr().out
+
+        # Directory at /ca.crt also fails explicitly
+        dir_ca = tmp_path / "ca_dir"
+        dir_ca.mkdir()
+        monkeypatch.setattr(caido_check, "Path", lambda arg: dir_ca if str(arg) == "/ca.crt" else real_path(arg))
+        with pytest.raises(OSError):
+            caido_check._resolve_ssl_verify()
+
+    def test_graphql_error_message_fallback_and_401_fail_fast(
+        self, caido_check, tmp_path, monkeypatch, capsys
+    ):
+        """GraphQL error message/code is surfaced redacted, and HTTP 401/403 on Проект aborts remaining queries."""
+        secret = "caido-secret-999"
+        _write_token(tmp_path, {"accessToken": secret})
+        calls = 0
+
+        def handler_401(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(401, text="Unauthorized")
+
+        real_client_cls = httpx.Client
+
+        class Client401(real_client_cls):
+            def __init__(self, *args, **kwargs):
+                kwargs["transport"] = httpx.MockTransport(handler_401)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(caido_check.httpx, "Client", Client401)
+        assert caido_check.diagnose(tmp_path, "http://127.0.0.1:8080") == 1
+        assert calls == 1
+        assert "Проект HTTP 401" in capsys.readouterr().out
+
+        # GraphQL error without extensions.CAIDO surfaces extensions.code or redacted message
+        gql_responses = iter([
+            httpx.Response(200, json={"errors": [{"message": f"bad token {secret}\nline2"}], "data": None}),
+            httpx.Response(200, json={"errors": [{"extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}, "message": "x"}], "data": None}),
+            httpx.Response(200, json={"errors": [{"extensions": None}], "data": None}),
+        ])
+
+        class ClientGql(real_client_cls):
+            def __init__(self, *args, **kwargs):
+                kwargs["transport"] = httpx.MockTransport(lambda req: next(gql_responses))
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(caido_check.httpx, "Client", ClientGql)
+        assert caido_check.diagnose(tmp_path, "http://127.0.0.1:8080") == 1
+        out = capsys.readouterr().out
+        assert secret not in out
+        assert "Проект ошибка GraphQL: bad token *** line2" in out
+        assert "История GRAPHQL_VALIDATION_FAILED" in out
+        assert "Фильтр ошибка GraphQL без кода" in out
