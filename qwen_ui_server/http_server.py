@@ -1,0 +1,540 @@
+"""HTTP server, token/CSRF/Origin enforcement, CSP headers, static allowlist, and SSE."""
+
+from __future__ import annotations
+
+import http.cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import queue
+import secrets
+import socket
+import sys
+import urllib.parse
+
+from .constants import (
+    ALLOWED_MODULE_RE,
+    DEFAULT_PORT,
+    MAX_REQUEST_BODY_BYTES,
+    SECURITY_HEADERS,
+    STATIC_ROUTES,
+    now_iso,
+)
+from .controller import AppController
+
+
+class QwenUIHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: "QwenUIHTTPServer"
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(30.0)
+        except OSError:
+            pass
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    @property
+    def controller(self) -> AppController:
+        return self.server.controller
+
+    def _get_cookie_token(self) -> str:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return ""
+        cookie = http.cookies.SimpleCookie()
+        try:
+            cookie.load(raw)
+        except http.cookies.CookieError:
+            return ""
+        morsel = cookie.get("qwen_ui_token")
+        return morsel.value if morsel else ""
+
+    def _get_header_token(self) -> str:
+        hdr = self.headers.get("X-Qwen-Token")
+        if hdr:
+            return hdr.strip()
+        auth = self.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return ""
+
+    def _get_csrf_header(self) -> str:
+        hdr = self.headers.get("X-Qwen-CSRF")
+        return hdr.strip() if hdr else ""
+
+    def _token_ok(self, candidate: str) -> bool:
+        if not candidate:
+            return False
+        return secrets.compare_digest(candidate, self.controller.token)
+
+    def _cookie_token_ok(self, candidate: str) -> bool:
+        if not candidate:
+            return False
+        return secrets.compare_digest(candidate, self.controller.cookie_token)
+
+    def _csrf_token_ok(self, candidate: str) -> bool:
+        if not candidate:
+            return False
+        return secrets.compare_digest(candidate, self.controller.csrf_token)
+
+    def _is_api_get_authorized(self, query_token: str = "") -> bool:
+        return (
+            self._token_ok(self._get_header_token())
+            or self._cookie_token_ok(self._get_cookie_token())
+            or self._token_ok(query_token)
+        )
+
+    def _allowed_origin_netlocs(self) -> set[str]:
+        port = self.controller.port
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed.update({"127.0.0.1", "localhost"})
+        return allowed
+
+    def _is_same_origin_post(self, *, require_origin: bool = False) -> bool:
+        allowed = self._allowed_origin_netlocs()
+        origin = self.headers.get("Origin")
+        if origin is None:
+            if require_origin:
+                return False
+        else:
+            val = origin.strip()
+            if not val or val == "null":
+                return False
+            try:
+                parsed = urllib.parse.urlsplit(val)
+            except ValueError:
+                return False
+            if parsed.scheme != "http" or parsed.netloc not in allowed:
+                return False
+
+        referer = self.headers.get("Referer")
+        if referer is not None:
+            val = referer.strip()
+            if not val or val == "null":
+                return False
+            try:
+                parsed = urllib.parse.urlsplit(val)
+            except ValueError:
+                return False
+            if parsed.scheme != "http" or parsed.netloc not in allowed:
+                return False
+        return True
+
+    def _authorize_post(self) -> tuple[bool, str]:
+        header_tok = self._get_header_token()
+        cookie_tok = self._get_cookie_token()
+        csrf_tok = self._get_csrf_header()
+
+        if header_tok and self._token_ok(header_tok):
+            if not self._is_same_origin_post(require_origin=bool(cookie_tok)):
+                return False, "Cross-origin POST rejected"
+            return True, ""
+
+        if cookie_tok and self._cookie_token_ok(cookie_tok):
+            if not csrf_tok or not self._csrf_token_ok(csrf_tok):
+                return False, "Forbidden: missing X-Qwen-Token or X-Qwen-CSRF"
+            if not self._is_same_origin_post(require_origin=True):
+                return False, "Cross-origin POST rejected"
+            return True, ""
+
+        return False, "Forbidden"
+
+    def _send_bytes(
+        self,
+        status: int,
+        content_type: str,
+        body: bytes,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        close_conn: bool = False,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        if close_conn or status >= 400:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(
+            status,
+            "application/json; charset=utf-8",
+            data,
+            extra_headers=extra_headers,
+        )
+
+    def _read_json_body(self) -> tuple[dict | None, str | None, int]:
+        if self.headers.get("Transfer-Encoding"):
+            return (
+                None,
+                "Transfer-Encoding не поддерживается; используйте Content-Length",
+                411,
+            )
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return {}, None, 200
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return None, "Некорректный заголовок Content-Length", 400
+        if length < 0 or length > MAX_REQUEST_BODY_BYTES:
+            return None, "Размер тела запроса превышает лимит", 413
+        if length == 0:
+            return {}, None, 200
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            return None, "Тело запроса передано не полностью", 400
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None, "Некорректный JSON", 400
+        if not isinstance(obj, dict):
+            return None, "Ожидается JSON-объект", 400
+        return obj, None, 200
+
+    def _serve_web_file(
+        self, filename: str, content_type: str, *, set_cookie: bool = False
+    ) -> None:
+        web_root = self.controller.web_dir.resolve()
+        target = (web_root / filename).resolve()
+        if web_root not in target.parents or not target.is_file():
+            self._send_json(404, {"error": f"Файл {filename} не найден"})
+            return
+        data = target.read_bytes()
+        headers = {}
+        if set_cookie:
+            headers["Set-Cookie"] = (
+                f"qwen_ui_token={self.controller.cookie_token}; HttpOnly; SameSite=Strict; Path=/"
+            )
+        self._send_bytes(200, content_type, data, extra_headers=headers)
+
+    def do_GET(self) -> None:
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception:
+            self.close_connection = True
+            try:
+                self._send_json(500, {"error": "Внутренняя ошибка сервера"})
+            except OSError:
+                pass
+
+    def _handle_get(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        query_token = (params.get("token") or [""])[0]
+
+        if path in ("/", "/index.html"):
+            if query_token:
+                if not self._token_ok(query_token):
+                    self._send_bytes(
+                        403,
+                        "text/plain; charset=utf-8",
+                        b"Forbidden: invalid session token\n",
+                    )
+                    return
+                self._serve_web_file(
+                    "index.html", "text/html; charset=utf-8", set_cookie=True
+                )
+                return
+            if self._is_api_get_authorized():
+                self._serve_web_file("index.html", "text/html; charset=utf-8")
+                return
+            self._send_bytes(
+                403,
+                "text/plain; charset=utf-8",
+                b"Forbidden: open the URL with ?token=... printed in terminal\n",
+            )
+            return
+
+        if path == "/favicon.ico":
+            self._send_bytes(204, "image/x-icon", b"")
+            return
+
+        # Cookieless-safe static assets allowlist (JS/CSS/assessment HTML).
+        if path in STATIC_ROUTES:
+            fname, ctype = STATIC_ROUTES[path]
+            self._serve_web_file(fname, ctype)
+            return
+
+        if path.startswith("/modules/"):
+            mod_name = path[len("/modules/") :]
+            if not ALLOWED_MODULE_RE.fullmatch(mod_name):
+                self._send_json(404, {"error": "Not found"})
+                return
+            self._serve_web_file(
+                f"modules/{mod_name}", "application/javascript; charset=utf-8"
+            )
+            return
+
+        if path.startswith("/api/"):
+            allow_query_token = path in ("/api/events", "/api/state")
+            if not self._is_api_get_authorized(query_token if allow_query_token else ""):
+                self._send_json(403, {"error": "Forbidden"})
+                return
+            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if (
+                sec_fetch
+                and not self._token_ok(self._get_header_token())
+                and not self._token_ok(query_token if allow_query_token else "")
+                and sec_fetch not in ("same-origin", "none")
+            ):
+                self._send_json(403, {"error": "Cross-site cookie GET rejected"})
+                return
+            if not self._is_same_origin_post(require_origin=False):
+                self._send_json(403, {"error": "Cross-origin GET rejected"})
+                return
+            if path == "/api/state":
+                self._send_json(200, self.controller.get_state())
+                return
+            if path == "/api/scope":
+                self._send_json(200, self.controller.get_scope())
+                return
+            if path == "/api/llm/models":
+                req_provider = (params.get("provider") or [None])[0]
+                req_base_url = (params.get("base_url") or [None])[0]
+                status, payload = self.controller.fetch_llm_models(
+                    provider=req_provider,
+                    base_url=req_base_url,
+                    allow_custom_url=False,
+                )
+                self._send_json(status, payload)
+                return
+            if path == "/api/events":
+                self._handle_sse()
+                return
+            self._send_json(404, {"error": "Not found"})
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def _handle_sse(self) -> None:
+        self.close_connection = True
+        try:
+            self.connection.settimeout(15.0)
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        q, snap = self.controller.subscribe_with_snapshot()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+            self.end_headers()
+
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+
+            snapshot_json = json.dumps(snap, ensure_ascii=False)
+            self.wfile.write(
+                f"event: snapshot\ndata: {snapshot_json}\n\n".encode("utf-8")
+            )
+            self.wfile.flush()
+
+            while not self.controller._shutdown_event.is_set():
+                try:
+                    item = q.get(timeout=10.0)
+                except queue.Empty:
+                    hb = json.dumps(
+                        {
+                            "ts": now_iso(),
+                            "state_seq": self.controller.get_state_seq(),
+                        },
+                        ensure_ascii=False,
+                    )
+                    self.wfile.write(
+                        f"event: heartbeat\ndata: {hb}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    break
+                ev_name, payload_json = item
+                if ev_name == "resync":
+                    self.wfile.write(
+                        f"event: resync\ndata: {payload_json}\n\n".encode("utf-8")
+                    )
+                    fresh = json.dumps(
+                        self.controller.get_state(), ensure_ascii=False
+                    )
+                    self.wfile.write(
+                        f"event: state\ndata: {fresh}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    continue
+                frame = f"event: {ev_name}\ndata: {payload_json}\n\n".encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.controller.remove_subscriber(q)
+
+    def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception:
+            self.close_connection = True
+            try:
+                self._send_json(500, {"error": "Внутренняя ошибка сервера"})
+            except OSError:
+                pass
+
+    def _handle_post(self) -> None:
+        path = urllib.parse.urlsplit(self.path).path
+        if not path.startswith("/api/"):
+            self._send_json(404, {"error": "Not found"})
+            return
+        ok_auth, auth_err = self._authorize_post()
+        if not ok_auth:
+            self._send_json(403, {"error": auth_err})
+            return
+
+        body, err, body_status = self._read_json_body()
+        if err is not None or body is None:
+            self._send_json(body_status, {"error": err or "Bad request"})
+            return
+
+        if path == "/api/session/start":
+            ok, msg = self.controller.start_session(body)
+            if not ok:
+                self._send_json(400, {"error": msg})
+                return
+            self._send_json(200, {"ok": True, "state": self.controller.get_state()})
+            return
+
+        if path == "/api/session/stop":
+            state = self.controller.stop_session()
+            self._send_json(200, {"ok": True, "state": state})
+            return
+
+        if path == "/api/session/bypass":
+            status, payload = self.controller.set_bypass_permissions(
+                body.get("enabled")
+            )
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/llm/key":
+            status, payload = self.controller.set_api_key(body.get("api_key", ""))
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/llm/models":
+            status, payload = self.controller.fetch_llm_models(
+                provider=body.get("provider"),
+                base_url=body.get("base_url"),
+                allow_custom_url=True,
+                confirm_base_url=body.get("confirm_base_url") is True,
+            )
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/chat/prompt":
+            status, payload = self.controller.send_prompt(body.get("text", ""))
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/chat/approve":
+            status, payload = self.controller.send_approval(
+                body.get("id", ""), body.get("allow")
+            )
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/chat/new":
+            status, payload = self.controller.new_chat()
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/scope":
+            content = body.get("content")
+            if not isinstance(content, str):
+                self._send_json(400, {"error": "Поле content должно быть строкой"})
+                return
+            scope = self.controller.set_scope(content)
+            self._send_json(200, scope)
+            return
+
+        if path == "/api/health/refresh":
+            health = self.controller.refresh_health()
+            self._send_json(200, {"ok": True, "health": health})
+            return
+
+        if path == "/api/build":
+            status, payload = self.controller.start_build()
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/caido-login":
+            status, payload = self.controller.start_caido_login()
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/caido-login/stop":
+            status, payload = self.controller.stop_caido_login()
+            self._send_json(status, payload)
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+
+class QwenUIHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        controller: AppController,
+    ) -> None:
+        self.controller = controller
+        super().__init__(server_address, RequestHandlerClass)
+        self.controller.port = self.server_address[1]
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def create_http_server(
+    controller: AppController, port: int | None = None
+) -> QwenUIHTTPServer:
+    """Bind strictly to 127.0.0.1. Auto-picks free port if default 8765 is busy."""
+    if port is not None:
+        return QwenUIHTTPServer(("127.0.0.1", port), QwenUIHandler, controller)
+    try:
+        return QwenUIHTTPServer(("127.0.0.1", DEFAULT_PORT), QwenUIHandler, controller)
+    except OSError:
+        return QwenUIHTTPServer(("127.0.0.1", 0), QwenUIHandler, controller)

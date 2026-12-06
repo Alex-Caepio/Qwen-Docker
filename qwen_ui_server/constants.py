@@ -1,0 +1,213 @@
+"""Shared constants, security headers, validation, and formatting helpers for ui_server."""
+
+from __future__ import annotations
+
+import datetime
+import ipaddress
+from pathlib import Path
+import re
+
+from qwen_common import (  # noqa: F401
+    CURATED_AIMLAPI_MODELS,
+    DEFAULT_AIMLAPI_MODEL,
+    DEFAULT_AIMLAPI_URL,
+    DEFAULT_CAIDO_URL,
+    DEFAULT_CLOUD_HISTORY_LIMIT,
+    DEFAULT_OLLAMA_URL,
+    DEFAULT_OPENAI_MODEL,
+    DEFAULT_OPENAI_URL,
+    HISTORY_LIMIT,
+    MODEL,
+    MODEL_NAME,
+    VALID_PROVIDERS,
+    history_limit_for_provider,
+    normalize_base_url,
+    normalize_caido_url,
+    normalize_provider,
+    openai_models_url,
+    provider_env_key_name,
+    redact_secret,
+    redact_url_credentials,
+    resolve_api_key,
+    resolve_base_url,
+    resolve_model,
+    validate_base_url,
+)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+WEB_DIR = BASE_DIR / "web"
+SCOPE_PATH = BASE_DIR / "SCOPE.md"
+CAIDO_CERT_PATH = BASE_DIR / "caido.crt"
+
+IMAGE_NAME = "qwen-caido:1"
+CLIENT_IMAGE_NAME = "qwen-caido-client:1"
+SHELL_IMAGE_NAME = "qwen-caido-shell:1"
+
+DEFAULT_PORT = 8765
+MAX_LOGS = 1000
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+
+WATCH_FILES = (
+    "Dockerfile",
+    "requirements.txt",
+    "qwen_common.py",
+    "client.py",
+    "shell.py",
+    "caido-check.py",
+    "start",
+    "caido.patch",
+    "package.json",
+    "package-lock.json",
+    "qwen_client/__init__.py",
+    "qwen_client/config.py",
+    "qwen_client/history.py",
+    "qwen_client/redaction.py",
+    "qwen_client/providers.py",
+    "qwen_client/mcp_tools.py",
+    "qwen_client/rpc.py",
+    "qwen_client/app.py",
+)
+
+COMMON_DOCKER_FLAGS = (
+    "--init",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--read-only",
+    "--pids-limit",
+    "512",
+)
+CLIENT_RESOURCE_FLAGS = (
+    "--tmpfs",
+    "/tmp:rw,nosuid,nodev,mode=1777,size=1g",
+    "--memory",
+    "4g",
+    "--cpus",
+    "2",
+    "--shm-size",
+    "1g",
+)
+SHELL_RESOURCE_FLAGS = (
+    "--tmpfs",
+    "/tmp:rw,nosuid,nodev,mode=1777,size=512m",
+    "--memory",
+    "2g",
+    "--cpus",
+    "2",
+)
+LOGIN_RESOURCE_FLAGS = (
+    "--tmpfs",
+    "/tmp:rw,nosuid,nodev,mode=1777,size=512m",
+    "--memory",
+    "1g",
+    "--cpus",
+    "1",
+)
+
+VALID_SECURITY_MODES = ("auto", "apparmor", "unconfined", "seccomp")
+
+CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+
+SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": CSP_POLICY,
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
+STATIC_ROUTES: dict[str, tuple[str, str]] = {
+    "/assessment": ("assessment.html", "text/html; charset=utf-8"),
+    "/assessment.js": ("assessment.js", "application/javascript; charset=utf-8"),
+    "/assessment_checks.js": ("assessment_checks.js", "application/javascript; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/web/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/web/app.js": ("app.js", "application/javascript; charset=utf-8"),
+}
+
+ALLOWED_MODULE_RE = re.compile(r"^[A-Za-z0-9_.-]+\.js$")
+
+URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
+CODE_LABELED_RE = re.compile(
+    r"(?:code|код)\s*[:=#]\s*([A-Za-z0-9]{3,16}(?:-[A-Za-z0-9]{3,16})*)",
+    re.IGNORECASE,
+)
+CODE_IS_RE = re.compile(
+    r"(?:code|код)(?:\s+is)?\s+([A-Z0-9]{4,12}(?:-[A-Z0-9]{3,12})*)\b"
+)
+CODE_HYPHEN_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def now_iso() -> str:
+    """Return local wall-clock HH:MM:SS timestamp for UI logs and messages."""
+    return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+def strip_ansi(text: str) -> str:
+    """Strip ANSI escape sequences from subprocess output."""
+    return ANSI_RE.sub("", text)
+
+
+def parse_iso_ts(raw: str) -> int:
+    """Parse an ISO-8601 timestamp from `docker image inspect` into Unix seconds."""
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    if "." in s:
+        head, rest = s.split(".", 1)
+        tz_idx = max(rest.find("+"), rest.find("-"))
+        if tz_idx != -1:
+            frac, tz = rest[:tz_idx], rest[tz_idx:]
+        else:
+            frac, tz = rest, ""
+        s = f"{head}.{frac[:6]:0<6}{tz}"
+    return int(datetime.datetime.fromisoformat(s).timestamp())
+
+
+def is_loopback_host(hostname: str | None) -> bool:
+    """Return True if hostname is localhost or a loopback IP address."""
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_model_name(model: str) -> bool:
+    """Return True if model string is empty or safe to pass as a CLI argument."""
+    if not isinstance(model, str):
+        return False
+    cleaned = model.strip()
+    if not cleaned:
+        return True
+    if cleaned.startswith("-"):
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return False
+    return True
+
+
+def validate_api_key(key: str) -> bool:
+    """Return True if API key is empty or printable ASCII without whitespace/control chars."""
+    if not isinstance(key, str):
+        return False
+    cleaned = key.strip()
+    if not cleaned:
+        return True
+    return all(33 <= ord(ch) <= 126 for ch in cleaned)

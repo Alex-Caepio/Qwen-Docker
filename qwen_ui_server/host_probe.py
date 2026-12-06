@@ -1,0 +1,334 @@
+"""Host LSM/AppArmor/SELinux probing, SCOPE.md I/O, image resolution, and X11 checks."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+
+from .constants import (
+    CLIENT_IMAGE_NAME,
+    IMAGE_NAME,
+    SHELL_IMAGE_NAME,
+)
+
+_DISPLAY_NUM_RE = re.compile(r"^[^:]*:(\d+)(?:\.\d+)?$")
+
+
+def read_sysctl_text(path: str) -> str:
+    """Read and strip a procfs/sysfs file, returning empty string on OSError."""
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def read_apparmor_profile_names() -> set[str] | None:
+    """Return loaded AppArmor profile names, or None if unavailable."""
+    profiles_path = Path("/sys/kernel/security/apparmor/profiles")
+    try:
+        text = profiles_path.read_text(encoding="utf-8", errors="replace")
+        names: set[str] = set()
+        for line in text.splitlines():
+            name = line.split(" ", 1)[0].split("\t", 1)[0].strip()
+            if name:
+                names.add(name)
+        return names
+    except OSError:
+        pass
+
+    aa_candidates: list[str] = []
+    which_aa = shutil.which("aa-status")
+    if which_aa:
+        aa_candidates.append(which_aa)
+    if "/usr/sbin/aa-status" not in aa_candidates and os.access(
+        "/usr/sbin/aa-status", os.X_OK
+    ):
+        aa_candidates.append("/usr/sbin/aa-status")
+
+    for aa_bin in aa_candidates:
+        try:
+            res = subprocess.run(
+                [aa_bin, "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0:
+                data = json.loads(res.stdout or "{}")
+                profiles = data.get("profiles") or {}
+                if isinstance(profiles, dict):
+                    return {str(k) for k in profiles.keys()}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        try:
+            res = subprocess.run(
+                [aa_bin],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0:
+                names = set()
+                for m in re.finditer(r"(?m)^\s*([^\s(]+)", res.stdout or ""):
+                    names.add(m.group(1))
+                return names
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def detect_apparmor_loaded() -> bool:
+    """Return True if the qwen-browser AppArmor profile is currently loaded."""
+    profiles = read_apparmor_profile_names()
+    return bool(profiles and "qwen-browser" in profiles)
+
+
+def detect_host_capabilities(
+    docker_sec_opts: list[str] | None = None,
+) -> dict[str, bool]:
+    """Detect Linux LSM, userns, and Docker runtime capabilities."""
+    aa_param = read_sysctl_text("/sys/module/apparmor/parameters/enabled")
+    if docker_sec_opts is not None:
+        opts = {str(x).lower() for x in docker_sec_opts}
+        aa_enabled = any("name=apparmor" in opt for opt in opts)
+    else:
+        opts = set()
+        aa_enabled = (
+            aa_param == "Y"
+            or Path("/sys/kernel/security/apparmor/profiles").exists()
+        )
+
+    selinux_sys = read_sysctl_text("/sys/fs/selinux/enforce") == "1"
+    selinux_enforcing = (
+        any("name=selinux" in opt for opt in opts)
+        and (selinux_sys or not Path("/sys/fs/selinux/enforce").exists())
+    ) or selinux_sys
+
+    return {
+        "apparmor_enabled": aa_enabled,
+        "selinux_enforcing": selinux_enforcing,
+        "rootless": any("name=rootless" in opt for opt in opts),
+        "apparmor_restrict_userns": read_sysctl_text(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+        )
+        == "1",
+        "unprivileged_userns_disabled": read_sysctl_text(
+            "/proc/sys/kernel/unprivileged_userns_clone"
+        )
+        == "0",
+    }
+
+
+def probe_apparmor_via_docker(image_name: str = IMAGE_NAME) -> bool:
+    """Return True if Docker can launch a container under apparmor=qwen-browser."""
+    try:
+        res = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--security-opt",
+                "apparmor=qwen-browser",
+                "--entrypoint",
+                "true",
+                image_name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def read_scope_safe(scope_path: Path) -> str:
+    """Read SCOPE.md safely, returning empty string if missing or unreadable."""
+    try:
+        return scope_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def write_scope_inplace(scope_path: Path, content: str) -> None:
+    """Write SCOPE.md in-place so existing Docker file bind mounts see updates."""
+    if not scope_path.exists():
+        scope_path.touch(mode=0o644)
+    with open(scope_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(scope_path, 0o644)
+
+
+def ensure_scope_file(scope_path: Path, example_path: Path | None = None) -> bool:
+    """Ensure SCOPE.md exists as a regular file readable by container UID 10001.
+
+    Returns True if SCOPE.md was newly created.
+    """
+    if scope_path.is_dir():
+        raise OSError(
+            f"{scope_path.name} является директорией, а не файлом — удалите её и повторите запуск"
+        )
+    created = False
+    if not scope_path.exists():
+        seed = ""
+        if example_path is not None and example_path.is_file():
+            seed = read_scope_safe(example_path)
+        write_scope_inplace(scope_path, seed)
+        created = True
+    try:
+        mode = scope_path.stat().st_mode & 0o777
+        if (mode & 0o004) == 0:
+            os.chmod(scope_path, mode | 0o644)
+    except OSError:
+        pass
+    return created
+
+
+def docker_image_created(image_name: str) -> str | None:
+    """Return the Docker image Created timestamp string, or None if missing."""
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", "-f", "{{.Created}}", image_name],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def resolve_runtime_images() -> tuple[str, str]:
+    """Resolve (client_image, shell_image) with split-image + qwen-caido:1 fallback."""
+    explicit_all = (os.getenv("QWEN_IMAGE") or "").strip()
+    if explicit_all:
+        return explicit_all, explicit_all
+
+    explicit_client = (os.getenv("QWEN_CLIENT_IMAGE") or "").strip()
+    explicit_shell = (os.getenv("QWEN_SHELL_IMAGE") or "").strip()
+
+    client_img = explicit_client
+    if not client_img:
+        client_img = (
+            CLIENT_IMAGE_NAME
+            if docker_image_created(CLIENT_IMAGE_NAME)
+            else IMAGE_NAME
+        )
+
+    shell_img = explicit_shell
+    if not shell_img:
+        shell_img = (
+            SHELL_IMAGE_NAME
+            if docker_image_created(SHELL_IMAGE_NAME)
+            else IMAGE_NAME
+        )
+
+    return client_img, shell_img
+
+
+def check_caido_cert_readable(cert_path: Path) -> tuple[bool, str]:
+    """Check if caido.crt exists as a regular file readable by host and container UID 10001."""
+    if not cert_path.exists():
+        return False, ""
+    if not cert_path.is_file():
+        return False, " (caido.crt не является файлом)"
+    try:
+        mode = cert_path.stat().st_mode
+    except OSError:
+        return False, " (caido.crt недоступен для чтения)"
+    if not os.access(cert_path, os.R_OK):
+        return False, " (caido.crt недоступен для чтения)"
+    if (mode & 0o004) == 0:
+        return False, " (caido.crt недоступен UID 10001 — выполните chmod 644 caido.crt)"
+    return True, ""
+
+
+def validate_xauth_env(
+    xauth_raw: str,
+    display_raw: str,
+    *,
+    home_dir: str | None = None,
+    x11_dir: Path = Path("/tmp/.X11-unix"),
+) -> tuple[str | None, str | None, list[str]]:
+    """Validate QWEN_XAUTH and DISPLAY for safe X11 bind mounting.
+
+    Returns (validated_xauth_path, specific_socket_path_or_None, warnings).
+    """
+    warnings: list[str] = []
+    raw_xauth = (xauth_raw or "").strip()
+    raw_display = (display_raw or "").strip()
+    if not raw_xauth:
+        return None, None, warnings
+
+    if not raw_display:
+        warnings.append(
+            "QWEN_XAUTH задан, но DISPLAY пустой — X11 не будет проброшен в контейнер."
+        )
+        return None, None, warnings
+
+    xauth_path = Path(raw_xauth)
+    if not xauth_path.is_absolute():
+        warnings.append(
+            f"QWEN_XAUTH ({raw_xauth}) должен быть абсолютным путём — X11 mount пропущен."
+        )
+        return None, None, warnings
+
+    if xauth_path.is_dir():
+        warnings.append(
+            f"QWEN_XAUTH ({raw_xauth}) указывает на директорию вместо файла — X11 mount пропущен."
+        )
+        return None, None, warnings
+
+    if not xauth_path.is_file():
+        warnings.append(
+            f"Файл QWEN_XAUTH ({raw_xauth}) не найден — X11 mount пропущен."
+        )
+        return None, None, warnings
+
+    try:
+        st = xauth_path.stat()
+    except OSError as exc:
+        warnings.append(
+            f"Не удалось проверить QWEN_XAUTH ({raw_xauth}): {exc} — X11 mount пропущен."
+        )
+        return None, None, warnings
+
+    if not os.access(xauth_path, os.R_OK) or (st.st_mode & 0o004) == 0:
+        warnings.append(
+            f"Файл QWEN_XAUTH ({raw_xauth}) недоступен для чтения UID 10001 — X11 mount пропущен."
+        )
+        return None, None, warnings
+
+    home_val = home_dir if home_dir is not None else os.environ.get("HOME", "")
+    if home_val:
+        try:
+            if xauth_path.resolve() == (Path(home_val) / ".Xauthority").resolve():
+                warnings.append(
+                    "Внимание: QWEN_XAUTH указывает на ~/.Xauthority; рекомендуется отдельный одноразовый файл xauth."
+                )
+        except OSError:
+            pass
+
+    socket_path: str | None = None
+    m = _DISPLAY_NUM_RE.match(raw_display)
+    if m:
+        candidate = x11_dir / f"X{m.group(1)}"
+        try:
+            cst = candidate.stat()
+            if stat.S_ISSOCK(cst.st_mode):
+                socket_path = str(candidate)
+        except OSError:
+            socket_path = None
+
+    return str(xauth_path), socket_path, warnings

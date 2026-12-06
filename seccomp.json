@@ -51,18 +51,6 @@
 	],
 	"syscalls": [
 		{
-			"comment": "Allow create user namespaces",
-			"names": [
-				"clone",
-				"setns",
-				"unshare"
-			],
-			"action": "SCMP_ACT_ALLOW",
-			"args": [],
-			"includes": {},
-			"excludes": {}
-		},
-		{
 			"names": [
 				"accept",
 				"accept4",
@@ -186,9 +174,6 @@
 				"ioprio_set",
 				"io_setup",
 				"io_submit",
-				"io_uring_enter",
-				"io_uring_register",
-				"io_uring_setup",
 				"ipc",
 				"kill",
 				"lchown",
@@ -403,18 +388,6 @@
 			"args": [],
 			"comment": "",
 			"includes": {},
-			"excludes": {}
-		},
-		{
-			"names": [
-				"ptrace"
-			],
-			"action": "SCMP_ACT_ALLOW",
-			"args": null,
-			"comment": "",
-			"includes": {
-				"minKernel": "4.8"
-			},
 			"excludes": {}
 		},
 		{

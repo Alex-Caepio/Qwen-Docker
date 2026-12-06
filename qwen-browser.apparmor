@@ -45,14 +45,12 @@ profile qwen-browser flags=(attach_disconnected,mediate_deleted) {
   deny /sys/devices/virtual/powercap/** rwklx,
   deny /sys/kernel/security/** rwklx,
 
-  # Host (privileged) processes may send signals to container processes.
+  # Host (privileged) processes and dockerd may send signals to container processes.
   signal (receive) peer=unconfined,
   # runc may send signals to container processes (for "docker stop").
   signal (receive) peer=runc,
   # crun may send signals to container processes (for "docker stop").
   signal (receive) peer=crun,
-  # dockerd may send signals to container processes (for "docker kill").
-  signal (receive) peer=unconfined,
   # Container processes may send signals amongst themselves.
   signal (send,receive) peer=qwen-browser,
   # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged
@@ -60,8 +58,6 @@ profile qwen-browser flags=(attach_disconnected,mediate_deleted) {
   # as "<name>//&unconfined".
   # Allow signals to peers with this stacked label as well.
   signal (send,receive) peer="qwen-browser//&unconfined",
-  # allow processes within the container to trace each other, provided all other LSM and yama settings allow it.
-  ptrace (trace,tracedby,read,readby) peer=qwen-browser,
-  # Same stacked-label peer as the signal rule above.
-  ptrace (trace,tracedby,read,readby) peer="qwen-browser//&unconfined",
+  # Deny intra-container ptrace to protect client credentials and tokens across processes.
+  deny ptrace,
 }

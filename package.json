@@ -1,4 +1,6 @@
 {
+  "name": "Qwen",
+  "private": true,
   "dependencies": {
     "@playwright/mcp": "0.0.86"
   }

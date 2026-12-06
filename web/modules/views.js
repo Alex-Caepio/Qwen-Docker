@@ -1,0 +1,731 @@
+import {
+  LLM_PROVIDER_META,
+  normalizeProvider,
+  normalizeSecurityMode,
+} from "./constants.js";
+import { els } from "./dom.js";
+import { formatBytes, formatElapsed, getToolCategory, parseArguments } from "./utils.js";
+import {
+  canTriggerNewChat,
+  computeFlagsDiffState,
+  getApparmorBannerState,
+  getLlmKeyMeta,
+  getModelOptionsFor,
+  getSecurityHint,
+  isApparmorMissing,
+  store,
+} from "./state.js";
+import { renderMessages } from "./messages.js";
+import {
+  renderCaidoLoginModal,
+  renderLogsBadge,
+  renderLogsModal,
+} from "./modals.js";
+
+export function renderPhaseTimersOnly() {
+  const formatted = formatElapsed(Date.now() - store.phaseStartedAt);
+  if (els.headerPhaseTimer) els.headerPhaseTimer.textContent = formatted;
+  if (els.phaseBannerTimer) els.phaseBannerTimer.textContent = formatted;
+}
+
+export function renderHeader() {
+  const st = store.state.session.status;
+  const ph = store.state.session.phase;
+
+  if (els.sessionStatusPill) {
+    els.sessionStatusPill.className = `status-pill status-${st}`;
+  }
+  const statusLabels = {
+    stopped: "Остановлена",
+    starting: "Запуск...",
+    running: "Активна",
+    error: "Ошибка",
+  };
+  if (els.sessionStatusText) {
+    els.sessionStatusText.textContent = statusLabels[st] || st;
+  }
+
+  const showPhase = st === "starting" || (st === "running" && ph !== "idle");
+  if (els.headerPhasePill) {
+    els.headerPhasePill.hidden = !showPhase;
+    if (showPhase) {
+      const label =
+        st === "starting"
+          ? "Запуск MCP..."
+          : ph === "waiting_approval"
+            ? "Ожидает подтверждения..."
+            : ph === "running_tool"
+              ? "Выполняет инструмент..."
+              : ph === "streaming"
+                ? "Генерирует ответ..."
+                : "Думает...";
+      if (els.headerPhaseLabel) els.headerPhaseLabel.textContent = label;
+      els.headerPhasePill.classList.toggle("phase-waiting", ph === "waiting_approval");
+      els.headerPhasePill.classList.toggle("phase-streaming", ph === "streaming");
+      renderPhaseTimersOnly();
+    }
+  }
+}
+
+export function renderLlmKeyControls() {
+  const busy = Boolean(store.inFlight.llmKey);
+  if (els.llmKeySaveBtn) els.llmKeySaveBtn.disabled = busy;
+  if (els.llmKeyClearBtn) els.llmKeyClearBtn.disabled = busy;
+  if (els.llmApiKeyInput) els.llmApiKeyInput.disabled = busy;
+}
+
+export function renderModelDatalist() {
+  const provider = normalizeProvider(store.draftFlags.provider);
+  const baseUrl = provider === "ollama" ? "" : String(store.draftFlags.base_url || "").trim();
+  const { models, fromServer, serverCount } = getModelOptionsFor(provider, baseUrl);
+  const listKey = JSON.stringify([provider, baseUrl, ...models]);
+
+  if (listKey !== store.lastRenderedModelListKey && els.llmModelList) {
+    store.lastRenderedModelListKey = listKey;
+    const opts = models.map((id) => {
+      const opt = document.createElement("option");
+      opt.value = id;
+      return opt;
+    });
+    els.llmModelList.replaceChildren(...opts);
+  }
+
+  if (els.refreshModelsBtn) {
+    els.refreshModelsBtn.classList.toggle("is-spinning", Boolean(store.inFlight.models));
+    els.refreshModelsBtn.disabled = Boolean(store.inFlight.models);
+  }
+
+  if (els.llmModelHint) {
+    if (store.inFlight.models) {
+      els.llmModelHint.textContent = "Обновление списка моделей...";
+    } else if (fromServer) {
+      els.llmModelHint.textContent = `Найдено моделей: ${serverCount} (пусто — по умолчанию)`;
+    } else {
+      els.llmModelHint.textContent = "Оставьте пустым для модели по умолчанию";
+    }
+  }
+}
+
+export function renderApparmorBanner() {
+  if (!els.apparmorBanner) return;
+  const banner = getApparmorBannerState();
+  const bannerKey = banner.stateTag || `${banner.apparmorLoaded}:${banner.securityMode}`;
+  if (store.lastApparmorBannerKey !== null && store.lastApparmorBannerKey !== bannerKey) {
+    store.apparmorBannerDismissed = false;
+  }
+  store.lastApparmorBannerKey = bannerKey;
+
+  const shouldShow = banner.visible && !store.apparmorBannerDismissed;
+  els.apparmorBanner.hidden = !shouldShow;
+  els.apparmorBanner.classList.toggle("is-info", banner.variant === "info");
+  els.apparmorBanner.classList.toggle("is-warn", banner.variant === "warn");
+
+  if (banner.variant === "info") {
+    els.apparmorBanner.setAttribute("role", "status");
+    els.apparmorBanner.setAttribute("aria-live", "polite");
+  } else {
+    els.apparmorBanner.setAttribute("role", "alert");
+    els.apparmorBanner.removeAttribute("aria-live");
+  }
+
+  if (els.apparmorBannerTitle && banner.title) {
+    els.apparmorBannerTitle.textContent = banner.title;
+  }
+  if (els.apparmorIconInfo) {
+    els.apparmorIconInfo.hidden = banner.variant !== "info";
+  }
+  if (els.apparmorIconWarn) {
+    els.apparmorIconWarn.hidden = banner.variant === "info";
+  }
+  if (els.apparmorBannerCmdRow) {
+    els.apparmorBannerCmdRow.hidden = !banner.showCmd;
+  }
+  if (els.copyApparmorCmdBtn) {
+    els.copyApparmorCmdBtn.classList.toggle("btn-amber", banner.variant === "warn");
+    els.copyApparmorCmdBtn.classList.toggle("btn-secondary", banner.variant !== "warn");
+  }
+  if (els.recheckApparmorBtn) {
+    els.recheckApparmorBtn.hidden = !banner.showRecheck;
+  }
+  if (els.switchUnconfinedBtn) {
+    els.switchUnconfinedBtn.hidden = !banner.showSwitchUnconfined;
+  }
+  if (els.dismissApparmorBtn) {
+    const dismissLabel =
+      banner.variant === "info" ? "Скрыть уведомление" : "Скрыть предупреждение";
+    els.dismissApparmorBtn.title = dismissLabel;
+    els.dismissApparmorBtn.setAttribute("aria-label", dismissLabel);
+  }
+}
+
+export function renderHealth() {
+  const { ollama, llm, caido, docker } = store.state.health;
+  const provider = normalizeProvider(
+    (llm && llm.provider) || store.state.session?.flags?.provider || "ollama"
+  );
+  const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.ollama;
+
+  if (els.healthLlmTitle) els.healthLlmTitle.textContent = meta.title;
+
+  let llmState = "err";
+  let llmBadgeCls = "badge-red";
+  let llmBadgeText = provider === "ollama" ? "Недоступна" : "Недоступен";
+  let llmModel = "—";
+  let llmUrl = "";
+  let llmDetail = "";
+
+  if (provider === "ollama") {
+    if (els.healthLlmPills) els.healthLlmPills.hidden = true;
+    if (ollama.ok) {
+      if (ollama.model_loaded) {
+        llmState = "ok";
+        llmBadgeCls = "badge-ok";
+        llmBadgeText = "Модель загружена";
+      } else if (ollama.model_installed) {
+        llmState = "warn";
+        llmBadgeCls = "badge-cyan";
+        llmBadgeText = "Установлена (в ожидании)";
+      } else {
+        llmState = "err";
+        llmBadgeCls = "badge-red";
+        llmBadgeText = "Модель не найдена";
+      }
+    } else if (llm && llm.ok) {
+      llmState = "ok";
+      llmBadgeCls = "badge-ok";
+      llmBadgeText = "Готов";
+    }
+    llmModel = (llm && llm.model) || ollama.model || "—";
+    llmUrl = (llm && llm.url) || ollama.url || "";
+    llmDetail = (llm && llm.detail) || ollama.detail || llmUrl || "";
+  } else {
+    const keyMeta = getLlmKeyMeta(llm, provider);
+    if (els.healthLlmPills) els.healthLlmPills.hidden = false;
+    if (els.healthLlmKey) {
+      els.healthLlmKey.className = keyMeta.pillCls;
+      els.healthLlmKey.textContent = keyMeta.label;
+    }
+
+    if (provider === "aimlapi" && !keyMeta.isSet) {
+      llmState = "warn";
+      llmBadgeCls = "badge-amber";
+      llmBadgeText = "Ключ не задан";
+    } else if (llm && llm.ok) {
+      llmState = "ok";
+      llmBadgeCls = "badge-ok";
+      llmBadgeText = "Готов";
+    } else {
+      llmState = "err";
+      llmBadgeCls = "badge-red";
+      llmBadgeText = "Недоступен";
+    }
+
+    llmModel =
+      (llm && llm.model) ||
+      store.state.session?.flags?.model ||
+      meta.defaultModel ||
+      "—";
+    llmUrl =
+      (llm && llm.url) ||
+      store.state.session?.flags?.base_url ||
+      meta.defaultBaseUrl;
+    llmDetail = (llm && llm.detail) || llmUrl || "";
+  }
+
+  if (els.healthOllama) els.healthOllama.dataset.state = llmState;
+  if (els.healthOllamaBadge) {
+    els.healthOllamaBadge.className = `badge ${llmBadgeCls}`;
+    els.healthOllamaBadge.textContent = llmBadgeText;
+  }
+  if (els.healthOllamaModel) {
+    els.healthOllamaModel.textContent = llmModel;
+    els.healthOllamaModel.title = llmUrl ? `${llmModel} (${llmUrl})` : llmModel;
+  }
+  if (els.healthOllamaDetail) els.healthOllamaDetail.textContent = llmDetail;
+
+  // Caido
+  const caidoState = caido.ok ? (caido.token_exists ? "ok" : "warn") : "err";
+  if (els.healthCaido) els.healthCaido.dataset.state = caidoState;
+  if (els.healthCaidoBadge) {
+    els.healthCaidoBadge.className = `badge ${caido.ok ? "badge-ok" : "badge-neutral"}`;
+    els.healthCaidoBadge.textContent = caido.ok ? "В сети" : "Не запущен";
+  }
+  if (els.healthCaidoToken) {
+    els.healthCaidoToken.className = `mini-pill ${caido.token_exists ? "is-ok" : "is-warn"}`;
+    els.healthCaidoToken.textContent = caido.token_exists ? "Токен: есть" : "Токен: нет";
+  }
+  if (els.healthCaidoCert) {
+    els.healthCaidoCert.className = `mini-pill ${caido.cert_exists ? "is-ok" : ""}`;
+    els.healthCaidoCert.textContent = caido.cert_exists ? "caido.crt: есть" : "caido.crt: нет";
+  }
+  if (els.healthCaidoDetail) els.healthCaidoDetail.textContent = caido.detail || caido.url || "";
+
+  // Docker
+  let dockerState = "ok";
+  let dockerBadgeCls = "badge-ok";
+  let dockerBadgeText = "Готов";
+  if (docker.building) {
+    dockerState = "warn";
+    dockerBadgeCls = "badge-cyan";
+    dockerBadgeText = "Сборка...";
+  } else if (!docker.image_exists) {
+    dockerState = "err";
+    dockerBadgeCls = "badge-red";
+    dockerBadgeText = "Образ отсутствует";
+  } else if (docker.image_stale) {
+    dockerState = "warn";
+    dockerBadgeCls = "badge-amber";
+    dockerBadgeText = "Образ устарел";
+  } else if (!docker.ok) {
+    dockerState = "err";
+    dockerBadgeCls = "badge-red";
+    dockerBadgeText = "Ошибка Docker";
+  }
+
+  if (els.healthDocker) els.healthDocker.dataset.state = dockerState;
+  if (els.healthDockerBadge) {
+    els.healthDockerBadge.className = `badge ${dockerBadgeCls}`;
+    els.healthDockerBadge.textContent = dockerBadgeText;
+  }
+  if (els.healthDockerImage) els.healthDockerImage.textContent = docker.image || "qwen-caido:1";
+  const apparmorEnabled = docker.apparmor_enabled !== false;
+  const apparmorLoaded = apparmorEnabled && Boolean(docker.apparmor_loaded);
+  const restrictUserns = Boolean(docker.apparmor_restrict_userns);
+  const usernsDisabled = Boolean(docker.unprivileged_userns_disabled);
+  const apparmorMissing = isApparmorMissing(docker);
+  if (els.healthDockerApparmor) {
+    els.healthDockerApparmor.className = apparmorLoaded
+      ? "mini-pill is-ok"
+      : usernsDisabled || (apparmorMissing && restrictUserns)
+        ? "mini-pill is-warn"
+        : !apparmorEnabled || apparmorMissing
+          ? "mini-pill is-info"
+          : "mini-pill";
+    els.healthDockerApparmor.textContent = apparmorLoaded
+      ? "AppArmor: загружен"
+      : usernsDisabled
+        ? "userns отключён"
+        : !apparmorEnabled
+          ? "browser-seccomp (без AppArmor)"
+          : apparmorMissing && restrictUserns
+            ? "нужен AppArmor (userns)"
+            : apparmorMissing
+              ? "browser-seccomp (без sudo)"
+              : "browser-seccomp";
+  }
+  if (els.healthDockerDetail) els.healthDockerDetail.textContent = docker.detail || "";
+  renderApparmorBanner();
+
+  const building = Boolean(docker.building || store.inFlight.build);
+  if (els.buildImageBtn) {
+    els.buildImageBtn.disabled = building;
+    els.buildImageBtn.classList.toggle("btn-amber", !building && (!docker.image_exists || docker.image_stale));
+    els.buildImageBtn.classList.toggle("btn-secondary", building || (docker.image_exists && !docker.image_stale));
+  }
+  if (els.buildImageBtnText) {
+    els.buildImageBtnText.textContent = building
+      ? "Сборка образа..."
+      : !docker.image_exists
+        ? "Собрать образ"
+        : docker.image_stale
+          ? "Пересобрать (устарел)"
+          : "Пересобрать образ";
+  }
+}
+
+export function renderBypassControls() {
+  const enabled = Boolean(store.draftFlags.bypass_permissions);
+  const busy = Boolean(store.inFlight.bypass);
+
+  if (els.flagBypass) {
+    els.flagBypass.checked = enabled;
+    els.flagBypass.disabled = busy;
+  }
+  if (els.flagBypassWarning) {
+    els.flagBypassWarning.hidden = !enabled;
+  }
+  if (els.composerBypassBtn) {
+    els.composerBypassBtn.disabled = busy;
+    els.composerBypassBtn.classList.toggle("is-active", enabled);
+    els.composerBypassBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+    els.composerBypassBtn.title = enabled
+      ? "Bypass Permissions: ВКЛ — инструменты запускаются автоматически (нажмите, чтобы выключить)"
+      : "Bypass Permissions: ВЫКЛ — каждый инструмент требует подтверждения [y/N] (нажмите, чтобы включить)";
+    els.composerBypassBtn.setAttribute(
+      "aria-label",
+      enabled
+        ? "Bypass: ВКЛ — выключить авто-подтверждение инструментов"
+        : "Bypass: ВЫКЛ — включить авто-подтверждение инструментов"
+    );
+  }
+  if (els.composerBypassText) {
+    els.composerBypassText.textContent = enabled ? "Bypass: ВКЛ" : "Bypass: ВЫКЛ";
+  }
+}
+
+export function renderFlags() {
+  const provider = normalizeProvider(store.draftFlags.provider);
+  const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.ollama;
+
+  if (els.flagProvider && els.flagProvider.value !== provider) {
+    els.flagProvider.value = provider;
+  }
+
+  const modelVal = String(store.draftFlags.model ?? "");
+  if (els.flagModel) {
+    if (els.flagModel.value !== modelVal) {
+      els.flagModel.value = modelVal;
+    }
+    els.flagModel.placeholder = meta.modelPlaceholder;
+  }
+
+  const showCloudFields = provider !== "ollama";
+  if (els.llmBaseUrlGroup) els.llmBaseUrlGroup.hidden = !showCloudFields;
+  const baseUrlVal = showCloudFields ? String(store.draftFlags.base_url ?? "") : "";
+  if (els.flagBaseUrl) {
+    if (els.flagBaseUrl.value !== baseUrlVal) {
+      els.flagBaseUrl.value = baseUrlVal;
+    }
+    els.flagBaseUrl.placeholder = meta.defaultBaseUrl;
+  }
+
+  if (els.llmKeySection) els.llmKeySection.hidden = !showCloudFields;
+  const keyMeta = getLlmKeyMeta(store.state.health.llm, provider);
+  if (els.llmKeyStatus) {
+    els.llmKeyStatus.className = keyMeta.badgeCls;
+    els.llmKeyStatus.textContent = keyMeta.label;
+  }
+  renderLlmKeyControls();
+  renderModelDatalist();
+
+  if (els.flagCaido) els.flagCaido.checked = Boolean(store.draftFlags.caido);
+  if (els.flagNetwork) els.flagNetwork.checked = Boolean(store.draftFlags.network);
+  if (els.flagProxy) els.flagProxy.checked = Boolean(store.draftFlags.proxy);
+  if (els.flagLogin) els.flagLogin.checked = Boolean(store.draftFlags.login);
+  const securityMode = normalizeSecurityMode(store.draftFlags.security);
+  if (els.flagSecurity && els.flagSecurity.value !== securityMode) {
+    els.flagSecurity.value = securityMode;
+  }
+
+  if (els.flagNetworkWarning) els.flagNetworkWarning.hidden = !store.draftFlags.network;
+  if (els.flagCaidoTokenWarn) {
+    els.flagCaidoTokenWarn.hidden = !(store.draftFlags.caido && !store.state.health.caido.token_exists);
+  }
+
+  const secHint = getSecurityHint(securityMode, store.state.health.docker);
+  if (els.securityEffectiveHint) {
+    els.securityEffectiveHint.textContent = secHint.text;
+    els.securityEffectiveHint.classList.toggle("is-ok", secHint.cls === "is-ok");
+    els.securityEffectiveHint.classList.toggle("is-info", secHint.cls === "is-info");
+    els.securityEffectiveHint.classList.toggle("is-warn", secHint.cls === "is-warn");
+  }
+
+  const isRunning = store.state.session.status === "running";
+  const { isLlmDiff, isDiff } = computeFlagsDiffState();
+  if (els.flagsDirtyBadge) els.flagsDirtyBadge.hidden = !(isRunning && isDiff);
+  if (els.llmRestartHint) els.llmRestartHint.hidden = !(isRunning && isLlmDiff);
+  if (els.caidoLoginActiveDot) els.caidoLoginActiveDot.hidden = !store.state.caido_login.running;
+
+  renderBypassControls();
+  renderApparmorBanner();
+}
+
+export function renderSessionAndBudget() {
+  const st = store.state.session.status;
+  const isRunning = st === "running";
+  const isStarting = st === "starting";
+
+  if (els.sessionStartBtn) els.sessionStartBtn.disabled = isStarting || store.inFlight.start;
+  if (els.sessionStartLabel) {
+    els.sessionStartLabel.textContent = isStarting
+      ? "Запуск..."
+      : isRunning
+        ? "Перезапустить"
+        : "Запустить";
+  }
+
+  if (els.sessionStopBtn) {
+    els.sessionStopBtn.disabled = (st === "stopped" && !isStarting) || store.inFlight.stop;
+  }
+
+  const canNewChat = canTriggerNewChat();
+  if (els.chatNewBtn) els.chatNewBtn.disabled = !canNewChat;
+  if (els.scopeApplyNewBtn) els.scopeApplyNewBtn.disabled = !canNewChat;
+
+  if (els.sessionLastError) {
+    if (store.state.session.last_error) {
+      els.sessionLastError.hidden = false;
+      els.sessionLastError.textContent = store.state.session.last_error;
+    } else {
+      els.sessionLastError.hidden = true;
+      els.sessionLastError.textContent = "";
+    }
+  }
+
+  const used = Math.max(0, Number(store.state.session.history_bytes) || 0);
+  const limit = Math.max(1, Number(store.state.session.history_limit) || 14000);
+  const pct = Math.min(100, Math.round((used / limit) * 100));
+
+  if (els.contextBudgetPct) els.contextBudgetPct.textContent = `${pct}%`;
+  if (els.contextBudgetText) els.contextBudgetText.textContent = `${formatBytes(used)} / ${formatBytes(limit)} байт`;
+  if (els.contextBudgetBar) els.contextBudgetBar.setAttribute("aria-valuenow", String(pct));
+  if (els.contextBudgetFill) {
+    els.contextBudgetFill.style.width = `${pct}%`;
+    els.contextBudgetFill.classList.remove("level-ok", "level-warn", "level-danger");
+    if (pct >= 90) {
+      els.contextBudgetFill.classList.add("level-danger");
+    } else if (pct >= 75) {
+      els.contextBudgetFill.classList.add("level-warn");
+    } else {
+      els.contextBudgetFill.classList.add("level-ok");
+    }
+  }
+}
+
+export function renderMcpTools() {
+  const container = els.mcpToolsContainer;
+  if (!container) return;
+  const servers = store.state.session.mcp_servers || {};
+  const toolsList = store.state.session.tools || [];
+  const memoKey = JSON.stringify([servers, toolsList]);
+  if (memoKey === store.lastRenderedMcpToolsKey) return;
+  store.lastRenderedMcpToolsKey = memoKey;
+
+  let entries = Object.entries(servers).filter(([, list]) => Array.isArray(list) && list.length > 0);
+  if (entries.length === 0 && toolsList.length > 0) {
+    const grouped = { Shell: [], Caido: [], Playwright: [] };
+    for (const tool of toolsList) {
+      const cat = getToolCategory(tool);
+      const key = cat.label === "MCP" ? "Прочие" : cat.label;
+      if (!grouped[key]) grouped[key] = [];
+      grouped[key].push(tool);
+    }
+    entries = Object.entries(grouped).filter(([, list]) => list.length > 0);
+  }
+
+  const preferredOrder = ["Shell", "Caido", "Playwright"];
+  entries.sort(([a], [b]) => {
+    const ia = preferredOrder.indexOf(a);
+    const ib = preferredOrder.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+
+  const totalCount = entries.reduce((sum, [, list]) => sum + list.length, 0);
+  if (els.toolsTotalBadge) els.toolsTotalBadge.textContent = String(totalCount);
+
+  container.replaceChildren();
+  if (entries.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted-empty";
+    p.textContent = "Инструменты станут доступны после запуска сессии.";
+    container.appendChild(p);
+    return;
+  }
+
+  for (const [label, tools] of entries) {
+    const group = document.createElement("div");
+    group.className = "tool-group";
+
+    const head = document.createElement("div");
+    head.className = "tool-group-head";
+
+    const badge = document.createElement("span");
+    const low = label.toLowerCase();
+    const cls =
+      low === "shell"
+        ? "cat-shell"
+        : low === "caido"
+          ? "cat-caido"
+          : low === "playwright"
+            ? "cat-playwright"
+            : "cat-mcp";
+    badge.className = `cat-badge ${cls}`;
+    badge.textContent = label;
+
+    const count = document.createElement("span");
+    count.className = "count-badge";
+    count.textContent = String(tools.length);
+
+    head.append(badge, count);
+
+    const chips = document.createElement("div");
+    chips.className = "tool-chips";
+    for (const name of tools) {
+      const chip = document.createElement("code");
+      chip.className = "tool-chip";
+      chip.textContent = name;
+      chips.appendChild(chip);
+    }
+
+    group.append(head, chips);
+    container.appendChild(group);
+  }
+}
+
+export function renderScopeCard() {
+  const content = store.state.scope.content || "";
+  if (els.scopePreview) {
+    els.scopePreview.textContent = content.trim() ? content : "(файл SCOPE.md пуст)";
+  }
+  const dirty = Boolean(store.state.scope.dirty_since_session);
+  if (els.scopeDirtyBadge) els.scopeDirtyBadge.hidden = !dirty;
+  if (els.scopeApplyNewBtn) {
+    els.scopeApplyNewBtn.hidden = !(dirty && store.state.session.status === "running");
+    els.scopeApplyNewBtn.disabled = !canTriggerNewChat();
+  }
+}
+
+export function renderPhaseBanner() {
+  const st = store.state.session.status;
+  const ph = store.state.session.phase;
+  const active = st === "starting" || (st === "running" && ph !== "idle");
+  if (!els.phaseBanner) return;
+  els.phaseBanner.hidden = !active;
+  if (!active) return;
+
+  els.phaseBanner.classList.toggle("phase-waiting", ph === "waiting_approval");
+  els.phaseBanner.classList.toggle("phase-streaming", ph === "streaming");
+  if (st === "starting") {
+    els.phaseBannerTitle.textContent = "Запуск контейнеров и MCP-серверов...";
+    els.phaseBannerSub.textContent = "Подготовка Shell, Playwright и выбранных расширений";
+  } else if (ph === "waiting_approval") {
+    els.phaseBannerTitle.textContent = "Ожидает подтверждения...";
+    els.phaseBannerSub.textContent = "Проверьте инструмент и параметры перед запуском";
+  } else if (ph === "running_tool") {
+    els.phaseBannerTitle.textContent = "Выполняет инструмент...";
+    els.phaseBannerSub.textContent = "Ожидание результата выполнения MCP-команды";
+  } else if (ph === "streaming") {
+    els.phaseBannerTitle.textContent = "Генерация ответа...";
+    els.phaseBannerSub.textContent = "Токены поступают в реальном времени";
+  } else {
+    const activeProvider = normalizeProvider(
+      (store.state.health.llm && store.state.health.llm.provider) ||
+        store.state.session?.flags?.provider ||
+        "ollama"
+    );
+    els.phaseBannerTitle.textContent = "Думает...";
+    els.phaseBannerSub.textContent =
+      activeProvider === "aimlapi"
+        ? "AI/ML API формирует ответ"
+        : activeProvider === "openai"
+          ? "OpenAI-compatible API формирует ответ"
+          : "Локальная модель Qwen формирует ответ (может занять до минуты)";
+  }
+  renderPhaseTimersOnly();
+}
+
+export function renderApprovalDock() {
+  const pending = store.state.pending_approval;
+  if (!els.approvalDock) return;
+  els.approvalDock.hidden = !pending;
+  if (!pending) return;
+
+  const cat = getToolCategory(pending.name);
+  if (els.approvalCategoryBadge) {
+    els.approvalCategoryBadge.className = `cat-badge ${cat.cls}`;
+    els.approvalCategoryBadge.textContent = cat.label;
+  }
+  if (els.approvalToolName) els.approvalToolName.textContent = pending.name || "tool";
+  if (els.approvalNetworkWarn) {
+    els.approvalNetworkWarn.hidden = !(cat.id === "shell" && Boolean(store.state.session.flags.network));
+  }
+
+  const argsObj = parseArguments(pending.arguments);
+  if (els.approvalHighlights) els.approvalHighlights.replaceChildren();
+
+  const highlightSpecs = [
+    { key: "command", label: "Команда Bash", cls: "is-command" },
+    { key: "url", label: "URL", cls: "is-url" },
+    { key: "httpql", label: "Фильтр HTTPQL", cls: "is-httpql" },
+    { key: "raw", label: "Сырой HTTP-запрос", cls: "is-httpql" },
+    { key: "function", label: "JS-выражение", cls: "is-url" },
+  ];
+
+  let hasHighlight = false;
+  for (const spec of highlightSpecs) {
+    if (argsObj[spec.key] !== undefined && argsObj[spec.key] !== null && argsObj[spec.key] !== "") {
+      hasHighlight = true;
+      const box = document.createElement("div");
+      box.className = `highlight-box ${spec.cls}`;
+      const lbl = document.createElement("span");
+      lbl.className = "highlight-label";
+      lbl.textContent = spec.label;
+      const pre = document.createElement("pre");
+      pre.className = "highlight-value mono";
+      pre.textContent =
+        typeof argsObj[spec.key] === "string"
+          ? argsObj[spec.key]
+          : JSON.stringify(argsObj[spec.key], null, 2);
+      box.append(lbl, pre);
+      els.approvalHighlights?.appendChild(box);
+    }
+  }
+
+  if (els.approvalHighlights) els.approvalHighlights.hidden = !hasHighlight;
+  if (els.approvalArgsJson) els.approvalArgsJson.textContent = JSON.stringify(argsObj, null, 2);
+  if (!hasHighlight && els.approvalJsonDetails) {
+    els.approvalJsonDetails.open = true;
+  }
+
+  const locked = store.approvalSubmittingId === pending.id;
+  if (els.approveYesBtn) els.approveYesBtn.disabled = locked;
+  if (els.approveNoBtn) els.approveNoBtn.disabled = locked;
+}
+
+export function renderComposer() {
+  const st = store.state.session.status;
+  const ph = store.state.session.phase;
+  const canNewChat = canTriggerNewChat();
+  const trimmed = String(els.composerInput?.value || "").trim();
+  const isSlashNew = trimmed === "/new";
+  const hasText = Boolean(trimmed);
+
+  const canSend = isSlashNew
+    ? canNewChat
+    : st === "running" && ph === "idle" && !store.state.pending_approval && !store.inFlight.prompt && hasText;
+
+  if (els.composerSendBtn) els.composerSendBtn.disabled = !canSend;
+  if (els.composerNewBtn) els.composerNewBtn.disabled = !canNewChat;
+
+  if (els.composerInput) {
+    if (st !== "running") {
+      els.composerInput.placeholder =
+        st === "starting"
+          ? "Сессия запускается, подождите..."
+          : "Запустите сессию в боковой панели, чтобы начать работу";
+    } else if (store.state.pending_approval || ph === "waiting_approval") {
+      els.composerInput.placeholder = "Подтвердите или отклоните запуск инструмента выше (Y / N)...";
+    } else if (ph === "streaming") {
+      els.composerInput.placeholder = "Qwen генерирует ответ... Можно подготовить следующий запрос";
+    } else if (ph !== "idle") {
+      els.composerInput.placeholder = "Qwen выполняет задачу... Можно подготовить следующий запрос";
+    } else {
+      els.composerInput.placeholder =
+        "Введите задачу для Qwen... (Enter — отправить, Shift+Enter — новая строка, /new — новый чат)";
+    }
+  }
+  renderBypassControls();
+}
+
+export function renderAll() {
+  renderHeader();
+  renderHealth();
+  renderFlags();
+  renderSessionAndBudget();
+  renderMcpTools();
+  renderScopeCard();
+  renderPhaseBanner();
+  renderMessages();
+  renderApprovalDock();
+  renderComposer();
+  renderLogsBadge();
+  if (els.caidoLoginModal && !els.caidoLoginModal.hidden) {
+    renderCaidoLoginModal();
+  }
+  if (els.logsModal && !els.logsModal.hidden) {
+    renderLogsModal();
+  }
+}

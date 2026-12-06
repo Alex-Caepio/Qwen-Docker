@@ -1,0 +1,167 @@
+"""Unit tests for the shared zero-dependency qwen_common module."""
+
+from __future__ import annotations
+
+import pytest
+
+import qwen_common
+
+
+class TestProviderResolution:
+    """Provider, model, base_url, and API key isolation tests."""
+
+    def test_provider_urls_isolated_no_cross_fallback(self):
+        """openai and aimlapi never fall back to each other's URLs or defaults."""
+        env = {
+            "AIMLAPI_BASE_URL": "https://aiml.custom/v1",
+            "OPENAI_BASE_URL": "https://openai.custom/v1",
+            "OLLAMA_URL": "http://127.0.0.1:22434",
+        }
+        assert qwen_common.resolve_base_url("aimlapi", env=env) == "https://aiml.custom/v1"
+        assert qwen_common.resolve_base_url("openai", env=env) == "https://openai.custom/v1"
+        assert qwen_common.resolve_base_url("ollama", env=env) == "http://127.0.0.1:22434"
+
+        # Without env vars, openai must default to DEFAULT_OPENAI_URL, not AIMLAPI
+        assert qwen_common.resolve_base_url("openai", env={}) == qwen_common.DEFAULT_OPENAI_URL
+        assert qwen_common.resolve_base_url("aimlapi", env={}) == qwen_common.DEFAULT_AIMLAPI_URL
+        assert qwen_common.resolve_base_url("ollama", env={}) == qwen_common.DEFAULT_OLLAMA_URL
+        assert qwen_common.DEFAULT_OPENAI_URL != qwen_common.DEFAULT_AIMLAPI_URL
+
+        # Only AIMLAPI_BASE_URL set must not affect openai
+        assert (
+            qwen_common.resolve_base_url("openai", env={"AIMLAPI_BASE_URL": "https://aiml.only/v1"})
+            == qwen_common.DEFAULT_OPENAI_URL
+        )
+
+    def test_api_keys_isolated_no_cross_fallback(self):
+        """API keys never cross-fallback between openai, aimlapi, and ollama."""
+        env_aiml_only = {"AIMLAPI_API_KEY": "sk-aiml-secret"}
+        assert qwen_common.resolve_api_key("aimlapi", env=env_aiml_only) == ("sk-aiml-secret", "env")
+        assert qwen_common.resolve_api_key("openai", env=env_aiml_only) == ("", "none")
+        assert qwen_common.resolve_api_key("ollama", env=env_aiml_only) == ("", "none")
+
+        env_openai_only = {"OPENAI_API_KEY": "sk-openai-secret"}
+        assert qwen_common.resolve_api_key("openai", env=env_openai_only) == ("sk-openai-secret", "env")
+        assert qwen_common.resolve_api_key("aimlapi", env=env_openai_only) == ("", "none")
+        assert (
+            qwen_common.resolve_api_key("ollama", session_override="should-ignore", env=env_openai_only)
+            == ("", "none")
+        )
+
+        # Session override wins over env for cloud providers
+        assert (
+            qwen_common.resolve_api_key("openai", session_override="sk-session", env=env_openai_only)
+            == ("sk-session", "session")
+        )
+
+    def test_model_defaults_per_provider(self):
+        """Each provider has its own default model and respects explicit/LLM_MODEL."""
+        assert qwen_common.resolve_model("ollama", env={}) == qwen_common.MODEL
+        assert qwen_common.resolve_model("aimlapi", env={}) == qwen_common.DEFAULT_AIMLAPI_MODEL
+        assert qwen_common.resolve_model("openai", env={}) == qwen_common.DEFAULT_OPENAI_MODEL
+        assert qwen_common.resolve_model("openai", explicit_model="gpt-4.1", env={"LLM_MODEL": "x"}) == "gpt-4.1"
+        assert qwen_common.resolve_model("openai", env={"LLM_MODEL": "gpt-4o"}) == "gpt-4o"
+
+    def test_parse_provider_validation(self):
+        """parse_provider rejects unknown providers with ValueError."""
+        assert qwen_common.parse_provider("OpenAI", env={}) == "openai"
+        assert qwen_common.parse_provider(None, env={"LLM_PROVIDER": "AIMLAPI"}) == "aimlapi"
+        with pytest.raises(ValueError):
+            qwen_common.parse_provider("anthropic", env={})
+
+    def test_history_limit_honors_env_for_ollama_and_scales_with_ctx(self):
+        """LLM_HISTORY_LIMIT is honored for ollama; default scales safely below num_ctx."""
+        assert qwen_common.history_limit_for_provider("ollama", env={}) == qwen_common.HISTORY_LIMIT
+        assert qwen_common.HISTORY_LIMIT <= 16384
+        assert qwen_common.history_limit_for_provider("ollama", env={"LLM_HISTORY_LIMIT": "9000"}) == 9000
+        assert (
+            qwen_common.history_limit_for_provider("aimlapi", env={})
+            == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT
+        )
+        bigger = qwen_common.default_ollama_history_limit(num_ctx=32768, num_predict=1800)
+        assert bigger > qwen_common.HISTORY_LIMIT
+
+    def test_resolve_llm_config_full(self):
+        """resolve_llm_config validates positive int env vars and combines fields."""
+        cfg = qwen_common.resolve_llm_config(
+            provider="openai",
+            env={
+                "OPENAI_API_KEY": "sk-123456",
+                "LLM_MAX_STEPS": "25",
+                "LLM_MAX_TOKENS": "4096",
+            },
+        )
+        assert cfg["provider"] == "openai"
+        assert cfg["model"] == qwen_common.DEFAULT_OPENAI_MODEL
+        assert cfg["base_url"] == qwen_common.DEFAULT_OPENAI_URL
+        assert cfg["api_key"] == "sk-123456"
+        assert cfg["api_key_source"] == "env"
+        assert cfg["max_steps"] == 25
+        assert cfg["max_tokens"] == 4096
+
+        with pytest.raises(ValueError):
+            qwen_common.resolve_llm_config(provider="ollama", env={"LLM_MAX_TOKENS": "0"})
+        with pytest.raises(ValueError):
+            qwen_common.resolve_llm_config(provider="ollama", env={"LLM_MAX_STEPS": "abc"})
+
+
+class TestUrlAndRedaction:
+    """URL validation, endpoint joining, and secret redaction tests."""
+
+    def test_validate_base_url(self):
+        """Rejects empty hostname, userinfo, non-http schemes, whitespace, and control chars."""
+        assert qwen_common.validate_base_url("http://127.0.0.1:11434")
+        assert qwen_common.validate_base_url("https://api.openai.com/v1")
+        assert not qwen_common.validate_base_url("")
+        assert not qwen_common.validate_base_url("http://:8080")
+        assert not qwen_common.validate_base_url("file:///etc/passwd")
+        assert not qwen_common.validate_base_url("ftp://example.com")
+        assert not qwen_common.validate_base_url("https://user:pass@example.com/v1")
+        assert qwen_common.validate_base_url("https://user:pass@example.com/v1", allow_userinfo=True)
+        assert not qwen_common.validate_base_url("https://example.com/v1\nX-Inject: 1")
+        assert not qwen_common.validate_base_url("https://example.com/v1 bad")
+
+    def test_normalize_caido_url_treats_empty_as_default(self):
+        """Empty or whitespace CAIDO_URL resolves to DEFAULT_CAIDO_URL."""
+        assert qwen_common.normalize_caido_url(env={"CAIDO_URL": ""}) == qwen_common.DEFAULT_CAIDO_URL
+        assert qwen_common.normalize_caido_url(env={"CAIDO_URL": "   "}) == qwen_common.DEFAULT_CAIDO_URL
+        assert qwen_common.normalize_caido_url(env={"CAIDO_URL": "http://127.0.0.1:9000/"}) == "http://127.0.0.1:9000"
+
+    def test_openai_endpoints_handle_versioned_paths(self):
+        """openai_chat_url and openai_models_url do not double-append /v1 on /v1beta/openai."""
+        assert qwen_common.openai_chat_url("https://api.openai.com") == "https://api.openai.com/v1/chat/completions"
+        assert qwen_common.openai_chat_url("https://api.openai.com/v1") == "https://api.openai.com/v1/chat/completions"
+        assert (
+            qwen_common.openai_chat_url("https://generativelanguage.googleapis.com/v1beta/openai")
+            == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        assert (
+            qwen_common.openai_models_url("https://generativelanguage.googleapis.com/v1beta/openai/")
+            == "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        )
+        assert (
+            qwen_common.openai_models_url("https://custom.host/proxy")
+            == "https://custom.host/proxy/v1/models"
+        )
+
+    def test_redact_url_credentials_and_secret(self):
+        """Redacts Bearer tokens (case-insensitive), URL userinfo, query keys, and raw keys."""
+        raw = "Failed calling https://alice:s3cr3t@api.example.com/v1?api_key=abc123&ok=1 with bearer TopSecretToken"
+        redacted = qwen_common.redact_secret(raw, "TopSecretToken", extra_secrets=["my-extra-key"])
+        assert "alice" not in redacted
+        assert "s3cr3t" not in redacted
+        assert "abc123" not in redacted
+        assert "TopSecretToken" not in redacted
+        assert "ok=1" in redacted
+        assert "bearer ***" in redacted.lower()
+
+        headers = qwen_common.sanitize_headers(
+            {
+                "Authorization": "Bearer sk-live-secret",
+                "X-Api-Key": "secret-2",
+                "Content-Type": "application/json",
+            }
+        )
+        assert headers["Authorization"] == "Bearer ***"
+        assert headers["X-Api-Key"] == "***"
+        assert headers["Content-Type"] == "application/json"
