@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from email.message import Message
 import io
 import json
+import re
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler
@@ -49,13 +50,23 @@ def fake_http(monkeypatch):
             calls.append(request)
             parsed = urlsplit(request.full_url)
             value = parse_qs(parsed.query, keep_blank_values=True).get("q", [""])[0]
-            if parsed.path == "/large":
-                return FakeResponse(200, {"Content-Type": "text/html"}, b"x" * (129 * 1024))
+            if parsed.path == "/search" and request.get_method() == "TRACE":
+                marker = next((value for key, value in request.header_items() if key.lower() == "x-qwen-audit"), "")
+                return FakeResponse(200, {"Content-Type": "message/http"}, f"TRACE /search HTTP/1.1\r\nX-Qwen-Audit: {marker}\r\n".encode())
+            if parsed.path == "/search" and "\r\nX-Qwen-Audit-" in value:
+                match = re.search(r"\r\n(X-Qwen-Audit-[0-9a-f]+): (audit-[0-9a-f]+)", value)
+                if match:
+                    return FakeResponse(200, {match.group(1): match.group(2)})
+            if parsed.path == "/search" and "{{7*13}}" in value:
+                rendered = value.replace("{{7*13}}", "91")
+                return FakeResponse(200, {"Content-Type": "text/html"}, f"<html>{rendered}</html>".encode())
             if request.get_method() == "OPTIONS":
                 return FakeResponse(204, {
                     "Access-Control-Allow-Origin": request.headers.get("Origin", ""),
                     "Access-Control-Allow-Credentials": "true",
                 })
+            if parsed.path == "/large":
+                return FakeResponse(200, {"Content-Type": "text/html"}, b"x" * (129 * 1024))
             if value.startswith("https://audit-"):
                 return FakeResponse(302, {"Location": value})
             if value.endswith("'"):
@@ -83,6 +94,83 @@ def test_five_scenarios_find_evidence_with_five_requests_and_no_redirect_follow(
     assert all(urlsplit(request.full_url).path == "/search" for request in fake_http)
     assert all(urlsplit(request.full_url).hostname == "staging.example.org" for request in fake_http)
     assert all("SQL syntax" not in item["evidence"] for item in result["findings"])
+
+
+def test_three_new_scenarios_detect_only_their_canaries(fake_http):
+    url = "https://staging.example.org/search?q=ok"
+    scope = "## Разрешённые цели\n- https://staging.example.org/search\n"
+    result = run_assessment(
+        {"url": url, "parameter": "q", "scenarios": ["header_injection", "template", "trace"]},
+        scope,
+    )
+    assert result["requests"] == len(fake_http) == 4
+    assert {item["rule"] for item in result["findings"]} == {
+        "active.header-injection", "active.template", "active.trace"
+    }
+    assert all(item["status"] == "finding" for item in result["results"])
+    assert all(urlsplit(request.full_url).hostname == "staging.example.org" for request in fake_http)
+
+
+def test_new_scenarios_ignore_plain_reflection(fake_http):
+    url = "https://staging.example.org/safe?q=ok"
+    scope = "## Разрешённые цели\n- https://staging.example.org/safe\n"
+    result = run_assessment(
+        {"url": url, "parameter": "q", "scenarios": ["header_injection", "template", "trace"]},
+        scope,
+    )
+    assert result["requests"] == 4
+    assert result["findings"] == []
+    assert all(item["status"] == "clear" for item in result["results"])
+
+
+def test_all_scenarios_stay_within_eight_request_budget(fake_http):
+    url = "https://staging.example.org/search?q=ok"
+    result = run_assessment(
+        {"url": url, "parameter": "q", "scenarios": list(assessment_runner.SCENARIOS)},
+        "## Разрешённые цели\n- https://staging.example.org/search\n",
+    )
+    assert result["requests"] == len(fake_http) == 8
+    assert len(result["results"]) == len(assessment_runner.SCENARIOS) == 8
+    assert all(urlsplit(request.full_url).hostname == "staging.example.org" for request in fake_http)
+
+
+def test_explicit_credentials_go_only_to_scoped_get_requests(fake_http):
+    url = "https://staging.example.org/search?q=ok"
+    result = run_assessment(
+        {
+            "url": url,
+            "scenarios": ["headers", "cors", "trace"],
+            "authorization": "Bearer test-secret",
+            "cookie": "session=test-cookie",
+        },
+        "## Разрешённые цели\n- https://staging.example.org/search\n",
+    )
+    assert result["requests"] == len(fake_http) == 3
+    for request in fake_http:
+        names = {name.lower(): value for name, value in request.header_items()}
+        if request.get_method() == "GET":
+            assert names["authorization"] == "Bearer test-secret"
+            assert names["cookie"] == "session=test-cookie"
+        else:
+            assert "authorization" not in names
+            assert "cookie" not in names
+    assert "test-secret" not in json.dumps(result)
+    assert "test-cookie" not in json.dumps(result)
+
+
+def test_credentials_reject_plain_http_and_control_characters(fake_http):
+    scope = "## Разрешённые цели\n- http://staging.example.org/search\n"
+    with pytest.raises(AssessmentInputError):
+        run_assessment(
+            {"url": "http://staging.example.org/search", "scenarios": ["headers"], "authorization": "Bearer secret"},
+            scope,
+        )
+    with pytest.raises(AssessmentInputError):
+        run_assessment(
+            {"url": "http://staging.example.org/search", "scenarios": ["headers"], "cookie": "a=1\r\nHost: other.example"},
+            scope,
+        )
+    assert fake_http == []
 
 
 def test_scope_and_input_fail_closed_without_network(fake_http):
@@ -117,6 +205,17 @@ def test_header_only_check_does_not_read_large_body(fake_http):
     )
     assert reflection["results"][0]["status"] == "error"
     assert reflection["results"][0]["detail"] == "Ответ цели превышает 128 КиБ"
+
+
+def test_independent_scenarios_continue_after_large_baseline(fake_http):
+    url = "https://staging.example.org/large"
+    result = run_assessment(
+        {"url": url, "scenarios": ["reflection", "cors"], "parameter": "q"},
+        "## Разрешённые цели\n- https://staging.example.org/large\n",
+    )
+    assert result["requests"] == len(fake_http) == 2
+    assert [item["status"] for item in result["results"]] == ["error", "finding"]
+    assert {item["rule"] for item in result["findings"]} == {"active.cors"}
 
 
 def test_real_opener_disables_proxies_and_redirects():

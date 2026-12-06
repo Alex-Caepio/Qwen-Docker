@@ -82,13 +82,18 @@
 
       <section class="panel assessment-panel" aria-labelledby="assessment-active-title">
         <h2 id="assessment-active-title">Целевая HTTP-проверка</h2>
-        <p>URL должен быть указан в разделе «Разрешённые цели» файла SCOPE.md. За запуск выполняется не более шести запросов; переходы по редиректам отключены.</p>
+        <p>URL должен быть указан в разделе «Разрешённые цели» файла SCOPE.md. За запуск выполняется не более восьми запросов; переходы по редиректам отключены.</p>
         <form id="assessment-active-form">
           <fieldset id="assessment-active-fields" disabled>
             <label for="assessment-active-url">Точный URL проверяемой страницы</label>
             <input id="assessment-active-url" class="text-input" type="url" required maxlength="2048" placeholder="https://staging.example.org/search?q=test" />
-            <label for="assessment-active-parameter">Имя параметра для проверок отражения, редиректа и SQL-ошибки</label>
+            <label for="assessment-active-parameter">Имя параметра для отражения, редиректа, SQL, заголовка и шаблона</label>
             <input id="assessment-active-parameter" class="text-input" maxlength="64" placeholder="q" />
+            <label for="assessment-active-authorization">Authorization для этой проверки (необязательно)</label>
+            <input id="assessment-active-authorization" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="Bearer …" />
+            <label for="assessment-active-cookie">Cookie для этой проверки (необязательно)</label>
+            <input id="assessment-active-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="session=…" />
+            <p>Учётные данные используются один раз, не сохраняются в отчёте и принимаются только для HTTPS или loopback.</p>
             <fieldset>
               <legend>Сценарии</legend>
               <label><input type="checkbox" name="scenario" value="headers" checked /> Заголовки защиты</label>
@@ -96,6 +101,9 @@
               <label><input type="checkbox" name="scenario" value="reflection" /> Отражение HTML-маркера</label>
               <label><input type="checkbox" name="scenario" value="redirect" /> Открытый редирект</label>
               <label><input type="checkbox" name="scenario" value="sql_error" /> Ошибка SQL после кавычки</label>
+              <label><input type="checkbox" name="scenario" value="header_injection" /> Инъекция заголовка через CRLF</label>
+              <label><input type="checkbox" name="scenario" value="template" /> Вычисление шаблонного выражения</label>
+              <label><input type="checkbox" name="scenario" value="trace" /> Метод TRACE</label>
             </fieldset>
             <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
           </fieldset>

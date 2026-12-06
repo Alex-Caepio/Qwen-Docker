@@ -43,6 +43,7 @@ function initAssessmentPage() {
   const ACTIVE_SCENARIOS = {
     headers: "Заголовки защиты", cors: "CORS", reflection: "Отражение HTML",
     redirect: "Открытый редирект", sql_error: "Ошибка SQL",
+    header_injection: "Инъекция заголовка", template: "Шаблонное выражение", trace: "TRACE",
   };
   const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 
@@ -126,7 +127,7 @@ function initAssessmentPage() {
       const { assetId, kind, at, count, summary = "", outcomes = [] } = item;
       if (!assetIds.has(assetId) || !has(CHECKS, kind) || !validDate(at) ||
         !Number.isInteger(count) || count < 0 || count > MAX_FINDINGS ||
-        !validText(summary, 300) || !Array.isArray(outcomes) || outcomes.length > 5 ||
+        !validText(summary, 300) || !Array.isArray(outcomes) || outcomes.length > 8 ||
         (kind !== "active" && outcomes.length > 0)) invalid();
       const safeOutcomes = outcomes.map((result) => {
         if (!object(result) || !has(ACTIVE_SCENARIOS, result.scenario) ||
@@ -160,6 +161,8 @@ function initAssessmentPage() {
     const selected = report.assets.find(({ id }) => id === next);
     el("active-url").value = /^https?:\/\//i.test(selected?.name || "") ? selected.name : "";
     el("active-parameter").value = "";
+    el("active-authorization").value = "";
+    el("active-cookie").value = "";
     el("finding-form").reset();
     el("manual").open = false;
     el("active-results").replaceChildren();
@@ -455,6 +458,10 @@ function initAssessmentPage() {
     severityFilter = severityFilterEl.value || "all";
     render();
   });
+  el("active-url").addEventListener("change", () => {
+    el("active-authorization").value = "";
+    el("active-cookie").value = "";
+  });
   el("active-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!assetId) return;
@@ -463,6 +470,8 @@ function initAssessmentPage() {
     const targetReport = report;
     const url = el("active-url").value.trim();
     const parameter = el("active-parameter").value.trim();
+    const authorization = el("active-authorization").value;
+    const cookie = el("active-cookie").value;
     const scenarios = [...form.querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value);
     if (!scenarios.length) return message("active", "Выберите хотя бы один сценарий.", true);
     if (report.checks.length >= MAX_CHECKS) return message("active", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
@@ -476,7 +485,7 @@ function initAssessmentPage() {
       const response = await fetch("/api/assessment/run", {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json", "X-Qwen-CSRF": state.csrf_token },
-        body: JSON.stringify({ url, parameter, scenarios }),
+        body: JSON.stringify({ url, parameter, scenarios, authorization, cookie }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Ошибка HTTP ${response.status}`);
@@ -503,6 +512,8 @@ function initAssessmentPage() {
     } catch (error) {
       if (targetReport === report) message("active", error.message, true);
     } finally {
+      if (el("active-authorization").value === authorization) el("active-authorization").value = "";
+      if (el("active-cookie").value === cookie) el("active-cookie").value = "";
       button.disabled = false;
     }
   });
