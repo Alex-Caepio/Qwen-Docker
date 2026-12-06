@@ -3704,3 +3704,65 @@ class TestWave3Cleanup:
             )
             assert "некорректные аргументы" in msg_bad["content"]
 
+    def test_p2_decomposed_module_facades_and_host_validation(self, monkeypatch):
+        """Verify decomposed P2 client modules keep facade parity and unified host/raw-HTTP checks."""
+        from qwen_client import (
+            approval,
+            assessment_bounds,
+            assessment_public,
+            assessment_tools,
+            raw_http_guard,
+            redaction,
+            scope_policy,
+            ssrf_guard,
+            tool_guardrails as qtg,
+        )
+
+        assert qtg._handle_tool_call is approval.handle_tool_call
+        assert qtg._validate_tool_target_url is raw_http_guard.validate_tool_target_url
+        assert qtg._check_assessment_host is ssrf_guard.check_assessment_host
+        assert qtg._scope_allows_host is scope_policy.scope_allows_host
+        assert qtg._redact_arg_value is redaction.redact_arg_value
+        assert assessment_tools._bounded_assessment_json is assessment_bounds.bounded_assessment_json
+        assert assessment_tools.public_assessment_args is assessment_public.public_assessment_args
+
+        monkeypatch.setattr(qtg.socket, "getaddrinfo", lambda *a, **kw: [])
+        # Duplicate Host header and Forwarded host= spoof both rejected uniformly
+        dup_err = qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                "mode": "http",
+                "url": "https://example.org/api",
+                "scenarios": ["headers"],
+                "raw_request": "GET /api HTTP/1.1\r\nHost: example.org\r\nHost: evil.test\r\n\r\n",
+            },
+            scope_text="## Разрешённые цели\n- https://example.org\n",
+        )
+        assert dup_err is not None and "Host" in dup_err
+
+        fwd_err = qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                "mode": "http",
+                "url": "https://example.org/api",
+                "scenarios": ["headers"],
+                "custom_headers": {"Forwarded": "for=1.2.3.4;host=169.254.169.254"},
+            },
+            scope_text="## Разрешённые цели\n- https://example.org\n",
+        )
+        assert fwd_err is not None and "169.254.169.254" in fwd_err
+
+        # IPv4-mapped IPv6 in raw Host checked cleanly against scope + SSRF guard
+        v6_err = qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                "mode": "http",
+                "url": "https://example.org/api",
+                "scenarios": ["headers"],
+                "custom_headers": {"X-Forwarded-Host": "[::ffff:127.0.0.1]"},
+            },
+            scope_text="## Разрешённые цели\n- https://example.org\n",
+        )
+        assert v6_err is not None
+
+

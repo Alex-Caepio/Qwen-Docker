@@ -338,6 +338,169 @@ export function captureCsrfToken(data) {
   }
 }
 
+/**
+ * Merge auth/CSRF tokens onto request headers, honoring custom token/header callbacks.
+ * @param {object} [baseHeaders]
+ * @param {object} [opts]
+ * @returns {Record<string, string>}
+ */
+export function buildAuthorizedHeaders(
+  baseHeaders = {},
+  { includeCsrf = false, csrfToken = "", getToken = getAuthToken, headersBuilder = buildApiHeaders } = {}
+) {
+  const headers = headersBuilder(baseHeaders, { includeAuth: true, includeCsrf });
+  if (!headers["X-Qwen-Token"]) {
+    const token = getToken();
+    if (token) headers["X-Qwen-Token"] = token;
+  }
+  if (includeCsrf && csrfToken && !headers["X-Qwen-CSRF"]) {
+    headers["X-Qwen-CSRF"] = csrfToken;
+  }
+  return headers;
+}
+
+/**
+ * Fetch JSON with session/error normalization without forcing workbench global auth teardown.
+ * @param {string} path
+ * @param {RequestInit} init
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function requestJsonWithSessionError(
+  path,
+  init,
+  {
+    fetchImpl = fetch,
+    sessionErrorMessage = "Не удалось получить доступ с текущим токеном сессии. Откройте рабочую область по ссылке запуска.",
+  } = {}
+) {
+  const response = await fetchImpl(path, init);
+  const { data, text } = await readJsonResponse(response);
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      const err = new Error(data?.error || sessionErrorMessage);
+      err.status = response.status;
+      throw err;
+    }
+    if (data?.error || data?.detail || data?.message) {
+      throw buildApiError(response, data, text);
+    }
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    const messageText = trimmed && !trimmed.startsWith("<") ? trimmed : `Ошибка HTTP ${response.status}`;
+    const err = new Error(messageText);
+    err.status = response.status;
+    err.data = data;
+    throw err;
+  }
+  if (!data || typeof data !== "object") {
+    throw new Error(`Ошибка HTTP ${response.status}`);
+  }
+  return data;
+}
+
+/**
+ * Ensure a CSRF token is available, optionally forcing a GET /api/state refresh.
+ * @param {object} [opts]
+ * @returns {Promise<string>}
+ */
+export async function ensureCsrfToken({
+  fetchImpl = fetch,
+  getToken = getAuthToken,
+  getCsrf = getCsrfToken,
+  headersBuilder = buildApiHeaders,
+  signal = undefined,
+  forceRefresh = false,
+} = {}) {
+  let csrfToken = getCsrf();
+  if (!forceRefresh && csrfToken) return csrfToken;
+  const stateHeaders = buildAuthorizedHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+  const stateData = await requestJsonWithSessionError(
+    "/api/state",
+    {
+      method: "GET",
+      credentials: "same-origin",
+      headers: stateHeaders,
+      ...(signal ? { signal } : {}),
+    },
+    {
+      fetchImpl,
+      sessionErrorMessage: "Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска.",
+    }
+  );
+  if (typeof stateData.csrf_token === "string" && stateData.csrf_token) {
+    captureCsrfToken(stateData);
+    csrfToken = stateData.csrf_token;
+  }
+  return csrfToken;
+}
+
+/**
+ * Execute an authenticated JSON POST with CSRF injection and one-shot stale-CSRF recovery.
+ * @param {string} path
+ * @param {object} payload
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function authorizedPostJson(
+  path,
+  payload,
+  {
+    fetchImpl = fetch,
+    getToken = getAuthToken,
+    getCsrf = getCsrfToken,
+    headersBuilder = buildApiHeaders,
+    signal = undefined,
+    refreshState = false,
+  } = {}
+) {
+  if (signal?.aborted) {
+    const err = new Error("Запрос отменён.");
+    err.name = "AbortError";
+    throw err;
+  }
+  const sendWithCsrf = (tokenValue) =>
+    requestJsonWithSessionError(
+      path,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthorizedHeaders(
+          { "Content-Type": "application/json" },
+          { includeCsrf: true, csrfToken: tokenValue, getToken, headersBuilder }
+        ),
+        body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
+      },
+      { fetchImpl }
+    );
+  const csrfToken = await ensureCsrfToken({
+    fetchImpl,
+    getToken,
+    getCsrf,
+    headersBuilder,
+    signal,
+    forceRefresh: refreshState,
+  });
+  try {
+    return await sendWithCsrf(csrfToken);
+  } catch (err) {
+    if (!refreshState && err?.status === 403) {
+      const nextCsrf = await ensureCsrfToken({
+        fetchImpl,
+        getToken,
+        getCsrf,
+        headersBuilder,
+        signal,
+        forceRefresh: true,
+      });
+      if (nextCsrf && nextCsrf !== csrfToken) {
+        return sendWithCsrf(nextCsrf);
+      }
+    }
+    throw err;
+  }
+}
+
 export function handleAuthFailure(message) {
   if (authInvalidated) return;
   authInvalidated = true;

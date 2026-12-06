@@ -12,6 +12,7 @@ import time as real_time
 
 import pytest
 
+from tests.assessment_test_helpers import local_http_server
 from qwen_ui_server import AppController
 from qwen_ui_server import api_assessment
 from qwen_ui_server.api_assessment import run_api_assessment
@@ -202,7 +203,11 @@ def test_all_checks_stay_within_bounded_request_budget(fake_http):
     for item in result["results"]:
         diag = item["diagnostics"]
         assert set(diag.keys()) >= {"method", "path", "status", "content_type", "bytes", "duration_ms", "owasp_api", "cwe"}
-        assert diag["path"] == "/api/items"
+        if item["scenario"] == "mass_assignment":
+            assert diag["path"] == "/api/items/test-1"
+            assert diag["method"] == "GET"
+        else:
+            assert diag["path"] == "/api/items"
 
 
 def test_controller_uses_current_scope_for_api_mode(tmp_path, fake_http):
@@ -492,7 +497,7 @@ def test_api_assessment_cancel_timeout_fast_fail_and_5xx_error(monkeypatch):
 
 def test_api_assessment_real_http_server_and_dns_rebinding_blocked(monkeypatch):
     import socket
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -506,12 +511,8 @@ def test_api_assessment_real_http_server_and_dns_rebinding_blocked(monkeypatch):
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        local_url = f"http://127.0.0.1:{port}/api/items"
+    with local_http_server(Handler) as (_server, base, _port):
+        local_url = f"{base}/api/items"
         res = run_api_assessment(
             {"url": local_url, "checks": ["json_exposure"], "authorization": "Bearer tok"},
             f"## Разрешённые цели\n- {local_url}\n",
@@ -519,10 +520,6 @@ def test_api_assessment_real_http_server_and_dns_rebinding_blocked(monkeypatch):
         assert res["requests"] == 1
         assert res["findings"][0]["rule"] == "api.sensitive-fields"
         assert "secret" not in json.dumps(res)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
 
     monkeypatch.setattr(
         socket,
@@ -1261,7 +1258,15 @@ def test_api_diagnostics_baseline_diff_owasp_cwe_and_zero_secrets(monkeypatch):
     assert "baseline_vs_probe" not in by_sc["json_exposure"]["diagnostics"]
     assert by_sc["nosql_operator"]["diagnostics"]["baseline_vs_probe"]["added_keys"] == ["empty"]
     assert by_sc["nosql_operator"]["diagnostics"]["baseline_vs_probe"]["changed_keys"] == ["items"]
-    assert by_sc["rate_limit"]["diagnostics"]["baseline_vs_probe"]["added_keys"] == ["page_max"]
+    assert by_sc["rate_limit"]["diagnostics"]["baseline_vs_probe"]["added_keys"] == [
+        "items[1]",
+        "items[2]",
+        "items[3]",
+        "items[4]",
+        "items[5]",
+        "page_max",
+    ]
+    assert by_sc["rate_limit"]["diagnostics"]["baseline_vs_probe"]["changed_keys"] == ["items[0].id"]
     assert by_sc["ssrf_probe"]["diagnostics"]["baseline_vs_probe"]["baseline_status"] == 200
     assert by_sc["ssrf_probe"]["diagnostics"]["baseline_vs_probe"]["probe_status"] == 400
     assert by_sc["ssrf_probe"]["diagnostics"]["baseline_vs_probe"]["added_keys"] == ["blocked", "error"]
@@ -1309,8 +1314,7 @@ def test_api_diagnostics_baseline_diff_owasp_cwe_and_zero_secrets(monkeypatch):
 
 
 def test_live_threading_server_api_assessment_all_checks():
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
     from urllib.parse import parse_qs, urlsplit
 
     token = jwt_token()
@@ -1409,12 +1413,7 @@ def test_live_threading_server_api_assessment_all_checks():
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), LiveApiHandler)
-    port = server.server_port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base = f"http://127.0.0.1:{port}"
+    with local_http_server(LiveApiHandler) as (_server, base, _port):
         items_url = f"{base}/api/items"
         scope = (
             f"## Разрешённые цели\n- {base}/\n"
@@ -1437,6 +1436,24 @@ def test_live_threading_server_api_assessment_all_checks():
             "api.openapi-exposed",
             "api.undocumented-fields",
         } <= rules_1
+
+        res_nosql = run_api_assessment(
+            {
+                "url": items_url,
+                "request_method": "POST",
+                "parameter_location": "json",
+                "json_body": '{"filter":{"name":"test"}}',
+                "field": "filter.name",
+                "checks": ["nosql_operator"],
+                "authorization": f"Bearer {token}",
+            },
+            scope,
+        )
+        assert res_nosql["findings"][0]["rule"] == "api.nosql-operator"
+        assert res_nosql["findings"][0]["owasp_api"] == "API8:2023"
+        assert res_nosql["findings"][0]["cwe"] == "CWE-943"
+        bvp_nosql = res_nosql["results"][0]["diagnostics"]["baseline_vs_probe"]
+        assert bvp_nosql["baseline_status"] == 200 and bvp_nosql["probe_status"] == 200
 
         res_put = run_api_assessment(
             {
@@ -1468,11 +1485,8 @@ def test_live_threading_server_api_assessment_all_checks():
 
         for secret in (token, "live-secret-pw", "admin"):
             assert secret not in json.dumps(res_get_post)
+            assert secret not in json.dumps(res_nosql)
             assert secret not in json.dumps(res_put)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
 
 
 def test_p0_ssrf_probe_json_and_form_require_mutation_grant(fake_http):
@@ -2196,6 +2210,168 @@ paths:
         ("custom_middle", "query", True),
         ("default_name", "query", False),
     ]
+
+
+def test_p2_diagnostics_attribution_for_mass_assignment_readback_and_openapi_candidate(monkeypatch):
+    class AttrClient:
+        def open(self, request, timeout):
+            if request.get_method() == "PATCH" and request.full_url.endswith("/api/users/1"):
+                payload = json.loads(request.data)
+                self._marker = payload.get("qwen_audit_marker")
+                return Response(status=204, body=b"")
+            if request.get_method() == "GET" and request.full_url.endswith("/api/users/1/profile"):
+                return Response(
+                    status=200,
+                    body=json.dumps({"profile": {"qwen_audit_marker": self._marker}}).encode(),
+                )
+            if request.get_method() == "GET" and request.full_url.endswith("/openapi.json"):
+                return Response(status=404, body=b'{"error":"not found"}')
+            return Response(status=404, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield AttrClient()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    scope = (
+        "## Разрешённые цели\n- https://staging.example.org/\n"
+        "## Разрешённые изменения\n- https://staging.example.org/api/users/1\n"
+    )
+    res_ma = run_api_assessment(
+        {
+            "url": "https://staging.example.org/api/users/1",
+            "readback_url": "https://staging.example.org/api/users/1/profile",
+            "request_method": "PATCH",
+            "checks": ["mass_assignment"],
+            "json_body": '{"name":"alice"}',
+        },
+        scope,
+    )
+    assert res_ma["method"] == "PATCH"
+    ma_diag = res_ma["results"][0]["diagnostics"]
+    assert ma_diag["path"] == "/api/users/1/profile"
+    assert ma_diag["method"] == "GET"
+    assert ma_diag["status"] == 200
+
+    res_oa = run_api_assessment(
+        {
+            "url": "https://staging.example.org/api/users/1",
+            "request_method": "POST",
+            "checks": ["openapi_inventory"],
+            "openapi_url": "https://staging.example.org/openapi.json",
+        },
+        scope,
+    )
+    oa_diag = res_oa["results"][0]["diagnostics"]
+    assert oa_diag["path"] == "/openapi.json"
+    assert oa_diag["method"] == "GET"
+    assert oa_diag["status"] == 404
+
+
+def test_p2_api_assessment_parses_scope_policy_once_and_has_no_circular_catalog(monkeypatch):
+    from qwen_ui_server import api_probes, assessment_runner, scope_policy
+
+    calls = []
+    real_parse = scope_policy.parse_scope_policy
+
+    def counted_parse(scope_text):
+        calls.append(scope_text)
+        return real_parse(scope_text)
+
+    monkeypatch.setattr(scope_policy, "parse_scope_policy", counted_parse)
+    monkeypatch.setattr(api_assessment, "parse_scope_policy", counted_parse)
+
+    class SimpleClient:
+        def open(self, request, timeout):
+            return Response(status=200, body=b'{"ok":true}')
+
+    @contextmanager
+    def opener():
+        yield SimpleClient()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    res = run_api_assessment(
+        {
+            "url": URL,
+            "readback_url": READBACK,
+            "checks": ["json_exposure", "mass_assignment", "openapi_inventory"],
+            "json_body": '{"name":"alice"}',
+            "cleanup": True,
+            "request_method": "PATCH",
+        },
+        MUTATION_SCOPE + f"- {READBACK}\n",
+    )
+    assert res["requests"] >= 4
+    assert len(calls) == 1
+    assert set(api_probes.API_CHECK_HANDLERS.keys()) == set(api_assessment.API_CHECKS)
+    assert api_assessment.get_assessment_catalog() == assessment_runner.get_assessment_catalog()
+
+
+def test_p2_run_api_assessment_live_trickle_stall_and_mid_request_cancel():
+    from http.server import BaseHTTPRequestHandler
+
+    release_stall = threading.Event()
+    mode = {"cancel_mid": False, "hits": 0}
+    cancel_ev = threading.Event()
+
+    class TrickleApiHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            mode["hits"] += 1
+            if mode["cancel_mid"]:
+                cancel_ev.set()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "4096")
+            self.end_headers()
+            self.wfile.write(b'{"partial":')
+            self.wfile.flush()
+            release_stall.wait(timeout=1.5)
+
+        def log_message(self, *_args):
+            return
+
+    with local_http_server(TrickleApiHandler) as (_server, base, _port):
+        try:
+            api_url = f"{base}/api/slow"
+            scope = f"## Разрешённые цели\n- {api_url}\n"
+
+            # 1. Live trickle stall bounded by dynamic per-read socket timeout
+            t0 = real_time.monotonic()
+            res_stall = run_api_assessment(
+                {"url": api_url, "checks": ["json_exposure"]},
+                scope,
+                request_deadline_seconds=0.14,
+                deadline_seconds=0.35,
+            )
+            elapsed = real_time.monotonic() - t0
+            assert elapsed < 0.65
+            assert res_stall["requests"] == 1
+            assert res_stall["results"][0]["status"] == "error"
+            assert res_stall["results"][0]["diagnostics"]["status"] is None
+
+            # 2. Mid-request cancellation stops during chunked/stalled read and skips 2nd check
+            release_stall.clear()
+            mode["cancel_mid"] = True
+            mode["hits"] = 0
+            cancel_ev.clear()
+            t1 = real_time.monotonic()
+            res_cancel = run_api_assessment(
+                {"url": api_url, "checks": ["json_exposure", "rate_limit"]},
+                scope,
+                cancel_event=cancel_ev,
+                request_deadline_seconds=0.2,
+                deadline_seconds=2.0,
+            )
+            cancel_elapsed = real_time.monotonic() - t1
+            assert cancel_elapsed < 0.75
+            assert mode["hits"] == 1
+            assert res_cancel["requests"] == 1
+            assert [r["status"] for r in res_cancel["results"]] == ["error", "error"]
+            assert "отмен" in res_cancel["results"][0]["detail"].lower()
+            assert "отмен" in res_cancel["results"][1]["detail"].lower()
+        finally:
+            release_stall.set()
+
 
 
 

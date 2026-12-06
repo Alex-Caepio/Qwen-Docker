@@ -17,7 +17,18 @@ import urllib.error
 import urllib.request
 from typing import Callable
 
-from qwen_common import _SENSITIVE_HEADER_NAMES, is_loopback_host, should_send_api_key  # noqa: F401
+from qwen_common import (  # noqa: F401 - shared primitives & backward-compatible re-exports
+    SENSITIVE_HEADER_MARKERS as _SENSITIVE_HEADER_MARKERS,
+    _SENSITIVE_HEADER_NAMES,
+    classify_ip_address as _common_classify_ip_address,
+    is_loopback_host,
+    is_sensitive_header_name,
+    parse_ip_literal,
+    should_send_api_key,
+    strip_host_brackets_and_zone,
+    try_classify_ip_address,
+    unwrap_ip_address,
+)
 
 
 class SSRFBlockedError(ValueError):
@@ -99,34 +110,7 @@ SENSITIVE_CUSTOM_HEADERS = frozenset(
         "api-secret",
     }
 )
-_SENSITIVE_HEADER_MARKERS = (
-    "api-key",
-    "apikey",
-    "api_key",
-    "auth",
-    "token",
-    "secret",
-    "cookie",
-    "session",
-    "passwd",
-    "password",
-    "passphrase",
-    "csrf",
-    "xsrf",
-    "credential",
-)
-
-
-def is_sensitive_header_name(name: str) -> bool:
-    """Return True if an HTTP header name denotes credentials, tokens, cookies, or session keys."""
-    if not isinstance(name, str):
-        return False
-    low = name.strip().lower()
-    if not low:
-        return False
-    if low in _SENSITIVE_HEADER_NAMES or low in SENSITIVE_CUSTOM_HEADERS:
-        return True
-    return any(marker in low for marker in _SENSITIVE_HEADER_MARKERS)
+_strip_host_brackets_and_zone = strip_host_brackets_and_zone
 SAFE_REPLAY_HEADERS = frozenset(
     {
         "accept",
@@ -198,101 +182,14 @@ def validate_custom_headers(
     return cleaned
 
 
-_METADATA_NETWORKS = (
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("fe80::/10"),
-    ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("fd00:ec2::254/128"),
-)
-_UNSPECIFIED_V4 = ipaddress.ip_network("0.0.0.0/8")
-_LOOPBACK_NETWORKS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("::1/128"),
-)
-_PRIVATE_NETWORKS = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("fc00::/7"),
-)
-_RESERVED_NETWORKS = (
-    ipaddress.ip_network("240.0.0.0/4"),
-    ipaddress.ip_network("255.255.255.255/32"),
-    ipaddress.ip_network("192.0.0.0/24"),
-    ipaddress.ip_network("198.18.0.0/15"),
-    ipaddress.ip_network("::ffff:0:0:0/96"),
-    ipaddress.ip_network("64:ff9b::/96"),
-    ipaddress.ip_network("64:ff9b:1::/48"),
-    ipaddress.ip_network("100::/64"),
-    ipaddress.ip_network("2001::/32"),
-    ipaddress.ip_network("2002::/16"),
-)
-
-
-def _strip_host_brackets_and_zone(raw_host: str) -> str:
-    host = str(raw_host or "").strip().lower().rstrip(".")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
-    if "%" in host:
-        host = host.split("%", 1)[0]
-    return host
-
-
-def parse_ip_literal(
-    raw_host: str,
-) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, bool] | None:
-    """Parse canonical or obfuscated IP literal; returns (ip_obj, is_canonical) or None."""
-    cleaned = _strip_host_brackets_and_zone(raw_host)
-    if not cleaned:
-        return None
-    try:
-        return ipaddress.ip_address(cleaned), True
-    except ValueError:
-        pass
-    try:
-        packed = socket.inet_aton(cleaned)
-        return ipaddress.IPv4Address(packed), False
-    except OSError:
-        return None
-
-
-def unwrap_ip_address(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Unwrap IPv4-mapped IPv6 addresses to their IPv4 address."""
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return ip_obj.ipv4_mapped
-    return ip_obj
-
-
 def classify_ip_address(
     ip_str: str,
 ) -> tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """Classify an IP address into SSRF policy categories."""
-    cleaned = _strip_host_brackets_and_zone(ip_str)
+    """Classify an IP address into SSRF policy categories using qwen_common."""
     try:
-        ip_obj = unwrap_ip_address(ipaddress.ip_address(cleaned))
+        return _common_classify_ip_address(ip_str)
     except ValueError as exc:
         raise SSRFBlockedError("Некорректный IP-адрес цели.") from exc
-
-    if any(ip_obj in net for net in _METADATA_NETWORKS):
-        return "link_local", ip_obj
-    if ip_obj.is_multicast:
-        return "multicast", ip_obj
-    if ip_obj.is_unspecified or (ip_obj.version == 4 and ip_obj in _UNSPECIFIED_V4):
-        return "unspecified", ip_obj
-    if any(ip_obj in net for net in _LOOPBACK_NETWORKS):
-        return "loopback", ip_obj
-    if any(ip_obj in net for net in _PRIVATE_NETWORKS):
-        return "private", ip_obj
-    if (
-        ip_obj.is_reserved
-        or any(ip_obj in net for net in _RESERVED_NETWORKS)
-        or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.is_site_local)
-        or not ip_obj.is_global
-    ):
-        return "reserved", ip_obj
-    return "public", ip_obj
 
 
 def default_ip_validator(host: str, ip_str: str) -> None:

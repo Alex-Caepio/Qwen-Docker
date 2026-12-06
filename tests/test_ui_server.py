@@ -57,6 +57,47 @@ from qwen_ui_server import docker_probe, llm_probe
 from qwen_ui_server.llm_probe import fetch_llm_models, probe_caido, probe_llm
 
 
+class _FakeProc:
+    """Configurable subprocess.Popen double for session supervisor tests."""
+
+    def __init__(
+        self,
+        cmd=None,
+        *,
+        stdout_lines: list[str] | tuple[str, ...] = (),
+        stderr_lines: list[str] | tuple[str, ...] = (),
+        rc: int | dict[str, int] = 0,
+        poll_none_until_stopped: bool = False,
+        on_spawn=None,
+        **kwargs,
+    ) -> None:
+        if on_spawn is not None:
+            on_spawn(cmd, kwargs)
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO("".join(stdout_lines))
+        self.stderr = io.StringIO("".join(stderr_lines))
+        self._rc = rc
+        self._poll_none_until_stopped = poll_none_until_stopped
+        self._done = False
+
+    def _current_rc(self) -> int:
+        return int(self._rc["rc"]) if isinstance(self._rc, dict) else int(self._rc)
+
+    def wait(self, timeout=None) -> int:
+        return self._current_rc()
+
+    def poll(self) -> int | None:
+        if self._poll_none_until_stopped and not self._done:
+            return None
+        return self._current_rc()
+
+    def terminate(self) -> None:
+        self._done = True
+
+    def kill(self) -> None:
+        self._done = True
+
+
 @pytest.fixture
 def isolated_controller(tmp_path):
     """Create an AppController isolated from repo SCOPE.md/caido.crt, serving real web/."""
@@ -342,27 +383,15 @@ class TestConcurrencyLifecycleAndSse:
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
             return types.SimpleNamespace(returncode=0, stdout="cid-1\n", stderr="")
 
-        class _FakeProc:
-            def __init__(self, *a, **kw):
-                self.stdin = io.StringIO()
-                self.stdout = io.StringIO('{"event":"ready","tools":["bash"]}\n')
-                self.stderr = io.StringIO("")
-                self._done = False
-
-            def wait(self, timeout=None):
-                return 0
-
-            def poll(self):
-                return 0 if self._done else None
-
-            def terminate(self):
-                self._done = True
-
-            def kill(self):
-                self._done = True
-
         monkeypatch.setattr(subprocess, "run", fake_run)
-        monkeypatch.setattr(subprocess, "Popen", _FakeProc)
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *a, **kw: _FakeProc(
+                stdout_lines=['{"event":"ready","tools":["bash"]}\n'],
+                poll_none_until_stopped=True,
+            ),
+        )
         monkeypatch.setattr(
             isolated_controller,
             "_probe_docker",
@@ -1969,6 +1998,18 @@ class TestStage3ReliabilityAndPerf:
         monkeypatch.setattr("qwen_ui_server.controller.probe_caido_http", fake_caido_http)
         monkeypatch.setattr(isolated_controller, "check_caido_token_exists", fake_check_token)
 
+        waiters_ready = threading.Event()
+        waiter_count = {"n": 0}
+        orig_cv_wait = isolated_controller._health_cv.wait
+
+        def tracked_cv_wait(*args, **kwargs):
+            waiter_count["n"] += 1
+            if waiter_count["n"] >= 2:
+                waiters_ready.set()
+            return orig_cv_wait(*args, **kwargs)
+
+        monkeypatch.setattr(isolated_controller._health_cv, "wait", tracked_cv_wait)
+
         results = []
 
         def run_refresh():
@@ -1979,7 +2020,7 @@ class TestStage3ReliabilityAndPerf:
         assert entered_probe.wait(timeout=2.0)
         threads[1].start()
         threads[2].start()
-        time.sleep(0.05)
+        assert waiters_ready.wait(timeout=2.0)
         release_probe.set()
         for t in threads:
             t.join(timeout=3.0)
@@ -3591,25 +3632,6 @@ class TestAssessmentRpcCancelAndSseSync:
         stdout_lines: list[str] = ['{"event":"ready","tools":["bash"]}\n']
         rc_holder = {"rc": 0}
 
-        class _FakeProc:
-            def __init__(self, cmd, **kwargs):
-                captured.append((list(cmd), dict(kwargs.get("env") or {})))
-                self.stdin = io.StringIO()
-                self.stdout = iter(list(stdout_lines))
-                self.stderr = iter([])
-
-            def wait(self, timeout=None):
-                return rc_holder["rc"]
-
-            def poll(self):
-                return rc_holder["rc"]
-
-            def terminate(self):
-                pass
-
-            def kill(self):
-                pass
-
         monkeypatch.setattr(
             isolated_controller,
             "_probe_docker",
@@ -3637,7 +3659,16 @@ class TestAssessmentRpcCancelAndSseSync:
                 stderr="",
             ),
         )
-        monkeypatch.setattr("qwen_ui_server.controller.subprocess.Popen", _FakeProc)
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.Popen",
+            lambda cmd, **kw: _FakeProc(
+                cmd,
+                stdout_lines=stdout_lines,
+                rc=rc_holder,
+                on_spawn=lambda c, k: captured.append((list(c), dict(k.get("env") or {}))),
+                **kw,
+            ),
+        )
 
         # 1. Natural exit (rc=0) rotates _assessment_tool_token and never leaks it in Popen args/env
         tok_before = isolated_controller._assessment_tool_token
@@ -3755,6 +3786,16 @@ class TestAssessmentRpcCancelAndSseSync:
         write_event.clear()
         entered_assessment.clear()
         release_assessment.clear()
+        send_attempted = threading.Event()
+        orig_send_rpc = isolated_controller._send_rpc_cmd
+
+        def tracked_send_rpc(*a, **kw):
+            try:
+                return orig_send_rpc(*a, **kw)
+            finally:
+                send_attempted.set()
+
+        monkeypatch.setattr(isolated_controller, "_send_rpc_cmd", tracked_send_rpc)
         isolated_controller._handle_rpc_event(
             1,
             {
@@ -3767,7 +3808,7 @@ class TestAssessmentRpcCancelAndSseSync:
         with isolated_controller._lock:
             isolated_controller._session_gen = 2
         release_assessment.set()
-        time.sleep(0.05)
+        assert send_attempted.wait(timeout=2.0)
         assert written == []
 
     def test_assessment_cancel_endpoint_and_cancel_turn_abort_active_assessment(
@@ -4799,24 +4840,6 @@ class TestP2BridgeDiagnosticsAndIntegrationGaps:
         )
         rc_holder = {"rc": 0}
 
-        class _FakeProc:
-            def __init__(self, cmd, **kwargs):
-                self.stdin = io.StringIO()
-                self.stdout = iter(['{"event":"ready","tools":["assessment_run"]}\n'])
-                self.stderr = iter([])
-
-            def wait(self, timeout=None):
-                return rc_holder["rc"]
-
-            def poll(self):
-                return rc_holder["rc"]
-
-            def terminate(self):
-                pass
-
-            def kill(self):
-                pass
-
         monkeypatch.setattr(
             ctrl,
             "_probe_docker",
@@ -4839,7 +4862,15 @@ class TestP2BridgeDiagnosticsAndIntegrationGaps:
                 stderr="",
             ),
         )
-        monkeypatch.setattr("qwen_ui_server.controller.subprocess.Popen", _FakeProc)
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.Popen",
+            lambda cmd, **kw: _FakeProc(
+                cmd,
+                stdout_lines=['{"event":"ready","tools":["assessment_run"]}\n'],
+                rc=rc_holder,
+                **kw,
+            ),
+        )
 
         payload = {"mode": "http", "url": "http://127.0.0.1:9999/", "scenarios": ["headers"]}
         with httpx.Client(trust_env=False, timeout=2.0) as client:
@@ -5842,7 +5873,9 @@ class TestP1ServerAssessmentAndSyncFixes:
             isolated_controller._handle_rpc_event(
                 7, {"event": "assessment_cancel", "request_id": "req-other"}
             )
-            time.sleep(0.03)
+            with isolated_controller._lock:
+                active_run = isolated_controller._assessment_coordinator.active_assessment
+            assert active_run is not None and not active_run["cancel_event"].is_set()
             assert not seen_cancel
 
             # Matching request_id cancels cleanly and syncs SSE metadata
@@ -5999,5 +6032,65 @@ class TestP1ServerAssessmentAndSyncFixes:
         assert st == 499
         assert "отмен" in payload["error"].lower()
         assert called == [("https://app.example.com/openapi.json", pre_cancel)]
+
+
+class TestP2ServerModularizationAndDiagnostics:
+    """Regression tests for Stage P2-A controller decomposition and bounded state."""
+
+    def test_p2_retired_secrets_bounded_deque_maxlen_512_and_dedup(
+        self, isolated_controller
+    ):
+        import collections
+
+        assert isinstance(isolated_controller._retired_secrets, collections.deque)
+        assert isolated_controller._retired_secrets.maxlen == 512
+
+        for idx in range(600):
+            isolated_controller.set_api_key(f"sk-rot-secret-{idx:04d}-xyz", provider="aimlapi")
+
+        assert len(isolated_controller._retired_secrets) == 512
+        assert "sk-rot-secret-0000-xyz" not in isolated_controller._retired_secrets
+        assert "sk-rot-secret-0598-xyz" in isolated_controller._retired_secrets
+
+        redacted = isolated_controller.redact_text(
+            "leak=sk-rot-secret-0598-xyz active=sk-rot-secret-0599-xyz"
+        )
+        assert "sk-rot-secret-0598-xyz" not in redacted
+        assert "sk-rot-secret-0599-xyz" not in redacted
+
+    def test_p2_assessment_coordinator_delegation_and_patch_hooks(
+        self, isolated_controller, monkeypatch
+    ):
+        from qwen_ui_server import controller as ctrl_mod
+
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        seen = []
+
+        def fake_api_runner(data, scope_text, *, cancel_event=None):
+            seen.append((data.get("url"), scope_text))
+            return {
+                "results": [{"scenario": "json_exposure", "status": "clear", "detail": "GET HTTP 200"}],
+                "findings": [],
+                "requests": 1,
+                "method": "GET",
+            }
+
+        monkeypatch.setattr(ctrl_mod, "run_api_assessment", fake_api_runner)
+        tok = isolated_controller._assessment_tool_token
+        assert isolated_controller.authorize_assessment_tool(tok) is True
+        isolated_controller.chat_assessment_rpm = 5
+        assert isolated_controller._assessment_coordinator.chat_assessment_rpm == 5
+
+        st, res = isolated_controller.run_http_assessment(
+            {"mode": "api", "url": "https://app.example.com/api/items", "checks": ["json_exposure"]},
+            source="chat",
+        )
+        assert st == 200
+        assert res["requests"] == 1
+        assert len(seen) == 1
+        assert "api" in isolated_controller.get_assessment_catalog()
+
 
 

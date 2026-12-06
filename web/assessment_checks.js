@@ -16,8 +16,16 @@ export function utf8ByteLength(text) {
   return new Blob([value]).size;
 }
 
-function finding(rule, severity, title, evidence, recommendation) {
-  return { rule, severity, title, evidence, recommendation };
+function finding(rule, severity, title, evidence, recommendation, { owasp_api = "", cwe = "" } = {}) {
+  return {
+    rule,
+    severity,
+    title,
+    evidence,
+    recommendation,
+    ...(owasp_api ? { owasp_api } : {}),
+    ...(cwe ? { cwe } : {}),
+  };
 }
 
 function isObject(value) {
@@ -71,7 +79,8 @@ function checkHttp(input) {
           "medium",
           "HTML-ответ без Content Security Policy",
           "Content-Type указывает на HTML. Применяемый заголовок Content-Security-Policy отсутствует.",
-          "Настройте применяемую Content Security Policy с учётом ресурсов приложения."
+          "Настройте применяемую Content Security Policy с учётом ресурсов приложения.",
+          { owasp_api: "API8:2023", cwe: "CWE-693" }
         )
       );
     }
@@ -87,7 +96,8 @@ function checkHttp(input) {
           "low",
           "Не обнаружено ограничение встраивания HTML",
           "В заголовках отсутствуют frame-ancestors и распознаваемый X-Frame-Options.",
-          "Укажите разрешённые источники встраивания директивой frame-ancestors."
+          "Укажите разрешённые источники встраивания директивой frame-ancestors.",
+          { owasp_api: "API8:2023", cwe: "CWE-1021" }
         )
       );
     }
@@ -101,7 +111,8 @@ function checkHttp(input) {
         "low",
         "Отсутствует указание nosniff",
         "HTTP-ответ содержит Content-Type без распознаваемого X-Content-Type-Options: nosniff.",
-        "Установите X-Content-Type-Options: nosniff и проверьте корректность Content-Type."
+        "Установите X-Content-Type-Options: nosniff и проверьте корректность Content-Type.",
+        { owasp_api: "API8:2023", cwe: "CWE-693" }
       )
     );
   }
@@ -116,7 +127,8 @@ function checkHttp(input) {
         "low",
         "Cookie без флага Secure",
         `Строк Set-Cookie без флага Secure: ${missingSecure} из ${cookies.length}.`,
-        "Проверьте назначение cookie и установите Secure для cookie, используемых только через HTTPS."
+        "Проверьте назначение cookie и установите Secure для cookie, используемых только через HTTPS.",
+        { owasp_api: "API8:2023", cwe: "CWE-614" }
       )
     );
   }
@@ -127,7 +139,8 @@ function checkHttp(input) {
         "low",
         "Cookie без флага HttpOnly",
         `Строк Set-Cookie без флага HttpOnly: ${missingHttpOnly} из ${cookies.length}.`,
-        "Установите HttpOnly для сессионных cookie и других cookie, которым не нужен доступ из JavaScript."
+        "Установите HttpOnly для сессионных cookie и других cookie, которым не нужен доступ из JavaScript.",
+        { owasp_api: "API8:2023", cwe: "CWE-1004" }
       )
     );
   }
@@ -155,7 +168,8 @@ function checkDocker(input) {
           "high",
           "Включён привилегированный режим",
           `${prefix} HostConfig.Privileged включён.`,
-          "Отключите привилегированный режим и предоставьте контейнеру только необходимые права."
+          "Отключите привилегированный режим и предоставьте контейнеру только необходимые права.",
+          { cwe: "CWE-250" }
         )
       );
     }
@@ -167,7 +181,8 @@ function checkDocker(input) {
           "medium",
           "Контейнер использует пространство имён хоста",
           `${prefix} Режим host указан для сети, PID или IPC: ${hostNamespaces.join(", ")}.`,
-          "Оставьте отдельные пространства имён там, где контейнеру не требуется совместное использование с хостом."
+          "Оставьте отдельные пространства имён там, где контейнеру не требуется совместное использование с хостом.",
+          { cwe: "CWE-250" }
         )
       );
     }
@@ -185,7 +200,8 @@ function checkDocker(input) {
           "medium",
           "Добавлены расширенные Linux capabilities",
           `${prefix} HostConfig.CapAdd содержит как минимум одно расширенное право.`,
-          "Удалите capabilities, которые не требуются приложению. Предпочтите точечные разрешения."
+          "Удалите capabilities, которые не требуются приложению. Предпочтите точечные разрешения.",
+          { cwe: "CWE-250" }
         )
       );
     }
@@ -201,7 +217,8 @@ function checkDocker(input) {
           "medium",
           "Явно отключён профиль AppArmor или seccomp",
           `${prefix} В HostConfig.SecurityOpt установлен профиль unconfined.`,
-          "Используйте профиль Docker по умолчанию или предоставьте ограничивающий профиль для приложения."
+          "Используйте профиль Docker по умолчанию или предоставьте ограничивающий профиль для приложения.",
+          { cwe: "CWE-693" }
         )
       );
     }
@@ -221,7 +238,8 @@ function checkDocker(input) {
           "high",
           "Возможно монтирование сокета Docker",
           `${prefix} В Mounts обнаружен путь, оканчивающийся на docker.sock.`,
-          "Проверьте назначение пути и уберите прямой доступ к сокету Docker из контейнеров, которым он не нужен."
+          "Проверьте назначение пути и уберите прямой доступ к сокету Docker из контейнеров, которым он не нужен.",
+          { cwe: "CWE-732" }
         )
       );
     }
@@ -232,7 +250,8 @@ function checkDocker(input) {
           "low",
           "Корневая файловая система доступна на запись",
           `${prefix} HostConfig.ReadonlyRootfs отключён.`,
-          "По возможности включите режим только для чтения и выделите отдельные пути для записи."
+          "По возможности включите режим только для чтения и выделите отдельные пути для записи.",
+          { cwe: "CWE-732" }
         )
       );
     }
@@ -243,7 +262,8 @@ function checkDocker(input) {
           "medium",
           "Контейнер настроен на запуск от root",
           `${prefix} Config.User пуст или явно указывает root / UID 0.`,
-          "Задайте выделенного непривилегированного пользователя в образе или конфигурации запуска."
+          "Задайте выделенного непривилегированного пользователя в образе или конфигурации запуска.",
+          { cwe: "CWE-250" }
         )
       );
     }
@@ -278,7 +298,8 @@ function checkDependencies(input) {
         "medium",
         "Встречаются зависимости без ограничения версии",
         `Открытых спецификаций версий в dependencies, devDependencies и optionalDependencies: ${floating}.`,
-        "Укажите согласованные версии или диапазоны и фиксируйте разрешённые версии в lock-файле."
+        "Укажите согласованные версии или диапазоны и фиксируйте разрешённые версии в lock-файле.",
+        { cwe: "CWE-1104" }
       )
     );
   }
@@ -293,7 +314,8 @@ function checkDependencies(input) {
         "info",
         "В package.json указаны сценарии установки",
         `Объявленные сценарии жизненного цикла установки: ${lifecycle.join(", ")}.`,
-        "Просмотрите их команды при ревью сборки и запускайте установку с минимальными правами."
+        "Просмотрите их команды при ревью сборки и запускайте установку с минимальными правами.",
+        { cwe: "CWE-829" }
       )
     );
   }
@@ -305,7 +327,8 @@ function checkDependencies(input) {
         "info",
         "Менеджер пакетов явно не закреплён в манифесте",
         "В package.json нет заполненного поля packageManager.",
-        "Если команда фиксирует менеджер и его версию в манифесте, добавьте packageManager и соблюдайте ту же версию в CI."
+        "Если команда фиксирует менеджер и его версию в манифесте, добавьте packageManager и соблюдайте ту же версию в CI.",
+        { cwe: "CWE-1104" }
       )
     );
   }
@@ -317,6 +340,7 @@ function checkSource(input) {
     {
       id: "source.python.debug",
       severity: "medium",
+      cwe: "CWE-489",
       pattern: /\b(?:app|application)\.run\s*\([^#\n)]*\bdebug\s*=\s*True\b/,
       title: "Возможен запуск Python-приложения с включённым debug",
       recommendation: "Проверьте контекст запуска и отключите отладчик для развёрнутых экземпляров.",
@@ -324,6 +348,7 @@ function checkSource(input) {
     {
       id: "source.python.tls-verification",
       severity: "medium",
+      cwe: "CWE-295",
       pattern: /\b(?:verify\s*=\s*False|ssl\._create_unverified_context\s*\()/,
       title: "Возможное отключение проверки TLS-сертификатов",
       recommendation: "Проверьте вызов и настройте доверие к нужному CA с включённой проверкой сертификата.",
@@ -331,13 +356,14 @@ function checkSource(input) {
     {
       id: "source.python.bind-all-interfaces",
       severity: "info",
+      cwe: "CWE-1327",
       pattern: /\b(?:app|application)\.run\s*\([^#\n)]*\bhost\s*=\s*(['"])0\.0\.0\.0\1/,
       title: "Приложение может слушать все IPv4-интерфейсы",
-      recommendation: "Проверьте, какие интерфейсы нужны для развёртывания, и ограничьте доступ настройками сети.",
+      recommendation: "Проверьте, какие интерфейсы нужны для развёрнувания, и ограничьте доступ настройками сети.",
     },
   ];
   const lines = input.split(/\r?\n/);
-  return rules.flatMap(({ id, severity, pattern, title, recommendation }) => {
+  return rules.flatMap(({ id, severity, cwe, pattern, title, recommendation }) => {
     let total = 0;
     const sample = [];
     lines.forEach((line, index) => {
@@ -353,7 +379,8 @@ function checkSource(input) {
         severity,
         title,
         `Эвристика по строкам Python: ${sample.join(", ")}${total > sample.length ? ` (всего совпадений: ${total})` : ""}. Требуется ручная проверка контекста.`,
-        recommendation
+        recommendation,
+        { cwe }
       ),
     ];
   });

@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler
 
 import pytest
 
+from tests.assessment_test_helpers import local_http_server
 from qwen_ui_server import AppController
 from qwen_ui_server import assessment_runner
 from qwen_ui_server.assessment_runner import AssessmentInputError, run_access_comparison, run_assessment
@@ -981,8 +982,7 @@ def test_ssrf_literal_blocking_dns_pinning_and_scope_opt_ins(monkeypatch):
 
 
 def test_real_threading_http_server_loopback_and_localhost_pass():
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1000,12 +1000,8 @@ def test_real_threading_http_server_loopback_and_localhost_pass():
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        ip_url = f"http://127.0.0.1:{port}/empty"
+    with local_http_server(Handler) as (_server, base, port):
+        ip_url = f"{base}/empty"
         res_ip = run_access_comparison(
             {
                 "url": ip_url,
@@ -1025,10 +1021,6 @@ def test_real_threading_http_server_loopback_and_localhost_pass():
         )
         assert res_local["requests"] == 1
         assert res_local["results"][0]["status"] == "finding"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
 
 
 
@@ -1464,28 +1456,22 @@ def test_dynamic_per_read_socket_timeout_and_live_trickle_server(monkeypatch):
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), TrickleHandler)
-    port = server.server_port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        t0 = real_time.monotonic()
-        res_stall = run_assessment(
-            {"url": f"http://127.0.0.1:{port}/slow", "parameter": "q", "scenarios": ["reflection"]},
-            f"## Разрешённые цели\n- http://127.0.0.1:{port}/slow\n",
-            request_deadline_seconds=0.14,
-            deadline_seconds=0.35,
-        )
-        elapsed = real_time.monotonic() - t0
-        assert elapsed < 0.55
-        assert res_stall["results"][0]["status"] == "error"
-        assert "лимит" in res_stall["results"][0]["detail"].lower() or "таймаут" in res_stall["results"][0]["detail"].lower()
-        assert res_stall["results"][0]["diagnostics"]["status"] is None
-    finally:
-        release_stall.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+    with local_http_server(TrickleHandler) as (_server, base, _port):
+        try:
+            t0 = real_time.monotonic()
+            res_stall = run_assessment(
+                {"url": f"{base}/slow", "parameter": "q", "scenarios": ["reflection"]},
+                f"## Разрешённые цели\n- {base}/slow\n",
+                request_deadline_seconds=0.14,
+                deadline_seconds=0.35,
+            )
+            elapsed = real_time.monotonic() - t0
+            assert elapsed < 0.55
+            assert res_stall["results"][0]["status"] == "error"
+            assert "лимит" in res_stall["results"][0]["detail"].lower() or "таймаут" in res_stall["results"][0]["detail"].lower()
+            assert res_stall["results"][0]["diagnostics"]["status"] is None
+        finally:
+            release_stall.set()
 
 
 def test_active_and_access_diagnostics_owasp_cwe_and_zero_secrets(monkeypatch):
@@ -1643,8 +1629,7 @@ def test_active_and_access_diagnostics_owasp_cwe_and_zero_secrets(monkeypatch):
 
 
 def test_live_threading_server_multi_csp_and_mutating_methods():
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
 
     class LiveHandler(BaseHTTPRequestHandler):
         def _send(self, status, content_type, body, extra_headers=None):
@@ -1719,12 +1704,7 @@ def test_live_threading_server_multi_csp_and_mutating_methods():
         def log_message(self, *_args):
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), LiveHandler)
-    port = server.server_port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base = f"http://127.0.0.1:{port}"
+    with local_http_server(LiveHandler) as (_server, base, _port):
         scope = (
             f"## Разрешённые цели\n- {base}/\n"
             f"## Разрешённые изменения\n- {base}/reflect\n- {base}/admin/op\n"
@@ -1776,10 +1756,6 @@ def test_live_threading_server_multi_csp_and_mutating_methods():
         assert res_bfla["findings"][0]["cwe"] == "CWE-285"
         assert "owner-secret" not in json.dumps(res_bfla)
         assert "other-secret" not in json.dumps(res_bfla)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
 
 
 @pytest.mark.parametrize(
@@ -2143,6 +2119,256 @@ def test_p1_access_comparison_post_override_skip_error_capture_and_bvp_pairs(mon
     assert bvp_bola["baseline_status"] == 200
     assert bvp_bola["probe_status"] == 200
     assert bvp_bola["added_keys"] == []
+
+
+def test_p2_diff_json_nodes_traverses_arrays_and_nested_objects():
+    from qwen_ui_server.probe_diagnostics import json_key_diff
+
+    hdrs = {"content-type": "application/json"}
+    root_a = b'[{"id": 1, "role": "user"}]'
+    root_b = b'[{"id": 1, "role": "admin", "secret": "tok"}]'
+    added, removed, changed = json_key_diff(hdrs, root_a, hdrs, root_b)
+    assert added == ["[0].secret"]
+    assert removed == []
+    assert changed == ["[0].role"]
+
+    nested_a = b'{"items": [{"name": "a"}], "meta": [1, 2]}'
+    nested_b = b'{"items": [{"name": "b", "extra": true}], "meta": [1, 2, 3]}'
+    n_added, n_removed, n_changed = json_key_diff(hdrs, nested_a, hdrs, nested_b)
+    assert n_added == ["items[0].extra", "meta[2]"]
+    assert n_removed == []
+    assert n_changed == ["items[0].name"]
+
+
+def test_p2_scope_policy_parsed_once_and_public_helpers(monkeypatch):
+    from qwen_ui_server import scope_policy
+
+    calls = []
+    real_parse = scope_policy.parse_scope_policy
+
+    def counted_parse(scope_text):
+        calls.append(scope_text)
+        return real_parse(scope_text)
+
+    monkeypatch.setattr(scope_policy, "parse_scope_policy", counted_parse)
+    monkeypatch.setattr(assessment_runner, "parse_scope_policy", counted_parse)
+
+    class Client:
+        def open(self, request, timeout):
+            return FakeResponse(200, {"Content-Type": "application/json"}, b'{"ok": true}')
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n## Разрешённые изменения\n- https://staging.example.org/search\n"
+    res = run_assessment(
+        {
+            "url": "https://staging.example.org/search?q=one",
+            "scenarios": ["headers", "cors", "reflection", "sql_error"],
+            "parameter": "q",
+        },
+        scope,
+    )
+    assert res["requests"] >= 4
+    assert len(calls) == 1
+
+    calls.clear()
+    res_acc = run_access_comparison(
+        {
+            "url": "https://staging.example.org/search?id=1",
+            "other_url": "https://staging.example.org/search?id=2",
+            "request_method": "POST",
+            "parameter_location": "json",
+            "body": '{"id":"1"}',
+            "owner": {"authorization": "Bearer owner-tok-123456"},
+            "other": {"authorization": "Bearer other-tok-654321"},
+            "include_unauth": True,
+        },
+        scope,
+    )
+    assert res_acc["requests"] >= 2
+    assert len(calls) == 1
+    assert "api" in assessment_runner.get_assessment_catalog()
+
+
+def test_p2_run_assessment_setup_request_secrets_mutation_scope_and_baseline_budget(monkeypatch):
+    seen: list[tuple[str, str, dict, bytes]] = []
+    setup_tok = "dynamic-setup-secret-xyz987"
+    mode = {"ep": "search", "cap": 8}
+
+    class SetupClient:
+        def open(self, request, timeout):
+            hdrs = {k.lower(): v for k, v in request.header_items()}
+            seen.append((request.get_method(), request.full_url, hdrs, request.data or b""))
+            path = urlsplit(request.full_url).path
+            if path == "/login":
+                return FakeResponse(
+                    200,
+                    {"Content-Type": "application/json"},
+                    json.dumps({"ep": mode["ep"], "sess": setup_tok}).encode(),
+                )
+            body_text = (request.data or b"").decode("utf-8", "replace")
+            if "qwen-" in body_text or setup_tok in hdrs.get("authorization", ""):
+                return FakeResponse(200, {"Content-Type": "text/html"}, f"<div>{body_text}</div>".encode())
+            return FakeResponse(200, {"Content-Type": "text/html"}, b"<div>base</div>")
+
+    @contextmanager
+    def opener():
+        yield SetupClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = (
+        "## Разрешённые цели\n- https://staging.example.org/\n"
+        "## Разрешённые изменения\n- https://staging.example.org/api/search\n- https://staging.example.org/login\n"
+    )
+
+    # 1. Mutating POST with {{ep}} and {{sess}} substitutes into URL, header & body while scrubbing setup_tok
+    res_ok = run_assessment(
+        {
+            "url": "https://staging.example.org/api/{{ep}}",
+            "request_method": "POST",
+            "parameter_location": "json",
+            "body": '{"q":"seed","marker":"{{ep}}"}',
+            "parameter": "q",
+            "authorization": "Bearer {{sess}}",
+            "scenarios": ["reflection"],
+            "setup_request": {
+                "url": "https://staging.example.org/login",
+                "request_method": "POST",
+                "parameter_location": "json",
+                "body": '{"user":"alice"}',
+                "extract": {"ep": "ep", "sess": "sess"},
+            },
+        },
+        scope,
+    )
+    assert res_ok["requests"] == 3  # setup + baseline + reflection probe
+    assert any(
+        urlsplit(u).path == "/api/search" and hdrs.get("authorization") == f"Bearer {setup_tok}"
+        for _m, u, hdrs, _b in seen
+    )
+    assert setup_tok not in json.dumps(res_ok)
+
+    # 2. Post-substitution mutation_allowed check blocks POST when resolved path lacks mutation grant
+    seen.clear()
+    mode["ep"] = "ungranted-write"
+    res_denied = run_assessment(
+        {
+            "url": "https://staging.example.org/api/{{ep}}",
+            "request_method": "POST",
+            "parameter_location": "json",
+            "body": '{"q":"seed"}',
+            "parameter": "q",
+            "scenarios": ["reflection"],
+            "setup_request": {
+                "url": "https://staging.example.org/login",
+                "extract": {"ep": "ep"},
+            },
+        },
+        scope,
+    )
+    assert len(seen) == 1  # Only setup_request executed; post-substitution target was never hit
+    assert res_denied["results"][0]["status"] == "error"
+    assert "Разрешённые изменения" in res_denied["results"][0]["detail"]
+
+    # 3. setup_request exhausting MAX_HTTP_REQUESTS prevents even baseline fetch with deterministic error
+    seen.clear()
+    mode["ep"] = "search"
+    monkeypatch.setattr(assessment_runner, "MAX_HTTP_REQUESTS", 1)
+    res_cap = run_assessment(
+        {
+            "url": "https://staging.example.org/api/{{ep}}",
+            "scenarios": ["headers", "reflection"],
+            "parameter": "q",
+            "setup_request": {
+                "url": "https://staging.example.org/login",
+                "extract": {"ep": "ep"},
+            },
+        },
+        scope,
+    )
+    assert len(seen) == 1
+    assert res_cap["requests"] == 1
+    assert [r["status"] for r in res_cap["results"]] == ["error", "error"]
+    assert "Достигнут лимит 1 запросов" in res_cap["results"][0]["detail"]
+
+
+def test_p2_run_access_comparison_step_budget_and_mid_run_cancel(monkeypatch):
+    import threading
+
+    seen_calls: list[tuple[str, str, str]] = []
+    cancel_ev = threading.Event()
+    mode = {"cancel_on_second": False}
+
+    class AccessBudgetClient:
+        def open(self, request, timeout):
+            method = request.get_method()
+            path = urlsplit(request.full_url).path
+            auth = request.headers.get("Authorization", "")
+            seen_calls.append((method, path, auth))
+            if mode["cancel_on_second"] and len(seen_calls) >= 2:
+                cancel_ev.set()
+            if path == "/admin/fn" and auth == "Bearer owner-tok-1" and method == "POST":
+                return FakeResponse(200, {"Content-Type": "application/json"}, b'{"admin":true}')
+            if path == "/admin/fn" and auth == "Bearer other-tok-2" and method == "POST":
+                return FakeResponse(403, {"Content-Type": "application/json"}, b'{"error":"denied"}')
+            if path == "/admin/fn" and auth == "" and method == "POST":
+                return FakeResponse(200, {"Content-Type": "application/json"}, b'{"admin":true}')
+            if path == "/admin/fn" and method == "GET" and auth == "Bearer other-tok-2":
+                # Simulated verb-tampering bypass on GET fallback
+                return FakeResponse(200, {"Content-Type": "application/json"}, b'{"admin":true}')
+            if path == "/admin/fn-other":
+                return FakeResponse(200, {"Content-Type": "application/json"}, b'{"other":true}')
+            return FakeResponse(403, {"Content-Type": "application/json"}, b'{"error":"no"}')
+
+    @contextmanager
+    def opener():
+        yield AccessBudgetClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = (
+        "## Разрешённые цели\n- https://staging.example.org/\n"
+        "## Разрешённые изменения\n- https://staging.example.org/admin/fn\n- https://staging.example.org/admin/fn-other\n"
+    )
+    payload = {
+        "url": "https://staging.example.org/admin/fn",
+        "other_url": "https://staging.example.org/admin/fn-other",
+        "access_kind": "function",
+        "request_method": "POST",
+        "parameter_location": "json",
+        "body": '{"op":"list"}',
+        "include_unauth": True,
+        "verb_tampering": True,
+        "owner": {"authorization": "Bearer owner-tok-1"},
+        "other": {"authorization": "Bearer other-tok-2"},
+    }
+
+    res_full = run_access_comparison(payload, scope)
+    assert res_full["requests"] == 6
+    assert [c["role"] for c in res_full["comparison"]] == [
+        "owner",
+        "other",
+        "unauth",
+        "other_own",
+        "owner_on_other",
+        "other_verb_alt",
+    ]
+    assert "owner-tok-1" not in json.dumps(res_full)
+    assert "other-tok-2" not in json.dumps(res_full)
+    assert len(res_full["findings"]) >= 3
+
+    # Mid-run cancel_event stops immediately before executing remaining budget steps
+    seen_calls.clear()
+    cancel_ev.clear()
+    mode["cancel_on_second"] = True
+    res_cancelled = run_access_comparison(payload, scope, cancel_event=cancel_ev)
+    assert res_cancelled["requests"] == 2
+    assert res_cancelled["results"][0]["status"] == "error"
+    assert "отменена" in res_cancelled["results"][0]["detail"].lower()
+
 
 
 

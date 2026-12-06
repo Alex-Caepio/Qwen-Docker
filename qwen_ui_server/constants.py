@@ -64,17 +64,28 @@ WATCH_FILES = (
     "package.json",
     "package-lock.json",
     "qwen_client/__init__.py",
-    "qwen_client/assessment_tools.py",
     "qwen_client/app.py",
+    "qwen_client/approval.py",
+    "qwen_client/assessment_bounds.py",
+    "qwen_client/assessment_public.py",
+    "qwen_client/assessment_tools.py",
     "qwen_client/config.py",
     "qwen_client/history.py",
     "qwen_client/http_transport.py",
     "qwen_client/mcp_tools.py",
     "qwen_client/providers.py",
+    "qwen_client/raw_http_guard.py",
     "qwen_client/redaction.py",
     "qwen_client/rpc.py",
     "qwen_client/rpc_protocol.py",
+    "qwen_client/scope_policy.py",
+    "qwen_client/ssrf_guard.py",
     "qwen_client/tool_guardrails.py",
+    "qwen_ui_server/api_probes.py",
+    "qwen_ui_server/assessment_coordinator.py",
+    "qwen_ui_server/probe_diagnostics.py",
+    "qwen_ui_server/scope_policy.py",
+    "qwen_ui_server/setup_vars.py",
 )
 
 COMMON_DOCKER_FLAGS = (
@@ -222,3 +233,112 @@ def validate_api_key(key: str) -> bool:
     if not cleaned:
         return True
     return all(33 <= ord(ch) <= 126 for ch in cleaned)
+
+
+SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error", "header_injection", "template", "trace")
+PARAMETER_SCENARIO_ORDER = ("reflection", "redirect", "sql_error", "header_injection", "template")
+PARAMETER_SCENARIOS = frozenset(PARAMETER_SCENARIO_ORDER)
+GET_ONLY_SCENARIOS = ("headers", "cors", "trace")
+SUPPORTED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+MUTATING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+MUTATING_METHOD_SET = frozenset(MUTATING_METHODS)
+PARAMETER_LOCATIONS = ("query", "json", "form")
+ACCESS_KINDS = ("object", "function")
+MAX_HTTP_REQUESTS = 8
+MAX_ACCESS_REQUESTS = 7
+MAX_API_REQUESTS = 16
+MAX_OPENAPI_BYTES = MAX_OPENAPI_SPEC_BYTES
+MAX_CUSTOM_HEADERS = 16
+MAX_RESPONSE_BYTES = 128 * 1024
+MAX_URL_LENGTH = 2048
+MAX_REQUEST_BYTES = 16 * 1024
+DEFAULT_REQUEST_DEADLINE_SECONDS = 10.0
+DEFAULT_ASSESSMENT_DEADLINE_SECONDS = 30.0
+
+API_CHECKS = (
+    "json_exposure",
+    "graphql_schema",
+    "jwt_none",
+    "nosql_operator",
+    "mass_assignment",
+    "rate_limit",
+    "ssrf_probe",
+    "openapi_inventory",
+)
+API_MUTATING_CHECKS = ("nosql_operator", "mass_assignment")
+API_CHECK_LABELS = {
+    "json_exposure": "Чувствительные поля JSON и ошибки",
+    "graphql_schema": "GraphQL schema, suggestions и batching",
+    "jwt_none": "JWT alg=none",
+    "nosql_operator": "NoSQL-оператор",
+    "mass_assignment": "Массовое назначение (BOPLA)",
+    "rate_limit": "Ограничение частоты (Rate Limit)",
+    "ssrf_probe": "Безопасная проверка SSRF-параметра",
+    "openapi_inventory": "OpenAPI инвентаризация и схема",
+}
+API_CHECK_RULES = {
+    "json_exposure": ("api.sensitive-fields", "api.debug-error"),
+    "graphql_schema": (
+        "api.graphql-introspection",
+        "api.graphql-suggestions",
+        "api.graphql-batching",
+    ),
+    "jwt_none": ("api.jwt-none",),
+    "nosql_operator": ("api.nosql-operator",),
+    "mass_assignment": ("api.mass-assignment",),
+    "rate_limit": ("api.rate-limit-missing",),
+    "ssrf_probe": ("api.ssrf-surface",),
+    "openapi_inventory": (
+        "api.openapi-exposed",
+        "api.openapi-drift",
+        "api.undocumented-fields",
+    ),
+}
+API_CHECK_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "json_exposure": ("API3:2023", "CWE-200"),
+    "graphql_schema": ("API8:2023", "CWE-200"),
+    "jwt_none": ("API2:2023", "CWE-287"),
+    "nosql_operator": ("API8:2023", "CWE-943"),
+    "mass_assignment": ("API3:2023", "CWE-915"),
+    "rate_limit": ("API4:2023", "CWE-770"),
+    "ssrf_probe": ("API7:2023", "CWE-918"),
+    "openapi_inventory": ("API9:2023", "CWE-1059"),
+}
+RULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "active.csp": ("API8:2023", "CWE-693"),
+    "active.frame": ("API8:2023", "CWE-1021"),
+    "active.nosniff": ("API8:2023", "CWE-693"),
+    "active.cors": ("API8:2023", "CWE-942"),
+    "active.reflection": ("API8:2023", "CWE-79"),
+    "active.redirect": ("API8:2023", "CWE-601"),
+    "active.sql-error": ("API8:2023", "CWE-89"),
+    "active.header-injection": ("API8:2023", "CWE-113"),
+    "active.template": ("API8:2023", "CWE-1336"),
+    "active.trace": ("API8:2023", "CWE-693"),
+    "active.access-comparison": ("API1:2023", "CWE-639"),
+    "active.function-access": ("API5:2023", "CWE-285"),
+    "api.sensitive-fields": ("API3:2023", "CWE-200"),
+    "api.debug-error": ("API8:2023", "CWE-209"),
+    "api.graphql-introspection": ("API8:2023", "CWE-200"),
+    "api.graphql-suggestions": ("API8:2023", "CWE-209"),
+    "api.graphql-batching": ("API4:2023", "CWE-770"),
+    "api.jwt-none": ("API2:2023", "CWE-287"),
+    "api.nosql-operator": ("API8:2023", "CWE-943"),
+    "api.mass-assignment": ("API3:2023", "CWE-915"),
+    "api.rate-limit-missing": ("API4:2023", "CWE-770"),
+    "api.ssrf-surface": ("API7:2023", "CWE-918"),
+    "api.openapi-exposed": ("API9:2023", "CWE-200"),
+    "api.openapi-drift": ("API9:2023", "CWE-1059"),
+    "api.undocumented-fields": ("API3:2023", "CWE-200"),
+}
+SCENARIO_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "headers": ("API8:2023", "CWE-693"),
+    "cors": ("API8:2023", "CWE-942"),
+    "reflection": ("API8:2023", "CWE-79"),
+    "redirect": ("API8:2023", "CWE-601"),
+    "sql_error": ("API8:2023", "CWE-89"),
+    "header_injection": ("API8:2023", "CWE-113"),
+    "template": ("API8:2023", "CWE-1336"),
+    "trace": ("API8:2023", "CWE-693"),
+}
+JSON_ENVELOPE_KEYS = ("data", "item", "result", "results", "items", "user")

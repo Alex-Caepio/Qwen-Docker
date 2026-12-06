@@ -10,20 +10,19 @@ import time
 from typing import Any
 from urllib.parse import unquote, urlencode, urljoin, urlsplit, urlunsplit
 
-from .assessment_runner import (
+from .assessment_runner import fetch_http, format_fetch_error, open_http_client
+from .constants import DEFAULT_REQUEST_DEADLINE_SECONDS, JSON_ENVELOPE_KEYS, MAX_OPENAPI_BYTES
+from .http_client import SSRFBlockedError
+from .scope_policy import (
     AssessmentCancelled,
     AssessmentInputError,
-    DEFAULT_REQUEST_DEADLINE_SECONDS,
-    _fetch,
-    _format_fetch_error,
-    _in_scope,
-    _opener,
-    _origin,
-    _scoped_ip_policy,
-    _url,
-    _validate_target_ip_literal,
+    parse_scope_policy,
+    scoped_ip_policy,
+    target_in_scope,
+    url_origin as _origin,
+    validate_target_ip_literal,
+    validate_target_url as _url,
 )
-from .http_client import SSRFBlockedError
 
 try:  # Optional dependency; pure-stdlib YAML-subset parser works without PyYAML.
     import yaml as _pyyaml  # type: ignore
@@ -31,7 +30,6 @@ except ImportError:  # pragma: no cover - exercised when PyYAML is absent
     _pyyaml = None
 
 
-MAX_OPENAPI_BYTES = 512 * 1024
 _MAX_YAML_NODES = 25000
 _MAX_YAML_DEPTH = 32
 _MAX_YAML_ANCHORS = 32
@@ -41,7 +39,7 @@ _MAX_RESPONSE_FIELDS = 2000
 _HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _VERSION_SEGMENT_RE = re.compile(r"/(v\d+(?:\.\d+)?)(?=/|$)", re.IGNORECASE)
-_ENV_WRAPPERS = ("data", "item", "result", "results", "items", "user")
+_ENV_WRAPPERS = JSON_ENVELOPE_KEYS
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -1457,14 +1455,15 @@ def fetch_and_parse_openapi_spec(
     """Safely fetch an in-scope OpenAPI/Swagger spec URL under SSRF/size/deadline controls."""
     if cancel_event is not None and cancel_event.is_set():
         raise AssessmentCancelled("Проверка отменена")
+    policy = parse_scope_policy(scope_text)
     parsed = _url(spec_url)
-    if not _in_scope(parsed, scope_text):
+    if not target_in_scope(parsed, policy):
         raise AssessmentInputError("URL OpenAPI отсутствует в разделе «Разрешённые цели» файла SCOPE.md.")
-    _validate_target_ip_literal(parsed, scope_text)
+    validate_target_ip_literal(parsed, policy)
     overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
-    with _scoped_ip_policy(scope_text, parsed), _opener() as client:
+    with scoped_ip_policy(policy, parsed), open_http_client() as client:
         try:
-            status, headers, body = _fetch(
+            status, headers, body = fetch_http(
                 client,
                 spec_url,
                 "GET",
@@ -1478,7 +1477,7 @@ def fetch_and_parse_openapi_spec(
             raise AssessmentInputError(str(exc)) from exc
         except (OSError, ValueError, http.client.HTTPException) as exc:
             raise AssessmentInputError(
-                f"Не удалось загрузить OpenAPI-спецификацию: {_format_fetch_error(exc)}"
+                f"Не удалось загрузить OpenAPI-спецификацию: {format_fetch_error(exc)}"
             ) from exc
     if status >= 400:
         raise AssessmentInputError(f"Сервер вернул HTTP {status} при загрузке OpenAPI-спецификации.")

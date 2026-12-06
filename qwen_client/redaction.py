@@ -6,73 +6,42 @@ from datetime import datetime, timezone
 import email.utils
 import json
 import math
+import os
+from pathlib import Path
 import random
 import re
+import stat
+import threading
 import urllib.parse
 import httpx
 
 from qwen_common import (
     _SENSITIVE_HEADER_NAMES,
     _SENSITIVE_QUERY_KEYS,
+    SECRET_HEADER_WORDS as _SECRET_HEADER_WORDS,
+    SECRET_QUERY_WORDS as _SECRET_QUERY_WORDS,
+    is_sensitive_header_name,
+    is_sensitive_query_key,
+    parse_raw_http_head,
     redact_secret,
     redact_url_credentials,
     sanitize_headers,
 )
+from qwen_client.config import _sanitize_text, default_auth_home, get_client_override
 
 _SENSITIVE_HEADER_LOWER = _SENSITIVE_HEADER_NAMES
 _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS = frozenset(
     {"url", "request_method", "parameter_location", "content_type", "body", "raw_request"}
 )
-_QUERY_KEY_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
 _CUSTOM_HEADER_WORD_RE = re.compile(r"[A-Za-z0-9]+")
-_SECRET_QUERY_WORDS = frozenset(
-    {
-        "token",
-        "key",
-        "secret",
-        "auth",
-        "authorization",
-        "password",
-        "passwd",
-        "pwd",
-        "sig",
-        "signature",
-        "jwt",
-        "session",
-        "apikey",
-        "csrf",
-        "xsrf",
-        "cred",
-        "creds",
-        "credential",
-        "credentials",
-    }
-)
-_SECRET_HEADER_WORDS = frozenset(
-    {
-        "auth",
-        "authorization",
-        "token",
-        "key",
-        "apikey",
-        "secret",
-        "password",
-        "passwd",
-        "pwd",
-        "cookie",
-        "session",
-        "jwt",
-        "csrf",
-        "xsrf",
-        "bearer",
-        "signature",
-    }
-)
 _SECRET_COOKIE_WORDS = frozenset(
     _SECRET_HEADER_WORDS | {"sid", "sess", "sessid", "jsessionid", "phpsessid"}
 )
 _TRIVIAL_NON_SECRET_WORDS = frozenset({"true", "false", "null", "none"})
 _GENERIC_USERNAMES = frozenset({"user", "root", "test", "demo", "guest"})
+_CAIDO_TOKEN_MAX_BYTES = 65536
+_CAIDO_TOKEN_CACHE_LOCK = threading.Lock()
+_CAIDO_TOKEN_CACHE: dict[Path, tuple[int, int, tuple[str, ...]]] = {}
 
 
 def _redact_secret(text, secret=None) -> str:
@@ -271,22 +240,12 @@ def _retry_delay_seconds(resp, default_delay: float) -> float:
 
 def is_secret_query_param(raw_key: str) -> bool:
     """Return True if a query parameter name appears to carry credentials or tokens."""
-    unquoted = urllib.parse.unquote_plus(str(raw_key or "")).strip()
-    lowered = unquoted.lower()
-    if lowered in _SENSITIVE_QUERY_KEYS:
-        return True
-    words = [w.lower() for w in _QUERY_KEY_WORD_RE.findall(unquoted)]
-    return any(w in _SECRET_QUERY_WORDS for w in words)
+    return is_sensitive_query_key(raw_key)
 
 
 def is_secret_header_name(raw_name: str) -> bool:
     """Return True if an HTTP header name is sensitive or contains secret keywords."""
-    kl = str(raw_name or "").strip().lower()
-    if not kl:
-        return False
-    return kl in _SENSITIVE_HEADER_NAMES or any(
-        w in _SECRET_HEADER_WORDS for w in _CUSTOM_HEADER_WORD_RE.findall(kl)
-    )
+    return is_sensitive_header_name(raw_name)
 
 
 def _should_extract_bare_secret(val: str, *, min_len: int = 6, allow_alpha_word: bool = False) -> bool:
@@ -391,25 +350,18 @@ def collect_url_secrets(out: list[str], url_val: object) -> None:
 
 def collect_raw_request_secrets(out: list[str], raw_http: object) -> None:
     """Collect sensitive headers and request-line query secrets from a raw HTTP request."""
-    if not isinstance(raw_http, str) or not raw_http:
+    parsed_raw = parse_raw_http_head(raw_http, allow_leading_empty_lines=True)
+    if parsed_raw is None:
         return
-    lines = raw_http.lstrip("\r\n").splitlines()
-    if lines:
-        req_parts = lines[0].strip().split()
-        if len(req_parts) >= 2:
-            target = req_parts[1]
-            try:
-                q_str = urllib.parse.urlsplit(target).query
-            except ValueError:
-                q_str = target.split("?", 1)[1].split("#", 1)[0] if "?" in target else ""
-            if q_str:
-                collect_query_secrets(out, q_str)
-    for line in lines[1:]:
-        if line == "":
-            break
-        if ":" not in line:
-            continue
-        hdr_name, hdr_val = line.split(":", 1)
+    _req_line, _method, target, headers, _body = parsed_raw
+    if target:
+        try:
+            q_str = urllib.parse.urlsplit(target).query
+        except ValueError:
+            q_str = target.split("?", 1)[1].split("#", 1)[0] if "?" in target else ""
+        if q_str:
+            collect_query_secrets(out, q_str)
+    for hdr_name, hdr_val in headers:
         hdr_lower = hdr_name.strip().lower()
         if not is_secret_header_name(hdr_lower):
             continue
@@ -499,15 +451,155 @@ def redact_payload_strings(val, *, extra_secrets=()):
     return val
 
 
+def read_caido_tokens() -> tuple[str, ...]:
+    """Best-effort bounded, cached read of Caido accessToken and refreshToken for redaction."""
+    candidates: list[Path] = []
+    mod_home = get_client_override("home", None)
+    if mod_home:
+        candidates.append(Path(str(mod_home)))
+    env_home = (os.getenv("CAIDO_AUTH_HOME") or "").strip()
+    if env_home:
+        candidates.append(Path(env_home))
+    candidates.append(Path("/state/auth"))
+    candidates.append(Path(default_auth_home()))
+
+    seen: set[Path] = set()
+    for base in candidates:
+        if base in seen:
+            continue
+        seen.add(base)
+        token_path = base / ".caido-mcp" / "token.json"
+        try:
+            st = token_path.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _CAIDO_TOKEN_MAX_BYTES:
+            continue
+
+        with _CAIDO_TOKEN_CACHE_LOCK:
+            cached = _CAIDO_TOKEN_CACHE.get(token_path)
+            if (
+                cached is not None
+                and cached[0] == st.st_mtime_ns
+                and cached[1] == st.st_size
+            ):
+                if cached[2]:
+                    return cached[2]
+                continue
+
+        try:
+            with token_path.open("rb") as fh:
+                fst = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size > _CAIDO_TOKEN_MAX_BYTES:
+                    continue
+                raw_bytes = fh.read(_CAIDO_TOKEN_MAX_BYTES + 1)
+            if len(raw_bytes) > _CAIDO_TOKEN_MAX_BYTES:
+                continue
+            obj = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+
+        tokens: list[str] = []
+        if isinstance(obj, dict):
+            for field in ("accessToken", "refreshToken"):
+                tok = obj.get(field)
+                if isinstance(tok, str) and tok.strip():
+                    tokens.append(tok.strip())
+        tok_tuple = tuple(dict.fromkeys(tokens))
+        with _CAIDO_TOKEN_CACHE_LOCK:
+            _CAIDO_TOKEN_CACHE[token_path] = (fst.st_mtime_ns, fst.st_size, tok_tuple)
+        if tok_tuple:
+            return tok_tuple
+    return ()
+
+
+def read_caido_access_token() -> str:
+    """Best-effort read of Caido accessToken from known auth directories for redaction."""
+    tokens = read_caido_tokens()
+    return tokens[0] if tokens else ""
+
+
+def build_redaction_secrets(extra_secrets=()) -> tuple[str, ...]:
+    """Deduplicate non-empty extra_secrets combined with cached Caido tokens."""
+    items: list[str] = []
+    for item in extra_secrets or ():
+        if isinstance(item, str) and item.strip():
+            items.append(item.strip())
+    items.extend(read_caido_tokens())
+    return tuple(dict.fromkeys(items))
+
+
+def redact_arg_value(val, secrets: tuple[str, ...]):
+    """Recursively redact secrets and URL credentials in tool argument payloads for logs/RPC."""
+    if isinstance(val, str):
+        return redact_secret(val, extra_secrets=secrets)
+    if isinstance(val, dict):
+        out: dict = {}
+        for k, v in val.items():
+            if k == "_raw":
+                raw_val = redact_secret(str(v or ""), extra_secrets=secrets)
+                out[k] = _sanitize_text(raw_val)[:200]
+            else:
+                out[k] = redact_arg_value(v, secrets)
+        return out
+    if isinstance(val, list):
+        return [redact_arg_value(item, secrets) for item in val]
+    if isinstance(val, tuple):
+        return [redact_arg_value(item, secrets) for item in val]
+    return val
+
+
+def tool_start_args(
+    raw_args,
+    *,
+    redact_secrets=(),
+    precomputed_secrets: tuple[str, ...] | None = None,
+) -> dict:
+    """Return a JSON-safe, secret-redacted dict representation of raw_args for tool_start events."""
+    secrets = (
+        precomputed_secrets
+        if precomputed_secrets is not None
+        else build_redaction_secrets(redact_secrets)
+    )
+    if isinstance(raw_args, dict):
+        return redact_arg_value(raw_args, secrets)
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if stripped:
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return redact_arg_value(parsed, secrets)
+            except ValueError:
+                pass
+    safe_raw = redact_secret(str(raw_args), extra_secrets=secrets)
+    return {"_raw": _sanitize_text(safe_raw)[:200]}
+
+
+_build_redaction_secrets = build_redaction_secrets
+_read_caido_access_token = read_caido_access_token
+_read_caido_tokens = read_caido_tokens
+_redact_arg_value = redact_arg_value
+_tool_start_args = tool_start_args
+
+
 __all__ = [
+    "_build_redaction_secrets",
     "_extract_error_detail",
     "_raise_provider_error",
     "_raise_redacted_http_error",
+    "_read_caido_access_token",
+    "_read_caido_tokens",
+    "_redact_arg_value",
     "_redact_secret",
     "_retry_delay_seconds",
     "_safe_request_for_error",
     "_sanitize_request",
     "_sanitize_response_request",
+    "_tool_start_args",
+    "build_redaction_secrets",
     "collect_auth_value_secrets",
     "collect_cookie_value_secrets",
     "collect_custom_header_secrets",
@@ -517,5 +609,9 @@ __all__ = [
     "extract_assessment_secrets",
     "is_secret_header_name",
     "is_secret_query_param",
+    "read_caido_access_token",
+    "read_caido_tokens",
+    "redact_arg_value",
     "redact_payload_strings",
+    "tool_start_args",
 ]

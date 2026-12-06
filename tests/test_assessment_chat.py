@@ -22,28 +22,174 @@ from qwen_ui_server.assessment_runner import SCENARIOS  # noqa: E402
 from qwen_ui_server.docker_ops import build_client_container_cmd  # noqa: E402
 
 
+class _AsyncEventList(list):
+    """Thread-safe list that wakes async `wait_for` callers whenever events are appended."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ev: asyncio.Event | None = None
+
+    def _wake(self) -> None:
+        ev = self._ev
+        loop = self._loop
+        if ev is None or loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def append(self, item) -> None:
+        with self._lock:
+            super().append(item)
+            self._wake()
+
+    def clear(self) -> None:
+        with self._lock:
+            super().clear()
+            self._wake()
+
+    async def wait_for(self, predicate, *, timeout: float = 2.0) -> None:
+        loop = asyncio.get_running_loop()
+        if self._ev is None or self._loop is not loop:
+            self._loop = loop
+            self._ev = asyncio.Event()
+        deadline = loop.time() + timeout
+        while True:
+            with self._lock:
+                self._ev.clear()
+                if predicate(self):
+                    return
+            rem = deadline - loop.time()
+            if rem <= 0:
+                raise AssertionError(f"Timed out waiting for event; seen={list(self)}")
+            await asyncio.wait_for(self._ev.wait(), timeout=rem)
+
+
 class _TestPipeReader:
-    """Async line reader test double allowing dynamic push/eof injection."""
+    """Async line reader test double with thread-safe event wakeup (no polling sleep)."""
 
     def __init__(self, initial: list[dict] | None = None):
+        self._lock = threading.Lock()
         self._lines: list[str] = [json.dumps(obj) + "\n" for obj in (initial or [])]
         self._eof = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ev: asyncio.Event | None = None
+
+    def _wake(self) -> None:
+        ev = self._ev
+        loop = self._loop
+        if ev is None or loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
 
     def push(self, obj: dict) -> None:
-        self._lines.append(json.dumps(obj) + "\n")
+        self.push_raw(json.dumps(obj) + "\n")
+
+    def push_raw(self, raw_line: str) -> None:
+        with self._lock:
+            self._lines.append(raw_line)
+            self._wake()
 
     def push_eof(self) -> None:
-        self._eof = True
+        with self._lock:
+            self._eof = True
+            self._wake()
 
     async def readline(self) -> str:
-        while not self._lines:
-            if self._eof:
-                return ""
-            await asyncio.sleep(0.01)
-        return self._lines.pop(0)
+        loop = asyncio.get_running_loop()
+        if self._ev is None or self._loop is not loop:
+            self._loop = loop
+            self._ev = asyncio.Event()
+        while True:
+            with self._lock:
+                if self._lines:
+                    return self._lines.pop(0)
+                if self._eof:
+                    return ""
+                self._ev.clear()
+            await self._ev.wait()
 
     def close(self) -> None:
+        self.push_eof()
+
+
+class _ControllerStdin:
+    """In-memory writable stdin adapter forwarding complete JSON Lines into _TestPipeReader."""
+
+    closed = False
+
+    def __init__(self, pipe: _TestPipeReader, on_line=None):
+        self._pipe = pipe
+        self._buf = ""
+        self._on_line = on_line
+
+    def write(self, data: str) -> int:
+        self._buf += data
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if line.strip():
+                obj = json.loads(line)
+                self._pipe.push(obj)
+                if self._on_line is not None:
+                    self._on_line(obj)
+        return len(data)
+
+    def flush(self) -> None:
         pass
+
+
+class _FakeHttpxResponse:
+    """Lightweight httpx.Response stand-in supporting configurable text/json/errors."""
+
+    def __init__(self, status_code: int, text: str = "", json_val=None, json_exc: Exception | None = None):
+        self.status_code = status_code
+        self.text = text
+        self._json_val = json_val
+        self._json_exc = json_exc
+
+    def json(self):
+        if self._json_exc is not None:
+            raise self._json_exc
+        return self._json_val
+
+
+def _make_fake_httpx_client(response: _FakeHttpxResponse):
+    """Return an httpx.AsyncClient drop-in returning `response` from `.post()`."""
+
+    class _FakeHttpxClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, *a, **kw):
+            return response
+
+    return _FakeHttpxClient
 
 
 @pytest.fixture
@@ -201,7 +347,7 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
 
 
 def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
-    events = []
+    events = _AsyncEventList()
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
@@ -259,10 +405,7 @@ def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
 
         # Prompt 1: assessment_catalog runs via live RPC, assessment_run emits assessment_request
         pipe.push({"cmd": "prompt", "text": "run 1"})
-        for _ in range(100):
-            if any(e.get("event") == "assessment_catalog_request" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assessment_catalog_request" for e in evs))
         cat_ev = next(e for e in events if e.get("event") == "assessment_catalog_request")
         pipe.push(
             {
@@ -272,10 +415,7 @@ def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
                 "payload": {"version": 2, "api": {"checks": list(API_CHECKS)}, "live": True},
             }
         )
-        for _ in range(100):
-            if any(e.get("event") == "assessment_request" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assessment_request" for e in evs))
         tr_cat = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "c_cat")
         assert tr_cat["is_error"] is False
         assert json.loads(tr_cat["output"])["live"] is True
@@ -289,25 +429,16 @@ def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
                 "payload": {"results": [{"scenario": "headers", "status": "clear", "detail": "ok"}], "findings": [], "requests": 1},
             }
         )
-        for _ in range(100):
-            if any(e.get("event") == "tool_result" and e.get("id") == "c_ok" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "tool_result" and e.get("id") == "c_ok" for e in evs))
         tr_ok = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "c_ok")
         assert tr_ok["is_error"] is False
         assert json.loads(tr_ok["output"])["requests"] == 1
 
         # Prompt 2: non-200 status (409) marks tool_result as error
-        for _ in range(100):
-            if any(e.get("event") == "status" and e.get("state") == "idle" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "status" and e.get("state") == "idle" for e in evs))
         events.clear()
         pipe.push({"cmd": "prompt", "text": "run 2"})
-        for _ in range(100):
-            if any(e.get("event") == "assessment_request" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assessment_request" for e in evs))
         req_ev2 = next(e for e in events if e.get("event") == "assessment_request")
         pipe.push(
             {
@@ -317,10 +448,7 @@ def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
                 "payload": {"error": "Другая проверка уже выполняется."},
             }
         )
-        for _ in range(100):
-            if any(e.get("event") == "tool_result" and e.get("id") == "c_err" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "tool_result" and e.get("id") == "c_err" for e in evs))
         tr_err = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "c_err")
         assert tr_err["is_error"] is True
         assert "Другая проверка" in tr_err["output"]
@@ -349,7 +477,7 @@ def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
 
 
 def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
-    events = []
+    events = _AsyncEventList()
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
@@ -366,7 +494,7 @@ def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
         def chat_fn(h, registry, on_delta=None):
             if any(item.get("role") == "tool" for item in h):
                 return {"role": "assistant", "content": "ok after cancel"}
-            if len(h) == 2 and h[-1]["content"] == "after":
+            if h and h[-1].get("content") == "after":
                 return {"role": "assistant", "content": "recovered"}
             return {
                 "role": "assistant",
@@ -392,26 +520,17 @@ def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
             )
         )
         pipe.push({"cmd": "prompt", "text": "slow"})
-        for _ in range(100):
-            if any(e.get("event") == "assessment_request" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assessment_request" for e in evs))
         req_id = next(e["request_id"] for e in events if e.get("event") == "assessment_request")
 
         # Cancel mid-assessment -> cancels pending future & turn, ignores late result
         pipe.push({"cmd": "cancel"})
-        for _ in range(100):
-            if any(e.get("event") == "cancelled" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "cancelled" for e in evs))
         assert any(e.get("event") == "cancelled" for e in events)
 
         pipe.push({"cmd": "assessment_result", "request_id": req_id, "status": 200, "payload": {"results": []}})
         pipe.push({"cmd": "prompt", "text": "after"})
-        for _ in range(100):
-            if any(e.get("event") == "assistant" and e.get("content") == "recovered" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assistant" and e.get("content") == "recovered" for e in evs))
         assert not any(e.get("event") == "error" for e in events)
         pipe.push({"cmd": "quit"})
         await asyncio.wait_for(rpc_task, timeout=2.0)
@@ -442,10 +561,7 @@ def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
             )
         )
         pipe.push({"cmd": "prompt", "text": "eof test"})
-        for _ in range(100):
-            if any(e.get("event") == "assessment_request" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assessment_request" for e in evs))
         pipe.push_eof()
         await asyncio.wait_for(rpc_task, timeout=2.0)
         assert not any(e.get("event") == "cancelled" for e in events)
@@ -456,7 +572,7 @@ def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
 
 def test_app_main_registers_rpc_assessment_tools_and_wires_dispatcher(monkeypatch):
     monkeypatch.setenv("QWEN_ASSESSMENT_RPC", "1")
-    events = []
+    events = _AsyncEventList()
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(config, "_emit", events.append)
@@ -519,10 +635,7 @@ def test_app_main_registers_rpc_assessment_tools_and_wires_dispatcher(monkeypatc
         main_task = asyncio.create_task(
             app.main(config.build_parser().parse_args(["--rpc", "--bypass-permissions", "--provider", "aimlapi"]))
         )
-        for _ in range(100):
-            if any(e.get("event") == "assessment_request" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assessment_request" for e in evs))
         req = next(e for e in events if e.get("event") == "assessment_request")
         pipe.push(
             {
@@ -532,10 +645,7 @@ def test_app_main_registers_rpc_assessment_tools_and_wires_dispatcher(monkeypatc
                 "payload": {"results": [{"scenario": "headers", "status": "clear", "detail": "ok"}], "findings": [], "requests": 1},
             }
         )
-        for _ in range(100):
-            if any(e.get("event") == "assistant" and e.get("content") == "done" for e in events):
-                break
-            await asyncio.sleep(0.01)
+        await events.wait_for(lambda evs: any(e.get("event") == "assistant" and e.get("content") == "done" for e in evs))
         pipe.push({"cmd": "quit"})
         rc = await asyncio.wait_for(main_task, timeout=2.0)
         assert rc == 0
@@ -897,26 +1007,9 @@ def test_pipe_rpc_end_to_end_with_app_controller(assessment_server):
     async def _scenario():
         pipe = _TestPipeReader()
 
-        class _ControllerStdin:
-            closed = False
-
-            def __init__(self):
-                self._buf = ""
-
-            def write(self, data: str) -> int:
-                self._buf += data
-                while "\n" in self._buf:
-                    line, self._buf = self._buf.split("\n", 1)
-                    if line.strip():
-                        pipe.push(json.loads(line))
-                return len(data)
-
-            def flush(self) -> None:
-                pass
-
         with ctrl._lock:
             ctrl._session_gen = 1
-            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin(pipe))
 
         disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
         disp.start()
@@ -1073,7 +1166,7 @@ def test_public_assessment_args_transparency_and_strict_bool():
 
 
 def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
-    events = []
+    events = _AsyncEventList()
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
@@ -1191,14 +1284,14 @@ def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
                         scope_text="## Разрешённые цели\n- https://example.org\n",
                     )
                 )
-                for _ in range(50):
-                    if any(e.get("event") == "approval_request" and e.get("id") == call_id for e in events):
-                        break
-                    await asyncio.sleep(0.01)
+                await events.wait_for(
+                    lambda evs: any(e.get("event") == "approval_request" and e.get("id") == call_id for e in evs),
+                    timeout=1.0,
+                )
                 assert any(e.get("event") == "approval_request" and e.get("id") == call_id for e in events), mut_args
                 # Even sending set_bypass=True mid-wait must NOT approve mutating assessment_run
                 pipe_m.push({"cmd": "set_bypass", "enabled": True})
-                await asyncio.sleep(0.05)
+                await events.wait_for(lambda evs: any(e.get("event") == "bypass_changed" for e in evs), timeout=1.0)
                 assert not task.done(), mut_args
                 assert executed == []
                 # Deny on odd indices, approve on even indices
@@ -1416,29 +1509,14 @@ def test_bounded_assessment_output_and_non_json_http_error(monkeypatch):
     assert json.loads(bounded_err)["error"].startswith("X")
 
     # Non-JSON HTTP errors propagate exact HTTP status codes cleanly
-    class _FakeResp:
-        def __init__(self, status_code: int, text: str):
-            self.status_code = status_code
-            self.text = text
-
-        def json(self):
-            raise ValueError("not json")
-
     for status_code, body_text in ((429, "Rate limit exceeded"), (502, "<html>Bad Gateway</html>")):
-        class _FakeAsyncClient:
-            def __init__(self, *a, **kw):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def post(self, *a, **kw):
-                return _FakeResp(status_code, body_text)
-
-        monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeAsyncClient)
+        monkeypatch.setattr(
+            assessment_tools.httpx,
+            "AsyncClient",
+            _make_fake_httpx_client(
+                _FakeHttpxResponse(status_code, body_text, json_exc=ValueError("not json"))
+            ),
+        )
         out, err = asyncio.run(
             assessment_tools.call_assessment_tool(
                 "assessment_run",
@@ -1491,17 +1569,14 @@ def test_schema_sync_live_catalog_fallback_and_p1_guardrails(monkeypatch):
             assert disp._pending_assessments == {}
 
             # Non-200 assessment_catalog_result also falls back cleanly to local CATALOG
-            cat_events = []
+            cat_events = _AsyncEventList()
             monkeypatch.setattr(assessment_tools, "_rpc_emit", cat_events.append)
             task_non200 = asyncio.create_task(
                 assessment_tools.call_assessment_tool(
                     "assessment_catalog", {}, ("rpc", 0), dispatcher=disp
                 )
             )
-            for _ in range(50):
-                if cat_events:
-                    break
-                await asyncio.sleep(0.01)
+            await cat_events.wait_for(bool, timeout=1.0)
             req_id = cat_events[0]["request_id"]
             disp._pending_assessments.pop(req_id).set_result((500, {"error": "boom"}))
             out_500, err_500 = await asyncio.wait_for(task_non200, timeout=1.0)
@@ -1770,27 +1845,10 @@ def test_bounded_assessment_json_preserves_owasp_cwe_and_compact_diagnostics(
 
         pipe = _TestPipeReader()
 
-        class _ControllerStdin:
-            closed = False
-
-            def __init__(self):
-                self._buf = ""
-
-            def write(self, data: str) -> int:
-                self._buf += data
-                while "\n" in self._buf:
-                    line, self._buf = self._buf.split("\n", 1)
-                    if line.strip():
-                        pipe.push(json.loads(line))
-                return len(data)
-
-            def flush(self) -> None:
-                pass
-
         with ctrl._lock:
             ctrl._session_gen = 1
             ctrl._session["status"] = "running"
-            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin(pipe))
 
         disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
         disp.start()
@@ -1864,27 +1922,10 @@ def test_lock_contention_409_and_token_rotation_through_call_assessment_tool(
             # Pipe RPC bridge also gets 409 error from AppController
             pipe = _TestPipeReader()
 
-            class _ControllerStdin:
-                closed = False
-
-                def __init__(self):
-                    self._buf = ""
-
-                def write(self, data: str) -> int:
-                    self._buf += data
-                    while "\n" in self._buf:
-                        line, self._buf = self._buf.split("\n", 1)
-                        if line.strip():
-                            pipe.push(json.loads(line))
-                    return len(data)
-
-                def flush(self) -> None:
-                    pass
-
             with ctrl._lock:
                 ctrl._session_gen = 1
                 ctrl._session["status"] = "running"
-                ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+                ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin(pipe))
 
             disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
             disp.start()
@@ -1938,7 +1979,7 @@ def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_end_to_end(
     ctrl, base = assessment_server
     ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
 
-    events: list[dict] = []
+    events = _AsyncEventList()
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(config, "SCOPE_PATH", ctrl.scope_path)
@@ -1951,9 +1992,14 @@ def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_end_to_end(
 
     started = threading.Event()
     host_cancelled = threading.Event()
+    runner_loop: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
+    started_async: dict[str, asyncio.Event | None] = {"ev": None}
+    done_async: dict[str, asyncio.Event | None] = {"ev": None}
 
     def slow_runner(body, scope_text, *, cancel_event=None):
         started.set()
+        if runner_loop["loop"] and started_async["ev"]:
+            runner_loop["loop"].call_soon_threadsafe(started_async["ev"].set)
         assert cancel_event is not None
         if cancel_event.wait(timeout=3.0):
             host_cancelled.set()
@@ -1970,31 +2016,24 @@ def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_end_to_end(
         return await assessment_tools.call_assessment_tool(name, arguments, ("rpc", 0))
 
     async def _scenario():
+        loop = asyncio.get_running_loop()
+        runner_loop["loop"] = loop
+        started_async["ev"] = asyncio.Event()
+        done_async["ev"] = asyncio.Event()
         pipe = _TestPipeReader()
         monkeypatch.setattr(rpc, "_AsyncLineReader", lambda _s: pipe)
 
-        class _ControllerStdin:
-            closed = False
-
-            def __init__(self):
-                self._buf = ""
-
-            def write(self, data: str) -> int:
-                self._buf += data
-                while "\n" in self._buf:
-                    line, self._buf = self._buf.split("\n", 1)
-                    if line.strip():
-                        pipe.push(json.loads(line))
-                return len(data)
-
-            def flush(self) -> None:
-                pass
+        def _on_controller_line(obj: dict) -> None:
+            if obj.get("cmd") == "assessment_result" and done_async["ev"] is not None:
+                loop.call_soon_threadsafe(done_async["ev"].set)
 
         with ctrl._lock:
             ctrl._session_gen = 1
             ctrl._session["status"] = "running"
             ctrl._session["phase"] = "running_tool"
-            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin())
+            ctrl._client_proc = types.SimpleNamespace(
+                stdin=_ControllerStdin(pipe, on_line=_on_controller_line)
+            )
 
         orig_emit = rpc_protocol._rpc_emit
 
@@ -2035,27 +2074,17 @@ def test_cancel_turn_aborts_inflight_rpc_pipe_assessment_end_to_end(
         )
         try:
             pipe.push({"cmd": "prompt", "text": "run slow check"})
-            for _ in range(200):
-                if started.is_set():
-                    break
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(started_async["ev"].wait(), timeout=2.0)
             assert started.is_set()
             assert ctrl._assessment_lock.locked()
 
             st_cancel, _ = ctrl.cancel_turn()
             assert st_cancel == 200
 
-            for _ in range(200):
-                if any(e.get("event") == "cancelled" for e in events) and host_cancelled.is_set():
-                    break
-                await asyncio.sleep(0.01)
+            await events.wait_for(lambda evs: any(e.get("event") == "cancelled" for e in evs), timeout=2.0)
+            await asyncio.wait_for(done_async["ev"].wait(), timeout=2.0)
             assert any(e.get("event") == "cancelled" for e in events)
             assert host_cancelled.is_set()
-
-            for _ in range(100):
-                if not ctrl._assessment_lock.locked():
-                    break
-                await asyncio.sleep(0.01)
             assert not ctrl._assessment_lock.locked()
         finally:
             pipe.push({"cmd": "quit"})
@@ -2098,18 +2127,6 @@ def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
         assert "JSON" in r_bad.json()["error"]
 
     # 2) call_assessment_tool HTTP error handling for malformed JSON / non-dict JSON / non-JSON error status
-    class _FakeResp:
-        def __init__(self, status_code: int, text: str, json_val=None, json_exc: Exception | None = None):
-            self.status_code = status_code
-            self.text = text
-            self._json_val = json_val
-            self._json_exc = json_exc
-
-        def json(self):
-            if self._json_exc is not None:
-                raise self._json_exc
-            return self._json_val
-
     cases = [
         (200, "{not json", None, ValueError("bad json"), "не JSON"),
         (200, "[]", [], None, "некорректный ответ"),
@@ -2118,20 +2135,13 @@ def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
         (503, "Service Unavailable", None, ValueError("no json"), "HTTP 503"),
     ]
     for status_code, body_text, json_val, json_exc, expected_sub in cases:
-        class _FakeClient:
-            def __init__(self, *a, **kw):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def post(self, *a, **kw):
-                return _FakeResp(status_code, body_text, json_val=json_val, json_exc=json_exc)
-
-        monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeClient)
+        monkeypatch.setattr(
+            assessment_tools.httpx,
+            "AsyncClient",
+            _make_fake_httpx_client(
+                _FakeHttpxResponse(status_code, body_text, json_val=json_val, json_exc=json_exc)
+            ),
+        )
         out, err = asyncio.run(
             assessment_tools.call_assessment_tool(
                 "assessment_run",
@@ -2143,7 +2153,7 @@ def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
         assert expected_sub in out
 
     # 3) RPC malformed JSON line on pipe emits error without crashing and non-dict payload returns error
-    events: list[dict] = []
+    events = _AsyncEventList()
     monkeypatch.setattr(rpc_protocol, "_rpc_emit", events.append)
     monkeypatch.setattr(assessment_tools, "_rpc_emit", events.append)
 
@@ -2152,12 +2162,9 @@ def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
         disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
         disp.start()
         try:
-            # Push raw malformed JSON line directly into _lines
-            pipe._lines.append("{not-valid-json\n")
-            for _ in range(50):
-                if any(e.get("event") == "error" for e in events):
-                    break
-                await asyncio.sleep(0.01)
+            # Push raw malformed JSON line via event-signaled raw helper
+            pipe.push_raw("{not-valid-json\n")
+            await events.wait_for(lambda evs: any(e.get("event") == "error" for e in evs), timeout=1.0)
             assert any(e.get("event") == "error" for e in events)
 
             task = asyncio.create_task(
@@ -2168,10 +2175,9 @@ def test_call_assessment_tool_malformed_json_and_non_json_error_statuses(
                     dispatcher=disp,
                 )
             )
-            for _ in range(50):
-                if any(e.get("event") == "assessment_request" for e in events):
-                    break
-                await asyncio.sleep(0.01)
+            await events.wait_for(
+                lambda evs: any(e.get("event") == "assessment_request" for e in evs), timeout=1.0
+            )
             req_id = next(e["request_id"] for e in events if e.get("event") == "assessment_request")
             pipe.push({"cmd": "assessment_result", "request_id": req_id, "status": 200, "payload": ["not-a-dict"]})
             out, is_err = await asyncio.wait_for(task, timeout=1.0)
@@ -2347,40 +2353,26 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
     assert "turn_hdr_secret_666" not in session_secrets
 
     # End-to-end ContextVar secret propagation through _handle_tool_call -> call_assessment_tool -> _bounded_assessment_json
-    class _FakeResp:
-        status_code = 200
-        text = ""
-
-        @staticmethod
-        def json():
-            return {
-                "results": [],
-                "findings": [
-                    {
-                        "rule": "api.sensitive-fields",
-                        "severity": "info",
-                        "title": "Pre-clip leak",
-                        "evidence": ("Z" * 265) + "sk-session-llm-key-extra-suffix",
-                        "recommendation": "R" * 100,
-                    }
-                ],
-                "extra": "x" * 3900,
-            }
-
-    class _FakeHttpClient:
-        def __init__(self, *a, **kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def post(self, *a, **kw):
-            return _FakeResp()
-
-    monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeHttpClient)
+    fake_preclip_resp = _FakeHttpxResponse(
+        200,
+        "",
+        json_val={
+            "results": [],
+            "findings": [
+                {
+                    "rule": "api.sensitive-fields",
+                    "severity": "info",
+                    "title": "Pre-clip leak",
+                    "evidence": ("Z" * 265) + "sk-session-llm-key-extra-suffix",
+                    "recommendation": "R" * 100,
+                }
+            ],
+            "extra": "x" * 3900,
+        },
+    )
+    monkeypatch.setattr(
+        assessment_tools.httpx, "AsyncClient", _make_fake_httpx_client(fake_preclip_resp)
+    )
 
     async def _call_via_bridge(name, args):
         return await assessment_tools.call_assessment_tool(name, args, ("tok", 9999))
@@ -2422,7 +2414,7 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
     ) is not None
 
     # 5) Explicit approval denial while set_bypass=True races in never emits auto_approved=True
-    deny_events: list[dict] = []
+    deny_events = _AsyncEventList()
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", deny_events.append)
     monkeypatch.setattr(rpc_protocol, "_rpc_emit", deny_events.append)
     pipe_race = _TestPipeReader()
@@ -2457,10 +2449,10 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
                     scope_text="## Разрешённые цели\n- https://example.org\n",
                 )
             )
-            for _ in range(50):
-                if any(e.get("event") == "approval_request" and e.get("id") == "deny_race" for e in deny_events):
-                    break
-                await asyncio.sleep(0.01)
+            await deny_events.wait_for(
+                lambda evs: any(e.get("event") == "approval_request" and e.get("id") == "deny_race" for e in evs),
+                timeout=1.0,
+            )
             bypass_race["enabled"] = True
             pipe_race.push({"cmd": "approval", "id": "deny_race", "allow": False})
             msg_r, _ = await asyncio.wait_for(task, timeout=1.0)
@@ -2539,6 +2531,47 @@ def test_p1_timeout_emits_assessment_cancel_schema_sync_and_cred_helpers(monkeyp
     assert pub["has_owner_creds"] is False
     assert pub["has_other_creds"] is True
     assert "secret-o" not in json.dumps(pub, ensure_ascii=False)
+
+
+def test_bounded_assessment_json_preserves_higher_severity_findings():
+    """When size-trimming findings, drop low/info entries before medium/high/critical ones."""
+    from qwen_client import config as client_config
+
+    def make_finding(idx: int, severity: str, owasp: str, cwe: str) -> dict:
+        return {
+            "severity": severity,
+            "rule_id": f"rule.{severity}.{idx}",
+            "title": f"{severity.upper()} finding {idx} " + ("z" * 160),
+            "owasp": owasp,
+            "cwe": cwe,
+            "evidence": "E" * 240,
+            "recommendation": "R" * 160,
+        }
+
+    findings = [make_finding(i, "low", "API9:2023", "CWE-200") for i in range(22)]
+    findings.extend(make_finding(i, "info", "API9:2023", "CWE-200") for i in range(22))
+    findings.append(make_finding(99, "critical", "API1:2023", "CWE-639"))
+    findings.append(make_finding(98, "high", "API3:2023", "CWE-915"))
+    payload = {
+        "ok": True,
+        "mode": "api",
+        "target_url": "https://example.org/api/users",
+        "summary": {"total": len(findings)},
+        "results": [],
+        "findings": findings,
+    }
+    bounded_text = assessment_tools._bounded_assessment_json(payload)
+    assert len(bounded_text) <= client_config.TOOL_OUTPUT_MAX_CHARS
+    parsed = json.loads(bounded_text)
+    severities = [f.get("severity") for f in parsed["findings"]]
+    assert parsed["truncated"] is True
+    assert parsed["findings_total"] == len(findings)
+    assert len(parsed["findings"]) < len(findings)
+    assert "critical" in severities
+    assert "high" in severities
+    assert "info" not in severities
+    crit = next(f for f in parsed["findings"] if f.get("severity") == "critical")
+    assert crit["owasp"] == "API1:2023" and crit["cwe"] == "CWE-639"
 
 
 
