@@ -209,11 +209,24 @@ class TestRepoMetadataAndDockerfile:
         assert any("xauth" in entry for entry in lines), ".gitignore must exclude xauth files"
 
     def test_scope_example_uses_safe_placeholder_targets(self):
-        """SCOPE.md.example uses safe non-Caido placeholder targets."""
+        """SCOPE.md.example keeps optional ## Разрешённые цели commented out on fresh install without Caido/metadata gaps."""
+        from qwen_common import parse_scope_target_entries
+
         text = (REPO_ROOT / "SCOPE.md.example").read_text(encoding="utf-8")
         assert "127.0.0.1:8080" not in text
         assert "localhost:8080" not in text
         assert "caido" not in text.lower()
+        assert "# ## Разрешённые цели" in text
+        assert "169.254.0.0/16" in text
+        assert parse_scope_target_entries(text) == []
+        active_lines = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert "## Разрешённые цели" not in active_lines
+        assert "## Разрешённые изменения" not in active_lines
+        assert "## Разрешённые локальные адреса" not in active_lines
 
     def test_package_json_valid_and_private(self):
         """package.json is valid JSON, named, private, and defines JS check/test scripts."""
@@ -679,6 +692,9 @@ class TestStage2SecurityHardening:
         assert "LLM_NUM_PREDICT" not in readme
         assert "AIMLAPI_API_KEY" in readme
         assert "OPENAI_API_KEY" in readme
+        assert "169.254.0.0/16" in readme
+        assert "необязательн" in readme.lower()
+        assert "всегда требуют явного подтверждения пользователя, даже если включён режим" not in readme
         for removed_readme in (
             "--caido",
             "--caido-login",
@@ -1932,7 +1948,7 @@ class TestStage4DevExAndTooling:
                     == 403
                 )
 
-                # Metadata/private spec_url blocked by scope & SSRF guard
+                # Metadata/private spec_url blocked by optional scope allowlist & SSRF guard
                 for bad_url in (
                     "http://169.254.169.254/latest/meta-data/",
                     "http://10.0.0.1/openapi.json",
@@ -1944,6 +1960,24 @@ class TestStage4DevExAndTooling:
                         headers={"X-Qwen-Token": ctrl.token, "Origin": base},
                     )
                     assert r_ssrf.status_code == 400
+
+                # With default fresh-install SCOPE.md.example (commented optional targets), metadata/link-local SSRF stays blocked
+                ctrl.scope_path.write_text(
+                    (REPO_ROOT / "SCOPE.md.example").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                for meta_url in (
+                    "http://169.254.169.254/latest/meta-data/",
+                    "http://100.100.100.200/latest/meta-data/",
+                    "http://0.0.0.0/openapi.json",
+                    "http://[fe80::1]/openapi.json",
+                ):
+                    r_meta = client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_url": meta_url},
+                        headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+                    )
+                    assert r_meta.status_code == 400
         finally:
             srv.shutdown()
             srv.server_close()

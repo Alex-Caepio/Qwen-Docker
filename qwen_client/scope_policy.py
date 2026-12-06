@@ -41,6 +41,15 @@ def scope_has_targets_section(scope_text: str) -> bool:
     return scope_has_section(scope_text, _TARGET_SECTIONS)
 
 
+def scope_has_active_targets(scope_text: str) -> bool:
+    """Return True only when SCOPE.md defines an allowed-targets section with >= 1 valid target."""
+    if not scope_has_targets_section(scope_text):
+        return False
+    return bool(
+        parse_scope_target_entries(scope_text, section_headers=_TARGET_SECTIONS)
+    )
+
+
 def assessment_url_in_scope_targets(
     parsed: urllib.parse.SplitResult, scope_text: str
 ) -> bool:
@@ -55,5 +64,6 @@ __all__ = [
     "extract_allowed_scope_text",
     "get_read_scope_fn",
     "scope_allows_host",
+    "scope_has_active_targets",
     "scope_has_targets_section",
 ]

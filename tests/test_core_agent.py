@@ -2823,34 +2823,38 @@ class TestWave3Cleanup:
             ),
         )
 
+        # Public, loopback, and private targets allowed without ## allow private ips; optional SCOPE.md still enforced when non-empty
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://rebind-priv.example/api"},
+            scope_text="",
+        ) is None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://rebind-priv.example/api"},
+            scope_text="## Разрешённые цели\n# - https://other.example\n",
+        ) is None
         assert qtg._validate_tool_target_url(
             "assessment_run",
             {"url": "https://rebind-priv.example/api"},
             scope_text="## Разрешённые цели\n- https://rebind-priv.example/api\n",
+        ) is None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://other.example/api"},
+            scope_text="## Разрешённые цели\n- https://rebind-priv.example/api\n",
         ) is not None
         assert qtg._validate_tool_target_url(
             "assessment_run",
-            {"url": "https://rebind-priv.example/api"},
-            scope_text="## Разрешённые цели\n- https://rebind-priv.example/api\n## allow private ips\n- 10.0.0.0/8\n",
-        ) is None
-        # Hostname opt-in allows internal.example.local, while # comments and metadata remain blocked
-        assert qtg._validate_tool_target_url(
-            "assessment_run",
             {"url": "https://internal.example.local/api"},
-            scope_text="## Разрешённые цели\n- https://internal.example.local\n## Разрешённые локальные адреса\n- internal.example.local\n",
+            scope_text="## Разрешённые цели\n- https://internal.example.local\n",
         ) is None
         assert qtg._validate_tool_target_url(
             "assessment_run",
             {"url": "https://rebind-loop.example/api"},
-            scope_text=(
-                "# localhost 127.0.0.1 ::1\n"
-                "## Разрешённые цели\n"
-                "- http://127.0.0.1:3000\n"
-                "- https://rebind-loop.example/api\n"
-                "## Разрешённые локальные адреса\n"
-                "# - 127.0.0.1\n"
-            ),
-        ) is not None
+            scope_text="## Разрешённые цели\n- https://rebind-loop.example/api\n",
+        ) is None
+        # Cloud metadata and reserved/link-local SSRF remain blocked even with SCOPE.md opt-ins
         assert qtg._validate_tool_target_url(
             "assessment_run",
             {"url": "http://169.254.169.254/latest"},
@@ -3389,7 +3393,7 @@ class TestWave3Cleanup:
                 tr1 = next(e for e in emitted if e.get("event") == "tool_result" and e.get("id") == "man_1")
                 assert ts1["auto_approved"] is False and tr1["auto_approved"] is False
 
-                # B. Mutating assessment_run emits allow_bypass=False and ignores set_bypass=True
+                # B. Mutating assessment_run asks when Bypass is OFF (allow_bypass=True) and honors set_bypass=True
                 bypass_state["enabled"] = False
                 t2 = asyncio.create_task(
                     qtg._handle_tool_call(
@@ -3416,14 +3420,11 @@ class TestWave3Cleanup:
                         break
                     await asyncio.sleep(0.01)
                 app_ev_mut = next(e for e in emitted if e.get("event") == "approval_request" and e.get("id") == "mut_2")
-                assert app_ev_mut["allow_bypass"] is False
+                assert app_ev_mut["allow_bypass"] is True
                 pipe.push({"cmd": "set_bypass", "enabled": True})
-                await asyncio.sleep(0.05)
-                assert not t2.done()
-                pipe.push({"cmd": "approval", "id": "mut_2", "allow": True})
                 await asyncio.wait_for(t2, timeout=1.0)
                 ts2 = next(e for e in emitted if e.get("event") == "tool_start" and e.get("id") == "mut_2")
-                assert ts2["auto_approved"] is False
+                assert ts2["auto_approved"] is True
             finally:
                 await disp.close()
 
@@ -3717,17 +3718,28 @@ class TestWave3Cleanup:
         )
         assert fwd_err is not None and "169.254.169.254" in fwd_err
 
-        # IPv4-mapped IPv6 in raw Host checked cleanly against scope + SSRF guard
+        # IPv4-mapped IPv6 metadata in forwarded header stays blocked; Host mismatch on 127.0.0.1 still rejected
         v6_err = qtg._validate_tool_target_url(
             "assessment_run",
             {
                 "mode": "http",
                 "url": "https://example.org/api",
                 "scenarios": ["headers"],
-                "custom_headers": {"X-Forwarded-Host": "[::ffff:127.0.0.1]"},
+                "custom_headers": {"X-Forwarded-Host": "[::ffff:169.254.169.254]"},
             },
             scope_text="## Разрешённые цели\n- https://example.org\n",
         )
-        assert v6_err is not None
+        assert v6_err is not None and "169.254.169.254" in v6_err
+        host_mismatch_err = qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                "mode": "http",
+                "url": "https://example.org/api",
+                "scenarios": ["headers"],
+                "raw_request": "GET /api HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            },
+            scope_text="",
+        )
+        assert host_mismatch_err is not None and "Host" in host_mismatch_err
 
 

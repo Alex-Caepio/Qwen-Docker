@@ -211,6 +211,12 @@ class TestIndexHtmlCspAndA11y:
         assert main_script["attrs"].get("type") == "module"
         assert main_script["attrs"].get("src") in ("/assessment.js", "assessment.js")
         assert "ollama" not in html.lower()
+        assert "требуют точного URL в разделе «Разрешённые изменения»" not in html
+        assert "URL должен быть указан в разделе «Разрешённые цели»" not in html
+        assessment_js = (WEB_DIR / "assessment.js").read_text(encoding="utf-8")
+        assert "требует точного URL в разделе «Разрешённые изменения»" not in assessment_js
+        views_js = (WEB_DIR / "modules" / "views.js").read_text(encoding="utf-8")
+        assert "State-Changing" in views_js
         assert 'aria-live="polite"' in html and 'aria-atomic="true"' in html
 
 

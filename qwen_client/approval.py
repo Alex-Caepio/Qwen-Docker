@@ -10,10 +10,7 @@ import sys
 from qwen_common import redact_secret
 from qwen_client.assessment_tools import public_assessment_args
 from qwen_client.config import HISTORY_LIMIT, _sanitize_text, show as _default_show
-from qwen_client.raw_http_guard import (
-    is_mutating_assessment,
-    validate_tool_target_url,
-)
+from qwen_client.raw_http_guard import validate_tool_target_url
 from qwen_client.redaction import (
     build_redaction_secrets,
     extract_assessment_secrets,
@@ -212,8 +209,7 @@ async def _authorize_tool_call(
 ) -> tuple[bool, bool, bool]:
     """Run bypass/manual confirmation returning (allow, auto_approved, should_quit)."""
     is_auto_allowed = name == "assessment_catalog"
-    requires_manual = name == "assessment_run" and is_mutating_assessment(args)
-    allow_bypass = not requires_manual
+    allow_bypass = True
 
     if is_auto_allowed:
         if is_rpc:
@@ -246,11 +242,6 @@ async def _authorize_tool_call(
         _emit_tool_start(call_id, name, safe_args, auto_approved=auto_approved)
         return bool(allow), auto_approved, False
 
-    if requires_manual and bypass_state.get("enabled"):
-        _show_output(
-            "[Подтверждение] Изменяющая проверка требует ручного подтверждения: "
-            + name
-        )
     try:
         reply = await asyncio.to_thread(input, "Разрешить? [y/N] ")
         return reply.strip().lower() == "y", False, False

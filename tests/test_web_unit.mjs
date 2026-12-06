@@ -1050,7 +1050,8 @@ function installAssessmentDom(env) {
     ["assessment-scope-dirty-hint", "span", { hidden: true }, "assessment-scope-viewer"],
     ["assessment-scope-viewer-message", "p", {}, "assessment-scope-viewer"],
     ["assessment-scope-targets", "ul", {}, "assessment-scope-viewer"],
-    ["assessment-scope-mutations", "ul", {}, "assessment-scope-viewer"],
+    ["assessment-scope-mutations-wrap", "div", { hidden: true }, "assessment-scope-viewer"],
+    ["assessment-scope-mutations", "ul", {}, "assessment-scope-mutations-wrap"],
     ["assessment-scope-private-wrap", "div", { hidden: true }, "assessment-scope-viewer"],
     ["assessment-scope-private", "ul", {}, "assessment-scope-private-wrap"],
     ["assessment-scope-raw", "pre", {}, "assessment-scope-viewer"],
@@ -4479,6 +4480,7 @@ describe("assessment.js", () => {
     await new Promise((r) => setTimeout(r, 15));
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/staging\.example\.org\/api/);
     assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/staging\.example\.org\/api\/orders\/101/);
+    assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, false);
     assert.match(domEnv.byId.get("assessment-scope-private").textContent, /127\.0\.0\.1/);
     assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, false);
     assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
@@ -4497,6 +4499,11 @@ describe("assessment.js", () => {
     assert.equal(domEnv.byId.get("assessment-api-method").value, "PUT");
     assert.match(domEnv.byId.get("assessment-api-json-body").value, /"status": "shipped"/);
     assert.equal(domEnv.byId.get("assessment-api-field").value, "status");
+    assert.match(domEnv.byId.get("assessment-api-hints").textContent, /может изменить состояние цели/);
+    assert.equal(
+      domEnv.byId.get("assessment-api-hints").textContent.includes("Разрешённые изменения"),
+      false
+    );
 
     domEnv.byId.get("assessment-openapi-fill-active").click();
     assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/api/orders/101?expand=items");
@@ -4787,7 +4794,15 @@ describe("assessment.js", () => {
 
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/live-sse\.example\.org\/api/);
     assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/live-sse\.example\.org\/api\/items/);
+    assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, false);
+    assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, true);
     assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
+
+    domEnv.byId.get("assessment-scope-refresh").click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /Не ограничено/);
+    assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, true);
+    assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, true);
   });
 
   it("preserves and renders non-error detail, diagnostics, comparison, and OWASP/CWE across asset switches & checkedReport", async () => {

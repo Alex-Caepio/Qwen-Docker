@@ -261,11 +261,11 @@ export function buildSpecSummaryElement(specSummary) {
 export function renderScopeViewerElements(el, scopeDoc) {
   const content = typeof scopeDoc?.content === "string" ? scopeDoc.content : "";
   const parsed = parseScopeSections(content);
-  const fillList = (listEl, entries) => {
+  const fillList = (listEl, entries, emptyText = "Нет записей") => {
     if (!listEl) return;
     if (!entries.length) {
       const li = document.createElement("li");
-      li.textContent = "Нет записей";
+      li.textContent = emptyText;
       listEl.replaceChildren(li);
       return;
     }
@@ -277,8 +277,15 @@ export function renderScopeViewerElements(el, scopeDoc) {
       })
     );
   };
-  fillList(el("scope-targets"), parsed.targets);
+  fillList(
+    el("scope-targets"),
+    parsed.targets,
+    "Не ограничено (разрешены публичные и локальные/частные HTTP(S)-адреса)"
+  );
   fillList(el("scope-mutations"), parsed.mutations);
+  if (el("scope-mutations-wrap")) {
+    el("scope-mutations-wrap").hidden = parsed.mutations.length === 0;
+  }
   fillList(el("scope-private"), parsed.privateIps);
   if (el("scope-private-wrap")) {
     el("scope-private-wrap").hidden = parsed.privateIps.length === 0;

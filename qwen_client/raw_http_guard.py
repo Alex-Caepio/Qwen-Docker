@@ -8,7 +8,7 @@ import urllib.parse
 from qwen_common import parse_raw_http_head, safe_url_path, strip_host_port
 from qwen_client.scope_policy import (
     assessment_url_in_scope_targets,
-    scope_has_targets_section,
+    scope_has_active_targets,
 )
 from qwen_client.ssrf_guard import (
     build_assessment_ip_validator,
@@ -384,8 +384,8 @@ def validate_assessment_target_urls(
     if parse_err is not None or parsed_url is None:
         return parse_err
 
-    has_targets_section = scope_has_targets_section(scope_text)
-    if has_targets_section and not assessment_url_in_scope_targets(
+    has_active_targets = scope_has_active_targets(scope_text)
+    if has_active_targets and not assessment_url_in_scope_targets(
         parsed_url, scope_text
     ):
         return (
@@ -414,23 +414,15 @@ def validate_assessment_target_urls(
             raw_val,
             label,
             scope_text=scope_text,
-            has_targets_section=has_targets_section,
+            has_targets_section=has_active_targets,
         )
         if opt_err is not None:
             return opt_err
         parsed_extras[key] = parsed_opt
 
     all_parsed = (parsed_url, *parsed_extras.values())
-    scoped_targets = (
-        tuple(p for p in all_parsed if p is not None) if has_targets_section else ()
-    )
-    ip_validator, optin_hosts = build_assessment_ip_validator(
-        scope_text, *scoped_targets
-    )
-    explicit_localhost = any(
-        (p.hostname or "").lower().rstrip(".") == "localhost" for p in scoped_targets
-    )
-    policy = (ip_validator, optin_hosts, explicit_localhost)
+    ip_validator, optin_hosts = build_assessment_ip_validator(scope_text, *all_parsed)
+    policy = (ip_validator, optin_hosts, True)
 
     for parsed_target in all_parsed:
         if parsed_target is None:

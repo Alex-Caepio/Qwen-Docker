@@ -34,7 +34,6 @@ from .probe_diagnostics import (
 from .scope_policy import (
     AssessmentInputError,
     ScopePolicy,
-    mutation_allowed,
     target_in_scope,
     url_origin,
     validate_target_url,
@@ -946,15 +945,12 @@ def run_mass_assignment_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
             resolved_loc = ""
 
     def _can_cleanup_created(c_parsed) -> bool:
-        if mutation_allowed(c_parsed, ctx.policy):
-            return True
         base_p = parsed.path or "/"
         if not base_p.strip("/"):
             return False
         c_p = c_parsed.path or "/"
         return (
-            mutation_allowed(parsed, ctx.policy)
-            and url_origin(c_parsed) == url_origin(parsed)
+            url_origin(c_parsed) == url_origin(parsed)
             and target_in_scope(c_parsed, ctx.policy)
             and c_p.startswith(base_p.rstrip("/") + "/")
         )
@@ -1012,7 +1008,7 @@ def run_mass_assignment_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
                 c_st, _, _ = ctx.fetch(post_cleanup_target, "DELETE", read_body=False)
                 out.detail += f"; cleanup DELETE HTTP {c_st}"
             elif post_cleanup_skipped_scope:
-                out.detail += "; cleanup пропущен (URL вне «Разрешённые изменения»)"
+                out.detail += "; cleanup пропущен (Location вне дочернего пути или scope)"
         elif write_method in ("PUT", "PATCH") and ctx.remaining_budget() > 0:
             c_st, _, _ = ctx.fetch(
                 url,

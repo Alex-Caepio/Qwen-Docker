@@ -5693,4 +5693,70 @@ class TestP2ServerModularizationAndDiagnostics:
         assert "api" in isolated_controller.get_assessment_catalog()
 
 
+def test_optional_scope_policy_and_local_private_ip_ssrf_defaults():
+    from urllib.parse import urlsplit
+    from qwen_ui_server import http_client, scope_policy
+
+    # Public, loopback, and private IPs allowed by default without SCOPE.md opt-in
+    validator = scope_policy.build_scope_ip_validator("")
+    for host, ip_str in (
+        ("93.184.216.34", "93.184.216.34"),
+        ("localhost", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("::1", "::1"),
+        ("10.0.0.5", "10.0.0.5"),
+        ("172.16.5.4", "172.16.5.4"),
+        ("192.168.1.50", "192.168.1.50"),
+        ("fc00::1", "fc00::1"),
+        ("internal.local", "192.168.1.50"),
+    ):
+        http_client.default_ip_validator(host, ip_str)
+        validator(host, ip_str)
+
+    # Cloud metadata, link-local, unspecified, multicast, reserved, and obfuscated IPs remain blocked
+    for host, ip_str in (
+        ("169.254.169.254", "169.254.169.254"),
+        ("100.64.0.1", "100.64.0.1"),
+        ("fd00:ec2::254", "fd00:ec2::254"),
+        ("fe80::1", "fe80::1"),
+        ("0.0.0.0", "0.0.0.0"),
+        ("224.0.0.1", "224.0.0.1"),
+        ("240.0.0.1", "240.0.0.1"),
+        ("fec0::1", "fec0::1"),
+        ("metadata.google.internal", "127.0.0.1"),
+        ("0x7f000001", "127.0.0.1"),
+    ):
+        with pytest.raises(http_client.SSRFBlockedError):
+            http_client.default_ip_validator(host, ip_str)
+        with pytest.raises(http_client.SSRFBlockedError):
+            validator(host, ip_str)
+
+    # Plaintext credential host helper allows loopback & explicit private LAN IPs, rejects public/metadata/obfuscated
+    assert http_client.is_local_or_private_http_host("localhost") is True
+    assert http_client.is_local_or_private_http_host("192.168.1.50") is True
+    assert http_client.is_local_or_private_http_host("10.1.2.3") is True
+    assert http_client.is_local_or_private_http_host("fd12::1") is True
+    assert http_client.is_local_or_private_http_host("fd00:ec2::254") is False
+    assert http_client.is_local_or_private_http_host("0x7f000001") is False
+    assert http_client.is_local_or_private_http_host("app.example.com") is False
+
+    # Missing, empty, free-form, or empty-targets SCOPE.md allows valid paths & mutations
+    tgt = urlsplit("http://192.168.1.50:3000/api/orders")
+    for blank_scope in ("", "# Notes only\nTesting local app\n", "## Разрешённые цели\n# - http://other\n"):
+        assert scope_policy.target_in_scope(tgt, blank_scope) is True
+        assert scope_policy.mutation_allowed(tgt, blank_scope) is True
+
+    # Traversal path rejected regardless of optional scope
+    assert scope_policy.target_in_scope(urlsplit("http://192.168.1.50/api/../admin"), "") is False
+    assert scope_policy.mutation_allowed(urlsplit("http://192.168.1.50/api/%2e%2e/admin"), "") is False
+
+    # Populated ## Разрешённые цели works as optional allowlist for both reads and mutations
+    restricted = "## Разрешённые цели\n- http://192.168.1.50:3000/api/\n"
+    assert scope_policy.target_in_scope(tgt, restricted) is True
+    assert scope_policy.mutation_allowed(tgt, restricted) is True
+    assert scope_policy.target_in_scope(urlsplit("https://other.example.com/api"), restricted) is False
+    assert scope_policy.mutation_allowed(urlsplit("https://other.example.com/api"), restricted) is False
+
+
+
 

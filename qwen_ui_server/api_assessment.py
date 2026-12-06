@@ -127,7 +127,7 @@ def _prepare_request_state(
     cur_url_str = str(cur_data.get("url") or "")
     if needs_mut and not (deferred and "{{" in cur_url_str) and not mutation_allowed(cur_parsed, policy):
         raise AssessmentInputError(
-            f"Для {m if m in MUTATING_METHOD_SET else 'POST'}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+            "URL цели вне разрешённого scope (раздел «Разрешённые цели» SCOPE.md или некорректный путь)."
         )
 
     u_jwt = ""
@@ -200,7 +200,7 @@ def _prepare_request_state(
             and not mutation_allowed(cur_parsed, policy)
         ):
             raise AssessmentInputError(
-                f"Для {m if m in MUTATING_METHOD_SET else 'POST'}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+                "URL цели вне разрешённого scope (раздел «Разрешённые цели» SCOPE.md или некорректный путь)."
             )
 
     parsed_spec_obj = None

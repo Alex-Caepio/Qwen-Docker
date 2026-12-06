@@ -312,17 +312,8 @@ def test_http_sse_real_api_assessment_e2e(tmp_path):
     """Real HTTP API -> real run_api_assessment against ThreadingHTTPServer -> real SSE diagnostics/tags."""
     target_srv, target_thread, target_state, target_port = _start_target_server()
     ctrl = AppController(base_dir=tmp_path, token="e2e-ui-tok")
-    ctrl.scope_path.write_text(
-        (
-            "## Разрешённые цели\n"
-            f"- http://127.0.0.1:{target_port}/api/orders/search\n\n"
-            "## Разрешённые изменения\n"
-            f"- http://127.0.0.1:{target_port}/api/orders/search\n\n"
-            "## Разрешённые локальные адреса\n"
-            "- 127.0.0.1\n"
-        ),
-        encoding="utf-8",
-    )
+    # Empty SCOPE.md still permits loopback target and PATCH checks without ## Разрешённые изменения
+    ctrl.scope_path.write_text("", encoding="utf-8")
     ui_srv = create_http_server(ctrl, 0)
     ui_thread = threading.Thread(target=ui_srv.serve_forever, daemon=True)
     ui_thread.start()
@@ -431,13 +422,9 @@ def test_http_sse_real_access_comparison_e2e(tmp_path):
     """Real HTTP API -> real run_access_comparison against ThreadingHTTPServer -> real SSE retest metadata."""
     target_srv, target_thread, target_state, target_port = _start_target_server()
     ctrl = AppController(base_dir=tmp_path, token="e2e-access-tok")
+    # Loopback target permitted without ## Разрешённые локальные адреса; optional allowlist still works
     ctrl.scope_path.write_text(
-        (
-            "## Разрешённые цели\n"
-            f"- http://127.0.0.1:{target_port}/api/accounts/\n\n"
-            "## Разрешённые локальные адреса\n"
-            "- 127.0.0.1\n"
-        ),
+        f"## Разрешённые цели\n- http://127.0.0.1:{target_port}/api/accounts/\n",
         encoding="utf-8",
     )
     ui_srv = create_http_server(ctrl, 0)
@@ -608,15 +595,7 @@ def test_subprocess_os_pipe_rpc_assessment_and_cancel_e2e(tmp_path):
     """Real Python subprocess (_AsyncStdinDispatcher + assessment_tools) <-> AppController over OS pipes."""
     target_srv, target_thread, target_state, target_port = _start_target_server()
     ctrl = AppController(base_dir=tmp_path, token="e2e-pipe-tok", chat_assessment_rpm=20)
-    ctrl.scope_path.write_text(
-        (
-            "## Разрешённые цели\n"
-            f"- http://127.0.0.1:{target_port}/api/\n\n"
-            "## Разрешённые локальные адреса\n"
-            "- 127.0.0.1\n"
-        ),
-        encoding="utf-8",
-    )
+    # Missing SCOPE.md file on disk still permits local loopback target via OS pipes
     ui_srv = create_http_server(ctrl, 0)
     ui_thread = threading.Thread(target=ui_srv.serve_forever, daemon=True)
     ui_thread.start()
