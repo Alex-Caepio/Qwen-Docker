@@ -34,6 +34,11 @@ from qwen_client.mcp_tools import (
     build_playwright_args,
     call_mcp_tool,
 )
+from qwen_client.assessment_tools import (
+    TOOL_DEFINITIONS as ASSESSMENT_TOOL_DEFINITIONS,
+    call_assessment_tool,
+    load_assessment_runtime,
+)
 from qwen_client import providers as _providers
 from qwen_client.providers import (
     _apost_chat,
@@ -183,6 +188,7 @@ async def main(args=None) -> int:
         return 2
 
     _harden_process_secrets()
+    assessment_runtime = load_assessment_runtime()
 
     caido_url = _resolve_runtime_caido_url()
     auth_home = _resolve_runtime_auth_home()
@@ -193,6 +199,9 @@ async def main(args=None) -> int:
 
     async with AsyncExitStack() as stack:
         registry: dict = {}
+        if assessment_runtime is not None:
+            for name, definition in ASSESSMENT_TOOL_DEFINITIONS.items():
+                registry[name] = (None, definition)
         server_specs: dict[str, tuple] = {}
         server_handles: dict[str, tuple[asyncio.Event, asyncio.Task]] = {}
         all_owner_tasks: set[asyncio.Task] = set()
@@ -362,6 +371,8 @@ async def main(args=None) -> int:
             raise
 
         async def call_detailed(n: str, d: dict) -> tuple[str, bool]:
+            if n in ASSESSMENT_TOOL_DEFINITIONS and assessment_runtime is not None:
+                return await call_assessment_tool(n, d, assessment_runtime)
             return await call_mcp_tool(
                 registry,
                 n,
