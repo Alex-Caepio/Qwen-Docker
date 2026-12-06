@@ -4032,4 +4032,421 @@ class TestAssessmentRpcCancelAndSseSync:
         assert frames[1][1]["source"] == "chat"
 
 
+class TestP1HostAssessmentEndpoints:
+    """Tests for Wave 2 (P1) catalog, OpenAPI parse, chat rate limits, and SSE metadata."""
+
+    def test_assessment_catalog_endpoint_and_rpc_handler(
+        self, running_server, isolated_controller
+    ):
+        _, ctrl, base = running_server
+        with httpx.Client(trust_env=False) as client:
+            assert client.get(f"{base}/api/assessment/catalog").status_code == 403
+            assert (
+                client.get(
+                    f"{base}/api/assessment/catalog?token={ctrl.token}"
+                ).status_code
+                == 403
+            )
+            assert (
+                client.get(
+                    f"{base}/api/assessment/catalog",
+                    headers={
+                        "X-Qwen-Token": ctrl.token,
+                        "Origin": "https://evil.example",
+                    },
+                ).status_code
+                == 403
+            )
+
+            r_hdr = client.get(
+                f"{base}/api/assessment/catalog",
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_hdr.status_code == 200
+            catalog = r_hdr.json()
+            assert catalog["version"] == 2
+            assert set(("PUT", "PATCH", "DELETE")).issubset(
+                set(catalog["http"]["request_methods"])
+            )
+            for check_name in ("rate_limit", "ssrf_probe", "openapi_inventory"):
+                assert check_name in catalog["api"]["checks"]
+            assert "limits" in catalog
+
+            # Cookie auth honors Sec-Fetch-Site same-origin vs cross-site
+            assert client.get(f"{base}/?token={ctrl.token}").status_code == 200
+            assert (
+                client.get(
+                    f"{base}/api/assessment/catalog",
+                    headers={"Sec-Fetch-Site": "same-origin"},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.get(
+                    f"{base}/api/assessment/catalog",
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                ).status_code
+                == 403
+            )
+
+        # RPC assessment_catalog_request -> assessment_catalog_result
+        written: list[dict] = []
+
+        class _Pipe:
+            closed = False
+
+            def write(self, data):
+                written.append(json.loads(data))
+                return len(data)
+
+            def flush(self):
+                pass
+
+        with isolated_controller._lock:
+            isolated_controller._session_gen = 1
+            isolated_controller._session["status"] = "running"
+            isolated_controller._client_proc = types.SimpleNamespace(stdin=_Pipe())
+
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assessment_catalog_request", "request_id": ""}
+        )
+        isolated_controller._handle_rpc_event(
+            99, {"event": "assessment_catalog_request", "request_id": "stale-cat"}
+        )
+        assert written == []
+
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assessment_catalog_request", "request_id": "cat-1"}
+        )
+        assert len(written) == 1
+        assert written[0]["cmd"] == "assessment_catalog_result"
+        assert written[0]["request_id"] == "cat-1"
+        assert written[0]["status"] == 200
+        assert written[0]["payload"] == isolated_controller.get_assessment_catalog()
+
+    def test_openapi_parse_endpoint_spec_text_and_scoped_spec_url(
+        self, running_server
+    ):
+        _, ctrl, base = running_server
+        sample_spec = json.dumps(
+            {
+                "openapi": "3.0.3",
+                "info": {"title": "Orders API", "version": "1.2.0"},
+                "paths": {
+                    "/orders/{id}": {
+                        "get": {"summary": "Get order"},
+                        "put": {
+                            "summary": "Update order",
+                            "requestBody": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "status": {"type": "string", "example": "open"},
+                                                "qty": {"type": "integer"},
+                                            },
+                                        }
+                                    }
+                                }
+                            },
+                        },
+                    }
+                },
+            }
+        )
+
+        class _SpecHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/openapi.json":
+                    data = sample_spec.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        spec_srv = HTTPServer(("127.0.0.1", 0), _SpecHandler)
+        spec_port = spec_srv.server_address[1]
+        spec_thread = threading.Thread(
+            target=spec_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        spec_thread.start()
+        try:
+            ctrl.scope_path.write_text(
+                f"## Разрешённые цели\n- http://127.0.0.1:{spec_port}/\n",
+                encoding="utf-8",
+            )
+            with httpx.Client(trust_env=False) as client:
+                # Auth & bad input checks
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_text": sample_spec},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={},
+                        headers={"X-Qwen-Token": ctrl.token},
+                    ).status_code
+                    == 400
+                )
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_text": 123},
+                        headers={"X-Qwen-Token": ctrl.token},
+                    ).status_code
+                    == 400
+                )
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_text": "not valid openapi: [unclosed"},
+                        headers={"X-Qwen-Token": ctrl.token},
+                    ).status_code
+                    == 400
+                )
+                assert (
+                    client.post(
+                        f"{base}/api/assessment/openapi-parse",
+                        json={"spec_text": "{}", "spec_url": f"http://127.0.0.1:{spec_port}/openapi.json"},
+                        headers={"X-Qwen-Token": ctrl.token},
+                    ).status_code
+                    == 400
+                )
+
+                # Valid spec_text with base_url
+                r_text = client.post(
+                    f"{base}/api/assessment/openapi-parse",
+                    json={
+                        "spec_text": sample_spec,
+                        "base_url": f"http://127.0.0.1:{spec_port}",
+                    },
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+                assert r_text.status_code == 200
+                parsed_text = r_text.json()
+                assert parsed_text["spec_summary"]["title"] == "Orders API"
+                assert sorted(parsed_text["methods"]) == ["GET", "PUT"]
+                put_ep = [
+                    ep for ep in parsed_text["endpoints"] if ep["method"] == "PUT"
+                ][0]
+                assert put_ep["url"].startswith(f"http://127.0.0.1:{spec_port}/orders/")
+                assert put_ep["sample_body"]
+
+                # Out-of-scope spec_url -> 400
+                r_oos = client.post(
+                    f"{base}/api/assessment/openapi-parse",
+                    json={"spec_url": "https://outside.example.com/openapi.json"},
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+                assert r_oos.status_code == 400
+
+                # In-scope spec_url -> 200
+                r_url = client.post(
+                    f"{base}/api/assessment/openapi-parse",
+                    json={"spec_url": f"http://127.0.0.1:{spec_port}/openapi.json"},
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+                assert r_url.status_code == 200
+                parsed_url = r_url.json()
+                assert parsed_url["spec_summary"]["endpoint_count"] == 2
+                assert isinstance(parsed_url["warnings"], list)
+        finally:
+            spec_srv.shutdown()
+            spec_srv.server_close()
+            spec_thread.join(timeout=2.0)
+
+    def test_chat_assessment_rate_limit_429_leaves_ui_unaffected_and_resets_after_window(
+        self, running_server, monkeypatch
+    ):
+        _, ctrl, base = running_server
+        ctrl.scope_path.write_text(
+            "## Разрешённые цели\n- http://127.0.0.1:9999/\n", encoding="utf-8"
+        )
+        assert ctrl.chat_assessment_rpm == 12
+        ctrl.chat_assessment_rpm = 2
+
+        clock = [100.0]
+        monkeypatch.setattr("qwen_ui_server.controller.time.monotonic", lambda: clock[0])
+
+        calls: list[str] = []
+
+        def fake_runner(body, scope_text, *, cancel_event=None):
+            calls.append(body.get("url", ""))
+            return {
+                "results": [{"scenario": "headers", "status": "clear", "detail": "ok"}],
+                "findings": [],
+                "requests": 1,
+                "method": "GET",
+            }
+
+        monkeypatch.setattr("qwen_ui_server.controller.run_assessment", fake_runner)
+        payload = {"mode": "http", "url": "http://127.0.0.1:9999/", "scenarios": ["headers"]}
+
+        with httpx.Client(trust_env=False) as client:
+            for _ in range(2):
+                r_ok = client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                )
+                assert r_ok.status_code == 200
+
+            # 3rd chat run in same 60s window hits 429 without running assessment
+            r_limited = client.post(
+                f"{base}/api/assessment/tool-run",
+                json=payload,
+                headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+            )
+            assert r_limited.status_code == 429
+            assert "лимит" in r_limited.json()["error"].lower()
+            assert len(calls) == 2
+
+            # UI runs remain completely unaffected
+            r_ui = client.post(
+                f"{base}/api/assessment/run",
+                json=payload,
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_ui.status_code == 200
+            assert len(calls) == 3
+
+            # Still blocked at +59s, allowed again at +61s
+            clock[0] = 159.0
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                ).status_code
+                == 429
+            )
+            clock[0] = 161.0
+            assert (
+                client.post(
+                    f"{base}/api/assessment/tool-run",
+                    json=payload,
+                    headers={"X-Qwen-Assessment-Token": ctrl._assessment_tool_token},
+                ).status_code
+                == 200
+            )
+            assert len(calls) == 4
+
+    def test_assessment_finished_sse_includes_sanitized_p1_metadata_without_secrets(
+        self, isolated_controller, monkeypatch
+    ):
+        isolated_controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://app.example.com/\n", encoding="utf-8"
+        )
+        q, _ = isolated_controller.subscribe_with_snapshot()
+        try:
+            def fake_access_runner(body, scope_text, *, cancel_event=None):
+                return {
+                    "results": [{"scenario": "access", "status": "clear", "detail": "ok"}],
+                    "findings": [],
+                    "requests": 3,
+                    "method": "PUT",
+                    "comparison": [
+                        {
+                            "role": "owner",
+                            "url": "https://alice:url-pass@app.example.com/v1/items/1?token=qry-secret&tab=info",
+                            "method": "PUT",
+                            "status": 200,
+                            "bytes": 42,
+                            "sha256": "abc123",
+                            "body": '{"secret":"must-not-leak"}',
+                            "authorization": "Bearer must-not-leak",
+                        }
+                    ],
+                    "spec_summary": {
+                        "format": "openapi-3.0",
+                        "spec_version": "3.0.3",
+                        "title": "App API Bearer custom-api-secret-111",
+                        "api_version": "2.0.0",
+                        "path_count": 4,
+                        "endpoint_count": 7,
+                        "server_urls": ["https://u:srv-pass@app.example.com/v2"],
+                        "version_prefixes": ["v2"],
+                        "raw_spec": "must-not-leak",
+                    },
+                }
+
+            monkeypatch.setattr(
+                "qwen_ui_server.controller.run_access_comparison", fake_access_runner
+            )
+            st, _ = isolated_controller.run_http_assessment(
+                {
+                    "mode": "access",
+                    "access_kind": "object",
+                    "url": "https://app.example.com/v1/items/1",
+                    "custom_headers": {
+                        "X-API-Key": "custom-api-secret-111",
+                        "Accept": "application/json",
+                    },
+                    "setup_request": {
+                        "url": "https://app.example.com/v1/login",
+                        "authorization": "Bearer setup-secret-222",
+                    },
+                    "owner": {"authorization": "Bearer owner-tok-333"},
+                    "other": {"authorization": "Bearer other-tok-444"},
+                },
+                source="chat",
+            )
+            assert st == 200
+
+            finished = []
+            while True:
+                try:
+                    ev_name, data_json = q.get_nowait()
+                except queue.Empty:
+                    break
+                if ev_name == "assessment_finished":
+                    finished.append(json.loads(data_json))
+
+            assert len(finished) == 1
+            ev = finished[0]
+            assert ev["method"] == "PUT"
+            assert ev["comparison"] == [
+                {
+                    "role": "owner",
+                    "url": "https://***@app.example.com/v1/items/1?token=***&tab=info",
+                    "method": "PUT",
+                    "status": 200,
+                    "bytes": 42,
+                    "sha256": "abc123",
+                }
+            ]
+            assert ev["spec_summary"]["format"] == "openapi-3.0"
+            assert ev["spec_summary"]["server_urls"] == [
+                "https://***@app.example.com/v2"
+            ]
+            assert "raw_spec" not in ev["spec_summary"]
+            serialized = json.dumps(ev)
+            for secret_val in (
+                "must-not-leak",
+                "url-pass",
+                "qry-secret",
+                "srv-pass",
+                "custom-api-secret-111",
+                "setup-secret-222",
+                "owner-tok-333",
+                "other-tok-444",
+            ):
+                assert secret_val not in serialized
+        finally:
+            isolated_controller.remove_subscriber(q)
+
+
+
 

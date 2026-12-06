@@ -171,6 +171,8 @@ async def _run_turn(
     prev_len = len(h)
 
     h, raw_scope = _prepare_turn_scope(h, text, history_limit, is_rpc=is_rpc)
+    active_turn_state = turn_state if turn_state is not None else {}
+    active_turn_state["assessment_runs"] = 0
     if turn_state is not None:
         turn_state["history"] = h
         turn_state["cancelled"] = False
@@ -380,6 +382,7 @@ async def _run_turn(
                     history_limit=history_limit,
                     scope_text=raw_scope,
                     redact_secrets=turn_secrets,
+                    turn_state=active_turn_state,
                 )
                 if should_quit:
                     del h[step_base_len:]
@@ -685,11 +688,14 @@ async def _run_rpc(
                 try:
                     h, should_quit = await turn_task
                 except asyncio.CancelledError:
+                    was_user_cancel = (
+                        dispatcher.cancel_event.is_set() or cancel_ev.is_set()
+                    )
                     turn_state["cancelled"] = True
                     cancel_ev.set()
                     if dispatcher.quit_event.is_set() or dispatcher.eof_event.is_set():
                         return
-                    if dispatcher.cancel_event.is_set() or cancel_ev.is_set():
+                    if was_user_cancel:
                         dispatcher.cancel_event.clear()
                         h = turn_state.get("history", h)
                         ensure_valid_history_tail(h, "[Запрос отменён пользователем]")

@@ -136,7 +136,7 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
     body = '{"password":"private-body-789","q":"x"}'
     args = {
         "mode": "http",
-        "url": "https://alice:private-password@example.org/search?api_key=private-query-key",
+        "url": "https://alice:private-password@example.org/search?q=books&api_key=private-query-key#frag",
         "scenarios": ["reflection"],
         "parameter": "q",
         "authorization": secret,
@@ -147,9 +147,16 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
     }
     events = []
     executed = []
+    approval_prompts = []
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(rpc, "_read_scope", lambda: "")
+
+    async def fake_wait_for_approval(*wait_args, **wait_kwargs):
+        approval_prompts.append((wait_args, wait_kwargs))
+        return True
+
+    monkeypatch.setattr(rpc, "_wait_for_approval", fake_wait_for_approval)
 
     async def chat(history, registry, on_delta=None, **kwargs):
         if any(item.get("role") == "tool" for item in history):
@@ -166,12 +173,19 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
         [], "Проверь URL", assessment_tools.TOOL_DEFINITIONS, chat, call,
         is_rpc=True, bypass_state={"enabled": True}, max_steps=3,
     ))
+    assert len(approval_prompts) == 1
     assert executed == [("assessment_run", args)]
     public = json.dumps({"events": events, "history": history}, ensure_ascii=False)
-    for private in (secret, cookie, "private-body-789", "private-password", "private-query-key"):
+    for private in (secret, cookie, "private-body-789", "private-password", "private-query-key", "frag"):
         assert private not in public
-    assert "https://example.org/search" in public
-    assert any(event.get("event") == "tool_start" and event["arguments"]["scenarios"] == ["reflection"] for event in events)
+    assert "https://example.org/search?q=books&api_key=***" in public
+    ts = next(event for event in events if event.get("event") == "tool_start")
+    assert ts["auto_approved"] is False
+    assert ts["arguments"]["scenarios"] == ["reflection"]
+    assert ts["arguments"]["body_keys"] == ["password", "q"]
+    assert ts["arguments"]["has_authorization"] is True
+    assert ts["arguments"]["has_cookie"] is True
+    assert ts["arguments"]["has_custom_headers"] is False
 
 
 def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
@@ -231,12 +245,28 @@ def test_rpc_pipe_assessment_dispatch_status_and_timeout(monkeypatch):
             )
         )
 
-        # Prompt 1: assessment_catalog runs locally, assessment_run emits assessment_request
+        # Prompt 1: assessment_catalog runs via live RPC, assessment_run emits assessment_request
         pipe.push({"cmd": "prompt", "text": "run 1"})
+        for _ in range(100):
+            if any(e.get("event") == "assessment_catalog_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
+        cat_ev = next(e for e in events if e.get("event") == "assessment_catalog_request")
+        pipe.push(
+            {
+                "cmd": "assessment_catalog_result",
+                "request_id": cat_ev["request_id"],
+                "status": 200,
+                "payload": {"version": 2, "api": {"checks": list(API_CHECKS)}, "live": True},
+            }
+        )
         for _ in range(100):
             if any(e.get("event") == "assessment_request" for e in events):
                 break
             await asyncio.sleep(0.01)
+        tr_cat = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "c_cat")
+        assert tr_cat["is_error"] is False
+        assert json.loads(tr_cat["output"])["live"] is True
         req_ev = next(e for e in events if e.get("event") == "assessment_request")
         assert req_ev["args"] == req_payload
         pipe.push(
@@ -882,7 +912,7 @@ def test_pipe_rpc_end_to_end_with_app_controller(assessment_server):
         orig_emit = rpc_protocol._rpc_emit
 
         def bridge_emit(ev: dict) -> None:
-            if ev.get("event") == "assessment_request":
+            if ev.get("event") in ("assessment_request", "assessment_catalog_request"):
                 ctrl._handle_rpc_event(1, ev)
             else:
                 orig_emit(ev)
@@ -892,6 +922,15 @@ def test_pipe_rpc_end_to_end_with_app_controller(assessment_server):
             old_fn = assessment_tools._rpc_emit
             assessment_tools._rpc_emit = bridge_emit
             try:
+                cat_out, cat_failed = await assessment_tools.call_assessment_tool(
+                    "assessment_catalog",
+                    {},
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+                assert not cat_failed
+                assert json.loads(cat_out)["api"]["checks"] == list(API_CHECKS)
+
                 out, failed = await assessment_tools.call_assessment_tool(
                     "assessment_run",
                     {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]},
@@ -906,3 +945,633 @@ def test_pipe_rpc_end_to_end_with_app_controller(assessment_server):
             await disp.close()
 
     asyncio.run(_scenario())
+
+
+def test_public_assessment_args_transparency_and_strict_bool():
+    raw_args = {
+        "mode": "api",
+        "url": "https://user:pw-top@api.example.org:8443/v2/users?page=2&author=alice&design=dark&token=sec-tok&api_key=sec-k&hmac_sig=sec-sig&clientSecret=sec-cs#sec-frag",
+        "readback_url": "https://api.example.org:8443/v2/users/1?include=profile&auth_code=sec-auth",
+        "other_url": "https://api.example.org:8443/v2/users/2?tab=info&password=sec-other-pw",
+        "openapi_url": "https://api.example.org:8443/openapi.json?key=sec-oa",
+        "checks": ["mass_assignment", "openapi_inventory"],
+        "request_method": "PATCH",
+        "parameter_location": "json",
+        "content_type": "application/json",
+        "include_unauth": True,
+        "cleanup": False,
+        "delay_ms": True,
+        "authorization": "Bearer top-secret-bearer",
+        "cookie": "sid=top-secret-cookie",
+        "custom_headers": {"X-API-Key": "custom-hdr-secret", "X-Tenant": "acme"},
+        "json_body": json.dumps({"role": "admin", "secretNote": "hidden-json-val"}),
+        "body": "email=user%40example.org&secretField=hidden-form-val",
+        "raw_request": (
+            "PUT /v2/users/1?api_key=raw-secret HTTP/1.1\r\n"
+            "Host: api.example.org:8443\r\n"
+            "Authorization: Bearer raw-hdr-secret\r\n"
+            "\r\n"
+            '{"name":"hidden-raw-val"}'
+        ),
+        "setup_request": {
+            "url": "https://api.example.org:8443/v2/sessions?token=setup-secret",
+            "request_method": "POST",
+            "authorization": "Bearer setup-secret-auth",
+            "body": '{"username":"alice","password":"setup-body-secret"}',
+            "extract": {"sid": "data.id"},
+        },
+        "owner": {
+            "authorization": "Bearer owner-secret-tok",
+            "url": "https://api.example.org:8443/v2/users/1",
+        },
+        "other": {
+            "cookie": "o_sid=other-secret-ck",
+        },
+    }
+    pub = assessment_tools.public_assessment_args(raw_args)
+    dumped = json.dumps(pub, ensure_ascii=False)
+    for leaked in (
+        "pw-top",
+        "sec-tok",
+        "sec-k",
+        "sec-sig",
+        "sec-cs",
+        "sec-frag",
+        "sec-auth",
+        "sec-other-pw",
+        "sec-oa",
+        "top-secret-bearer",
+        "top-secret-cookie",
+        "custom-hdr-secret",
+        "acme",
+        "hidden-json-val",
+        "hidden-form-val",
+        "raw-secret",
+        "raw-hdr-secret",
+        "hidden-raw-val",
+        "setup-secret",
+        "setup-secret-auth",
+        "setup-body-secret",
+        "owner-secret-tok",
+        "other-secret-ck",
+    ):
+        assert leaked not in dumped
+
+    assert "delay_ms" not in pub
+    assert pub["url"] == (
+        "https://api.example.org:8443/v2/users?page=2&author=alice&design=dark"
+        "&token=***&api_key=***&hmac_sig=***&clientSecret=***"
+    )
+    assert pub["readback_url"] == "https://api.example.org:8443/v2/users/1?include=profile&auth_code=***"
+    assert pub["other_url"] == "https://api.example.org:8443/v2/users/2?tab=info&password=***"
+    assert pub["openapi_url"] == "https://api.example.org:8443/openapi.json?key=***"
+    assert pub["owner_url"] == "https://api.example.org:8443/v2/users/1"
+    assert pub["json_body_keys"] == ["role", "secretNote"]
+    assert pub["body_keys"] == ["email", "secretField"]
+    assert pub["raw_request_summary"] == "PUT /v2/users/1"
+    assert pub["setup_summary"] == "POST /v2/sessions"
+    assert pub["has_authorization"] is True
+    assert pub["has_cookie"] is True
+    assert pub["has_custom_headers"] is True
+    assert pub["has_owner_creds"] is True
+    assert pub["has_other_creds"] is True
+    assert pub["include_unauth"] is True
+    assert pub["cleanup"] is False
+
+    # Valid int delay_ms is kept; non-'=' raw string is never treated as a body key; raw_request auth flags work
+    pub2 = assessment_tools.public_assessment_args(
+        {
+            "mode": "http",
+            "url": "https://example.org/items",
+            "delay_ms": 250,
+            "body": "secret-token-without-equals",
+            "raw_request": "GET /items HTTP/1.1\r\nHost: example.org\r\nCookie: sid=abc\r\nX-Custom-Hdr: val\r\n\r\n",
+            "other": {"url": "https://example.org/items/2?view=full"},
+        }
+    )
+    assert pub2["delay_ms"] == 250
+    assert "body_keys" not in pub2
+    assert pub2["raw_request_summary"] == "GET /items"
+    assert pub2["other_url"] == "https://example.org/items/2?view=full"
+    assert pub2["has_authorization"] is False
+    assert pub2["has_cookie"] is True
+    assert pub2["has_custom_headers"] is True
+    assert pub2["has_owner_creds"] is False
+    assert pub2["has_other_creds"] is False
+
+
+def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    executed = []
+
+    async def call_fn(name, args):
+        executed.append((name, args))
+        return json.dumps({"ok": True}), False
+
+    registry = {
+        "assessment_catalog": (None, assessment_tools.TOOL_DEFINITIONS["assessment_catalog"]),
+        "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
+    }
+
+    async def _scenario():
+        # 1) assessment_catalog is exempt from approval prompts even when bypass is False
+        pipe_cat = _TestPipeReader()
+        disp_cat = rpc_protocol._AsyncStdinDispatcher(pipe_cat, {"enabled": False})
+        disp_cat.start()
+        try:
+            msg_cat, quit_cat = await tool_guardrails._handle_tool_call(
+                {"id": "cat1", "function": {"name": "assessment_catalog", "arguments": {}}},
+                0,
+                0,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=disp_cat,
+                history_bytes=10,
+                bypass_state={"enabled": False},
+                scope_text="",
+            )
+            assert not quit_cat
+            assert not any(e.get("event") == "approval_request" for e in events)
+            tr_cat = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "cat1")
+            assert tr_cat["approved"] is True and tr_cat["auto_approved"] is True
+        finally:
+            await disp_cat.close()
+
+        # 2) Read-only GET assessment_run (including explicit GET graphql_schema) auto-approves when bypass is True
+        for ro_idx, ro_args in enumerate(
+            [
+                {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure", "rate_limit"]},
+                {"mode": "api", "url": "https://example.org/graphql", "request_method": "GET", "checks": ["graphql_schema"]},
+                {
+                    "mode": "api",
+                    "url": "https://example.org/graphql",
+                    "raw_request": "GET /graphql HTTP/1.1\r\nHost: example.org\r\n\r\n",
+                    "checks": ["graphql_schema"],
+                },
+            ]
+        ):
+            events.clear()
+            executed.clear()
+            pipe_ro = _TestPipeReader()
+            disp_ro = rpc_protocol._AsyncStdinDispatcher(pipe_ro, {"enabled": True})
+            disp_ro.start()
+            try:
+                msg_ro, _ = await tool_guardrails._handle_tool_call(
+                    {
+                        "id": f"ro_{ro_idx}",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": ro_args,
+                        },
+                    },
+                    0,
+                    ro_idx,
+                    registry,
+                    call_fn,
+                    is_rpc=True,
+                    reader=disp_ro,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text="## Разрешённые цели\n- https://example.org\n",
+                )
+                assert not any(e.get("event") == "approval_request" for e in events), ro_args
+                assert len(executed) == 1
+            finally:
+                await disp_ro.close()
+
+        # 3) Mutating assessment_run (including graphql_schema without explicit GET) NEVER auto-approves
+        mutating_cases = [
+            {"mode": "api", "url": "https://example.org/graphql", "checks": ["graphql_schema"]},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["nosql_operator"], "json_body": '{"k":"v"}', "field": "k"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["mass_assignment"], "json_body": '{"k":"v"}'},
+            {"mode": "http", "url": "https://example.org/api", "request_method": "PUT", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "http", "url": "https://example.org/api", "request_method": "PATCH", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "http", "url": "https://example.org/api", "request_method": "DELETE", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "http", "url": "https://example.org/api", "raw_request": "DELETE /api HTTP/1.1\r\nHost: example.org\r\n\r\n", "scenarios": ["reflection"], "parameter": "q"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "setup_request": {"url": "https://example.org/login", "request_method": "POST", "body": '{"u":"a"}'}},
+            {"mode": "access", "url": "https://example.org/api", "owner": {"request_method": "PATCH", "authorization": "Bearer a"}, "other": {"authorization": "Bearer b"}},
+        ]
+        for idx, mut_args in enumerate(mutating_cases):
+            events.clear()
+            executed.clear()
+            pipe_m = _TestPipeReader()
+            bypass_state = {"enabled": True}
+            disp_m = rpc_protocol._AsyncStdinDispatcher(pipe_m, bypass_state)
+            disp_m.start()
+            try:
+                call_id = f"mut_{idx}"
+                task = asyncio.create_task(
+                    tool_guardrails._handle_tool_call(
+                        {"id": call_id, "function": {"name": "assessment_run", "arguments": mut_args}},
+                        idx,
+                        0,
+                        registry,
+                        call_fn,
+                        is_rpc=True,
+                        reader=disp_m,
+                        history_bytes=10,
+                        bypass_state=bypass_state,
+                        scope_text="## Разрешённые цели\n- https://example.org\n",
+                    )
+                )
+                for _ in range(50):
+                    if any(e.get("event") == "approval_request" and e.get("id") == call_id for e in events):
+                        break
+                    await asyncio.sleep(0.01)
+                assert any(e.get("event") == "approval_request" and e.get("id") == call_id for e in events), mut_args
+                # Even sending set_bypass=True mid-wait must NOT approve mutating assessment_run
+                pipe_m.push({"cmd": "set_bypass", "enabled": True})
+                await asyncio.sleep(0.05)
+                assert not task.done(), mut_args
+                assert executed == []
+                # Deny on odd indices, approve on even indices
+                allow = idx % 2 == 0
+                pipe_m.push({"cmd": "approval", "id": call_id, "allow": allow})
+                msg_m, _ = await asyncio.wait_for(task, timeout=1.0)
+                tr_m = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == call_id)
+                assert tr_m["auto_approved"] is False
+                if allow:
+                    assert tr_m["approved"] is True
+                    assert len(executed) == 1
+                else:
+                    assert tr_m["approved"] is False
+                    assert msg_m["content"] == "Отказано"
+                    assert executed == []
+            finally:
+                await disp_m.close()
+
+    asyncio.run(_scenario())
+
+    # 4) CLI mode: assessment_catalog auto-allows without input(), while mutating assessment_run still prompts even under bypass=True
+    cli_shown = []
+    monkeypatch.setattr(tool_guardrails, "_show_output", cli_shown.append)
+    cli_prompts = []
+
+    def fake_input(prompt=""):
+        cli_prompts.append(prompt)
+        return "n"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    async def _cli_scenario():
+        msg_cat, _ = await tool_guardrails._handle_tool_call(
+            {"id": "cli_cat", "function": {"name": "assessment_catalog", "arguments": {}}},
+            0,
+            0,
+            registry,
+            call_fn,
+            is_rpc=False,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": False},
+            scope_text="",
+        )
+        assert cli_prompts == []
+        assert msg_cat["content"] == json.dumps({"ok": True})
+
+        msg_mut, _ = await tool_guardrails._handle_tool_call(
+            {
+                "id": "cli_mut",
+                "function": {
+                    "name": "assessment_run",
+                    "arguments": {"mode": "http", "url": "https://example.org/api", "request_method": "DELETE", "scenarios": ["reflection"], "parameter": "q"},
+                },
+            },
+            0,
+            1,
+            registry,
+            call_fn,
+            is_rpc=False,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": True},
+            scope_text="## Разрешённые цели\n- https://example.org\n",
+        )
+        assert len(cli_prompts) == 1
+        assert msg_mut["content"] == "Отказано"
+
+    asyncio.run(_cli_scenario())
+
+
+def test_per_turn_assessment_run_rate_cap(monkeypatch):
+    events = []
+    monkeypatch.setattr(rpc, "_emit", events.append)
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+
+    executed = []
+    step_idx = {"n": 0}
+
+    def chat_fn(h, registry, on_delta=None):
+        step_idx["n"] += 1
+        if step_idx["n"] == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "cat_0", "function": {"name": "assessment_catalog", "arguments": {}}},
+                    *[
+                        {
+                            "id": f"run_{i}",
+                            "function": {
+                                "name": "assessment_run",
+                                "arguments": {"mode": "http", "url": "https://example.org/a", "scenarios": ["headers"]},
+                            },
+                        }
+                        for i in range(8)
+                    ],
+                ],
+            }
+        return {"role": "assistant", "content": "finished"}
+
+    async def call_fn(name, args):
+        executed.append(name)
+        if name == "assessment_catalog":
+            return json.dumps(assessment_tools.CATALOG), False
+        return '{"results":[],"findings":[],"requests":1}', False
+
+    registry = {
+        "assessment_catalog": (None, assessment_tools.TOOL_DEFINITIONS["assessment_catalog"]),
+        "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
+    }
+
+    history1, _ = asyncio.run(
+        rpc._run_turn(
+            [],
+            "scan loop",
+            registry,
+            chat_fn,
+            call_fn,
+            is_rpc=True,
+            bypass_state={"enabled": True},
+            max_steps=4,
+        )
+    )
+    assert executed.count("assessment_catalog") == 1
+    assert executed.count("assessment_run") == tool_guardrails.MAX_ASSESSMENT_RUNS_PER_TURN
+    tool_msgs = [m for m in history1 if m.get("role") == "tool"]
+    assert len(tool_msgs) == 9
+    for blocked_id in ("run_6", "run_7"):
+        blocked_res = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == blocked_id)
+        assert blocked_res["is_error"] is True
+        assert "лимит" in blocked_res["output"].lower()
+
+    # A new user turn resets the per-turn assessment_run budget
+    step_idx["n"] = 0
+    executed.clear()
+    events.clear()
+    asyncio.run(
+        rpc._run_turn(
+            [],
+            "second turn",
+            registry,
+            chat_fn,
+            call_fn,
+            is_rpc=True,
+            bypass_state={"enabled": True},
+            max_steps=4,
+        )
+    )
+    assert executed.count("assessment_run") == tool_guardrails.MAX_ASSESSMENT_RUNS_PER_TURN
+
+
+def test_bounded_assessment_output_and_non_json_http_error(monkeypatch):
+    huge_payload = {
+        "requests": 14,
+        "method": "GET",
+        "results": [
+            {"scenario": f"check_{i}", "status": "finding", "detail": "D" * 300}
+            for i in range(12)
+        ],
+        "findings": [
+            {
+                "rule": f"api.rule-{i}",
+                "severity": "medium",
+                "title": f"Finding {i} " + ("T" * 120),
+                "evidence": "E" * 900,
+                "recommendation": "R" * 400,
+            }
+            for i in range(15)
+        ],
+        "spec_summary": {"server_urls": [f"https://example.org/v{i}" for i in range(20)]},
+    }
+
+    captured = []
+    monkeypatch.setattr(assessment_tools, "_rpc_emit", captured.append)
+
+    async def _test_rpc_bound():
+        disp = rpc_protocol._AsyncStdinDispatcher(_TestPipeReader(), {"enabled": True})
+        disp.start()
+        try:
+            task = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"]},
+                    ("rpc", 0),
+                    dispatcher=disp,
+                )
+            )
+            for _ in range(50):
+                if captured:
+                    break
+                await asyncio.sleep(0.01)
+            req_id = captured[0]["request_id"]
+            fut = disp._pending_assessments.pop(req_id)
+            fut.set_result((200, huge_payload))
+            out, is_err = await task
+            assert not is_err
+            assert len(out) <= config.TOOL_OUTPUT_MAX_CHARS
+            parsed = json.loads(out)
+            assert isinstance(parsed, dict)
+            assert isinstance(parsed["results"], list)
+            assert isinstance(parsed["findings"], list)
+            assert parsed["requests"] == 14
+        finally:
+            await disp.close()
+
+    asyncio.run(_test_rpc_bound())
+
+    # Even a huge single error string bounds cleanly as valid JSON <= TOOL_OUTPUT_MAX_CHARS
+    bounded_err = assessment_tools._bounded_assessment_json(
+        {"results": [], "findings": [], "requests": 0, "error": "X" * 10000}
+    )
+    assert len(bounded_err) <= config.TOOL_OUTPUT_MAX_CHARS
+    assert json.loads(bounded_err)["error"].startswith("X")
+
+    # Non-JSON HTTP errors propagate exact HTTP status codes cleanly
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str):
+            self.status_code = status_code
+            self.text = text
+
+        def json(self):
+            raise ValueError("not json")
+
+    for status_code, body_text in ((429, "Rate limit exceeded"), (502, "<html>Bad Gateway</html>")):
+        class _FakeAsyncClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, *a, **kw):
+                return _FakeResp(status_code, body_text)
+
+        monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeAsyncClient)
+        out, err = asyncio.run(
+            assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "http", "url": "https://example.org", "scenarios": ["headers"]},
+                ("tok", 9999),
+            )
+        )
+        assert err is True
+        assert f"HTTP {status_code}" in out
+
+
+def test_schema_sync_live_catalog_fallback_and_p1_guardrails(monkeypatch):
+    params = assessment_tools.TOOL_DEFINITIONS["assessment_run"]["function"]["parameters"]
+    assert params["additionalProperties"] is False
+    props = params["properties"]
+    assert props["request_method"]["enum"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    assert props["checks"]["items"]["enum"] == list(API_CHECKS)
+    for expected_prop in (
+        "custom_headers",
+        "content_type",
+        "other_url",
+        "include_unauth",
+        "verb_tampering",
+        "openapi_spec",
+        "openapi_url",
+        "extra_fields",
+        "cleanup",
+        "setup_request",
+        "owner",
+        "other",
+    ):
+        assert expected_prop in props
+
+    # Live assessment_catalog RPC fallback on missing dispatcher, timeout, and non-200
+    async def _test_catalog_fallback():
+        out_missing, err_missing = await assessment_tools.call_assessment_tool(
+            "assessment_catalog", {}, ("rpc", 0)
+        )
+        assert not err_missing
+        assert json.loads(out_missing)["api"]["checks"] == list(API_CHECKS)
+
+        disp = rpc_protocol._AsyncStdinDispatcher(_TestPipeReader(), {"enabled": True})
+        disp.start()
+        try:
+            out_to, err_to = await assessment_tools.call_assessment_tool(
+                "assessment_catalog", {}, ("rpc", 0), dispatcher=disp, timeout=0.05
+            )
+            assert not err_to
+            assert json.loads(out_to)["api"]["checks"] == list(API_CHECKS)
+            assert disp._pending_assessments == {}
+
+            # Non-200 assessment_catalog_result also falls back cleanly to local CATALOG
+            cat_events = []
+            monkeypatch.setattr(assessment_tools, "_rpc_emit", cat_events.append)
+            task_non200 = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_catalog", {}, ("rpc", 0), dispatcher=disp
+                )
+            )
+            for _ in range(50):
+                if cat_events:
+                    break
+                await asyncio.sleep(0.01)
+            req_id = cat_events[0]["request_id"]
+            disp._pending_assessments.pop(req_id).set_result((500, {"error": "boom"}))
+            out_500, err_500 = await asyncio.wait_for(task_non200, timeout=1.0)
+            assert not err_500
+            assert json.loads(out_500)["api"]["checks"] == list(API_CHECKS)
+        finally:
+            await disp.close()
+
+    asyncio.run(_test_catalog_fallback())
+
+    # P1 guardrail validation for custom_headers, other_url, openapi_url, setup_request, mass_assignment without readback_url
+    events = []
+    monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    scope_txt = "## Разрешённые цели\n- https://example.org\n"
+    registry = {"assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"])}
+
+    async def _noop_call(name, args):
+        return '{"results":[],"findings":[]}', False
+
+    async def _test_guardrails():
+        bad_cases = [
+            {"mode": "access", "url": "https://example.org/items/1", "other_url": "http://169.254.169.254/latest"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["openapi_inventory"], "openapi_url": "https://evil.example/openapi.json"},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "custom_headers": {"X-Test": "bad\r\nInjected: 1"}},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "custom_headers": {"Host": "evil.example"}},
+            {"mode": "api", "url": "https://example.org/api", "checks": ["json_exposure"], "setup_request": {"url": "http://127.0.0.1:8080/init", "request_method": "GET"}},
+            {"mode": "http", "url": "https://example.org/api", "scenarios": ["headers"], "delay_ms": True},
+        ]
+        for idx, bad in enumerate(bad_cases):
+            msg, _ = await tool_guardrails._handle_tool_call(
+                {"id": f"p1_bad_{idx}", "function": {"name": "assessment_run", "arguments": bad}},
+                0,
+                idx,
+                registry,
+                _noop_call,
+                is_rpc=True,
+                reader=None,
+                history_bytes=10,
+                bypass_state={"enabled": True},
+                scope_text=scope_txt,
+            )
+            assert "Ошибка" in msg["content"], (bad, msg)
+
+        # mass_assignment without explicit readback_url is permitted in P1 (and prompts manually)
+        pipe = _TestPipeReader()
+        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+        disp.start()
+        try:
+            task = asyncio.create_task(
+                tool_guardrails._handle_tool_call(
+                    {
+                        "id": "ma_auto_rb",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {
+                                "mode": "api",
+                                "url": "https://example.org/users",
+                                "checks": ["mass_assignment"],
+                                "json_body": '{"name":"a"}',
+                            },
+                        },
+                    },
+                    1,
+                    0,
+                    registry,
+                    _noop_call,
+                    is_rpc=True,
+                    reader=disp,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text=scope_txt,
+                )
+            )
+            for _ in range(50):
+                if any(e.get("event") == "approval_request" and e.get("id") == "ma_auto_rb" for e in events):
+                    break
+                await asyncio.sleep(0.01)
+            pipe.push({"cmd": "approval", "id": "ma_auto_rb", "allow": True})
+            ok_msg, _ = await asyncio.wait_for(task, timeout=1.0)
+            assert '"results"' in ok_msg["content"]
+        finally:
+            await disp.close()
+
+    asyncio.run(_test_guardrails())
+

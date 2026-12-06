@@ -1029,3 +1029,287 @@ def test_real_threading_http_server_loopback_and_localhost_pass():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+def test_put_patch_delete_require_mutation_grant_and_work_with_body_or_query(monkeypatch, method):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            if request.data:
+                payload = json.loads(request.data)
+                val = payload["q"]
+            else:
+                val = parse_qs(urlsplit(request.full_url).query, keep_blank_values=True).get("q", [""])[0]
+            return FakeResponse(200, {"Content-Type": "text/html"}, f"<p>{val}</p>".encode())
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    url = "https://staging.example.org/items/7"
+    target_only_scope = f"## Разрешённые цели\n- {url}\n"
+    full_scope = target_only_scope + f"## Разрешённые изменения\n- {url}\n"
+
+    payload = (
+        {"url": f"{url}?q=init", "request_method": method, "parameter": "q", "scenarios": ["reflection"]}
+        if method == "DELETE"
+        else {
+            "url": url,
+            "request_method": method,
+            "parameter_location": "json",
+            "body": '{"q":"init","keep":"ok"}',
+            "parameter": "q",
+            "scenarios": ["reflection"],
+        }
+    )
+
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_assessment(payload, target_only_scope)
+    assert calls == []
+
+    with pytest.raises(AssessmentInputError, match="GET"):
+        run_assessment({**payload, "scenarios": ["headers"]}, full_scope)
+    assert calls == []
+
+    res = run_assessment(payload, full_scope)
+    assert res["method"] == method
+    assert res["requests"] == len(calls) == 2
+    assert all(call.get_method() == method for call in calls)
+    assert res["findings"][0]["rule"] == "active.reflection"
+
+
+def test_custom_headers_and_widened_replay_headers_enforce_smuggling_and_https(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            return FakeResponse(200, {"Content-Type": "text/html"}, b"<html>ok</html>")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    url = "https://staging.example.org/items"
+    scope = f"## Разрешённые цели\n- {url}\n## Разрешённые изменения\n- {url}\n"
+
+    for bad_headers in [
+        "not-a-dict",
+        {"Host": "evil.example.org"},
+        {"Connection": "keep-alive"},
+        {"Transfer-Encoding": "chunked"},
+        {"Content-Length": "10"},
+        {"Proxy-Authorization": "Basic abc"},
+        {"X-HTTP-Method-Override": "DELETE"},
+        {"Authorization": "Bearer x"},
+        {"Cookie": "a=1"},
+        {"X-Test": "ok\r\nInjected: 1"},
+        {"X-Bad\nName": "1"},
+        {"X-Tenant-ID": "1", "x-tenant-id": "2"},
+    ]:
+        with pytest.raises(AssessmentInputError):
+            run_assessment({"url": url, "scenarios": ["headers"], "custom_headers": bad_headers}, scope)
+    assert calls == []
+
+    # Sensitive custom header blocked on plain non-loopback HTTP
+    with pytest.raises(AssessmentInputError, match="HTTPS"):
+        run_assessment(
+            {
+                "url": "http://staging.example.org/items",
+                "scenarios": ["headers"],
+                "custom_headers": {"X-API-Key": "secret-key"},
+            },
+            "## Разрешённые цели\n- http://staging.example.org/items\n",
+        )
+    assert calls == []
+
+    # Safe custom headers + widened raw_request replay headers work; sensitive headers omitted on OPTIONS/TRACE
+    raw = (
+        "GET /items HTTP/1.1\r\n"
+        "Host: staging.example.org\r\n"
+        "X-Tenant-ID: tenant-a\r\n"
+        "X-Untrusted: drop-me\r\n"
+        "\r\n"
+    )
+    res = run_assessment(
+        {
+            "url": url,
+            "raw_request": raw,
+            "scenarios": ["headers", "cors", "trace"],
+            "custom_headers": {
+                "X-API-Key": "secret-api-key",
+                "X-Auth-Token": "tok-123",
+                "Origin": "https://app.example.org",
+                "Accept": "application/json",
+            },
+        },
+        scope,
+    )
+    assert res["requests"] == len(calls) == 3
+    get_hdrs = {k.lower(): v for k, v in calls[0].header_items()}
+    assert get_hdrs["x-tenant-id"] == "tenant-a"
+    assert get_hdrs["x-api-key"] == "secret-api-key"
+    assert get_hdrs["x-auth-token"] == "tok-123"
+    assert get_hdrs["accept"] == "application/json"
+    assert "x-untrusted" not in get_hdrs
+    for non_get in calls[1:]:
+        hdrs = {k.lower(): v for k, v in non_get.header_items()}
+        assert "x-api-key" not in hdrs
+        assert "x-auth-token" not in hdrs
+    assert "secret-api-key" not in json.dumps(res)
+    assert "tok-123" not in json.dumps(res)
+
+
+def test_access_comparison_unauth_cross_id_bola_and_verb_tampering(monkeypatch):
+    scenario = {"mode": "unauth_open"}
+
+    class Client:
+        def open(self, request, timeout):
+            auth = request.headers.get("Authorization", "")
+            method = request.get_method()
+            override = request.headers.get("X-http-method-override", "")
+            path = urlsplit(request.full_url).path
+
+            if scenario["mode"] == "unauth_open":
+                if not auth:
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"item":"secret"}')
+                if auth == "Bearer owner":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"item":"secret"}')
+                return FakeResponse(403, body=b'{"error":"denied"}')
+
+            if scenario["mode"] == "cross_bola_vuln":
+                return FakeResponse(200, {"Content-Type": "application/json"}, json.dumps({"path": path}).encode())
+
+            if scenario["mode"] == "cross_bola_safe":
+                if path.endswith("/1") and auth == "Bearer owner":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"id":1}')
+                if path.endswith("/2") and auth == "Bearer other":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"id":2}')
+                return FakeResponse(403, body=b'{"error":"forbidden"}')
+
+            if scenario["mode"] == "verb_alt_bypass":
+                if method == "POST" and auth == "Bearer owner":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"action":"ok"}')
+                if method == "GET" and auth == "Bearer other":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"action":"ok"}')
+                return FakeResponse(403, body=b'{"error":"forbidden"}')
+
+            if scenario["mode"] == "override_bypass":
+                if method == "DELETE" and auth == "Bearer owner":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"deleted":true}')
+                if method == "POST" and override == "DELETE" and auth == "Bearer other":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"deleted":true}')
+                return FakeResponse(403, body=b'{"error":"forbidden"}')
+
+            return FakeResponse(403, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    base_scope = (
+        "## Разрешённые цели\n- https://staging.example.org/api/\n"
+        "## Разрешённые изменения\n- https://staging.example.org/api/items/1\n"
+        "- https://staging.example.org/api/items/2\n"
+        "- https://staging.example.org/api/admin/action\n"
+    )
+
+    # 1. include_unauth catches missing authentication even when other account gets 403
+    res_unauth = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/items/1",
+            "include_unauth": True,
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        base_scope,
+    )
+    assert res_unauth["requests"] == 3
+    assert [obs["role"] for obs in res_unauth["comparison"]] == ["owner", "other", "unauth"]
+    assert res_unauth["findings"][0]["rule"] == "active.access-comparison"
+
+    # 2. Cross-ID BOLA (other_url) detects cross-resource access and reports clear when properly isolated
+    scenario["mode"] = "cross_bola_vuln"
+    res_cross_vuln = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/items/1",
+            "other_url": "https://staging.example.org/api/items/2",
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        base_scope,
+    )
+    assert res_cross_vuln["requests"] == 4
+    assert len(res_cross_vuln["findings"]) >= 1
+    assert res_cross_vuln["findings"][0]["rule"] == "active.access-comparison"
+
+    scenario["mode"] = "cross_bola_safe"
+    res_cross_safe = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/items/1",
+            "other_url": "https://staging.example.org/api/items/2",
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        base_scope,
+    )
+    assert res_cross_safe["requests"] == 4
+    assert res_cross_safe["findings"] == []
+    assert res_cross_safe["results"][0]["status"] == "clear"
+
+    # 3. Verb tampering: alternate GET bypass on POST function endpoint
+    scenario["mode"] = "verb_alt_bypass"
+    res_alt = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/admin/action",
+            "access_kind": "function",
+            "request_method": "POST",
+            "body": '{"do":"x"}',
+            "parameter_location": "json",
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        base_scope,
+    )
+    assert res_alt["requests"] == 3
+    assert res_alt["findings"][0]["rule"] == "active.function-access"
+
+    # 4. X-HTTP-Method-Override bypass on DELETE function endpoint (with mutation grant)
+    scenario["mode"] = "override_bypass"
+    res_ov = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/items/1",
+            "access_kind": "function",
+            "request_method": "DELETE",
+            "owner": {"authorization": "Bearer owner"},
+            "other": {"authorization": "Bearer other"},
+        },
+        base_scope,
+    )
+    assert res_ov["requests"] == 4
+    assert res_ov["findings"][0]["rule"] == "active.function-access"
+    assert "X-HTTP-Method-Override" in res_ov["findings"][0]["evidence"]
+
+
+def test_canonical_assessment_catalog_consistency():
+    from qwen_ui_server import api_assessment
+
+    cat_runner = assessment_runner.get_assessment_catalog()
+    cat_api = api_assessment.get_assessment_catalog()
+    assert cat_runner == cat_api
+    assert cat_runner["version"] == 2
+    assert tuple(cat_runner["http"]["scenarios"]) == assessment_runner.SCENARIOS
+    assert tuple(cat_runner["http"]["request_methods"]) == assessment_runner.SUPPORTED_METHODS
+    assert tuple(cat_runner["http"]["parameter_locations"]) == assessment_runner.PARAMETER_LOCATIONS
+    assert tuple(cat_runner["http"]["get_only_scenarios"]) == assessment_runner.GET_ONLY_SCENARIOS
+    assert tuple(cat_runner["access"]["access_kinds"]) == assessment_runner.ACCESS_KINDS
+    assert tuple(cat_runner["api"]["checks"]) == api_assessment.API_CHECKS
+    assert tuple(cat_runner["api"]["mutating_checks"]) == api_assessment.API_MUTATING_CHECKS
+    assert cat_runner["limits"]["max_api_requests"] == api_assessment.MAX_API_REQUESTS == 16
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import json
 import os
@@ -14,7 +15,7 @@ import sys
 import threading
 import urllib.parse
 
-from qwen_common import redact_secret
+from qwen_common import _SENSITIVE_HEADER_NAMES, redact_secret
 from qwen_client.assessment_tools import public_assessment_args
 from qwen_client.config import (
     HISTORY_LIMIT,
@@ -57,18 +58,34 @@ _URL_GUARDED_TOOLS = frozenset(
     {"browser_navigate", "caido_send_request", "assessment_run"}
 )
 _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS = frozenset(
-    {"request_method", "parameter_location", "content_type", "body", "raw_request"}
+    {"url", "request_method", "parameter_location", "content_type", "body", "raw_request"}
 )
-_ASSESSMENT_RAW_SECRET_HEADERS = frozenset(
+_ASSESSMENT_RAW_SECRET_HEADERS = _SENSITIVE_HEADER_NAMES
+_CUSTOM_HEADER_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_SECRET_HEADER_WORDS = frozenset(
     {
+        "auth",
         "authorization",
-        "proxy-authorization",
+        "token",
+        "key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
         "cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-csrf-token",
+        "session",
+        "jwt",
+        "csrf",
+        "xsrf",
+        "bearer",
+        "signature",
     }
 )
+MAX_ASSESSMENT_RUNS_PER_TURN = 6
+_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_READ_ONLY_RAW_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_MUTATING_ASSESSMENT_CHECKS = frozenset({"nosql_operator", "mass_assignment"})
 _CAIDO_TOKEN_MAX_BYTES = 65536
 _CAIDO_TOKEN_CACHE_LOCK = threading.Lock()
 _CAIDO_TOKEN_CACHE: dict[Path, tuple[int, int, tuple[str, ...]]] = {}
@@ -883,17 +900,145 @@ def _validate_raw_http_request(
     return None
 
 
-def _iter_assessment_raw_requests(args: dict):
-    """Yield non-empty raw_request strings from top-level and owner/other account dicts."""
+def _iter_assessment_raw_requests(
+    args: dict,
+    *,
+    default_host: str = "",
+    owner_host: str = "",
+    other_host: str = "",
+    setup_host: str = "",
+):
+    """Yield (raw_request, expected_host) tuples from top-level, accounts, and setup_request."""
     top_raw = args.get("raw_request")
     if isinstance(top_raw, str) and top_raw:
-        yield top_raw
+        yield top_raw, default_host
+    acct_hosts = {"owner": owner_host or default_host, "other": other_host or default_host}
     for acct_key in ("owner", "other"):
         acct = args.get(acct_key)
         if isinstance(acct, dict):
             acct_raw = acct.get("raw_request")
             if isinstance(acct_raw, str) and acct_raw:
-                yield acct_raw
+                yield acct_raw, acct_hosts[acct_key]
+    setup = args.get("setup_request")
+    if isinstance(setup, dict):
+        setup_raw = setup.get("raw_request")
+        if isinstance(setup_raw, str) and setup_raw:
+            yield setup_raw, (setup_host or default_host)
+
+
+def _raw_http_method(raw_http: object) -> str:
+    """Extract uppercase HTTP method token from the first line of raw_request, or ''."""
+    if not isinstance(raw_http, str) or not raw_http.strip():
+        return ""
+    lines = raw_http.lstrip("\r\n").splitlines()
+    if not lines:
+        return ""
+    parts = lines[0].strip().split()
+    return parts[0].upper() if parts else ""
+
+
+def _is_mutating_assessment(args: dict) -> bool:
+    """Return True if assessment_run performs mutating requests or checks requiring manual confirmation."""
+    if not isinstance(args, dict):
+        return False
+    checks = args.get("checks")
+    if isinstance(checks, list) and any(
+        isinstance(chk, str) and chk in _MUTATING_ASSESSMENT_CHECKS for chk in checks
+    ):
+        return True
+    req_method = args.get("request_method")
+    norm_req_method = req_method.strip().upper() if isinstance(req_method, str) else ""
+    if norm_req_method in _MUTATING_HTTP_METHODS:
+        return True
+    raw_method = _raw_http_method(args.get("raw_request"))
+    if raw_method and raw_method not in _READ_ONLY_RAW_METHODS:
+        return True
+    if isinstance(checks, list) and "graphql_schema" in checks:
+        explicit_get = (raw_method == "GET") if raw_method else (norm_req_method == "GET")
+        if not explicit_get:
+            return True
+    for acct_key in ("owner", "other"):
+        acct = args.get(acct_key)
+        if not isinstance(acct, dict):
+            continue
+        acct_method = acct.get("request_method")
+        if isinstance(acct_method, str) and acct_method.strip().upper() in _MUTATING_HTTP_METHODS:
+            return True
+        acct_raw_method = _raw_http_method(acct.get("raw_request"))
+        if acct_raw_method and acct_raw_method not in _READ_ONLY_RAW_METHODS:
+            return True
+    setup = args.get("setup_request")
+    if isinstance(setup, dict) and setup:
+        setup_raw_method = _raw_http_method(setup.get("raw_request"))
+        if setup_raw_method and setup_raw_method not in _READ_ONLY_RAW_METHODS:
+            return True
+        setup_method = setup.get("method") or setup.get("request_method")
+        if isinstance(setup_method, str) and setup_method.strip().upper() in _MUTATING_HTTP_METHODS:
+            return True
+        if not setup_method and not setup_raw_method and (
+            setup.get("body") or setup.get("json_body")
+        ):
+            return True
+    elif setup is not None and setup != {} and setup != "":
+        return True
+    return False
+
+
+def _validate_custom_headers(
+    tool_name: str,
+    raw_headers: object,
+    *,
+    scope_text: str,
+    assessment_policy: tuple | None = None,
+    expected_host: str | None = None,
+) -> str | None:
+    """Validate optional custom_headers dict against CRLF smuggling and SSRF host overrides."""
+    if raw_headers is None:
+        return None
+    if not isinstance(raw_headers, dict):
+        return f"Ошибка безопасности: некорректный custom_headers в {tool_name}."
+    for k, v in raw_headers.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not k.strip():
+            return f"Ошибка безопасности: некорректный custom_headers в {tool_name}."
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in k) or any(
+            ord(ch) < 32 or ord(ch) == 127 for ch in v
+        ):
+            return f"Ошибка безопасности: недопустимые управляющие символы в custom_headers для {tool_name}."
+        hdr_lower = k.strip().lower()
+        if hdr_lower in ("transfer-encoding", "content-length"):
+            return f"Ошибка безопасности: заголовок {k.strip()} запрещён в custom_headers для {tool_name}."
+        if hdr_lower in ("host", "x-forwarded-host"):
+            hdr_host = _strip_host_port(v)
+            err = _check_metadata_host(
+                tool_name,
+                hdr_host,
+                scope_text=scope_text,
+                assessment_policy=assessment_policy,
+            )
+            if err is not None:
+                return err
+            if (
+                hdr_lower == "host"
+                and expected_host
+                and hdr_host
+                and not _hosts_match(hdr_host, expected_host)
+            ):
+                return (
+                    f"Ошибка безопасности: Host в custom_headers не совпадает с URL цели в {tool_name}."
+                )
+        elif hdr_lower == "forwarded":
+            for match in _FORWARDED_HOST_RE.finditer(v):
+                fwd_host = match.group(1) or match.group(2) or ""
+                if fwd_host:
+                    err = _check_metadata_host(
+                        tool_name,
+                        _strip_host_port(fwd_host),
+                        scope_text=scope_text,
+                        assessment_policy=assessment_policy,
+                    )
+                    if err is not None:
+                        return err
+    return None
 
 
 def _parse_valid_http_url(
@@ -922,10 +1067,34 @@ def _parse_valid_http_url(
     return parsed, None
 
 
+def _validate_scoped_optional_url(
+    tool_name: str,
+    raw_val: object,
+    label: str,
+    *,
+    scope_text: str,
+    has_targets_section: bool,
+) -> tuple[urllib.parse.SplitResult | None, str | None]:
+    """Validate an optional HTTP(S) URL field against format and SCOPE.md targets."""
+    if raw_val is None or raw_val == "":
+        return None, None
+    if not isinstance(raw_val, str):
+        return None, f"Ошибка безопасности: некорректен {label} в {tool_name}."
+    parsed, err = _parse_valid_http_url(tool_name, raw_val)
+    if err is not None or parsed is None:
+        return None, err
+    if has_targets_section and not _assessment_url_in_scope_targets(parsed, scope_text):
+        return (
+            None,
+            f"Ошибка безопасности: {label} отсутствует в разделе «Разрешённые цели» файла SCOPE.md.",
+        )
+    return parsed, None
+
+
 def _validate_assessment_target_urls(
     tool_name: str, args: dict, *, scope_text: str
 ) -> str | None:
-    """Validate url, readback_url, raw_request targets, and SCOPE.md allowlist for assessment_run."""
+    """Validate url, readback_url, other_url, setup_request, custom_headers, raw_request, and SCOPE.md."""
     url_val = args.get("url")
     if not isinstance(url_val, str):
         return f"Ошибка безопасности: отсутствует или некорректен URL в {tool_name}."
@@ -941,30 +1110,86 @@ def _validate_assessment_target_urls(
             "Ошибка безопасности: URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
         )
 
-    parsed_rb: urllib.parse.SplitResult | None = None
-    readback_val = args.get("readback_url")
-    if readback_val is not None and readback_val != "":
-        if not isinstance(readback_val, str):
-            return f"Ошибка безопасности: некорректен readback_url в {tool_name}."
-        parsed_rb, rb_err = _parse_valid_http_url(tool_name, readback_val)
-        if rb_err is not None or parsed_rb is None:
-            return rb_err
-        if has_targets_section and not _assessment_url_in_scope_targets(
-            parsed_rb, scope_text
-        ):
-            return (
-                "Ошибка безопасности: readback_url отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
-            )
-    elif (
-        isinstance(args.get("checks"), list)
-        and "mass_assignment" in args["checks"]
-    ):
-        return f"Ошибка безопасности: для mass_assignment требуется readback_url в {tool_name}."
+    parsed_rb, rb_err = _validate_scoped_optional_url(
+        tool_name,
+        args.get("readback_url"),
+        "readback_url",
+        scope_text=scope_text,
+        has_targets_section=has_targets_section,
+    )
+    if rb_err is not None:
+        return rb_err
 
+    parsed_other, other_err = _validate_scoped_optional_url(
+        tool_name,
+        args.get("other_url"),
+        "other_url",
+        scope_text=scope_text,
+        has_targets_section=has_targets_section,
+    )
+    if other_err is not None:
+        return other_err
+
+    parsed_openapi, openapi_err = _validate_scoped_optional_url(
+        tool_name,
+        args.get("openapi_url"),
+        "openapi_url",
+        scope_text=scope_text,
+        has_targets_section=has_targets_section,
+    )
+    if openapi_err is not None:
+        return openapi_err
+
+    owner_dict = args.get("owner") if isinstance(args.get("owner"), dict) else {}
+    other_dict = args.get("other") if isinstance(args.get("other"), dict) else {}
+    parsed_owner, owner_err = _validate_scoped_optional_url(
+        tool_name,
+        owner_dict.get("url"),
+        "owner.url",
+        scope_text=scope_text,
+        has_targets_section=has_targets_section,
+    )
+    if owner_err is not None:
+        return owner_err
+
+    parsed_other_acct, other_acct_err = _validate_scoped_optional_url(
+        tool_name,
+        other_dict.get("url"),
+        "other.url",
+        scope_text=scope_text,
+        has_targets_section=has_targets_section,
+    )
+    if other_acct_err is not None:
+        return other_acct_err
+
+    setup_dict = (
+        args.get("setup_request")
+        if isinstance(args.get("setup_request"), dict)
+        else {}
+    )
+    parsed_setup, setup_err = _validate_scoped_optional_url(
+        tool_name,
+        setup_dict.get("url"),
+        "setup_request.url",
+        scope_text=scope_text,
+        has_targets_section=has_targets_section,
+    )
+    if setup_err is not None:
+        return setup_err
+
+    all_parsed = (
+        parsed_url,
+        parsed_rb,
+        parsed_other,
+        parsed_openapi,
+        parsed_owner,
+        parsed_other_acct,
+        parsed_setup,
+    )
     # Only grant explicit target loopback/private literal exemptions when SCOPE.md
     # has an explicit ## Разрешённые цели / ## Allowed targets grant covering them.
     scoped_targets = (
-        tuple(p for p in (parsed_url, parsed_rb) if p is not None)
+        tuple(p for p in all_parsed if p is not None)
         if has_targets_section
         else ()
     )
@@ -976,19 +1201,12 @@ def _validate_assessment_target_urls(
     )
     policy = (ip_validator, optin_hosts, explicit_localhost)
 
-    err = _check_metadata_host(
-        tool_name,
-        parsed_url.hostname or "",
-        scope_text=scope_text,
-        assessment_policy=policy,
-    )
-    if err is not None:
-        return err
-
-    if parsed_rb is not None:
+    for parsed_target in all_parsed:
+        if parsed_target is None:
+            continue
         err = _check_metadata_host(
             tool_name,
-            parsed_rb.hostname or "",
+            parsed_target.hostname or "",
             scope_text=scope_text,
             assessment_policy=policy,
         )
@@ -996,13 +1214,44 @@ def _validate_assessment_target_urls(
             return err
 
     expected_host = (parsed_url.hostname or "").lower().rstrip(".")
-    for raw_http in _iter_assessment_raw_requests(args):
+    owner_host = ((parsed_owner or parsed_url).hostname or "").lower().rstrip(".")
+    other_host = (
+        ((parsed_other_acct or parsed_other or parsed_url).hostname or "")
+        .lower()
+        .rstrip(".")
+    )
+    setup_host = ((parsed_setup or parsed_url).hostname or "").lower().rstrip(".")
+
+    for raw_http, exp_host in _iter_assessment_raw_requests(
+        args,
+        default_host=expected_host,
+        owner_host=owner_host,
+        other_host=other_host,
+        setup_host=setup_host,
+    ):
         err = _validate_raw_http_request(
             tool_name,
             raw_http,
             scope_text=scope_text,
             assessment_policy=policy,
-            expected_host=expected_host,
+            expected_host=exp_host,
+        )
+        if err is not None:
+            return err
+
+    for hdr_obj, hdr_host in (
+        (args.get("custom_headers"), expected_host),
+        (owner_dict.get("custom_headers"), owner_host),
+        (other_dict.get("custom_headers"), other_host),
+        (setup_dict.get("custom_headers"), setup_host),
+        (setup_dict.get("headers"), setup_host),
+    ):
+        err = _validate_custom_headers(
+            tool_name,
+            hdr_obj,
+            scope_text=scope_text,
+            assessment_policy=policy,
+            expected_host=hdr_host,
         )
         if err is not None:
             return err
@@ -1174,6 +1423,34 @@ def _collect_raw_request_secrets(out: list[str], raw_http: object) -> None:
             _collect_auth_value_secrets(out, hdr_val)
 
 
+def _collect_custom_header_secrets(out: list[str], hdrs: object) -> None:
+    if not isinstance(hdrs, dict):
+        return
+    for key, val in hdrs.items():
+        if not isinstance(key, str) or not isinstance(val, str):
+            continue
+        kl = key.strip().lower()
+        if kl == "cookie":
+            _collect_cookie_value_secrets(out, val)
+        elif kl in _ASSESSMENT_RAW_SECRET_HEADERS or any(
+            w in _SECRET_HEADER_WORDS for w in _CUSTOM_HEADER_WORD_RE.findall(kl)
+        ):
+            _collect_auth_value_secrets(out, val)
+
+
+def _collect_url_password_secrets(out: list[str], url_val: object) -> None:
+    if isinstance(url_val, str) and url_val.strip():
+        try:
+            parsed = urllib.parse.urlsplit(url_val.strip())
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.password:
+            out.append(parsed.password)
+            unq = urllib.parse.unquote(parsed.password)
+            if unq:
+                out.append(unq)
+
+
 def _extract_assessment_secrets(raw_args) -> tuple[str, ...]:
     """Extract target credentials from assessment_run args so echoed tokens are masked."""
     args = raw_args
@@ -1191,6 +1468,7 @@ def _extract_assessment_secrets(raw_args) -> tuple[str, ...]:
     _collect_auth_value_secrets(found, args.get("authorization"))
     _collect_cookie_value_secrets(found, args.get("cookie"))
     _collect_raw_request_secrets(found, args.get("raw_request"))
+    _collect_custom_header_secrets(found, args.get("custom_headers"))
     for acct_key in ("owner", "other"):
         acct = args.get(acct_key)
         if not isinstance(acct, dict):
@@ -1202,22 +1480,24 @@ def _extract_assessment_secrets(raw_args) -> tuple[str, ...]:
                 _collect_cookie_value_secrets(found, val)
             elif key == "raw_request":
                 _collect_raw_request_secrets(found, val)
+            elif key == "custom_headers":
+                _collect_custom_header_secrets(found, val)
+            elif key == "url":
+                _collect_url_password_secrets(found, val)
             elif key not in _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS and isinstance(val, str):
                 cleaned = val.strip()
                 if cleaned:
                     found.append(cleaned)
-    for url_key in ("url", "readback_url"):
-        url_val = args.get(url_key)
-        if isinstance(url_val, str) and url_val.strip():
-            try:
-                parsed = urllib.parse.urlsplit(url_val.strip())
-            except ValueError:
-                parsed = None
-            if parsed is not None and parsed.password:
-                found.append(parsed.password)
-                unq = urllib.parse.unquote(parsed.password)
-                if unq:
-                    found.append(unq)
+    setup = args.get("setup_request")
+    if isinstance(setup, dict):
+        _collect_auth_value_secrets(found, setup.get("authorization"))
+        _collect_cookie_value_secrets(found, setup.get("cookie"))
+        _collect_raw_request_secrets(found, setup.get("raw_request"))
+        _collect_custom_header_secrets(found, setup.get("custom_headers"))
+        _collect_custom_header_secrets(found, setup.get("headers"))
+        _collect_url_password_secrets(found, setup.get("url"))
+    for url_key in ("url", "readback_url", "other_url", "openapi_url"):
+        _collect_url_password_secrets(found, args.get(url_key))
     return tuple(dict.fromkeys(found))
 
 
@@ -1301,6 +1581,63 @@ def _emit_tool_start(
     )
 
 
+async def _invoke_wait_for_approval(
+    wait_fn,
+    reader,
+    history_bytes: int,
+    call_id: str,
+    name: str,
+    safe_args: dict,
+    *,
+    bypass_state: dict,
+    history_limit: int,
+    allow_bypass: bool,
+) -> bool | None:
+    """Invoke _wait_for_approval forwarding allow_bypass only when supported by wait_fn."""
+    if allow_bypass:
+        return await wait_fn(
+            reader,
+            history_bytes,
+            call_id,
+            name,
+            safe_args,
+            bypass_state=bypass_state,
+            history_limit=history_limit,
+        )
+    supports_allow_bypass = False
+    try:
+        sig = inspect.signature(wait_fn)
+        supports_allow_bypass = (
+            "allow_bypass" in sig.parameters
+            or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        )
+    except (TypeError, ValueError):
+        supports_allow_bypass = False
+    if supports_allow_bypass:
+        return await wait_fn(
+            reader,
+            history_bytes,
+            call_id,
+            name,
+            safe_args,
+            bypass_state=bypass_state,
+            history_limit=history_limit,
+            allow_bypass=False,
+        )
+    return await wait_fn(
+        reader,
+        history_bytes,
+        call_id,
+        name,
+        safe_args,
+        bypass_state={"enabled": False},
+        history_limit=history_limit,
+    )
+
+
 async def _handle_tool_call(
     c,
     step: int,
@@ -1315,6 +1652,7 @@ async def _handle_tool_call(
     history_limit: int = HISTORY_LIMIT,
     scope_text: str | None = None,
     redact_secrets=(),
+    turn_state: dict | None = None,
 ):
     """Approve and execute a single tool call, returning (tool_message, should_quit)."""
     if bypass_state is None:
@@ -1365,6 +1703,12 @@ async def _handle_tool_call(
         is_error = True
     else:
         args, args_error = _validate_tool_args(n, raw_args)
+        if args_error is None and n == "assessment_run" and "delay_ms" in args:
+            delay_val = args.get("delay_ms")
+            if delay_val is not None and (
+                not isinstance(delay_val, int) or isinstance(delay_val, bool)
+            ):
+                args_error = "Ошибка: некорректные аргументы assessment_run"
         if args_error is not None:
             if is_rpc:
                 _emit_tool_start(
@@ -1398,9 +1742,32 @@ async def _handle_tool_call(
                     _emit_tool_start(call_id, n, safe_args, auto_approved=False)
                 out = redact_secret(url_error, extra_secrets=secrets)
                 is_error = True
+            elif (
+                n == "assessment_run"
+                and turn_state is not None
+                and int(turn_state.get("assessment_runs") or 0)
+                >= MAX_ASSESSMENT_RUNS_PER_TURN
+            ):
+                if is_rpc:
+                    _emit_tool_start(call_id, n, safe_args, auto_approved=False)
+                out = (
+                    f"Ошибка безопасности: превышен лимит вызовов {n} за один ход "
+                    f"(максимум {MAX_ASSESSMENT_RUNS_PER_TURN})."
+                )
+                is_error = True
             else:
+                is_auto_allowed_tool = n == "assessment_catalog"
+                requires_manual_confirmation = (
+                    n == "assessment_run" and _is_mutating_assessment(args)
+                )
+                allow_bypass = not requires_manual_confirmation
                 # Re-check bypass_state immediately before executing every tool call.
-                if bypass_state.get("enabled"):
+                if is_auto_allowed_tool:
+                    allow = True
+                    auto_approved = True
+                    if is_rpc:
+                        _emit_tool_start(call_id, n, safe_args, auto_approved=True)
+                elif allow_bypass and bypass_state.get("enabled"):
                     allow = True
                     auto_approved = True
                     if is_rpc:
@@ -1409,7 +1776,8 @@ async def _handle_tool_call(
                         _show_output("[Bypass] Авто-разрешение: " + n)
                 elif is_rpc:
                     wait_fn = _resolve_wait_for_approval()
-                    allow = await wait_fn(
+                    allow = await _invoke_wait_for_approval(
+                        wait_fn,
                         reader,
                         history_bytes,
                         call_id,
@@ -1417,10 +1785,13 @@ async def _handle_tool_call(
                         safe_args,
                         bypass_state=bypass_state,
                         history_limit=history_limit,
+                        allow_bypass=allow_bypass,
                     )
                     if allow is None:
                         return None, True
-                    auto_approved = bool(bypass_state.get("enabled"))
+                    auto_approved = (
+                        bool(bypass_state.get("enabled")) if allow_bypass else False
+                    )
                     _emit_tool_start(
                         call_id,
                         n,
@@ -1428,6 +1799,11 @@ async def _handle_tool_call(
                         auto_approved=auto_approved,
                     )
                 else:
+                    if requires_manual_confirmation and bypass_state.get("enabled"):
+                        _show_output(
+                            "[Подтверждение] Изменяющая проверка требует ручного подтверждения: "
+                            + n
+                        )
                     try:
                         reply = await asyncio.to_thread(input, "Разрешить? [y/N] ")
                         allow = reply.strip().lower() == "y"
@@ -1436,6 +1812,10 @@ async def _handle_tool_call(
 
                 if allow:
                     approved = True
+                    if n == "assessment_run" and turn_state is not None:
+                        turn_state["assessment_runs"] = (
+                            int(turn_state.get("assessment_runs") or 0) + 1
+                        )
                     if is_rpc:
                         _rpc_emit({"event": "status", "state": "running_tool"})
                     disp_token = None
@@ -1476,6 +1856,7 @@ async def _handle_tool_call(
 
 
 __all__ = [
+    "MAX_ASSESSMENT_RUNS_PER_TURN",
     "_build_redaction_secrets",
     "_canonical_host_candidates",
     "_extract_allowed_scope_text",
@@ -1483,6 +1864,7 @@ __all__ = [
     "_get_read_scope_fn",
     "_handle_tool_call",
     "_invoke_call_fn",
+    "_is_mutating_assessment",
     "_read_caido_access_token",
     "_read_caido_tokens",
     "_redact_arg_value",

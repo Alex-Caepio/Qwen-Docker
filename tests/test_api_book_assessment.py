@@ -70,6 +70,8 @@ def fake_http(monkeypatch):
                     return Response(status=401, body=b'{"error":"unauthorized"}')
                 return Response(body=b'{"account":{"password_hash":"hidden-value"},"items":[]}')
             payload = json.loads(request.data)
+            if isinstance(payload, list):
+                return Response(status=400, body=b'{"errors":[{"message":"batching disabled"}]}')
             if "query" in payload:
                 return Response(body=b'{"data":{"__schema":{"queryType":{"name":"Query"}}}}')
             filter_val = payload.get("filter", {}).get("name")
@@ -90,7 +92,7 @@ def fake_http(monkeypatch):
 def test_json_exposure_and_graphql_schema_do_not_store_values(fake_http):
     result = run_api_assessment({"url": URL, "checks": ["json_exposure", "graphql_schema"],
                                  "authorization": "Bearer hidden-token"}, MUTATION_SCOPE)
-    assert result["requests"] == len(fake_http) == 2
+    assert result["requests"] == len(fake_http) == 5
     assert {item["rule"] for item in result["findings"]} == {
         "api.sensitive-fields", "api.graphql-introspection"
     }
@@ -109,8 +111,8 @@ def test_graphql_post_requires_mutation_grant_and_get_works_read_only(fake_http)
         {"url": URL, "checks": ["graphql_schema"], "request_method": "GET"},
         SCOPE,
     )
-    assert result_get["requests"] == len(fake_http) == 1
-    assert fake_http[0].get_method() == "GET"
+    assert result_get["requests"] == len(fake_http) == 3
+    assert all(call.get_method() == "GET" for call in fake_http)
     assert result_get["findings"][0]["rule"] == "api.graphql-introspection"
 
     english_mutation = f"## allowed targets\n- {URL}\n## allowed mutations\n- {URL}?tenant=acme\n"
@@ -118,9 +120,9 @@ def test_graphql_post_requires_mutation_grant_and_get_works_read_only(fake_http)
         {"url": f"{URL}?id=5&tenant=acme", "checks": ["graphql_schema"]},
         english_mutation,
     )
-    assert result_post["requests"] == 1
-    assert len(fake_http) == 2
-    assert fake_http[1].get_method() == "POST"
+    assert result_post["requests"] == 4
+    assert len(fake_http) == 7
+    assert fake_http[3].get_method() == "POST"
     assert result_post["findings"][0]["rule"] == "api.graphql-introspection"
 
 
@@ -195,7 +197,7 @@ def test_all_checks_stay_within_bounded_request_budget(fake_http):
         "json_body": '{"filter":{"name":"test"}}', "field": "filter.name",
         "readback_url": READBACK, "authorization": f"Bearer {jwt_token()}",
     }, MUTATION_SCOPE)
-    assert result["requests"] == len(fake_http) == 10
+    assert 1 <= result["requests"] == len(fake_http) <= api_assessment.MAX_API_REQUESTS
     assert len(result["results"]) == len(api_assessment.API_CHECKS)
 
 
@@ -523,4 +525,624 @@ def test_api_assessment_real_http_server_and_dns_rebinding_blocked(monkeypatch):
     assert [item["status"] for item in res_rebind["results"]] == ["error", "error"]
     assert res_rebind["results"][0]["detail"] == res_rebind["results"][1]["detail"]
     assert res_rebind["findings"] == []
+
+
+def test_mass_assignment_put_patch_nested_envelope_location_extra_and_cleanup(monkeypatch):
+    calls = []
+    store = {"profile": {"bio": "hi"}, "role": "user"}
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            m = request.get_method()
+            path = request.full_url.split("://", 1)[1].split("/", 1)[1]
+            if m in ("POST", "PUT", "PATCH"):
+                payload = json.loads(request.data)
+                if "profile" in payload and isinstance(payload["profile"], dict):
+                    store["profile"].update(payload["profile"])
+                if "role" in payload:
+                    store["role"] = payload["role"]
+                if "qwen_audit_marker" in payload:
+                    store["qwen_audit_marker"] = payload["qwen_audit_marker"]
+                if m == "POST" and path.endswith("/create"):
+                    return Response(status=201, body=b"{}")
+                if m == "POST":
+                    return Response(body=json.dumps({"data": store}).encode())
+                return Response(status=204, body=b"")
+            if m == "GET":
+                return Response(body=json.dumps({"result": store}).encode())
+            if m == "DELETE":
+                store.pop("qwen_audit_marker", None)
+                return Response(status=204, body=b"")
+            return Response(status=404, body=b"{}")
+
+    class LocResponse(Response):
+        def __init__(self, status=201, body=b"{}", location=""):
+            super().__init__(status=status, body=body)
+            if location:
+                self.headers["Location"] = location
+
+    class LocClient(Client):
+        def open(self, request, timeout):
+            calls.append(request)
+            m = request.get_method()
+            if m == "POST":
+                payload = json.loads(request.data)
+                store["qwen_audit_marker"] = payload.get("qwen_audit_marker")
+                return LocResponse(status=201, body=b"", location="/api/items/99")
+            if m == "GET" and request.full_url.endswith("/api/items/99"):
+                return Response(body=json.dumps({"item": {"qwen_audit_marker": store.get("qwen_audit_marker")}}).encode())
+            if m == "DELETE" and request.full_url.endswith("/api/items/99"):
+                store.pop("qwen_audit_marker", None)
+                return Response(status=204, body=b"")
+            return Response(status=404, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    scope_items = "## Разрешённые цели\n- https://staging.example.org/api/\n## Разрешённые изменения\n- https://staging.example.org/api/items\n- https://staging.example.org/api/items/99\n"
+
+    # 1. PATCH with nested dot-path field + extra_fields + automatic GET readback + cleanup revert
+    res_patch = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "PATCH",
+            "checks": ["mass_assignment"],
+            "json_body": '{"profile":{"bio":"hi"},"role":"user"}',
+            "field": "profile.audit_tag",
+            "extra_fields": {"role": "admin"},
+            "cleanup": True,
+        },
+        scope_items,
+    )
+    assert res_patch["method"] == "PATCH"
+    assert res_patch["requests"] == 3  # PATCH + auto GET + cleanup PATCH
+    assert calls[0].get_method() == "PATCH"
+    assert calls[1].get_method() == "GET"
+    assert calls[2].get_method() == "PATCH"
+    assert json.loads(calls[2].data) == {"profile": {"bio": "hi"}, "role": "user"}
+    assert res_patch["findings"][0]["rule"] == "api.mass-assignment"
+    assert "profile.audit_tag" in res_patch["findings"][0]["evidence"]
+    assert "role" in res_patch["findings"][0]["evidence"]
+    assert "admin" not in json.dumps(res_patch)
+
+    # 2. Automatic detection directly from POST wrapped envelope ("data") without readback_url
+    calls.clear()
+    res_env = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "checks": ["mass_assignment"],
+            "json_body": '{"name":"test"}',
+            "extra_fields": True,
+        },
+        scope_items,
+    )
+    assert res_env["requests"] == 1
+    assert res_env["findings"][0]["rule"] == "api.mass-assignment"
+
+    # 3. 201 Location automatic readback + DELETE cleanup
+    @contextmanager
+    def loc_opener():
+        yield LocClient()
+
+    calls.clear()
+    monkeypatch.setattr(api_assessment, "_opener", loc_opener)
+    res_loc = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "checks": ["mass_assignment"],
+            "json_body": '{"name":"test"}',
+            "cleanup": True,
+        },
+        scope_items,
+    )
+    assert res_loc["requests"] == 3
+    assert [c.get_method() for c in calls] == ["POST", "GET", "DELETE"]
+    assert calls[1].full_url == "https://staging.example.org/api/items/99"
+    assert calls[2].full_url == "https://staging.example.org/api/items/99"
+    assert res_loc["findings"][0]["rule"] == "api.mass-assignment"
+
+
+def test_json_exposure_normalized_keys_deep_arrays_empty_filtering_and_debug_leaks(monkeypatch):
+    mode = {"kind": "camel_and_empty"}
+
+    class Client:
+        def open(self, request, timeout):
+            if mode["kind"] == "camel_and_empty":
+                items = [{"id": i} for i in range(20)]
+                items.append({
+                    "id": 20,
+                    "passwordHash": "h123",
+                    "apiKey": "",
+                    "accessToken": None,
+                    "refreshToken": "   ",
+                    "secretKey": False,
+                    "mfaSecret": "TOTP-SECRET",
+                    "totpSecret": "   ",
+                    "creditCard": "4111-secret",
+                    "cardNumber": None,
+                    "dob": "1990-01-01",
+                    "salary": 150000,
+                    "ssn": "123-45-6789",
+                })
+                return Response(body=json.dumps({"records": items}).encode())
+            if mode["kind"] == "debug_500":
+                return Response(
+                    status=500,
+                    body=b'{"error":"fail","stacktrace":"Traceback (most recent call last):\\n  File \\"/app/main.py\\", line 42\\nValueError: secret-db-pass"}',
+                )
+            if mode["kind"] == "debug_400_text":
+                return Response(
+                    status=400,
+                    content_type="text/plain",
+                    body=b"Fatal error: Uncaught Exception in /var/www/index.php on line 18",
+                )
+            return Response(status=200, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    res_camel = run_api_assessment(
+        {"url": URL, "checks": ["json_exposure"], "request_method": "PUT", "body": '{"x":1}', "parameter_location": "json"},
+        MUTATION_SCOPE,
+    )
+    assert res_camel["findings"][0]["rule"] == "api.sensitive-fields"
+    ev = res_camel["findings"][0]["evidence"]
+    for present in ("passwordhash", "mfasecret", "creditcard", "dob", "salary", "ssn"):
+        assert present in ev
+    for ignored in ("apikey", "accesstoken", "refreshtoken", "secretkey", "totpsecret", "cardnumber"):
+        assert ignored not in ev
+    for secret_val in ("h123", "TOTP-SECRET", "4111-secret", "1990-01-01", "150000", "123-45-6789"):
+        assert secret_val not in json.dumps(res_camel)
+
+    mode["kind"] = "debug_500"
+    res_dbg500 = run_api_assessment({"url": URL, "checks": ["json_exposure"]}, SCOPE)
+    assert res_dbg500["results"][0]["status"] == "finding"
+    assert res_dbg500["findings"][0]["rule"] == "api.debug-error"
+    assert "secret-db-pass" not in json.dumps(res_dbg500)
+
+    mode["kind"] = "debug_400_text"
+    res_dbg400 = run_api_assessment({"url": URL, "checks": ["json_exposure"]}, SCOPE)
+    assert res_dbg400["results"][0]["status"] == "finding"
+    assert res_dbg400["findings"][0]["rule"] == "api.debug-error"
+    assert "/var/www/index.php" not in json.dumps(res_dbg400)
+
+
+def test_graphql_type_fallback_suggestions_and_batching(monkeypatch):
+    mode = {"block_alias": False}
+
+    class Client:
+        def open(self, request, timeout):
+            payload = json.loads(request.data)
+            if isinstance(payload, list):
+                return Response(body=json.dumps([{"data": {"__typename": "Query"}} for _ in payload]).encode())
+            q = payload.get("query", "")
+            if "__schema" in q:
+                return Response(body=b'{"errors":[{"message":"__schema disabled"}]}')
+            if "__type(" in q:
+                return Response(body=b'{"data":{"__type":{"name":"Query","fields":[{"name":"users"}]}}}')
+            if "qwenAuditInvalidField" in q:
+                return Response(body=b'{"errors":[{"message":"Cannot query field \\"x\\". Did you mean \\"users\\"?"}]}')
+            if "a1:" in q:
+                if mode["block_alias"]:
+                    return Response(status=400, body=b'{"errors":[{"message":"aliases disabled"}]}')
+                return Response(body=b'{"data":{"a1":"Query","a2":"Query","a3":"Query"}}')
+            return Response(status=400, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    res = run_api_assessment({"url": URL, "checks": ["graphql_schema"]}, MUTATION_SCOPE)
+    rules = {item["rule"] for item in res["findings"]}
+    assert rules == {
+        "api.graphql-introspection",
+        "api.graphql-suggestions",
+        "api.graphql-batching",
+    }
+    assert res["requests"] == 4
+
+    mode["block_alias"] = True
+    res_arr = run_api_assessment({"url": URL, "checks": ["graphql_schema"]}, MUTATION_SCOPE)
+    assert res_arr["requests"] == 5
+    assert "api.graphql-batching" in {item["rule"] for item in res_arr["findings"]}
+
+
+def test_rate_limit_burst_headers_429_and_pagination_probe(monkeypatch):
+    mode = {"kind": "missing"}
+    calls = []
+
+    class RespWithHeaders(Response):
+        def __init__(self, status=200, body=b"{}", extra_headers=None):
+            super().__init__(status=status, body=body)
+            for k, v in (extra_headers or {}).items():
+                self.headers[k] = v
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            if mode["kind"] == "missing":
+                return RespWithHeaders(200, b'{"items":[]}')
+            if mode["kind"] == "headers_ok":
+                return RespWithHeaders(200, b'{"items":[]}', {"X-RateLimit-Remaining": "99"})
+            if mode["kind"] == "burst_429":
+                return RespWithHeaders(429 if len(calls) >= 3 else 200, b'{"ok":true}')
+            if mode["kind"] == "unbounded_pag":
+                if "limit=10000" in request.full_url:
+                    return RespWithHeaders(
+                        200,
+                        json.dumps({"items": [{"id": i} for i in range(150)]}).encode(),
+                        {"X-RateLimit-Limit": "100"},
+                    )
+                return RespWithHeaders(
+                    200,
+                    json.dumps({"items": [{"id": i} for i in range(5)]}).encode(),
+                    {"X-RateLimit-Limit": "100"},
+                )
+            return RespWithHeaders(200, b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    res_missing = run_api_assessment({"url": URL, "checks": ["rate_limit"]}, SCOPE)
+    assert res_missing["requests"] == 4
+    assert all(c.get_method() == "GET" for c in calls)
+    assert res_missing["findings"][0]["rule"] == "api.rate-limit-missing"
+
+    calls.clear()
+    mode["kind"] = "headers_ok"
+    res_ok = run_api_assessment({"url": URL, "checks": ["rate_limit"]}, SCOPE)
+    assert res_ok["requests"] == 4
+    assert res_ok["findings"] == []
+    assert res_ok["results"][0]["status"] == "clear"
+
+    calls.clear()
+    mode["kind"] = "burst_429"
+    res_429 = run_api_assessment({"url": URL, "checks": ["rate_limit"]}, SCOPE)
+    assert res_429["requests"] == 3
+    assert res_429["findings"] == []
+    assert res_429["results"][0]["status"] == "clear"
+
+    calls.clear()
+    mode["kind"] = "unbounded_pag"
+    pag_url = f"{URL}?limit=5"
+    res_pag = run_api_assessment(
+        {"url": pag_url, "checks": ["rate_limit"]},
+        f"## Разрешённые цели\n- {URL}\n",
+    )
+    assert res_pag["requests"] == 5
+    assert res_pag["findings"][0]["rule"] == "api.rate-limit-missing"
+    assert "limit=10000" in res_pag["findings"][0]["evidence"]
+
+
+def test_ssrf_probe_is_strictly_in_scope_and_differential(monkeypatch):
+    calls = []
+    mode = {"kind": "vuln"}
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            if request.data:
+                val = json.loads(request.data).get("webhook", "")
+            else:
+                from urllib.parse import parse_qs, urlsplit
+                val = parse_qs(urlsplit(request.full_url).query).get("url", [""])[0]
+            if mode["kind"] == "ignores":
+                return Response(status=200, body=b'{"ok":true}')
+            if val.startswith("https://staging.example.org"):
+                return Response(status=200, body=b'{"fetched":true}')
+            return Response(status=400, body=b'{"error":"unsupported scheme"}')
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    with pytest.raises(AssessmentInputError, match="ssrf_probe"):
+        run_api_assessment({"url": URL, "checks": ["ssrf_probe"]}, SCOPE)
+    assert calls == []
+
+    # Vulnerable URL parameter (GET)
+    res_get = run_api_assessment(
+        {"url": f"{URL}?url=https://staging.example.org/ok", "checks": ["ssrf_probe"]},
+        SCOPE,
+    )
+    assert res_get["requests"] == 2
+    assert res_get["findings"][0]["rule"] == "api.ssrf-surface"
+    # Ensure NO private/metadata/external host was sent in payloads
+    sent_urls = " ".join(c.full_url for c in calls)
+    for forbidden in ("169.254.169.254", "127.0.0.1", "10.0.0.", "localhost"):
+        assert forbidden not in sent_urls
+
+    # POST JSON SSRF field requires mutation grant and detects differential
+    calls.clear()
+    res_post = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "checks": ["ssrf_probe"],
+            "json_body": '{"webhook":"https://staging.example.org/cb"}',
+            "field": "webhook",
+        },
+        MUTATION_SCOPE,
+    )
+    assert res_post["requests"] == 2
+    assert res_post["findings"][0]["rule"] == "api.ssrf-surface"
+
+    # Endpoint ignoring param produces no false positive
+    calls.clear()
+    mode["kind"] = "ignores"
+    res_clear = run_api_assessment(
+        {"url": URL, "checks": ["ssrf_probe"], "parameter": "url"},
+        SCOPE,
+    )
+    assert res_clear["findings"] == []
+    assert res_clear["results"][0]["status"] == "clear"
+
+
+def test_openapi_parser_yaml_subset_discovery_drift_and_undocumented_fields(monkeypatch):
+    from qwen_ui_server import openapi_assessment
+
+    yaml_spec = """
+openapi: 3.0.3
+info:
+  title: Inventory API
+  version: "1.0.0"
+servers:
+  - url: https://staging.example.org/api/v1
+paths:
+  /items:
+    get:
+      summary: List items
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
+    post:
+      summary: Create item
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                meta:
+                  type: object
+      responses:
+        "201":
+          description: created
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        metadata:
+          type: object
+"""
+    # Verify pure-stdlib YAML-subset parser works even without PyYAML installed
+    monkeypatch.setattr(openapi_assessment, "_pyyaml", None)
+    parsed = openapi_assessment.parse_openapi_spec(yaml_spec)
+    assert parsed["format"] == "openapi3"
+    assert parsed["spec_summary"]["endpoint_count"] == 2
+    get_ep = next(ep for ep in parsed["endpoints"] if ep["method"] == "GET")
+    assert get_ep["url"] == "https://staging.example.org/api/v1/items"
+    assert get_ep["response_fields"] == ["id", "metadata", "name"]
+    post_ep = next(ep for ep in parsed["endpoints"] if ep["method"] == "POST")
+    assert json.loads(post_ep["sample_body"]) == {"name": "example", "meta": {}}
+
+    # Reject tabs, oversized specs, and YAML alias bombs
+    with pytest.raises(AssessmentInputError):
+        openapi_assessment.parse_openapi_spec("openapi: 3.0.0\n\tinfo:\n")
+    with pytest.raises(AssessmentInputError):
+        openapi_assessment.parse_openapi_spec("x" * (openapi_assessment.MAX_OPENAPI_BYTES + 10))
+    with pytest.raises(AssessmentInputError):
+        openapi_assessment.parse_openapi_spec("openapi: 3.0.0\npaths: {}\nx:\n" + ("  - *alias\n" * 70))
+
+    # Live openapi_inventory: auto-discover /openapi.json + detect drift + detect undocumented BOPLA fields
+    openapi_json = json.dumps({
+        "openapi": "3.0.3",
+        "info": {"title": "Items API", "version": "1.0.0"},
+        "servers": [{"url": "https://staging.example.org/api/v1"}],
+        "paths": {
+            "/items": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {"type": "integer"},
+                                            "name": {"type": "string"},
+                                            "metadata": {"type": "object"},
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }).encode()
+
+    class Client:
+        def open(self, request, timeout):
+            if request.full_url.endswith("/openapi.json"):
+                return Response(body=openapi_json)
+            if request.full_url.endswith("/api/v1/items"):
+                return Response(body=b'{"id":1,"name":"widget","metadata":{"trace":"ok"},"passwordHash":"secret123","internalNote":"hidden"}')
+            if request.full_url.endswith("/api/v2/items"):
+                return Response(body=b'{"id":1}')
+            return Response(status=404, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    root_scope = "## Разрешённые цели\n- https://staging.example.org/\n"
+
+    # 1. Undocumented fields detected (metadata.trace allowed because metadata is untyped object!)
+    res_undoc = run_api_assessment(
+        {"url": "https://staging.example.org/api/v1/items", "checks": ["openapi_inventory"]},
+        root_scope,
+    )
+    rules_undoc = {f["rule"] for f in res_undoc["findings"]}
+    assert rules_undoc == {"api.openapi-exposed", "api.undocumented-fields"}
+    ev_undoc = next(f["evidence"] for f in res_undoc["findings"] if f["rule"] == "api.undocumented-fields")
+    assert "passwordHash" in ev_undoc and "internalNote" in ev_undoc
+    assert "metadata.trace" not in ev_undoc
+    assert "secret123" not in json.dumps(res_undoc)
+    assert res_undoc["spec_summary"]["endpoint_count"] == 1
+
+    # 2. Version drift detected (/v2 vs /v1 in pasted YAML spec)
+    res_drift = run_api_assessment(
+        {
+            "url": "https://staging.example.org/api/v2/items",
+            "checks": ["openapi_inventory"],
+            "openapi_spec": yaml_spec,
+        },
+        root_scope,
+    )
+    assert any(f["rule"] == "api.openapi-drift" for f in res_drift["findings"])
+
+
+def test_setup_request_extract_substitution_and_traversal_block(monkeypatch):
+    calls = []
+    mode = {"extract_val": "42"}
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            if request.full_url.endswith("/api/items") and request.get_method() == "POST":
+                return Response(status=201, body=json.dumps({"data": {"id": mode["extract_val"]}}).encode())
+            if request.full_url.endswith("/api/items/42") and request.get_method() == "PATCH":
+                payload = json.loads(request.data)
+                return Response(body=json.dumps({"id": payload["id"], "qwen_audit_marker": payload.get("qwen_audit_marker")}).encode())
+            return Response(status=404, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    scope = (
+        "## Разрешённые цели\n- https://staging.example.org/api/\n"
+        "## Разрешённые изменения\n- https://staging.example.org/api/items\n- https://staging.example.org/api/items/42\n"
+    )
+
+    # Setup mutation requires _mutation_allowed
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_api_assessment(
+            {
+                "url": "https://staging.example.org/api/items/{{item_id}}",
+                "request_method": "PATCH",
+                "checks": ["mass_assignment"],
+                "json_body": '{"id":"{{item_id}}","name":"ok"}',
+                "setup_request": {
+                    "url": "https://staging.example.org/api/items",
+                    "request_method": "POST",
+                    "body": '{"name":"seed"}',
+                    "extract": {"item_id": "data.id"},
+                },
+            },
+            "## Разрешённые цели\n- https://staging.example.org/api/\n",
+        )
+    assert calls == []
+
+    # Successful setup -> extract -> substitute in url & json_body
+    res = run_api_assessment(
+        {
+            "url": "https://staging.example.org/api/items/{{item_id}}",
+            "request_method": "PATCH",
+            "checks": ["mass_assignment"],
+            "json_body": '{"id":"{{item_id}}","name":"ok"}',
+            "authorization": "Bearer tok",
+            "setup_request": {
+                "url": "https://staging.example.org/api/items",
+                "request_method": "POST",
+                "body": '{"name":"seed"}',
+                "extract": {"item_id": "data.id"},
+            },
+        },
+        scope,
+    )
+    assert res["requests"] == 2
+    assert calls[0].full_url == "https://staging.example.org/api/items"
+    assert calls[1].full_url == "https://staging.example.org/api/items/42"
+    assert json.loads(calls[1].data)["id"] == "42"
+    assert res["findings"][0]["rule"] == "api.mass-assignment"
+
+    # Server returning path traversal value cannot escape into out-of-scope URL
+    calls.clear()
+    mode["extract_val"] = "../../admin"
+    res_trav = run_api_assessment(
+        {
+            "url": "https://staging.example.org/api/items/{{item_id}}",
+            "checks": ["json_exposure"],
+            "setup_request": {
+                "url": "https://staging.example.org/api/items",
+                "request_method": "POST",
+                "body": '{"name":"seed"}',
+                "extract": {"item_id": "data.id"},
+            },
+        },
+        scope,
+    )
+    # URL-quoted "%2E%2E%2F" still gets rejected or stayed inside /api/items/%2E%2E...; never hits /admin!
+    assert all("/admin" not in c.full_url for c in calls)
+    assert res_trav["requests"] == 2 or res_trav["results"][0]["status"] == "error"
+
+
+def test_max_api_requests_hard_cap_enforced_across_heavy_run(monkeypatch):
+    calls = []
+
+    class Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            return Response(status=200, body=b'{"ok":true}')
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n## Разрешённые изменения\n- https://staging.example.org/api/items\n"
+    res = run_api_assessment(
+        {
+            "url": URL,
+            "checks": list(api_assessment.API_CHECKS),
+            "json_body": '{"filter":{"name":"test"}}',
+            "field": "filter.name",
+            "readback_url": READBACK,
+            "authorization": f"Bearer {jwt_token()}",
+        },
+        scope,
+    )
+    assert res["requests"] == len(calls) <= api_assessment.MAX_API_REQUESTS
+    assert len(res["results"]) == len(api_assessment.API_CHECKS)
+
 

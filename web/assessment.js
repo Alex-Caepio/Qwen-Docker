@@ -1,29 +1,46 @@
 import {
   ACTIVE_SCENARIOS,
+  API_CHECKS,
   ASSESSMENT_RESULT_STATUSES,
   CHECKS,
   GET_ONLY_SCENARIOS,
+  HTTP_METHODS,
   MAX_ASSETS,
   MAX_CHECKS,
   MAX_FINDINGS,
+  MAX_OUTCOMES,
   MAX_REPORT_BYTES,
+  MUTATING_HTTP_METHODS,
   RETEST_SCENARIOS,
   SEVERITIES,
   SEVERITY_BADGES,
   SOURCES,
   STATUSES,
   STORAGE_KEY,
+  applyAssessmentCatalog,
+  buildAccessPayload,
   buildActivePayload,
+  buildApiPayload,
+  buildFindingDedupKey,
+  buildFindingRetestMeta,
   cancelAssessment,
   checkedReport,
+  extractMethodFromRawRequest,
+  fetchAssessmentCatalog,
+  fetchScopeDocument,
   findMatchingAsset,
   getAssessmentResultStatusMeta,
   getRetestScenario,
   normalizeChatAssessmentEvent,
+  normalizeTargetUrlForDedup,
+  parseCustomHeadersInput,
+  parseOpenApiSpecRequest,
   parseQueueDelayMs,
+  parseScopeSections,
   prepareRetestForm,
   readFileText,
   readJsonFile,
+  sanitizeNonSecretUrl,
   sarifFindings,
   sendAssessment,
 } from "./modules/assessment_helpers.js";
@@ -51,30 +68,52 @@ import { toHtml, toSarif } from "./assessment_exports.js";
 
 export {
   ACTIVE_SCENARIOS,
+  API_CHECKS,
   ASSESSMENT_RESULT_STATUSES,
   CHECKS,
   GET_ONLY_SCENARIOS,
+  HTTP_METHODS,
   MAX_ASSETS,
   MAX_CHECKS,
   MAX_FINDINGS,
+  MAX_OUTCOMES,
   MAX_REPORT_BYTES,
+  MUTATING_HTTP_METHODS,
   RETEST_SCENARIOS,
   SEVERITIES,
   SEVERITY_BADGES,
   SOURCES,
   STATUSES,
   STORAGE_KEY,
+  applyAssessmentCatalog,
+  buildAccessPayload,
   buildActivePayload,
+  buildApiPayload,
+  buildFindingDedupKey,
+  buildFindingRetestMeta,
   cancelAssessment,
   checkedReport,
+  extractMethodFromRawRequest,
+  fetchAssessmentCatalog,
+  fetchScopeDocument,
   findMatchingAsset,
   getAssessmentResultStatusMeta,
   getRetestScenario,
   normalizeChatAssessmentEvent,
+  normalizeTargetUrlForDedup,
+  parseCustomHeadersInput,
+  parseOpenApiSpecRequest,
   parseQueueDelayMs,
+  parseScopeSections,
   prepareRetestForm,
   sarifFindings,
   sendAssessment,
+};
+
+const ROLE_PROFILE_LABELS = {
+  admin: "Admin",
+  user_a: "User A",
+  user_b: "User B",
 };
 
 let activeAssessmentTeardown = null;
@@ -100,6 +139,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   const reportFile = el("report-file");
   const sarifFile = el("sarif-file");
   const artifactFile = el("artifact-file");
+  const openapiFile = el("openapi-file");
   const severityFilterEl = el("severity-filter");
   let report = { version: 1, assets: [], findings: [], checks: [] };
   let assetId = "";
@@ -110,6 +150,14 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   let activeQueue = null;
   let assessmentBusy = false;
   let retestFindingId = "";
+  let openapiEndpoints = [];
+
+  // In-memory only credential role profiles (never stored in sessionStorage/localStorage).
+  const roleProfiles = new Map([
+    ["admin", { authorization: "", cookie: "" }],
+    ["user_a", { authorization: "", cookie: "" }],
+    ["user_b", { authorization: "", cookie: "" }],
+  ]);
 
   function hasReportData() {
     return report.assets.length > 0 || report.findings.length > 0 || report.checks.length > 0;
@@ -152,7 +200,126 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     return true;
   }
 
-  function selectAsset(next) {
+  function updateProfileStatus() {
+    const statusEl = el("profiles-status");
+    if (!statusEl) return;
+    const summary = Object.entries(ROLE_PROFILE_LABELS)
+      .map(([key, label]) => {
+        const prof = roleProfiles.get(key);
+        const present = Boolean(prof?.authorization || prof?.cookie);
+        return `${label}: ${present ? "задан" : "пусто"}`;
+      })
+      .join(" · ");
+    statusEl.textContent = summary;
+  }
+
+  const CREDENTIAL_FIELD_GROUPS = {
+    active: ["active-authorization", "active-cookie"],
+    access: ["access-owner-auth", "access-owner-cookie", "access-other-auth", "access-other-cookie"],
+    api: ["api-authorization", "api-cookie"],
+  };
+
+  function clearFormCredentials(scope = "all") {
+    const names =
+      scope === "all"
+        ? Object.values(CREDENTIAL_FIELD_GROUPS).flat()
+        : CREDENTIAL_FIELD_GROUPS[scope] || [];
+    for (const name of names) {
+      const input = el(name);
+      if (input) input.value = "";
+    }
+  }
+
+  function clearAllSecrets({ clearProfiles = true } = {}) {
+    clearFormCredentials();
+    if (clearProfiles) {
+      for (const key of roleProfiles.keys()) {
+        roleProfiles.set(key, { authorization: "", cookie: "" });
+      }
+      if (el("profile-auth")) el("profile-auth").value = "";
+      if (el("profile-cookie")) el("profile-cookie").value = "";
+      updateProfileStatus();
+    }
+  }
+
+  function saveCurrentRoleProfile() {
+    const roleSelect = el("profile-role");
+    const role = roleSelect?.value || "admin";
+    if (!roleProfiles.has(role)) return role;
+    roleProfiles.set(role, {
+      authorization: el("profile-auth")?.value || "",
+      cookie: el("profile-cookie")?.value || "",
+    });
+    updateProfileStatus();
+    return role;
+  }
+
+  function updateActiveMethodState() {
+    const methodEl = el("active-method");
+    if (!methodEl) return;
+    const isGet = String(methodEl.value || "GET:query").startsWith("GET:");
+    for (const input of el("active-form")?.querySelectorAll('input[name="scenario"]') || []) {
+      input.disabled = !isGet && GET_ONLY_SCENARIOS.has(input.value);
+      if (input.disabled) input.checked = false;
+    }
+  }
+
+  function updateApiHints() {
+    const hintsEl = el("api-hints");
+    const apiForm = el("api-form");
+    if (!hintsEl || !apiForm) return;
+    const selected = [...apiForm.querySelectorAll('input[name="api-check"]:checked')].map((n) => n.value);
+    const method = String(el("api-method")?.value || "GET").toUpperCase();
+    const hints = [];
+    if (selected.includes("jwt_none") && String(el("api-cookie")?.value || "").trim()) {
+      hints.push("Для JWT-пробы очистите поле Cookie, чтобы исключить авторизацию через сессию.");
+    }
+    if (selected.includes("nosql_operator")) {
+      hints.push("Для NoSQL-пробы укажите JSON-тело и путь к строковому полю (например filter.name).");
+    }
+    if (selected.includes("mass_assignment")) {
+      hints.push("Для массового назначения укажите JSON-тело (и при необходимости URL чтения readback_url).");
+    }
+    if (selected.includes("ssrf_probe")) {
+      hints.push("SSRF-проба проверяет заданный URL-параметр или поле JSON строго на адресах из SCOPE.md.");
+    }
+    if (selected.includes("openapi_inventory")) {
+      hints.push("OpenAPI-инвентаризация использует вставленную выше спецификацию или проверяет стандартные пути (/openapi.json).");
+    }
+    if (
+      MUTATING_HTTP_METHODS.has(method) ||
+      selected.includes("nosql_operator") ||
+      selected.includes("mass_assignment")
+    ) {
+      hints.push(`Метод ${method} / изменяющая проба требует точного URL в разделе «Разрешённые изменения» SCOPE.md.`);
+    }
+    hintsEl.textContent = hints.join(" ");
+  }
+
+  function syncDelayInputs(sourceEl) {
+    if (!sourceEl) return;
+    const val = sourceEl.value;
+    for (const id of ["active-delay", "access-delay", "api-delay"]) {
+      const target = el(id);
+      if (target && target !== sourceEl) {
+        target.value = val;
+      }
+    }
+  }
+
+  function resolveDelayValue(preferredId) {
+    const preferred = el(preferredId);
+    if (preferred && String(preferred.value ?? "").trim() !== "") {
+      return preferred.value;
+    }
+    return el("active-delay")?.value ?? "250";
+  }
+
+  function shouldClearSecretsAfterSuccess() {
+    return Boolean(el("auto-clear-secrets")?.checked);
+  }
+
+  function selectAsset(next, { resetInputs = true } = {}) {
     assetId = next;
     severityFilter = "all";
     if (severityFilterEl) severityFilterEl.value = "all";
@@ -160,22 +327,30 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     artifact.value = "";
     artifactFile.value = "";
     const selected = report.assets.find(({ id }) => id === next);
-    el("active-url").value = /^https?:\/\//i.test(selected?.name || "") ? selected.name : "";
-    el("active-parameter").value = "";
-    el("active-authorization").value = "";
-    el("active-cookie").value = "";
-    el("active-raw").value = "";
-    el("active-body").value = "";
-    el("active-method").value = "GET:query";
-    el("active-method").dispatchEvent(new Event("change"));
-    el("access-url").value = el("active-url").value;
-    if (el("api-url")) el("api-url").value = el("active-url").value;
-    if (el("api-json-body")) el("api-json-body").value = "";
-    if (el("api-field")) el("api-field").value = "";
-    if (el("api-readback-url")) el("api-readback-url").value = "";
-    if (el("api-authorization")) el("api-authorization").value = "";
-    if (el("api-cookie")) el("api-cookie").value = "";
-    for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
+    const defaultUrl = /^https?:\/\//i.test(selected?.name || "") ? selected.name : "";
+    if (resetInputs) {
+      el("active-url").value = defaultUrl;
+      el("active-parameter").value = "";
+      el("active-raw").value = "";
+      el("active-body").value = "";
+      el("active-method").value = "GET:query";
+      updateActiveMethodState();
+      el("access-url").value = defaultUrl;
+      if (el("access-method")) el("access-method").value = "GET";
+      if (el("access-other-url")) el("access-other-url").value = "";
+      if (el("access-body")) el("access-body").value = "";
+      if (el("access-raw")) el("access-raw").value = "";
+      if (el("access-include-unauth")) el("access-include-unauth").checked = false;
+      if (el("api-url")) el("api-url").value = defaultUrl;
+      if (el("api-method")) el("api-method").value = "GET";
+      if (el("api-headers")) el("api-headers").value = "";
+      if (el("api-raw")) el("api-raw").value = "";
+      if (el("api-json-body")) el("api-json-body").value = "";
+      if (el("api-field")) el("api-field").value = "";
+      if (el("api-readback-url")) el("api-readback-url").value = "";
+      clearFormCredentials();
+      updateApiHints();
+    }
     el("finding-form").reset();
     el("manual").open = false;
     el("active-results").replaceChildren();
@@ -264,7 +439,14 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const title = document.createElement("h3");
     title.textContent = finding.title;
     const metadata = document.createElement("p");
-    metadata.textContent = `${SEVERITIES[finding.severity]} · ${SOURCES[finding.source]} · ${finding.rule}`;
+    const targetBits = [
+      finding.method || "",
+      finding.target_url || "",
+      finding.field ? `поле ${finding.field}` : "",
+    ].filter(Boolean);
+    metadata.textContent = `${SEVERITIES[finding.severity]} · ${SOURCES[finding.source]} · ${finding.rule}${
+      targetBits.length ? ` · ${targetBits.join(" ")}` : ""
+    }`;
     const evidence = document.createElement("p");
     evidence.className = "assessment-finding-evidence";
     evidence.textContent = finding.evidence;
@@ -307,9 +489,11 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       render();
     });
 
-    if (finding.source === "active" && getRetestScenario(finding.rule)) {
-      const isApi = finding.rule.startsWith("api.");
-      const formName = isApi ? "api" : "active";
+    const retestScenario = finding.source === "active" ? getRetestScenario(finding.rule) : "";
+    if (retestScenario) {
+      const isApi = String(finding.rule || "").startsWith("api.");
+      const isAccess = !isApi && retestScenario === "access";
+      const formName = isApi ? "api" : isAccess ? "access" : "active";
       const retest = document.createElement("button");
       retest.type = "button";
       retest.className = "btn btn-secondary btn-xs assessment-retest-btn";
@@ -321,7 +505,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         const prep = prepareRetestForm({
           finding,
           urlEl,
-          methodEl: isApi ? null : el("active-method"),
+          methodEl: el(`${formName}-method`),
+          parameterEl: el("active-parameter"),
+          fieldEl: el("api-field"),
+          accessKindEl: el("access-kind"),
+          otherUrlEl: el("access-other-url"),
+          includeUnauthEl: el("access-include-unauth"),
           formEl,
           busy: assessmentBusy,
         });
@@ -333,6 +522,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
           urlEl?.focus?.();
           return;
         }
+        if (isApi) updateApiHints();
         if (typeof formEl.checkValidity === "function" && !formEl.checkValidity()) {
           formEl.reportValidity?.();
           return;
@@ -355,13 +545,15 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     return row;
   }
 
-  function addFindings(items, targetAssetId, source) {
-    const identity = ({ source, rule, title, evidence }) => JSON.stringify([source, rule, title, evidence]);
-    const known = new Set(report.findings.filter((item) => item.assetId === targetAssetId).map(identity));
+  function addFindings(items, targetAssetId, source, payload = null) {
+    const known = new Set(
+      report.findings.filter((item) => item.assetId === targetAssetId).map(buildFindingDedupKey)
+    );
     const additions = [];
     for (const item of items) {
-      const record = { ...item, assetId: targetAssetId, source };
-      const key = identity(record);
+      const meta = source === "active" ? buildFindingRetestMeta(item, payload) : {};
+      const record = { ...item, ...meta, assetId: targetAssetId, source };
+      const key = buildFindingDedupKey(record);
       if (known.has(key)) continue;
       known.add(key);
       additions.push({ ...record, id: crypto.randomUUID(), status: "open", updatedAt: new Date().toISOString() });
@@ -371,6 +563,196 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
     report.findings.push(...additions);
     return additions.length;
+  }
+
+  function renderScopeViewer(scopeDoc) {
+    const content = typeof scopeDoc?.content === "string" ? scopeDoc.content : "";
+    const parsed = parseScopeSections(content);
+    const fillList = (listEl, entries) => {
+      if (!listEl) return;
+      if (!entries.length) {
+        const li = document.createElement("li");
+        li.textContent = "Нет записей";
+        listEl.replaceChildren(li);
+        return;
+      }
+      listEl.replaceChildren(
+        ...entries.map((entry) => {
+          const li = document.createElement("li");
+          li.textContent = entry;
+          return li;
+        })
+      );
+    };
+    fillList(el("scope-targets"), parsed.targets);
+    fillList(el("scope-mutations"), parsed.mutations);
+    fillList(el("scope-private"), parsed.privateIps);
+    if (el("scope-private-wrap")) {
+      el("scope-private-wrap").hidden = parsed.privateIps.length === 0;
+    }
+    if (el("scope-raw")) {
+      el("scope-raw").textContent = content.trim() ? content : "(файл SCOPE.md пуст)";
+    }
+    if (el("scope-dirty-hint")) {
+      el("scope-dirty-hint").hidden = !scopeDoc?.dirty_since_session;
+    }
+  }
+
+  async function loadScopeViewer({ quiet = false } = {}) {
+    if (!quiet) message("scope-viewer", "Загрузка SCOPE.md…");
+    try {
+      const scopeDoc = await fetchScopeDocument();
+      if (sseUnloading) return;
+      renderScopeViewer(scopeDoc);
+      message("scope-viewer", "SCOPE.md обновлён.");
+    } catch (error) {
+      if (sseUnloading) return;
+      message("scope-viewer", error.message, true);
+      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
+    }
+  }
+
+  function syncApiCheckCheckboxesFromCatalog(catalog) {
+    const apiChecks = catalog?.api?.checks;
+    const labels = catalog?.api?.labels || {};
+    const container = el("api-checks-box") || el("api-form")?.querySelector("fieldset");
+    if (!Array.isArray(apiChecks) || !container) return;
+    const existing = new Set(
+      [...container.querySelectorAll('input[name="api-check"]')].map((n) => n.value)
+    );
+    for (const checkId of apiChecks) {
+      if (typeof checkId !== "string" || existing.has(checkId)) continue;
+      const lbl = document.createElement("label");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.name = "api-check";
+      cb.setAttribute("name", "api-check");
+      cb.value = checkId;
+      lbl.append(cb, ` ${labels[checkId] || ACTIVE_SCENARIOS[checkId] || checkId}`);
+      container.append(lbl);
+    }
+  }
+
+  async function loadAssessmentCatalog() {
+    try {
+      const catalog = await fetchAssessmentCatalog();
+      if (sseUnloading) return;
+      if (catalog && typeof catalog === "object") {
+        syncApiCheckCheckboxesFromCatalog(catalog);
+      }
+    } catch {
+      /* keep built-in catalog defaults */
+    }
+  }
+
+  function getSelectedOpenApiEndpoint() {
+    const idx = Number(el("openapi-endpoint")?.value);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= openapiEndpoints.length) return null;
+    return openapiEndpoints[idx];
+  }
+
+  function resolveEndpointUrl(ep) {
+    if (!ep) return "";
+    if (typeof ep.url === "string" && /^https?:\/\//i.test(ep.url.trim())) {
+      return ep.url.trim();
+    }
+    const baseCandidates = [
+      el("openapi-base-url")?.value.trim(),
+      report.assets.find((a) => a.id === assetId)?.name,
+      el("api-url")?.value.trim(),
+      el("active-url")?.value.trim(),
+    ];
+    for (const candidate of baseCandidates) {
+      if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
+      try {
+        return new URL(ep.path || "/", candidate).href;
+      } catch {
+        /* try next */
+      }
+    }
+    return "";
+  }
+
+  function formatOpenApiSampleBody(sampleBody) {
+    if (typeof sampleBody === "string") return sampleBody;
+    if (sampleBody && typeof sampleBody === "object") {
+      return JSON.stringify(sampleBody, null, 2);
+    }
+    return "";
+  }
+
+  function updateOpenApiEndpointInfo() {
+    const infoEl = el("openapi-endpoint-info");
+    if (!infoEl) return;
+    const ep = getSelectedOpenApiEndpoint();
+    if (!ep) {
+      infoEl.textContent = "";
+      return;
+    }
+    const parts = [];
+    if (ep.summary) parts.push(ep.summary);
+    if (ep.requires_auth) parts.push("требует авторизацию");
+    if (ep.deprecated) parts.push("deprecated");
+    if (Array.isArray(ep.query_params) && ep.query_params.length) {
+      parts.push(`query: ${ep.query_params.join(", ")}`);
+    }
+    if (Array.isArray(ep.request_fields) && ep.request_fields.length) {
+      parts.push(`поля тела: ${ep.request_fields.slice(0, 6).join(", ")}`);
+    }
+    infoEl.textContent = parts.join(" · ");
+  }
+
+  function autofillFromOpenApi(targetForm) {
+    const ep = getSelectedOpenApiEndpoint();
+    if (!ep) {
+      return message("openapi", "Сначала разберите спецификацию и выберите endpoint.", true);
+    }
+    const fullUrl = resolveEndpointUrl(ep);
+    if (!fullUrl) {
+      return message("openapi", "Укажите базовый URL (https://...) или выберите актив с URL.", true);
+    }
+    const method = String(ep.method || "GET").toUpperCase();
+    const sampleBody = formatOpenApiSampleBody(ep.sample_body);
+    const firstField = Array.isArray(ep.request_fields) && ep.request_fields[0] ? String(ep.request_fields[0]) : "";
+    const firstQueryParam = Array.isArray(ep.query_params) && ep.query_params[0] ? String(ep.query_params[0]) : "";
+
+    if (targetForm === "api") {
+      if (el("api-url")) el("api-url").value = fullUrl;
+      if (el("api-method") && HTTP_METHODS.includes(method)) el("api-method").value = method;
+      if (el("api-json-body") && sampleBody) el("api-json-body").value = sampleBody;
+      if (el("api-field") && firstField && !el("api-field").value.trim()) {
+        el("api-field").value = firstField;
+      }
+      updateApiHints();
+    } else if (targetForm === "active") {
+      const activeUrl =
+        ep.sample_query && !fullUrl.includes("?") ? `${fullUrl}?${ep.sample_query}` : fullUrl;
+      if (el("active-url")) el("active-url").value = activeUrl;
+      const isJson = !ep.request_content_type || String(ep.request_content_type).includes("json");
+      const activeMethodVal =
+        method === "GET"
+          ? "GET:query"
+          : method === "DELETE"
+            ? isJson && sampleBody
+              ? "DELETE:json"
+              : "DELETE:query"
+            : `${HTTP_METHODS.includes(method) ? method : "POST"}:${isJson ? "json" : "form"}`;
+      if (el("active-method")) {
+        el("active-method").value = activeMethodVal;
+        updateActiveMethodState();
+      }
+      if (el("active-body") && sampleBody) el("active-body").value = sampleBody;
+      if (el("active-parameter") && (firstQueryParam || firstField)) {
+        el("active-parameter").value = method === "GET" ? firstQueryParam || firstField : firstField || firstQueryParam;
+      }
+    } else if (targetForm === "access") {
+      if (el("access-url")) el("access-url").value = fullUrl;
+      if (el("access-method") && HTTP_METHODS.includes(method)) el("access-method").value = method;
+      if (el("access-body") && sampleBody) el("access-body").value = sampleBody;
+    }
+
+    const assetNote = assetId ? "" : " Добавьте или выберите актив для запуска.";
+    message("openapi", `Endpoint ${method} ${ep.path || fullUrl} подставлен.${assetNote}`);
   }
 
   const themeToggleBtn = el("theme-toggle");
@@ -394,15 +776,125 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   } catch {
     message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
   }
-  el("active-method").addEventListener("change", () => {
-    const post = el("active-method").value.startsWith("POST:");
-    if (!post) el("active-body").value = "";
-    for (const input of el("active-form").querySelectorAll('input[name="scenario"]')) {
-      input.disabled = post && ["headers", "cors", "trace"].includes(input.value);
-      if (input.disabled) input.checked = false;
+
+  el("active-method").addEventListener("change", updateActiveMethodState);
+  for (const delayId of ["active-delay", "access-delay", "api-delay"]) {
+    const node = el(delayId);
+    node?.addEventListener("input", () => syncDelayInputs(node));
+    node?.addEventListener("change", () => syncDelayInputs(node));
+  }
+
+  el("profile-role")?.addEventListener("change", () => {
+    const prof = roleProfiles.get(el("profile-role").value) || { authorization: "", cookie: "" };
+    if (el("profile-auth")) el("profile-auth").value = prof.authorization;
+    if (el("profile-cookie")) el("profile-cookie").value = prof.cookie;
+    message("profile");
+  });
+  el("profile-save")?.addEventListener("click", () => {
+    const role = saveCurrentRoleProfile();
+    message("profile", `Профиль ${ROLE_PROFILE_LABELS[role] || role} сохранён только в памяти вкладки.`);
+  });
+  function applyRoleProfile(targets, labelSuffix) {
+    const role = saveCurrentRoleProfile();
+    const prof = roleProfiles.get(role) || { authorization: "", cookie: "" };
+    for (const [authId, cookieId] of targets) {
+      if (el(authId)) el(authId).value = prof.authorization;
+      if (el(cookieId)) el(cookieId).value = prof.cookie;
+    }
+    updateApiHints();
+    message("profile", `Профиль ${ROLE_PROFILE_LABELS[role] || role} ${labelSuffix}.`);
+  }
+
+  el("profile-apply-single")?.addEventListener("click", () => {
+    applyRoleProfile(
+      [
+        ["active-authorization", "active-cookie"],
+        ["api-authorization", "api-cookie"],
+      ],
+      "подставлен в HTTP и API проверки"
+    );
+  });
+  el("profile-apply-owner")?.addEventListener("click", () => {
+    applyRoleProfile([["access-owner-auth", "access-owner-cookie"]], "подставлен как владелец (Owner)");
+  });
+  el("profile-apply-other")?.addEventListener("click", () => {
+    applyRoleProfile([["access-other-auth", "access-other-cookie"]], "подставлен как вторая запись (Other)");
+  });
+  el("clear-secrets")?.addEventListener("click", () => {
+    clearAllSecrets({ clearProfiles: true });
+    updateApiHints();
+    message("profile", "Секреты форм и профили в памяти очищены.");
+  });
+
+  el("scope-viewer")?.addEventListener("toggle", () => {
+    if (sseUnloading) return;
+    if (el("scope-viewer").open) {
+      void loadScopeViewer({ quiet: true });
     }
   });
+  el("scope-refresh")?.addEventListener("click", () => {
+    if (sseUnloading) return;
+    void loadScopeViewer();
+  });
+
+  openapiFile?.addEventListener("change", async () => {
+    if (sseUnloading) return;
+    const file = openapiFile.files[0];
+    openapiFile.value = "";
+    if (!file) return;
+    try {
+      const content = await readFileText(file, MAX_ARTIFACT_BYTES);
+      if (sseUnloading) return;
+      if (el("openapi-spec")) el("openapi-spec").value = content;
+      message("openapi", "Файл спецификации загружен. Нажмите «Разобрать OpenAPI».");
+    } catch (error) {
+      if (!sseUnloading) message("openapi", error.message, true);
+    }
+  });
+  el("openapi-parse")?.addEventListener("click", async () => {
+    if (sseUnloading) return;
+    const specText = el("openapi-spec")?.value || "";
+    const baseUrl = el("openapi-base-url")?.value.trim() || "";
+    if (!specText.trim()) {
+      return message("openapi", "Вставьте OpenAPI/Swagger спецификацию или загрузите файл.", true);
+    }
+    message("openapi", "Разбор OpenAPI-спецификации…");
+    try {
+      const res = await parseOpenApiSpecRequest({ spec_text: specText, base_url: baseUrl });
+      if (sseUnloading) return;
+      openapiEndpoints = Array.isArray(res.endpoints) ? res.endpoints : [];
+      const selectEl = el("openapi-endpoint");
+      if (selectEl) {
+        selectEl.replaceChildren(
+          ...openapiEndpoints.map((ep, idx) =>
+            new Option(
+              `${String(ep.method || "GET").toUpperCase()} ${ep.path || "/"}${ep.summary ? ` — ${ep.summary}` : ""}`,
+              String(idx)
+            )
+          )
+        );
+        selectEl.value = openapiEndpoints.length ? "0" : "";
+      }
+      if (el("openapi-results")) el("openapi-results").hidden = openapiEndpoints.length === 0;
+      updateOpenApiEndpointInfo();
+      const warnings = Array.isArray(res.warnings) && res.warnings.length ? ` Предупреждения: ${res.warnings.slice(0, 2).join("; ")}` : "";
+      message("openapi", `Найдено endpoints: ${openapiEndpoints.length}.${warnings}`);
+    } catch (error) {
+      message("openapi", error.message, true);
+      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
+    }
+  });
+  el("openapi-endpoint")?.addEventListener("change", updateOpenApiEndpointInfo);
+  el("openapi-fill-api")?.addEventListener("click", () => autofillFromOpenApi("api"));
+  el("openapi-fill-active")?.addEventListener("click", () => autofillFromOpenApi("active"));
+  el("openapi-fill-access")?.addEventListener("click", () => autofillFromOpenApi("access"));
+
+  el("api-form")?.addEventListener("change", updateApiHints);
+  el("api-form")?.addEventListener("input", updateApiHints);
+
   selectAsset(assetId);
+  updateProfileStatus();
+  updateApiHints();
   render();
 
   el("asset-form").addEventListener("submit", (event) => {
@@ -441,8 +933,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
     const prevName = asset.name;
     asset.name = nextName;
-    if (!el("active-url").value || el("active-url").value === prevName) {
-      el("active-url").value = /^https?:\/\//i.test(nextName) ? nextName : "";
+    const nextUrl = /^https?:\/\//i.test(nextName) ? nextName : "";
+    for (const urlFieldId of ["active-url", "access-url", "api-url"]) {
+      const input = el(urlFieldId);
+      if (input && (!input.value || input.value === prevName)) {
+        input.value = nextUrl;
+      }
     }
     message("scope", "Название актива обновлено.");
     save();
@@ -471,26 +967,48 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     severityFilter = severityFilterEl.value || "all";
     render();
   });
-  el("active-url").addEventListener("change", () => {
-    el("active-authorization").value = "";
-    el("active-cookie").value = "";
-  });
   el("active-raw").addEventListener("change", () => {
     const raw = el("active-raw").value;
     if (!raw) return;
-    const method = /^POST /i.test(raw) ? "POST" : /^GET /i.test(raw) ? "GET" : "";
+    const method = extractMethodFromRawRequest(raw);
     if (!method) return;
-    el("active-method").value = method === "GET" ? "GET:query" :
-      /^content-type:\s*application\/json\b/im.test(raw) ? "POST:json" : "POST:form";
-    el("active-method").dispatchEvent(new Event("change"));
+    const isJson = /^content-type:\s*application\/json\b/im.test(raw);
+    const nextVal =
+      method === "GET"
+        ? "GET:query"
+        : method === "DELETE"
+          ? isJson
+            ? "DELETE:json"
+            : "DELETE:query"
+          : `${method}:${isJson ? "json" : "form"}`;
+    const methodEl = el("active-method");
+    if (methodEl) {
+      methodEl.value = nextVal;
+      updateActiveMethodState();
+    }
+  });
+  el("api-raw")?.addEventListener("change", () => {
+    const method = extractMethodFromRawRequest(el("api-raw").value);
+    if (method && el("api-method")) {
+      el("api-method").value = method;
+      updateApiHints();
+    }
+  });
+  el("access-raw")?.addEventListener("change", () => {
+    const method = extractMethodFromRawRequest(el("access-raw").value);
+    if (method && el("access-method")) {
+      el("access-method").value = method;
+    }
   });
 
   function recordActive(payload, result, targetAssetId, targetReport, retestId = "") {
     if (targetReport !== report || !report.assets.some((item) => item.id === targetAssetId)) return;
-    const added = addFindings(result.findings, targetAssetId, "active");
+    const added = addFindings(result.findings, targetAssetId, "active", payload);
     const target = new URL(payload.url);
-    const names = payload.mode === "access" ? ["Сравнение доступа"] :
-      (payload.mode === "api" ? payload.checks : payload.scenarios).map((item) => ACTIVE_SCENARIOS[item]);
+    const names =
+      payload.mode === "access"
+        ? [payload.access_kind === "function" ? "Сравнение функции (BFLA)" : "Сравнение объекта (BOLA)"]
+        : (payload.mode === "api" ? payload.checks : payload.scenarios).map((item) => ACTIVE_SCENARIOS[item] || item);
     const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
       `; ${names.join(", ").slice(0, 100)}; запросов: ${result.requests}`;
     report.checks.push({
@@ -510,15 +1028,29 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       }
     }
     if (targetAssetId === assetId) {
-      const target = payload.mode === "access" ? "access" : payload.mode === "api" ? "api" : "active";
-      const output = el(`${target}-results`);
-      output.replaceChildren(...result.results.map(({ scenario, status, detail }) => {
+      const targetPanel = payload.mode === "access" ? "access" : payload.mode === "api" ? "api" : "active";
+      const output = el(`${targetPanel}-results`);
+      const resultItems = result.results.map(({ scenario, status, detail }) => {
         const row = document.createElement("li");
         const statusText = getAssessmentResultStatusMeta(status).label;
         row.textContent = `${ACTIVE_SCENARIOS[scenario] || scenario}: ${statusText}. ${detail}`;
         return row;
-      }));
-      message(target,
+      });
+      if (payload.mode === "access" && Array.isArray(result.comparison) && result.comparison.length) {
+        const cmpRow = document.createElement("li");
+        cmpRow.textContent = `Сводка сравнения: ${result.comparison
+          .map((item, idx) => `${item.role || `Запись ${idx + 1}`} HTTP ${item.status} (${item.bytes} Б)`)
+          .join(" · ")}`;
+        resultItems.push(cmpRow);
+      }
+      if (payload.mode === "api" && result.spec_summary && typeof result.spec_summary === "object") {
+        const specRow = document.createElement("li");
+        const s = result.spec_summary;
+        specRow.textContent = `OpenAPI: ${s.title || "spec"} ${s.api_version || ""} · endpoints: ${s.endpoint_count ?? "—"}`;
+        resultItems.push(specRow);
+      }
+      output.replaceChildren(...resultItems);
+      message(targetPanel,
         `Запросов: ${result.requests}. Срабатываний: ${result.findings.length}. Новых находок: ${added}.`);
     }
     save();
@@ -535,19 +1067,13 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       scenarios: [...el("active-form").querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value),
       authorization: el("active-authorization").value,
       cookie: el("active-cookie").value,
-      delayMs: el("active-delay").value,
+      delayMs: resolveDelayValue("active-delay"),
     });
-  }
-
-  function clearActiveSecrets() {
-    el("active-authorization").value = "";
-    el("active-cookie").value = "";
-    el("active-raw").value = "";
-    el("active-body").value = "";
   }
 
   el("active-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (sseUnloading) return;
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
@@ -567,11 +1093,11 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     try {
       const result = await sendAssessment(payload);
       recordActive(payload, result, targetAssetId, targetReport, retestId);
+      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("active");
     } catch (error) {
       if (targetReport === report) message("active", error.message, true);
       if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
     } finally {
-      clearActiveSecrets();
       setBusyState(false, button);
     }
   });
@@ -639,7 +1165,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   }
 
   el("active-start-queue").addEventListener("click", async () => {
-    if (!assetId || assessmentBusy) return;
+    if (sseUnloading || !assetId || assessmentBusy) return;
     const urls = el("active-queue").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     if (!urls.length || urls.length > 10 || new Set(urls).size !== urls.length) {
       return message("active", "Укажите от 1 до 10 разных URL.", true);
@@ -689,6 +1215,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         completed += 1;
       }
       message("active", `Серия завершена: ${completed} из ${payloads.length}.`);
+      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("active");
     } catch (error) {
       if (queue.cancelled || error?.name === "AbortError") {
         message("active", `Серия отменена после ${completed} проверок.`, false);
@@ -698,7 +1225,6 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       }
     } finally {
       activeQueue = null;
-      clearActiveSecrets();
       setBusyState(false, el("active-start-queue"));
       el("active-pause-queue").disabled = true;
       el("active-resume-queue").disabled = true;
@@ -736,78 +1262,93 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   el("access-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!assetId || assessmentBusy || report.checks.length >= MAX_CHECKS) return;
-    let delayMs;
+    if (sseUnloading) return;
+    const retestId = retestFindingId;
+    retestFindingId = "";
+    if (!assetId || assessmentBusy) return;
+    if (report.checks.length >= MAX_CHECKS) {
+      return message("access", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
+    }
+    let payload;
     try {
-      delayMs = parseQueueDelayMs(el("active-delay").value);
+      payload = buildAccessPayload({
+        accessKind: el("access-kind").value,
+        requestMethod: el("access-method")?.value || "GET",
+        url: el("access-url").value.trim(),
+        otherUrl: el("access-other-url")?.value.trim() || "",
+        body: el("access-body")?.value || "",
+        rawRequest: el("access-raw")?.value || "",
+        includeUnauth: Boolean(el("access-include-unauth")?.checked),
+        owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
+        other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
+        delayMs: resolveDelayValue("access-delay"),
+      });
     } catch (error) {
       return message("access", error.message, true);
     }
     const targetAssetId = assetId;
     const targetReport = report;
-    const payload = {
-      mode: "access",
-      access_kind: el("access-kind").value,
-      url: el("access-url").value.trim(),
-      delay_ms: delayMs,
-      owner: { authorization: el("access-owner-auth").value, cookie: el("access-owner-cookie").value },
-      other: { authorization: el("access-other-auth").value, cookie: el("access-other-cookie").value },
-    };
     const button = event.currentTarget.querySelector('button[type="submit"]');
     setBusyState(true, button);
     message("access", "Сравнение выполняется…");
     try {
       const result = await sendAssessment(payload);
-      recordActive(payload, result, targetAssetId, targetReport);
+      recordActive(payload, result, targetAssetId, targetReport, retestId);
+      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("access");
     } catch (error) {
       if (targetReport === report) message("access", error.message, true);
       if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
     } finally {
-      for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
       setBusyState(false, button);
     }
   });
+
   el("api-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (sseUnloading) return;
     const retestId = retestFindingId;
     retestFindingId = "";
-    if (!assetId || assessmentBusy || report.checks.length >= MAX_CHECKS) return;
-    let delayMs;
+    if (!assetId || assessmentBusy) return;
+    if (report.checks.length >= MAX_CHECKS) {
+      return message("api", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
+    }
+    let payload;
     try {
-      delayMs = parseQueueDelayMs(el("active-delay").value);
+      payload = buildApiPayload({
+        url: el("api-url").value.trim(),
+        requestMethod: el("api-method")?.value || "GET",
+        checks: [...el("api-form").querySelectorAll('input[name="api-check"]:checked')].map((node) => node.value),
+        authorization: el("api-authorization").value,
+        cookie: el("api-cookie").value,
+        customHeaders: el("api-headers")?.value || "",
+        rawRequest: el("api-raw")?.value || "",
+        jsonBody: el("api-json-body").value,
+        field: el("api-field").value.trim(),
+        readbackUrl: el("api-readback-url").value.trim(),
+        openapiSpec: el("openapi-spec")?.value || "",
+        delayMs: resolveDelayValue("api-delay"),
+      });
     } catch (error) {
       return message("api", error.message, true);
     }
+    if (!payload.checks.length) return message("api", "Выберите хотя бы один API-сценарий.", true);
     const targetAssetId = assetId;
     const targetReport = report;
-    const payload = {
-      mode: "api",
-      url: el("api-url").value.trim(),
-      checks: [...el("api-form").querySelectorAll('input[name="api-check"]:checked')].map((node) => node.value),
-      authorization: el("api-authorization").value,
-      cookie: el("api-cookie").value,
-      json_body: el("api-json-body").value,
-      field: el("api-field").value.trim(),
-      readback_url: el("api-readback-url").value.trim(),
-      delay_ms: delayMs,
-    };
-    if (!payload.checks.length) return message("api", "Выберите хотя бы один API-сценарий.", true);
     const button = event.currentTarget.querySelector('button[type="submit"]');
     setBusyState(true, button);
     message("api", "API-проверки выполняются…");
     try {
       const result = await sendAssessment(payload);
       recordActive(payload, result, targetAssetId, targetReport, retestId);
+      if (shouldClearSecretsAfterSuccess()) clearFormCredentials("api");
     } catch (error) {
       if (targetReport === report) message("api", error.message, true);
       if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
     } finally {
-      el("api-authorization").value = "";
-      el("api-cookie").value = "";
-      el("api-json-body").value = "";
       setBusyState(false, button);
     }
   });
+
   kindSelect.addEventListener("change", () => {
     artifactRevision += 1;
     artifactFile.value = "";
@@ -939,6 +1480,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
     report = { version: 1, assets: [], findings: [], checks: [] };
     selectAsset("");
+    clearAllSecrets({ clearProfiles: true });
     hasUnexportedChanges = false;
     try {
       sessionStorage.removeItem(STORAGE_KEY);
@@ -1077,7 +1619,15 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   }
 
   function handleSyncEvent(eventName, payload) {
-    if (!payload || typeof payload !== "object" || payload.source !== "chat") return;
+    if (!payload || typeof payload !== "object") return;
+    if (eventName === "scope" && el("scope-viewer")?.open) {
+      const scopeDoc = payload.scope && typeof payload.scope === "object" ? payload.scope : payload;
+      if (typeof scopeDoc.content === "string") {
+        renderScopeViewer(scopeDoc);
+      }
+      return;
+    }
+    if (payload.source !== "chat") return;
     if (eventName === "assessment_started") {
       const modeLabel = payload.mode ? ` (${payload.mode})` : "";
       const urlLabel = payload.url ? `: ${payload.url}` : "";
@@ -1128,7 +1678,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
             }
             return;
           }
-          if (eventName === "assessment_started" || eventName === "assessment_finished") {
+          if (eventName === "assessment_started" || eventName === "assessment_finished" || eventName === "scope") {
             try {
               handleSyncEvent(eventName, JSON.parse(rawData));
             } catch (_) {
@@ -1176,7 +1726,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         /* ignore */
       }
     });
-    for (const evName of ["assessment_started", "assessment_finished"]) {
+    for (const evName of ["assessment_started", "assessment_finished", "scope"]) {
       source.addEventListener(evName, (ev) => {
         if (sseHandle !== handle) return;
         try {
@@ -1238,6 +1788,10 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       attemptedTabRecovery = false;
       hideAuthBanner();
       connectAssessmentSse({ forceHeaderAuth: isCookielessMode() });
+      void loadAssessmentCatalog();
+      if (el("scope-viewer")?.open) {
+        void loadScopeViewer({ quiet: true });
+      }
     } catch (err) {
       showAuthBanner(`Не удалось связаться с сервером: ${err.message}`);
     } finally {
@@ -1272,6 +1826,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
         }
       }
       connectAssessmentSse({ forceHeaderAuth: Boolean(getAuthToken() && isCookielessMode()) });
+      void loadAssessmentCatalog();
     })();
   }
 

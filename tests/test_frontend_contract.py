@@ -43,6 +43,8 @@ class _HtmlInspector(HTMLParser):
         self.inline_handlers: list[tuple[str, str]] = []
         self.csp_metas: list[str] = []
         self.open_tags: list[str] = []
+        self.seen_ids: set[str] = set()
+        self.duplicate_ids: list[str] = []
         self.api_key_in_form = False
         self.in_script = False
         self.current_script_attrs: dict[str, str | None] = {}
@@ -51,6 +53,11 @@ class _HtmlInspector(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
         self.open_tags.append(tag.lower())
+        elem_id = attr_map.get("id")
+        if elem_id:
+            if elem_id in self.seen_ids:
+                self.duplicate_ids.append(elem_id)
+            self.seen_ids.add(elem_id)
         if "style" in attr_map:
             self.inline_styles.append(tag)
         for k in attr_map:
@@ -112,6 +119,7 @@ class TestIndexHtmlCspAndA11y:
 
         assert not parser.inline_styles, f"Inline style= found on: {parser.inline_styles}"
         assert not parser.inline_handlers, f"Inline on*= handlers found: {parser.inline_handlers}"
+        assert not parser.duplicate_ids, f"Duplicate id= attributes found: {parser.duplicate_ids}"
         assert parser.csp_metas, "Missing <meta http-equiv='Content-Security-Policy'> fallback"
         csp = parser.csp_metas[0]
         assert "default-src 'self'" in csp
@@ -377,6 +385,64 @@ class TestEsModuleGraphAndJsContracts:
         assert "cancelAssessment" in assessment_js and "/api/assessment/cancel" in assessment_helpers_js
         assert "inconclusive" in assessment_helpers_js and "inconclusive" in assessment_js
         assert "assessment_run" in messages_js
+
+        # 5. P1 Web UI contracts: non-destructive forms, in-memory profiles, P1 Approval Dock fields,
+        #    OpenAPI/SCOPE endpoints, dedup/retest metadata, and lifted outcomes cap
+        assert "MAX_OUTCOMES = 32" in assessment_helpers_js
+        assert "outcomes.length > 8" not in assessment_helpers_js
+        assert '"active.access-comparison"' in assessment_helpers_js
+        assert '"active.function-access"' in assessment_helpers_js
+        assert "/api/assessment/catalog" in assessment_helpers_js
+        assert "/api/assessment/openapi-parse" in assessment_helpers_js
+        assert "/api/scope" in assessment_helpers_js
+        assert "buildFindingDedupKey" in assessment_js
+        assert "buildFindingRetestMeta" in assessment_js
+        assert "roleProfiles" in assessment_js
+        for dock_key in (
+            "body_keys",
+            "json_body_keys",
+            "raw_request_summary",
+            "setup_summary",
+            "has_authorization",
+            "has_cookie",
+            "has_owner_creds",
+            "has_other_creds",
+            "has_custom_headers",
+            "other_url",
+            "include_unauth",
+        ):
+            assert f'"{dock_key}"' in views_js, f"Missing P1 Approval Dock key {dock_key!r} in views.js"
+
+    def test_assessment_catalog_frontend_parity(self):
+        from qwen_ui_server import api_assessment, assessment_runner
+
+        catalog = assessment_runner.get_assessment_catalog()
+        assessment_html = (WEB_DIR / "assessment.html").read_text(encoding="utf-8")
+        assessment_helpers_js = (WEB_DIR / "modules" / "assessment_helpers.js").read_text(encoding="utf-8")
+
+        for scenario in assessment_runner.SCENARIOS:
+            assert f'value="{scenario}"' in assessment_html
+            assert f"{scenario}:" in assessment_helpers_js
+
+        for check_name in api_assessment.API_CHECKS:
+            assert f'value="{check_name}"' in assessment_html
+            assert f'"{check_name}"' in assessment_helpers_js
+            assert f"{check_name}:" in assessment_helpers_js
+
+        for rule_list in catalog.get("api", {}).get("rules", {}).values():
+            for rule_id in rule_list:
+                assert f'"{rule_id}"' in assessment_helpers_js, (
+                    f"Missing rule {rule_id!r} in RETEST_SCENARIOS in assessment_helpers.js"
+                )
+
+        # Ensure web/assessment.html has zero duplicate id= attributes
+        inspector = _HtmlInspector()
+        inspector.feed(assessment_html)
+        assert not inspector.duplicate_ids, (
+            f"Duplicate id= attributes in web/assessment.html: {inspector.duplicate_ids}"
+        )
+        assert 'id="assessment-active-scenarios-box"' in assessment_html
+        assert 'id="assessment-api-checks-box"' in assessment_html
 
     def test_styles_css_required_fixes(self):
         entry_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")

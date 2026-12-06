@@ -787,12 +787,19 @@ import {
 } from "../web/assessment_checks.js";
 import { toHtml, toSarif } from "../web/assessment_exports.js";
 import {
+  MAX_CHECKS,
+  MAX_OUTCOMES,
+  buildAccessPayload,
   buildActivePayload,
+  buildApiPayload,
+  buildFindingDedupKey,
   cancelAssessment,
   checkedReport,
   getRetestScenario,
   initAssessmentPage,
+  parseCustomHeadersInput,
   parseQueueDelayMs,
+  parseScopeSections,
   prepareRetestForm,
   sarifFindings,
   sendAssessment,
@@ -1004,6 +1011,39 @@ function installAssessmentDom(env) {
     ["assessment-reset-draft", "button"],
     ["assessment-report-message", "p"],
     ["assessment-sync-message", "p"],
+    ["assessment-scope-viewer", "details"],
+    ["assessment-scope-refresh", "button", {}, "assessment-scope-viewer"],
+    ["assessment-scope-dirty-hint", "span", { hidden: true }, "assessment-scope-viewer"],
+    ["assessment-scope-viewer-message", "p", {}, "assessment-scope-viewer"],
+    ["assessment-scope-targets", "ul", {}, "assessment-scope-viewer"],
+    ["assessment-scope-mutations", "ul", {}, "assessment-scope-viewer"],
+    ["assessment-scope-private-wrap", "div", { hidden: true }, "assessment-scope-viewer"],
+    ["assessment-scope-private", "ul", {}, "assessment-scope-private-wrap"],
+    ["assessment-scope-raw", "pre", {}, "assessment-scope-viewer"],
+    ["assessment-credentials-panel", "section"],
+    ["assessment-profiles-status", "span", {}, "assessment-credentials-panel"],
+    ["assessment-clear-secrets", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-role", "select", { value: "admin" }, "assessment-credentials-panel"],
+    ["assessment-profile-auth", "input", { type: "password" }, "assessment-credentials-panel"],
+    ["assessment-profile-cookie", "input", { type: "password" }, "assessment-credentials-panel"],
+    ["assessment-profile-save", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-apply-single", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-apply-owner", "button", {}, "assessment-credentials-panel"],
+    ["assessment-profile-apply-other", "button", {}, "assessment-credentials-panel"],
+    ["assessment-auto-clear-secrets", "input", { type: "checkbox" }, "assessment-credentials-panel"],
+    ["assessment-profile-message", "p", {}, "assessment-credentials-panel"],
+    ["assessment-openapi-panel", "details"],
+    ["assessment-openapi-spec", "textarea", {}, "assessment-openapi-panel"],
+    ["assessment-openapi-file", "input", { type: "file" }, "assessment-openapi-panel"],
+    ["assessment-openapi-base-url", "input", { type: "url" }, "assessment-openapi-panel"],
+    ["assessment-openapi-parse", "button", {}, "assessment-openapi-panel"],
+    ["assessment-openapi-message", "p", {}, "assessment-openapi-panel"],
+    ["assessment-openapi-results", "div", { hidden: true }, "assessment-openapi-panel"],
+    ["assessment-openapi-endpoint", "select", {}, "assessment-openapi-results"],
+    ["assessment-openapi-endpoint-info", "p", {}, "assessment-openapi-results"],
+    ["assessment-openapi-fill-api", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-fill-active", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-fill-access", "button", {}, "assessment-openapi-results"],
     ["assessment-asset-form", "form"],
     ["assessment-asset-name", "input", { type: "text" }, "assessment-asset-form"],
     ["assessment-asset-scope", "textarea", {}, "assessment-asset-form"],
@@ -1039,21 +1079,33 @@ function installAssessmentDom(env) {
     ["assessment-access-form", "form"],
     ["assessment-access-fields", "fieldset", {}, "assessment-access-form"],
     ["assessment-access-kind", "select", { value: "object" }, "assessment-access-fields"],
+    ["assessment-access-method", "select", { value: "GET" }, "assessment-access-fields"],
     ["assessment-access-url", "input", { type: "url" }, "assessment-access-fields"],
+    ["assessment-access-other-url", "input", { type: "url" }, "assessment-access-fields"],
+    ["assessment-access-body", "textarea", {}, "assessment-access-fields"],
+    ["assessment-access-raw", "textarea", {}, "assessment-access-fields"],
     ["assessment-access-owner-auth", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-owner-cookie", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-other-auth", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-other-cookie", "input", { type: "password" }, "assessment-access-fields"],
+    ["assessment-access-include-unauth", "input", { type: "checkbox" }, "assessment-access-fields"],
+    ["assessment-access-delay", "input", { type: "number", value: "250" }, "assessment-access-fields"],
     ["assessment-access-message", "p"],
     ["assessment-access-results", "ol"],
     ["assessment-api-form", "form"],
     ["assessment-api-fields", "fieldset", {}, "assessment-api-form"],
     ["assessment-api-url", "input", { type: "url" }, "assessment-api-fields"],
+    ["assessment-api-method", "select", { value: "GET" }, "assessment-api-fields"],
     ["assessment-api-authorization", "input", { type: "password" }, "assessment-api-fields"],
     ["assessment-api-cookie", "input", { type: "password" }, "assessment-api-fields"],
+    ["assessment-api-headers", "textarea", {}, "assessment-api-fields"],
+    ["assessment-api-raw", "textarea", {}, "assessment-api-fields"],
+    ["assessment-api-checks-box", "fieldset", {}, "assessment-api-fields"],
+    ["assessment-api-hints", "p", {}, "assessment-api-fields"],
     ["assessment-api-json-body", "textarea", {}, "assessment-api-fields"],
     ["assessment-api-field", "input", { type: "text" }, "assessment-api-fields"],
     ["assessment-api-readback-url", "input", { type: "url" }, "assessment-api-fields"],
+    ["assessment-api-delay", "input", { type: "number", value: "250" }, "assessment-api-fields"],
     ["assessment-api-message", "p"],
     ["assessment-api-results", "ol"],
     ["assessment-import", "button"],
@@ -1107,6 +1159,22 @@ function installAssessmentDom(env) {
   accessSubmit.type = "submit";
   env.byId.get("assessment-access-fields").appendChild(accessSubmit);
 
+  const activeMethodSelect = env.byId.get("assessment-active-method");
+  for (const val of [
+    "GET:query",
+    "POST:form",
+    "POST:json",
+    "PUT:form",
+    "PUT:json",
+    "PATCH:form",
+    "PATCH:json",
+    "DELETE:query",
+    "DELETE:json",
+  ]) {
+    activeMethodSelect.appendChild(new globalThis.Option(val, val));
+  }
+
+  const apiChecksBox = env.byId.get("assessment-api-checks-box");
   const apiFields = env.byId.get("assessment-api-fields");
   const apiSubmit = env.doc.createElement("button");
   apiSubmit.type = "submit";
@@ -1117,13 +1185,16 @@ function installAssessmentDom(env) {
     "jwt_none",
     "nosql_operator",
     "mass_assignment",
+    "rate_limit",
+    "ssrf_probe",
+    "openapi_inventory",
   ]) {
     const cb = env.doc.createElement("input");
     cb.type = "checkbox";
     cb.name = "api-check";
     cb.setAttribute("name", "api-check");
     cb.value = apiCheck;
-    apiFields.appendChild(cb);
+    apiChecksBox.appendChild(cb);
   }
 }
 
@@ -1716,6 +1787,45 @@ describe("messages.js", () => {
     const errCard = els.messagesList.children[1];
     assert.match(errCard.textContent, /URL отсутствует в SCOPE\.md/);
   });
+
+  it("renderMessages renders P1 comparison, spec_summary, and request_method on assessment_run cards", () => {
+    store.state.messages = [
+      {
+        id: "t-assess-p1",
+        role: "tool",
+        name: "assessment_run",
+        arguments: {
+          mode: "access",
+          request_method: "PUT",
+          url: "https://staging.example.org/api/orders/1",
+          other_url: "https://staging.example.org/api/orders/2",
+          include_unauth: true,
+        },
+        content: JSON.stringify({
+          requests: 3,
+          method: "PUT",
+          results: [{ scenario: "access", status: "finding", detail: "Одинаковый HTTP 200" }],
+          findings: [],
+          comparison: [
+            { role: "owner", status: 200, bytes: 120 },
+            { role: "other", status: 200, bytes: 120 },
+            { role: "unauth", status: 401, bytes: 18 },
+          ],
+          spec_summary: { title: "Shop API", api_version: "2.0", endpoint_count: 6 },
+        }),
+        approved: true,
+        auto_approved: false,
+      },
+    ];
+    renderMessages();
+    const card = els.messagesList.children[0];
+    assert.match(card.querySelector(".tool-arg-preview").textContent, /PUT https:\/\/staging\.example\.org\/api\/orders\/1/);
+    assert.match(card.textContent, /Метод: PUT/);
+    assert.match(card.textContent, /Другой URL: https:\/\/staging\.example\.org\/api\/orders\/2/);
+    assert.match(card.textContent, /Без авторизации: да/);
+    assert.match(card.textContent, /owner: HTTP 200 \(120 Б\)/);
+    assert.match(card.textContent, /Shop API v2\.0 · endpoints: 6/);
+  });
 });
 
 describe("modals.js", () => {
@@ -2001,6 +2111,87 @@ describe("views.js", () => {
     assert.match(accessHlText, /access/);
     assert.match(accessHlText, /function/);
     assert.match(accessHlText, /headers/);
+  });
+
+  it("renderApprovalDock renders P1 public_assessment_args fields and flags PUT/PATCH/DELETE as State-Changing", () => {
+    store.state.pending_approval = {
+      id: "apr-assess-p1",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        request_method: "PATCH",
+        content_type: "application/json",
+        url: "https://staging.example.org/api/orders/1?view=full&token=***",
+        other_url: "https://staging.example.org/api/orders/2",
+        checks: ["mass_assignment", "rate_limit"],
+        body_keys: ["status", "role"],
+        json_body_keys: ["status", "role"],
+        raw_request_summary: "PATCH /api/orders/1",
+        setup_summary: "POST /api/login",
+        has_authorization: true,
+        has_cookie: true,
+        has_owner_creds: true,
+        has_other_creds: true,
+        has_custom_headers: true,
+        include_unauth: true,
+      }),
+    };
+    renderApprovalDock();
+    const hlText = els.approvalHighlights.textContent;
+    assert.match(hlText, /State-Changing/);
+    assert.match(hlText, /Изменяющий метод/);
+    assert.match(hlText, /PATCH/);
+    assert.match(hlText, /application\/json/);
+    assert.match(hlText, /https:\/\/staging\.example\.org\/api\/orders\/2/);
+    assert.match(hlText, /status, role/);
+    assert.match(hlText, /PATCH \/api\/orders\/1/);
+    assert.match(hlText, /POST \/api\/login/);
+    assert.match(hlText, /Authorization/);
+    assert.match(hlText, /Cookie/);
+    assert.match(hlText, /Custom Headers/);
+    assert.match(hlText, /Owner creds/);
+    assert.match(hlText, /Other creds/);
+    assert.match(hlText, /Да \(без токена\)/);
+
+    // graphql_schema defaults to POST unless explicit GET
+    store.state.pending_approval = {
+      id: "apr-gql-post",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        url: "https://staging.example.org/graphql",
+        checks: ["graphql_schema"],
+      }),
+    };
+    renderApprovalDock();
+    assert.match(els.approvalHighlights.textContent, /State-Changing/);
+    assert.match(els.approvalHighlights.textContent, /graphql_schema/);
+
+    store.state.pending_approval = {
+      id: "apr-gql-get",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        request_method: "GET",
+        url: "https://staging.example.org/graphql",
+        checks: ["graphql_schema"],
+      }),
+    };
+    renderApprovalDock();
+    assert.equal(els.approvalHighlights.textContent.includes("State-Changing"), false);
+
+    store.state.pending_approval = {
+      id: "apr-gql-raw-get",
+      name: "assessment_run",
+      arguments: JSON.stringify({
+        mode: "api",
+        raw_request_summary: "GET /graphql",
+        url: "https://staging.example.org/graphql",
+        checks: ["graphql_schema"],
+      }),
+    };
+    renderApprovalDock();
+    assert.equal(els.approvalHighlights.textContent.includes("State-Changing"), false);
   });
 });
 
@@ -2361,7 +2552,15 @@ describe("assessment.js", () => {
 
     assert.equal(getRetestScenario("active.csp"), "headers");
     assert.equal(getRetestScenario("api.jwt-none"), "jwt_none");
-    assert.equal(getRetestScenario("active.access-comparison"), "");
+    assert.equal(getRetestScenario("active.access-comparison"), "access");
+    assert.equal(getRetestScenario("active.function-access"), "access");
+    assert.equal(getRetestScenario("api.rate-limit-missing"), "rate_limit");
+    assert.equal(getRetestScenario("api.ssrf-surface"), "ssrf_probe");
+    assert.equal(getRetestScenario("api.openapi-drift"), "openapi_inventory");
+    assert.equal(getRetestScenario("api.undocumented-fields"), "openapi_inventory");
+    assert.equal(getRetestScenario("api.graphql-suggestions"), "graphql_schema");
+    assert.equal(getRetestScenario("api.graphql-batching"), "graphql_schema");
+    assert.equal(getRetestScenario("api.debug-error"), "json_exposure");
 
     assert.equal(parseQueueDelayMs(""), 0);
     assert.equal(parseQueueDelayMs("0"), 0);
@@ -2436,6 +2635,9 @@ describe("assessment.js", () => {
       if (url === "/api/events") {
         return new Response("", { status: 200 });
       }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response("{}", { status: 200 });
+      }
       if (url === "/api/assessment/cancel") {
         return new Response(JSON.stringify({ ok: true, cancelling: false }), { status: 200 });
       }
@@ -2462,7 +2664,9 @@ describe("assessment.js", () => {
       return new Promise((resolve) => activeResolvers.push(resolve));
     };
 
-    initAssessmentPage({ initAuth: true });
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
 
     // Create an asset
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/app";
@@ -2561,6 +2765,9 @@ describe("assessment.js", () => {
       if (url === "/api/events") {
         return new Response("", { status: 200 });
       }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response("{}", { status: 200 });
+      }
       if (url === "/api/assessment/cancel") {
         cancelCalls += 1;
         return new Response(JSON.stringify({ ok: true, cancelling: true }), { status: 200 });
@@ -2571,7 +2778,9 @@ describe("assessment.js", () => {
       });
     };
 
-    initAssessmentPage({ initAuth: true });
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
 
     const assetNameEl = domEnv.byId.get("assessment-asset-name");
     assetNameEl.value = "https://staging.example.org/a1";
@@ -2756,6 +2965,9 @@ describe("assessment.js", () => {
       if (url === "/api/events") {
         return new Response("", { status: 200 });
       }
+      if (url === "/api/assessment/catalog" || url === "/api/scope") {
+        return new Response("{}", { status: 200 });
+      }
       step += 1;
       if (step === 1) {
         return new Response(
@@ -2785,7 +2997,9 @@ describe("assessment.js", () => {
       );
     };
 
-    initAssessmentPage({ initAuth: true });
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
 
@@ -2987,5 +3201,622 @@ describe("assessment.js", () => {
       saved.report.assets[0].id
     );
     assert.ok(normalizeChatAssessmentEvent(finishedEvent));
+  });
+
+  it("preserves credentials and bodies on validation/400/409 errors, validates MAX_CHECKS on access/api forms, and syncs rename + delay + in-memory profiles", async () => {
+    let runMode = "400";
+    const apiPayloads = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-p1" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      apiPayloads.push(JSON.parse(init.body));
+      if (runMode === "400") {
+        return new Response(JSON.stringify({ error: "Плохой запрос теста" }), { status: 400 });
+      }
+      if (runMode === "409") {
+        return new Response(JSON.stringify({ error: "Другая проверка уже выполняется." }), { status: 409 });
+      }
+      return new Response(
+        JSON.stringify({
+          requests: 2,
+          results: [{ scenario: "rate_limit", status: "clear", detail: "OK" }],
+          findings: [],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/v1";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/v1");
+    assert.equal(domEnv.byId.get("assessment-access-url").value, "https://staging.example.org/v1");
+    assert.equal(domEnv.byId.get("assessment-api-url").value, "https://staging.example.org/v1");
+
+    // Rename asset syncs all three URL inputs
+    domEnv.win.prompt = () => "https://staging.example.org/v2";
+    domEnv.byId.get("assessment-rename-asset").click();
+    assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/v2");
+    assert.equal(domEnv.byId.get("assessment-access-url").value, "https://staging.example.org/v2");
+    assert.equal(domEnv.byId.get("assessment-api-url").value, "https://staging.example.org/v2");
+
+    // Sync delay across active, access, and api forms
+    const apiDelay = domEnv.byId.get("assessment-api-delay");
+    apiDelay.value = "450";
+    apiDelay.dispatchEvent({ type: "input" });
+    assert.equal(domEnv.byId.get("assessment-active-delay").value, "450");
+    assert.equal(domEnv.byId.get("assessment-access-delay").value, "450");
+
+    // In-memory credential profiles (Admin / User A / User B) never touch sessionStorage/localStorage
+    const roleSelect = domEnv.byId.get("assessment-profile-role");
+    roleSelect.value = "admin";
+    domEnv.byId.get("assessment-profile-auth").value = "Bearer admin-mem-tok";
+    domEnv.byId.get("assessment-profile-cookie").value = "sid=admin-mem";
+    domEnv.byId.get("assessment-profile-save").click();
+
+    roleSelect.value = "user_a";
+    roleSelect.dispatchEvent({ type: "change" });
+    assert.equal(domEnv.byId.get("assessment-profile-auth").value, "");
+    domEnv.byId.get("assessment-profile-auth").value = "Bearer userA-mem-tok";
+    domEnv.byId.get("assessment-profile-save").click();
+
+    roleSelect.value = "user_b";
+    roleSelect.dispatchEvent({ type: "change" });
+    domEnv.byId.get("assessment-profile-auth").value = "Bearer userB-mem-tok";
+    domEnv.byId.get("assessment-profile-save").click();
+
+    const dumpedSession = JSON.stringify([...domEnv.sessionStore._map.entries()]);
+    const dumpedLocal = JSON.stringify([...domEnv.localStore._map.entries()]);
+    assert.equal(dumpedSession.includes("admin-mem-tok"), false);
+    assert.equal(dumpedSession.includes("userA-mem-tok"), false);
+    assert.equal(dumpedLocal.includes("admin-mem-tok"), false);
+
+    // Apply User A to single forms and User A/B to access form
+    roleSelect.value = "user_a";
+    roleSelect.dispatchEvent({ type: "change" });
+    domEnv.byId.get("assessment-profile-apply-single").click();
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+    domEnv.byId.get("assessment-profile-apply-owner").click();
+    assert.equal(domEnv.byId.get("assessment-access-owner-auth").value, "Bearer userA-mem-tok");
+
+    roleSelect.value = "user_b";
+    roleSelect.dispatchEvent({ type: "change" });
+    domEnv.byId.get("assessment-profile-apply-other").click();
+    assert.equal(domEnv.byId.get("assessment-access-other-auth").value, "Bearer userB-mem-tok");
+
+    // Conditional hints & non-wipe on validation / 400 / 409 on #assessment-api-form
+    domEnv.byId.get("assessment-api-method").value = "PATCH";
+    domEnv.byId.get("assessment-api-cookie").value = "sid=temp";
+    domEnv.byId.get("assessment-api-headers").value = "X-API-Key: k1\nX-Tenant-ID: t9";
+    domEnv.byId.get("assessment-api-json-body").value = '{"filter":{"name":"ok"}}';
+    domEnv.byId.get("assessment-api-field").value = "filter.name";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "jwt_none" || cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-form").dispatchEvent({ type: "change" });
+    assert.match(domEnv.byId.get("assessment-api-hints").textContent, /очистите поле Cookie/i);
+    assert.match(domEnv.byId.get("assessment-api-hints").textContent, /PATCH/);
+
+    // 400 error must NOT wipe credentials or body
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(domEnv.byId.get("assessment-api-message").textContent, /Плохой запрос теста/);
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+    assert.equal(domEnv.byId.get("assessment-api-cookie").value, "sid=temp");
+    assert.equal(domEnv.byId.get("assessment-api-json-body").value, '{"filter":{"name":"ok"}}');
+    assert.equal(domEnv.byId.get("assessment-api-headers").value, "X-API-Key: k1\nX-Tenant-ID: t9");
+
+    // 409 error must NOT wipe credentials or body
+    runMode = "409";
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(domEnv.byId.get("assessment-api-message").textContent, /уже выполняется/);
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+    assert.equal(domEnv.byId.get("assessment-api-json-body").value, '{"filter":{"name":"ok"}}');
+
+    // 200 run sends custom_headers + request_method + delay_ms and retains creds until explicit Clear Secrets
+    runMode = "200";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+    const okPayload = apiPayloads.at(-1);
+    assert.equal(okPayload.request_method, "PATCH");
+    assert.deepEqual(okPayload.custom_headers, { "X-API-Key": "k1", "X-Tenant-ID": "t9" });
+    assert.equal(okPayload.delay_ms, 450);
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
+
+    // Explicit "Очистить секреты" clears all credentials & in-memory profiles
+    domEnv.byId.get("assessment-clear-secrets").click();
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "");
+    assert.equal(domEnv.byId.get("assessment-access-owner-auth").value, "");
+    assert.equal(domEnv.byId.get("assessment-access-other-auth").value, "");
+    assert.match(domEnv.byId.get("assessment-profiles-status").textContent, /Admin: пусто · User A: пусто · User B: пусто/);
+
+    // MAX_CHECKS displays explicit error on access-form and api-form
+    const fullReport = {
+      version: 1,
+      assets: [{ id: "a-full", name: "https://staging.example.org", scope: "" }],
+      findings: [],
+      checks: Array.from({ length: MAX_CHECKS }, () => ({
+        assetId: "a-full",
+        kind: "http",
+        at: "2026-12-06T12:00:00.000Z",
+        count: 0,
+        summary: "",
+        outcomes: [],
+      })),
+    };
+    domEnv.sessionStore.setItem("qwen-ui-assessment-v1", JSON.stringify({ report: fullReport, assetId: "a-full" }));
+    teardownAssessmentPageForTest();
+    initAssessmentPage({ initAuth: false });
+    domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/api/items/1";
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    assert.equal(domEnv.byId.get("assessment-access-message").dataset.error, "true");
+    assert.match(domEnv.byId.get("assessment-access-message").textContent, new RegExp(`до ${MAX_CHECKS}`));
+
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/items";
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    assert.equal(domEnv.byId.get("assessment-api-message").dataset.error, "true");
+    assert.match(domEnv.byId.get("assessment-api-message").textContent, new RegExp(`до ${MAX_CHECKS}`));
+  });
+
+  it("supports #assessment-access-form P1 fields, OpenAPI import autofill, SCOPE.md viewer, and checkedReport > 8 outcomes", async () => {
+    // 1. checkedReport allows > 8 outcomes (up to MAX_OUTCOMES) and preserves non-secret metadata
+    const bigOutcomes = Object.keys({
+      headers: 1,
+      cors: 1,
+      reflection: 1,
+      redirect: 1,
+      sql_error: 1,
+      header_injection: 1,
+      template: 1,
+      trace: 1,
+      json_exposure: 1,
+      graphql_schema: 1,
+      jwt_none: 1,
+      rate_limit: 1,
+    }).map((scenario) => ({ scenario, status: "clear", detail: "OK" }));
+    assert.ok(bigOutcomes.length > 8 && bigOutcomes.length <= MAX_OUTCOMES);
+    const parsedBig = checkedReport({
+      version: 1,
+      assets: [{ id: "a1", name: "https://staging.example.org", scope: "" }],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          source: "active",
+          rule: "api.rate-limit-missing",
+          severity: "low",
+          title: "Missing rate limit",
+          evidence: "GET /api/items",
+          recommendation: "Add limits",
+          status: "open",
+          updatedAt: "2026-12-06T12:00:00.000Z",
+          target_url: "https://staging.example.org/api/items?token=secret123",
+          method: "GET",
+          checks: ["rate_limit"],
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-06T12:00:00.000Z",
+          count: 1,
+          summary: "many checks",
+          outcomes: bigOutcomes,
+        },
+      ],
+    });
+    assert.equal(parsedBig.checks[0].outcomes.length, 12);
+    assert.equal(parsedBig.findings[0].target_url, "https://staging.example.org/api/items?token=%5BREDACTED%5D");
+
+    const seenCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      seenCalls.push({ url, method: init.method || "GET", headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-oa" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      if (url === "/api/scope") {
+        return new Response(
+          JSON.stringify({
+            content: [
+              "# Scope",
+              "## Разрешённые цели",
+              "- https://staging.example.org/api",
+              "## Разрешённые изменения",
+              "- https://staging.example.org/api/orders/101",
+              "## Разрешённые локальные адреса",
+              "- 127.0.0.1",
+            ].join("\n"),
+            dirty_since_session: true,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/assessment/openapi-parse") {
+        return new Response(
+          JSON.stringify({
+            format: "openapi3",
+            spec_version: "3.0.1",
+            title: "Orders API",
+            api_version: "1.0",
+            endpoints: [
+              {
+                path: "/api/orders/101",
+                method: "PUT",
+                url: "https://staging.example.org/api/orders/101",
+                summary: "Update order",
+                requires_auth: true,
+                deprecated: false,
+                query_params: ["expand"],
+                sample_query: "expand=items",
+                request_content_type: "application/json",
+                sample_body: { status: "shipped", note: "ok" },
+                request_fields: ["status", "note"],
+              },
+            ],
+            warnings: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/assessment/run") {
+        return new Response(
+          JSON.stringify({
+            requests: 3,
+            results: [{ scenario: "access", status: "finding", detail: "HTTP 200" }],
+            findings: [
+              {
+                rule: "active.access-comparison",
+                severity: "medium",
+                title: "Cross-ID BOLA",
+                evidence: "PUT /api/orders/101",
+                recommendation: "Check ownership",
+              },
+            ],
+            comparison: [
+              { role: "owner", status: 200, bytes: 42 },
+              { role: "other", status: 200, bytes: 42 },
+              { role: "unauth", status: 401, bytes: 12 },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // SCOPE.md collapsible viewer
+    const scopeViewer = domEnv.byId.get("assessment-scope-viewer");
+    scopeViewer.open = true;
+    scopeViewer.dispatchEvent({ type: "toggle" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/staging\.example\.org\/api/);
+    assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/staging\.example\.org\/api\/orders\/101/);
+    assert.match(domEnv.byId.get("assessment-scope-private").textContent, /127\.0\.0\.1/);
+    assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, false);
+    assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
+
+    // OpenAPI import & autofill into API, Active, and Access forms
+    domEnv.byId.get("assessment-openapi-spec").value = '{"openapi":"3.0.1"}';
+    domEnv.byId.get("assessment-openapi-base-url").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-openapi-parse").click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(domEnv.byId.get("assessment-openapi-results").hidden, false);
+    assert.match(domEnv.byId.get("assessment-openapi-endpoint-info").textContent, /Update order/);
+
+    domEnv.byId.get("assessment-openapi-fill-api").click();
+    assert.equal(domEnv.byId.get("assessment-api-url").value, "https://staging.example.org/api/orders/101");
+    assert.equal(domEnv.byId.get("assessment-api-method").value, "PUT");
+    assert.match(domEnv.byId.get("assessment-api-json-body").value, /"status": "shipped"/);
+    assert.equal(domEnv.byId.get("assessment-api-field").value, "status");
+
+    domEnv.byId.get("assessment-openapi-fill-active").click();
+    assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/api/orders/101?expand=items");
+    assert.equal(domEnv.byId.get("assessment-active-method").value, "PUT:json");
+
+    domEnv.byId.get("assessment-openapi-fill-access").click();
+    assert.equal(domEnv.byId.get("assessment-access-url").value, "https://staging.example.org/api/orders/101");
+    assert.equal(domEnv.byId.get("assessment-access-method").value, "PUT");
+    assert.match(domEnv.byId.get("assessment-access-body").value, /"status": "shipped"/);
+
+    // Submit #assessment-access-form with P1 fields (other_url, include_unauth, request_method, body)
+    domEnv.byId.get("assessment-access-other-url").value = "https://staging.example.org/api/orders/102";
+    domEnv.byId.get("assessment-access-owner-auth").value = "Bearer tok-owner";
+    domEnv.byId.get("assessment-access-other-auth").value = "Bearer tok-other";
+    domEnv.byId.get("assessment-access-include-unauth").checked = true;
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const runCall = seenCalls.find((c) => c.url === "/api/assessment/run");
+    assert.ok(runCall);
+    assert.equal(runCall.body.mode, "access");
+    assert.equal(runCall.body.access_kind, "object");
+    assert.equal(runCall.body.request_method, "PUT");
+    assert.equal(runCall.body.other_url, "https://staging.example.org/api/orders/102");
+    assert.equal(runCall.body.include_unauth, true);
+    assert.equal(runCall.body.parameter_location, "json");
+    assert.match(domEnv.byId.get("assessment-access-results").textContent, /owner HTTP 200 \(42 Б\)/);
+  });
+
+  it("deduplicates findings by endpoint/method without storing secrets and supports api.* & access retests", async () => {
+    const runHistory = [];
+    let nextResponseQueue = [
+      // 1. GET /api/users -> rate-limit finding
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "finding", detail: "Missing" }],
+        findings: [
+          {
+            rule: "api.rate-limit-missing",
+            severity: "low",
+            title: "No rate limit",
+            evidence: "No X-RateLimit header",
+            recommendation: "Add rate limit",
+          },
+        ],
+      },
+      // 2. POST /api/users -> same rule/title/evidence, different method -> MUST NOT collapse!
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "finding", detail: "Missing" }],
+        findings: [
+          {
+            rule: "api.rate-limit-missing",
+            severity: "low",
+            title: "No rate limit",
+            evidence: "No X-RateLimit header",
+            recommendation: "Add rate limit",
+          },
+        ],
+      },
+      // 3. GET /api/orders -> same rule/title/evidence/method, different URL -> MUST NOT collapse!
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "finding", detail: "Missing" }],
+        findings: [
+          {
+            rule: "api.rate-limit-missing",
+            severity: "low",
+            title: "No rate limit",
+            evidence: "No X-RateLimit header",
+            recommendation: "Add rate limit",
+          },
+        ],
+      },
+      // 4. Retest finding #1 (GET /api/users) -> clear -> verified!
+      {
+        requests: 4,
+        results: [{ scenario: "rate_limit", status: "clear", detail: "OK" }],
+        findings: [],
+      },
+      // 5. Access comparison function finding (BFLA)
+      {
+        requests: 2,
+        results: [{ scenario: "access", status: "finding", detail: "HTTP 200/200" }],
+        findings: [
+          {
+            rule: "active.function-access",
+            severity: "medium",
+            title: "BFLA on admin export",
+            evidence: "POST /api/admin/export",
+            recommendation: "Check role",
+          },
+        ],
+      },
+      // 6. Retest BFLA finding -> clear -> verified!
+      {
+        requests: 2,
+        results: [{ scenario: "access", status: "clear", detail: "HTTP 200/403" }],
+        findings: [],
+      },
+    ];
+
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-dedup" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      runHistory.push(JSON.parse(init.body));
+      return new Response(JSON.stringify(nextResponseQueue.shift()), { status: 200 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 10));
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    const apiForm = domEnv.byId.get("assessment-api-form");
+    for (const cb of apiForm.querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "rate_limit";
+    }
+    domEnv.byId.get("assessment-api-authorization").value = "Bearer ultra-secret-tok";
+
+    // Run 1: GET /api/users
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/users";
+    domEnv.byId.get("assessment-api-method").value = "GET";
+    apiForm.requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Run 2: POST /api/users
+    domEnv.byId.get("assessment-api-method").value = "POST";
+    apiForm.requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Run 3: GET /api/orders
+    domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/orders";
+    domEnv.byId.get("assessment-api-method").value = "GET";
+    apiForm.requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const savedMid = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(savedMid.report.findings.length, 3);
+    // Stored metadata must never contain secrets
+    const serializedFindings = JSON.stringify(savedMid.report.findings);
+    assert.equal(serializedFindings.includes("ultra-secret-tok"), false);
+    assert.equal(savedMid.report.findings[0].target_url, "https://staging.example.org/api/users");
+    assert.equal(savedMid.report.findings[0].method, "GET");
+    assert.equal(savedMid.report.findings[1].method, "POST");
+    assert.equal(savedMid.report.findings[2].target_url, "https://staging.example.org/api/orders");
+
+    // Retest finding #1 (GET /api/users) while form currently holds GET /api/orders -> restores /api/users & GET!
+    const retestBtns = domEnv.byId.get("assessment-findings").querySelectorAll(".assessment-retest-btn");
+    assert.equal(retestBtns.length, 3);
+    retestBtns[0].click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(runHistory[3].url, "https://staging.example.org/api/users");
+    assert.equal(runHistory[3].request_method, "GET");
+    assert.equal(runHistory[3].authorization, "Bearer ultra-secret-tok");
+    const savedAfterApiRetest = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    assert.equal(savedAfterApiRetest.report.findings[0].status, "verified");
+    assert.equal(savedAfterApiRetest.report.findings[1].status, "open");
+
+    // Access comparison (function / BFLA) finding -> retest targets #assessment-access-form and verifies!
+    domEnv.byId.get("assessment-access-kind").value = "function";
+    domEnv.byId.get("assessment-access-method").value = "POST";
+    domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/api/admin/export";
+    domEnv.byId.get("assessment-access-owner-auth").value = "Bearer admin-tok";
+    domEnv.byId.get("assessment-access-other-auth").value = "Bearer user-tok";
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Change access-url/kind away, then click retest on active.function-access finding (sorted first because medium > low)
+    domEnv.byId.get("assessment-access-kind").value = "object";
+    domEnv.byId.get("assessment-access-method").value = "GET";
+    domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/other";
+    const allRetests = domEnv.byId.get("assessment-findings").querySelectorAll(".assessment-retest-btn");
+    allRetests[0].click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(runHistory[5].mode, "access");
+    assert.equal(runHistory[5].access_kind, "function");
+    assert.equal(runHistory[5].request_method, "POST");
+    assert.equal(runHistory[5].url, "https://staging.example.org/api/admin/export");
+    const savedFinal = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
+    const bflaFinding = savedFinal.report.findings.find((f) => f.rule === "active.function-access");
+    assert.equal(bflaFinding?.status, "verified");
+
+    // Helper unit assertions for custom headers & scope parsing
+    assert.deepEqual(parseCustomHeadersInput("X-API-Key: abc\nX-Tenant-ID: t1"), {
+      "X-API-Key": "abc",
+      "X-Tenant-ID": "t1",
+    });
+    assert.throws(() => parseCustomHeadersInput("Host: evil.invalid"), /запрещён/);
+    assert.deepEqual(
+      parseScopeSections("## Разрешённые цели\n- https://a.test\n## Разрешённые изменения\n- https://a.test/post"),
+      { targets: ["https://a.test"], mutations: ["https://a.test/post"], privateIps: [] }
+    );
+    assert.notEqual(
+      buildFindingDedupKey({ source: "active", rule: "r", title: "t", evidence: "e", method: "GET", target_url: "https://a.test/1" }),
+      buildFindingDedupKey({ source: "active", rule: "r", title: "t", evidence: "e", method: "POST", target_url: "https://a.test/1" })
+    );
+    const customAccess = buildAccessPayload({
+      accessKind: "object",
+      requestMethod: "PATCH",
+      url: "https://a.test/1",
+      otherUrl: "https://a.test/2",
+      body: '{"x":1}',
+      includeUnauth: true,
+    });
+    assert.equal(customAccess.parameter_location, "json");
+    assert.equal(customAccess.other_url, "https://a.test/2");
+    const customApi = buildApiPayload({
+      url: "https://a.test/items",
+      requestMethod: "PUT",
+      checks: ["openapi_inventory"],
+      openapiSpec: '{"openapi":"3.0.0"}',
+      customHeaders: '{"X-API-Key":"v"}',
+    });
+    assert.equal(customApi.request_method, "PUT");
+    assert.deepEqual(customApi.custom_headers, { "X-API-Key": "v" });
+    assert.equal(customApi.openapi_spec, '{"openapi":"3.0.0"}');
+  });
+
+  it("loads /api/assessment/catalog dynamically and merges new API checks/rules cleanly", async () => {
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-cat" }), { status: 200 });
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") {
+        return new Response(
+          JSON.stringify({
+            version: 2,
+            api: {
+              checks: ["rate_limit", "custom_future_probe"],
+              labels: { custom_future_probe: "Будущая проверка" },
+              rules: { custom_future_probe: ["api.custom-future"] },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(getRetestScenario("api.custom-future"), "custom_future_probe");
+    const checkboxes = domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]');
+    assert.ok(checkboxes.some((cb) => cb.value === "custom_future_probe"));
+  });
+
+  it("updates open SCOPE.md viewer cleanly on controller-wrapped SSE scope events", async () => {
+    const encoder = new TextEncoder();
+    const sseScopeEvent = {
+      state_seq: 9,
+      scope: {
+        content: [
+          "## Разрешённые цели",
+          "- https://live-sse.example.org/api",
+          "## Разрешённые изменения",
+          "- https://live-sse.example.org/api/items",
+        ].join("\n"),
+        dirty_since_session: true,
+      },
+    };
+    const sseBody = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode(`event: scope\ndata: ${JSON.stringify(sseScopeEvent)}\n\n`));
+        controller.close();
+      },
+    });
+    globalThis.fetch = async (url) => {
+      if (url === "/api/events") {
+        return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url === "/api/scope") {
+        return new Response(JSON.stringify({ content: "", dirty_since_session: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ csrf_token: "csrf-scope" }), { status: 200 });
+    };
+
+    const scopeViewer = domEnv.byId.get("assessment-scope-viewer");
+    scopeViewer.open = true;
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/live-sse\.example\.org\/api/);
+    assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/live-sse\.example\.org\/api\/items/);
+    assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
   });
 });

@@ -505,6 +505,9 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if path == "/api/scope":
                 self._send_json(200, self.controller.get_scope())
                 return
+            if path == "/api/assessment/catalog":
+                self._send_json(200, self.controller.get_assessment_catalog())
+                return
             if path == "/api/llm/models":
                 req_provider = (params.get("provider") or [None])[0]
                 req_base_url = (params.get("base_url") or [None])[0]
@@ -746,6 +749,11 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/assessment/run":
             status, payload = self.controller.run_http_assessment(body)
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/assessment/openapi-parse":
+            status, payload = self.controller.parse_openapi(body)
             self._send_json(status, payload)
             return
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import http.client
 import ipaddress
+import re
 import socket
 import sys
 import urllib.error
@@ -16,6 +17,130 @@ from qwen_common import is_loopback_host, should_send_api_key  # noqa: F401
 
 class SSRFBlockedError(ValueError):
     """Raised when a target resolves to or specifies a blocked non-public IP."""
+
+
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+DISALLOWED_CUSTOM_HEADERS = HOP_BY_HOP_HEADERS | frozenset(
+    {
+        "host",
+        "content-length",
+        "content-type",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "expect",
+        "max-forwards",
+        "range",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "via",
+        "x-http-method-override",
+        "x-method-override",
+        "x-original-url",
+        "x-rewrite-url",
+    }
+)
+SENSITIVE_CUSTOM_HEADERS = frozenset(
+    {
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-api-token",
+        "x-access-token",
+        "x-secret-key",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "private-token",
+        "x-gitlab-token",
+        "x-github-token",
+        "x-caido-token",
+        "api-secret",
+    }
+)
+SAFE_REPLAY_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-language",
+        "api-key",
+        "api-version",
+        "if-match",
+        "if-none-match",
+        "origin",
+        "user-agent",
+        "x-api-key",
+        "x-api-token",
+        "x-api-version",
+        "x-auth-token",
+        "x-client-version",
+        "x-correlation-id",
+        "x-csrf-token",
+        "x-org-id",
+        "x-request-id",
+        "x-requested-with",
+        "x-tenant-id",
+        "x-workspace-id",
+        "x-xsrf-token",
+    }
+)
+
+
+def validate_header_value(value: object, name: str) -> str:
+    """Validate an HTTP header value is printable ASCII without CR/LF/control chars."""
+    if (
+        not isinstance(value, str)
+        or len(value) > 2048
+        or any(ord(char) < 32 or ord(char) > 126 for char in value)
+    ):
+        raise ValueError(f"Некорректное значение {name}.")
+    return value
+
+
+def validate_custom_headers(
+    raw_headers: object,
+    *,
+    max_headers: int = 16,
+    max_total_bytes: int = 8192,
+) -> dict[str, str]:
+    """Validate optional custom_headers dict, rejecting smuggling, Host, and hop-by-hop headers."""
+    if raw_headers is None or raw_headers == "":
+        return {}
+    if not isinstance(raw_headers, dict):
+        raise ValueError("custom_headers должен быть словарём заголовков.")
+    if len(raw_headers) > max_headers:
+        raise ValueError(f"Слишком много custom_headers (максимум {max_headers}).")
+    cleaned: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    total_bytes = 0
+    for raw_name, raw_value in raw_headers.items():
+        if not isinstance(raw_name, str) or not _HEADER_NAME_RE.fullmatch(raw_name):
+            raise ValueError("Некорректное имя заголовка в custom_headers.")
+        lower_name = raw_name.lower()
+        if lower_name in seen_lower:
+            raise ValueError("Повторяющийся заголовок в custom_headers.")
+        if lower_name in DISALLOWED_CUSTOM_HEADERS:
+            raise ValueError(f"Заголовок {raw_name} запрещён в custom_headers.")
+        val = validate_header_value(raw_value, f"заголовка {raw_name}")
+        seen_lower.add(lower_name)
+        total_bytes += len(raw_name.encode("ascii")) + len(val.encode("ascii"))
+        if total_bytes > max_total_bytes:
+            raise ValueError("Суммарный размер custom_headers превышает лимит.")
+        cleaned[lower_name] = val
+    return cleaned
 
 
 _METADATA_NETWORKS = (

@@ -2902,3 +2902,106 @@ class TestWave3Cleanup:
         for expected in ("auth-secret-1", "cookie-secret-2", "own-3", "own-ck-4", "oth-5", "csrf-secret-6"):
             assert expected in secrets
         assert "POST" not in secrets
+
+    def test_async_stdin_dispatcher_catalog_result_and_non_bypass_wait(self):
+        """_AsyncStdinDispatcher resolves assessment_catalog_result and enforces allow_bypass=False."""
+        from qwen_client import rpc_protocol as qrp
+
+        class _SeqReader:
+            def __init__(self):
+                self._lines = []
+                self._eof = False
+
+            def push(self, obj: dict):
+                self._lines.append(json.dumps(obj) + "\n")
+
+            def push_eof(self):
+                self._eof = True
+
+            async def readline(self) -> str:
+                while not self._lines:
+                    if self._eof:
+                        return ""
+                    await asyncio.sleep(0.01)
+                return self._lines.pop(0)
+
+            def close(self):
+                pass
+
+        async def _run():
+            r = _SeqReader()
+            bypass_state = {"enabled": True}
+            d = qrp._AsyncStdinDispatcher(r, bypass_state)
+            d.start()
+            try:
+                f_cat = d.register_assessment("cat-1")
+                r.push({"cmd": "assessment_catalog_result", "request_id": "cat-1", "status": 200, "payload": {"version": 2}})
+                assert await asyncio.wait_for(f_cat, timeout=1.0) == (200, {"version": 2})
+
+                wait_task = asyncio.create_task(d.wait_for_approval_reply("mut-1", allow_bypass=False))
+                r.push({"cmd": "set_bypass", "enabled": True})
+                await asyncio.sleep(0.05)
+                assert not wait_task.done()
+                r.push({"cmd": "approval", "id": "mut-1", "allow": False})
+                assert await asyncio.wait_for(wait_task, timeout=1.0) is False
+            finally:
+                await d.close()
+
+        asyncio.run(_run())
+
+    def test_assessment_run_p1_custom_headers_setup_secrets_and_rate_cap(self, monkeypatch):
+        """P1 guardrails extract custom_headers/setup_request secrets and enforce per-turn cap."""
+        from qwen_client import assessment_tools as qat
+        from qwen_client import tool_guardrails as qtg
+
+        secrets = qtg._extract_assessment_secrets(
+            {
+                "url": "https://app.example/items",
+                "custom_headers": {"X-API-Key": "hdr-secret-7", "Accept": "application/json"},
+                "setup_request": {
+                    "url": "https://u:setup-pw-8@app.example/login",
+                    "authorization": "Bearer setup-tok-9",
+                    "custom_headers": {"X-Auth-Token": "setup-hdr-10"},
+                },
+            }
+        )
+        for expected in ("hdr-secret-7", "setup-pw-8", "setup-tok-9", "setup-hdr-10"):
+            assert expected in secrets
+        assert "application/json" not in secrets
+
+        # Direct _handle_tool_call respects shared turn_state per-turn rate cap
+        monkeypatch.setattr(qtg, "_rpc_emit", lambda _ev: None)
+        turn_state = {"assessment_runs": 0}
+        registry = {"assessment_run": (None, qat.TOOL_DEFINITIONS["assessment_run"])}
+
+        async def _call(name, args):
+            return '{"results":[],"findings":[]}', False
+
+        async def _run():
+            for i in range(qtg.MAX_ASSESSMENT_RUNS_PER_TURN + 1):
+                msg, quit_flag = await qtg._handle_tool_call(
+                    {
+                        "id": f"cap_{i}",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {"mode": "http", "url": "https://app.example/items", "scenarios": ["headers"]},
+                        },
+                    },
+                    0,
+                    i,
+                    registry,
+                    _call,
+                    is_rpc=True,
+                    reader=None,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text="## Разрешённые цели\n- https://app.example\n",
+                    turn_state=turn_state,
+                )
+                assert not quit_flag
+                if i < qtg.MAX_ASSESSMENT_RUNS_PER_TURN:
+                    assert '"results"' in msg["content"]
+                else:
+                    assert "лимит" in msg["content"].lower()
+
+        asyncio.run(_run())

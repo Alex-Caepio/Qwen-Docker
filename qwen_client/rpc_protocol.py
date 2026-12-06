@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import json
 import queue
 import sys
@@ -231,7 +232,7 @@ class _AsyncStdinDispatcher:
                     continue
 
                 cmd = msg.get("cmd")
-                if cmd == "assessment_result":
+                if cmd in ("assessment_result", "assessment_catalog_result"):
                     req_id = msg.get("request_id")
                     fut = (
                         self._pending_assessments.pop(req_id, None)
@@ -313,36 +314,45 @@ class _AsyncStdinDispatcher:
             return None
         return await self.cmd_queue.get()
 
-    async def wait_for_approval_reply(self, call_id: str) -> bool | None:
+    async def wait_for_approval_reply(
+        self, call_id: str, *, allow_bypass: bool = True
+    ) -> bool | None:
         """Wait for matching approval command or immediate bypass/quit notification."""
         while True:
             if self.quit_event.is_set() or self.eof_event.is_set():
                 return None
-            if self._bypass_state.get("enabled"):
+            if allow_bypass and self._bypass_state.get("enabled"):
                 return True
             self.bypass_event.clear()
-            if self._bypass_state.get("enabled"):
+            if allow_bypass and self._bypass_state.get("enabled"):
                 return True
 
             app_task = asyncio.create_task(self.approval_queue.get())
-            bypass_task = asyncio.create_task(self.bypass_event.wait())
             quit_task = asyncio.create_task(self.quit_event.wait())
+            wait_tasks = {app_task, quit_task}
+            bypass_task = None
+            if allow_bypass:
+                bypass_task = asyncio.create_task(self.bypass_event.wait())
+                wait_tasks.add(bypass_task)
             try:
                 done, _pending = await asyncio.wait(
-                    {app_task, bypass_task, quit_task},
+                    wait_tasks,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
-                for task in (app_task, bypass_task, quit_task):
+                for task in wait_tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(
-                    app_task, bypass_task, quit_task, return_exceptions=True
-                )
+                await asyncio.gather(*wait_tasks, return_exceptions=True)
 
             if quit_task in done or self.quit_event.is_set():
                 return None
-            if bypass_task in done and self._bypass_state.get("enabled"):
+            if (
+                allow_bypass
+                and bypass_task is not None
+                and bypass_task in done
+                and self._bypass_state.get("enabled")
+            ):
                 return True
             if app_task in done:
                 msg = app_task.result()
@@ -375,6 +385,8 @@ async def _wait_for_approval(
     args: dict,
     bypass_state: dict | None = None,
     history_limit: int = HISTORY_LIMIT,
+    *,
+    allow_bypass: bool = True,
 ) -> bool | None:
     """Emit approval_request and wait for matching approval/set_bypass command."""
     _rpc_emit({"event": "status", "state": "waiting_approval"})
@@ -385,7 +397,20 @@ async def _wait_for_approval(
     if isinstance(reader, _AsyncStdinDispatcher) or hasattr(
         reader, "wait_for_approval_reply"
     ):
+        try:
+            sig = inspect.signature(reader.wait_for_approval_reply)
+            if "allow_bypass" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                return await reader.wait_for_approval_reply(
+                    call_id, allow_bypass=allow_bypass
+                )
+        except (TypeError, ValueError):
+            pass
         return await reader.wait_for_approval_reply(call_id)
+    if reader is None:
+        return None
 
     while True:
         msg = await _read_rpc_command(reader)
@@ -407,7 +432,7 @@ async def _wait_for_approval(
         if cmd == "cancel":
             raise asyncio.CancelledError()
         if cmd == "set_bypass":
-            if _apply_set_bypass(msg, bypass_state):
+            if _apply_set_bypass(msg, bypass_state) and allow_bypass:
                 return True
             continue
         if cmd == "approval" and msg.get("id") == call_id:

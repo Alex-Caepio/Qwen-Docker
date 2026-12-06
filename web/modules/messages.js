@@ -444,10 +444,47 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
       summaryStrip.appendChild(span);
     };
     addPill(`Режим: ${argsObj?.mode || "http"}`);
+    const effMethod = data?.method || argsObj?.request_method;
+    if (effMethod) {
+      addPill(`Метод: ${String(effMethod).toUpperCase()}`);
+    }
     addPill(`Запросов: ${reqCount}`);
     addPill(`Проверок: ${results.length}`);
     addPill(`Находок: ${findings.length}`, findings.length > 0 ? "badge-amber" : "badge-ok");
+    if (argsObj?.other_url) {
+      addPill(`Другой URL: ${argsObj.other_url}`);
+    }
+    if (argsObj?.include_unauth === true) {
+      addPill("Без авторизации: да");
+    }
     wrap.appendChild(summaryStrip);
+  }
+
+  if (Array.isArray(data.comparison) && data.comparison.length > 0) {
+    const cmpLine = document.createElement("p");
+    cmpLine.className = "muted-empty";
+    const parts = data.comparison.map((item, idx) => {
+      if (!item || typeof item !== "object") return "";
+      const role = item.role || (idx === 0 ? "Владелец" : idx === 1 ? "Вторая запись" : "Без авторизации");
+      const statusText = item.status ?? "—";
+      const bytesText = Number.isFinite(Number(item.bytes)) ? `${Number(item.bytes)} Б` : "";
+      return `${role}: HTTP ${statusText}${bytesText ? ` (${bytesText})` : ""}`;
+    }).filter(Boolean);
+    if (parts.length > 0) {
+      cmpLine.textContent = `Сравнение ответов — ${parts.join(" · ")}`;
+      wrap.appendChild(cmpLine);
+    }
+  }
+
+  if (data.spec_summary && typeof data.spec_summary === "object") {
+    const specLine = document.createElement("p");
+    specLine.className = "muted-empty";
+    const s = data.spec_summary;
+    const title = s.title ? String(s.title) : "OpenAPI";
+    const ver = s.api_version ? ` v${s.api_version}` : "";
+    const count = Number.isFinite(Number(s.endpoint_count)) ? Number(s.endpoint_count) : null;
+    specLine.textContent = `Спецификация: ${title}${ver}${count !== null ? ` · endpoints: ${count}` : ""}`;
+    wrap.appendChild(specLine);
   }
 
   if (results.length > 0) {
@@ -642,7 +679,9 @@ export function createMessageEntry(msg) {
 
     const previewText =
       argsObj.command ||
-      argsObj.url ||
+      (toolName === "assessment_run" && argsObj.request_method && argsObj.url
+        ? `${argsObj.request_method} ${argsObj.url}`
+        : argsObj.url) ||
       argsObj.httpql ||
       (Object.keys(argsObj).length ? JSON.stringify(argsObj) : "");
     titleGroup.append(catBadge, nameEl);

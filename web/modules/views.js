@@ -720,11 +720,26 @@ export function renderApprovalDock() {
 
   const isAssessmentRun = pending.name === "assessment_run";
   const reqMethod = String(argsObj.request_method || "").trim().toUpperCase();
+  const rawSummaryMethod =
+    String(argsObj.raw_request_summary || "").trim().split(/\s+/)[0]?.toUpperCase() || "";
+  const setupSummaryMethod =
+    String(argsObj.setup_summary || "").trim().split(/\s+/)[0]?.toUpperCase() || "";
+  const mutatingMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+  const isExplicitGet = reqMethod === "GET" || rawSummaryMethod === "GET";
   const checksList = Array.isArray(argsObj.checks) ? argsObj.checks : [];
   const mutatingReasons = [];
-  if (reqMethod === "POST") mutatingReasons.push("POST");
+  for (const methodName of [reqMethod, rawSummaryMethod, setupSummaryMethod]) {
+    if (mutatingMethods.has(methodName) && !mutatingReasons.includes(methodName)) {
+      mutatingReasons.push(methodName);
+    }
+  }
   for (const chk of checksList) {
-    if (chk === "nosql_operator" || chk === "mass_assignment") {
+    if (
+      (chk === "nosql_operator" ||
+        chk === "mass_assignment" ||
+        (chk === "graphql_schema" && !isExplicitGet)) &&
+      !mutatingReasons.includes(chk)
+    ) {
       mutatingReasons.push(chk);
     }
   }
@@ -769,32 +784,43 @@ export function renderApprovalDock() {
   const assessmentSpecs = [
     { key: "mode", label: "Режим проверки", cls: "is-httpql" },
     { key: "request_method", label: "HTTP-метод", cls: "is-command" },
+    { key: "content_type", label: "Content-Type", cls: "is-httpql" },
     { key: "url", label: "URL", cls: "is-url" },
+    { key: "owner_url", label: "URL владельца (owner_url)", cls: "is-url" },
+    { key: "other_url", label: "URL второй записи (other_url)", cls: "is-url" },
     { key: "checks", label: "Проверки API", cls: "is-httpql" },
     { key: "scenarios", label: "Сценарии", cls: "is-httpql" },
     { key: "access_kind", label: "Тип доступа", cls: "is-httpql" },
+    { key: "include_unauth", label: "Сравнение без авторизации", cls: "is-httpql" },
     { key: "parameter", label: "Параметр", cls: "is-url" },
     { key: "field", label: "Поле JSON", cls: "is-command" },
     { key: "readback_url", label: "URL чтения (readback_url)", cls: "is-url" },
+    { key: "body_keys", label: "Ключи тела (body_keys)", cls: "is-command" },
+    { key: "json_body_keys", label: "Ключи JSON (json_body_keys)", cls: "is-command" },
+    { key: "raw_request_summary", label: "Сырой запрос (raw_request)", cls: "is-httpql" },
+    { key: "setup_summary", label: "Подготовка (setup_request)", cls: "is-command" },
   ];
   const highlightSpecs = isAssessmentRun ? assessmentSpecs : baseSpecs;
 
   for (const spec of highlightSpecs) {
     const rawVal = argsObj[spec.key];
     if (rawVal === undefined || rawVal === null || rawVal === "") continue;
+    if (typeof rawVal === "boolean" && !rawVal) continue;
     if (Array.isArray(rawVal) && rawVal.length === 0) continue;
     hasHighlight = true;
     let formattedVal =
-      typeof rawVal === "string"
-        ? rawVal
-        : Array.isArray(rawVal) && rawVal.every((item) => typeof item === "string")
-          ? rawVal.join(", ")
-          : JSON.stringify(rawVal, null, 2);
+      typeof rawVal === "boolean"
+        ? "Да (без токена)"
+        : typeof rawVal === "string"
+          ? rawVal
+          : Array.isArray(rawVal) && rawVal.every((item) => typeof item === "string")
+            ? rawVal.join(", ")
+            : JSON.stringify(rawVal, null, 2);
     if (spec.key === "request_method" && argsObj.parameter_location) {
       formattedVal = `${formattedVal} (${argsObj.parameter_location})`;
     }
     const warnBadge =
-      isAssessmentRun && spec.key === "request_method" && reqMethod === "POST"
+      isAssessmentRun && spec.key === "request_method" && mutatingMethods.has(reqMethod)
         ? "Изменяющий метод"
         : "";
     appendHighlightBox({
@@ -803,6 +829,27 @@ export function renderApprovalDock() {
       cls: spec.cls,
       badgeText: warnBadge,
     });
+  }
+
+  if (isAssessmentRun) {
+    const credFlags = [
+      ["has_authorization", "Authorization"],
+      ["has_cookie", "Cookie"],
+      ["has_custom_headers", "Custom Headers"],
+      ["has_owner_creds", "Owner creds"],
+      ["has_other_creds", "Other creds"],
+    ]
+      .filter(([flagKey]) => argsObj[flagKey] === true)
+      .map(([, label]) => label);
+    if (credFlags.length > 0) {
+      hasHighlight = true;
+      appendHighlightBox({
+        label: "Учётные данные и заголовки",
+        value: credFlags.join(", "),
+        cls: "is-command",
+        badgeText: "Secrets Redacted",
+      });
+    }
   }
 
   if (els.approvalHighlights) els.approvalHighlights.hidden = !hasHighlight;

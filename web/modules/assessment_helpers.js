@@ -12,6 +12,20 @@ export const MAX_REPORT_BYTES = 4 * 1024 * 1024;
 export const MAX_ASSETS = 40;
 export const MAX_FINDINGS = 400;
 export const MAX_CHECKS = 300;
+export const MAX_OUTCOMES = 32;
+export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+export const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+export const API_CHECKS = [
+  "json_exposure",
+  "graphql_schema",
+  "jwt_none",
+  "nosql_operator",
+  "mass_assignment",
+  "rate_limit",
+  "ssrf_probe",
+  "openapi_inventory",
+];
+
 export const SEVERITIES = {
   critical: "Критический",
   high: "Высокий",
@@ -60,11 +74,14 @@ export const ACTIVE_SCENARIOS = {
   template: "Шаблонное выражение",
   trace: "TRACE",
   access: "Сравнение доступа",
-  json_exposure: "Чувствительные поля JSON",
-  graphql_schema: "GraphQL introspection",
+  json_exposure: "Чувствительные поля JSON и ошибки",
+  graphql_schema: "GraphQL schema, suggestions и batching",
   jwt_none: "JWT alg=none",
   nosql_operator: "NoSQL-оператор",
-  mass_assignment: "Массовое назначение",
+  mass_assignment: "Массовое назначение (BOPLA)",
+  rate_limit: "Ограничение частоты (Rate Limit)",
+  ssrf_probe: "Безопасная проверка SSRF-параметра",
+  openapi_inventory: "OpenAPI инвентарь и схема",
 };
 export const RETEST_SCENARIOS = {
   "active.csp": "headers",
@@ -77,13 +94,37 @@ export const RETEST_SCENARIOS = {
   "active.header-injection": "header_injection",
   "active.template": "template",
   "active.trace": "trace",
+  "active.access-comparison": "access",
+  "active.function-access": "access",
   "api.sensitive-fields": "json_exposure",
+  "api.debug-error": "json_exposure",
   "api.graphql-introspection": "graphql_schema",
+  "api.graphql-suggestions": "graphql_schema",
+  "api.graphql-batching": "graphql_schema",
   "api.jwt-none": "jwt_none",
   "api.nosql-operator": "nosql_operator",
   "api.mass-assignment": "mass_assignment",
+  "api.rate-limit-missing": "rate_limit",
+  "api.ssrf-surface": "ssrf_probe",
+  "api.openapi-exposed": "openapi_inventory",
+  "api.openapi-drift": "openapi_inventory",
+  "api.undocumented-fields": "openapi_inventory",
 };
 export const GET_ONLY_SCENARIOS = new Set(["headers", "cors", "trace"]);
+
+const SECRET_QUERY_KEY_RE =
+  /^(?:.*_)?(token|secret|key|apikey|api_key|auth|password|passwd|pwd|sig|signature|session|cookie|jwt|bearer)$/i;
+const DISALLOWED_CUSTOM_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+  "te",
+  "trailer",
+  "proxy-connection",
+]);
 
 const has = (map, key) => typeof key === "string" && Object.hasOwn(map, key);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -94,6 +135,306 @@ const validDate = (value) =>
   value.length === 24 &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
   Number.isFinite(Date.parse(value));
+
+/**
+ * Strip credentials/fragments and mask sensitive query values from an HTTP(S) URL.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+export function sanitizeNonSecretUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return "";
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    parsed.username = "";
+    parsed.password = "";
+    parsed.hash = "";
+    if (parsed.search) {
+      const nextParams = new URLSearchParams();
+      for (const [key, val] of parsed.searchParams.entries()) {
+        nextParams.append(key, SECRET_QUERY_KEY_RE.test(key) ? "[REDACTED]" : val);
+      }
+      const serialized = nextParams.toString();
+      parsed.search = serialized ? `?${serialized}` : "";
+    }
+    return parsed.href.slice(0, 2048);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Normalize a target HTTP(S) URL for endpoint-aware finding deduplication.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+export function normalizeTargetUrlForDedup(rawUrl) {
+  const safe = sanitizeNonSecretUrl(rawUrl);
+  if (!safe) return "";
+  try {
+    const parsed = new URL(safe);
+    return `${parsed.origin.toLowerCase()}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Extract the HTTP method from an HTTP/1.x raw request line, or empty string if unrecognized.
+ * @param {string} raw
+ * @returns {string}
+ */
+export function extractMethodFromRawRequest(raw) {
+  const firstLine = String(raw || "").split(/\r?\n/, 1)[0].trim();
+  const match = firstLine.match(/^(GET|POST|PUT|PATCH|DELETE)\s+\S+\s+HTTP\/1\.[01]$/i);
+  return match ? match[1].toUpperCase() : "";
+}
+
+/**
+ * Parse custom headers from either JSON object text or "Header-Name: Value" lines.
+ * Rejects control characters and hop-by-hop/Host smuggling headers.
+ * @param {string|Record<string, string>} raw
+ * @returns {Record<string, string>}
+ */
+export function parseCustomHeadersInput(raw) {
+  if (raw === null || raw === undefined) return {};
+  if (object(raw)) {
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      const name = String(k).trim();
+      const val = String(v ?? "").trim();
+      if (!/^[A-Za-z0-9-]+$/.test(name) || DISALLOWED_CUSTOM_HEADERS.has(name.toLowerCase())) {
+        throw new Error(`Недопустимый заголовок: ${name || "(пустой)"}.`);
+      }
+      if ([...val].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) {
+        throw new Error(`Некорректные символы в значении заголовка ${name}.`);
+      }
+      out[name] = val;
+    }
+    return out;
+  }
+  if (typeof raw !== "string") {
+    throw new Error("Дополнительные заголовки должны быть строкой.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error("Дополнительные заголовки в формате JSON должны быть корректным объектом.");
+    }
+    if (!object(parsed)) {
+      throw new Error("JSON дополнительных заголовков должен быть объектом.");
+    }
+    return parseCustomHeadersInput(parsed);
+  }
+  const out = {};
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const colon = line.indexOf(":");
+    if (colon <= 0) {
+      throw new Error("Укажите каждый заголовок в формате «Name: Value».");
+    }
+    const name = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (!/^[A-Za-z0-9-]+$/.test(name)) {
+      throw new Error(`Некорректное имя заголовка: ${name}.`);
+    }
+    if (DISALLOWED_CUSTOM_HEADERS.has(name.toLowerCase())) {
+      throw new Error(`Заголовок ${name} запрещён для ручной подстановки.`);
+    }
+    if ([...val].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) {
+      throw new Error(`Некорректные символы в значении заголовка ${name}.`);
+    }
+    out[name] = val;
+  }
+  return out;
+}
+
+/**
+ * Extract target, mutation, and private-IP bullet entries from SCOPE.md text.
+ * @param {string} scopeText
+ * @returns {{targets: string[], mutations: string[], privateIps: string[]}}
+ */
+export function parseScopeSections(scopeText) {
+  const sections = { targets: [], mutations: [], privateIps: [] };
+  if (typeof scopeText !== "string" || !scopeText) return sections;
+  let current = "";
+  for (const rawLine of scopeText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("## ")) {
+      const heading = line.toLowerCase().replace(/\s+/g, " ");
+      if (heading === "## разрешённые цели" || heading === "## allowed targets") {
+        current = "targets";
+      } else if (heading === "## разрешённые изменения" || heading === "## allowed mutations") {
+        current = "mutations";
+      } else if (heading === "## разрешённые локальные адреса" || heading === "## allow private ips") {
+        current = "privateIps";
+      } else {
+        current = "";
+      }
+      continue;
+    }
+    if (current && line.startsWith("- ")) {
+      const entry = line.slice(2).trim();
+      if (entry) sections[current].push(entry);
+    }
+  }
+  return sections;
+}
+
+/**
+ * Extract and validate strictly non-secret retest metadata for a finding record.
+ * @param {object} item
+ * @param {object|null} [payload]
+ * @returns {object}
+ */
+export function buildFindingRetestMeta(item, payload = null) {
+  const meta = {};
+  const rawTarget = item?.target_url || payload?.url || "";
+  const safeTarget = sanitizeNonSecretUrl(rawTarget);
+  if (safeTarget) meta.target_url = safeTarget;
+
+  const rawMethod =
+    item?.method ||
+    (payload?.raw_request ? extractMethodFromRawRequest(payload.raw_request) : "") ||
+    payload?.request_method ||
+    (payload?.mode === "api" && Array.isArray(payload?.checks)
+      ? payload.checks.some((c) => c === "nosql_operator" || c === "mass_assignment")
+        ? "POST"
+        : "GET"
+      : "");
+  const method = String(rawMethod || "").trim().toUpperCase();
+  if (method && HTTP_METHODS.includes(method)) {
+    meta.method = method;
+  }
+
+  const rawField = item?.field ?? payload?.field ?? "";
+  if (typeof rawField === "string" && rawField.trim() && rawField.trim().length <= 64) {
+    meta.field = rawField.trim();
+  }
+
+  const rawParam = item?.parameter ?? payload?.parameter ?? "";
+  if (typeof rawParam === "string" && rawParam.trim() && rawParam.trim().length <= 64) {
+    meta.parameter = rawParam.trim();
+  }
+
+  const rawLoc = item?.parameter_location ?? payload?.parameter_location ?? "";
+  if (rawLoc === "query" || rawLoc === "form" || rawLoc === "json") {
+    meta.parameter_location = rawLoc;
+  }
+
+  const rawAccessKind = item?.access_kind ?? payload?.access_kind ?? "";
+  if (rawAccessKind === "object" || rawAccessKind === "function") {
+    meta.access_kind = rawAccessKind;
+  }
+
+  const safeOtherUrl = sanitizeNonSecretUrl(item?.other_url || payload?.other_url || "");
+  if (safeOtherUrl) meta.other_url = safeOtherUrl;
+
+  if (typeof item?.include_unauth === "boolean") {
+    if (item.include_unauth) meta.include_unauth = true;
+  } else if (payload?.include_unauth === true) {
+    meta.include_unauth = true;
+  }
+
+  const rawChecks = Array.isArray(item?.checks)
+    ? item.checks
+    : Array.isArray(payload?.checks)
+      ? payload.checks
+      : [];
+  const cleanChecks = rawChecks
+    .filter((c) => typeof c === "string" && c.trim() && c.trim().length <= 64)
+    .map((c) => c.trim())
+    .slice(0, MAX_OUTCOMES);
+  if (cleanChecks.length > 0) meta.checks = cleanChecks;
+
+  return meta;
+}
+
+/**
+ * Build a deduplication key for findings that distinguishes endpoints and HTTP methods.
+ * @param {object} item
+ * @returns {string}
+ */
+export function buildFindingDedupKey(item) {
+  return JSON.stringify([
+    String(item?.source || ""),
+    String(item?.rule || ""),
+    String(item?.title || ""),
+    String(item?.evidence || ""),
+    String(item?.method || "").trim().toUpperCase(),
+    normalizeTargetUrlForDedup(item?.target_url || ""),
+  ]);
+}
+
+/**
+ * Merge server-provided assessment catalog labels and rules into frontend maps.
+ * @param {unknown} catalog
+ * @returns {object|null}
+ */
+export function applyAssessmentCatalog(catalog) {
+  if (!object(catalog)) return null;
+  const registerItems = (items, { isApi = false } = {}) => {
+    if (!Array.isArray(items)) return;
+    for (const entry of items) {
+      let id = "";
+      let label = "";
+      if (typeof entry === "string" && /^[a-z0-9_]{1,64}$/.test(entry)) {
+        id = entry;
+      } else if (object(entry) && typeof entry.id === "string" && /^[a-z0-9_]{1,64}$/.test(entry.id)) {
+        id = entry.id;
+        if (typeof entry.label === "string" && entry.label.trim()) {
+          label = entry.label.trim().slice(0, 120);
+        }
+      }
+      if (!id) continue;
+      if (label) ACTIVE_SCENARIOS[id] = label;
+      else if (!has(ACTIVE_SCENARIOS, id)) ACTIVE_SCENARIOS[id] = id;
+      if (isApi && !API_CHECKS.includes(id)) API_CHECKS.push(id);
+    }
+  };
+  registerItems(catalog.http?.scenarios);
+  registerItems(catalog.api?.checks, { isApi: true });
+
+  const labelSources = [
+    catalog.labels,
+    catalog.scenario_labels,
+    catalog.check_labels,
+    catalog.http?.labels,
+    catalog.api?.labels,
+  ];
+  for (const map of labelSources) {
+    if (!object(map)) continue;
+    for (const [id, label] of Object.entries(map)) {
+      if (typeof id === "string" && /^[a-z0-9_]{1,64}$/.test(id) && typeof label === "string" && label.trim()) {
+        ACTIVE_SCENARIOS[id] = label.trim().slice(0, 120);
+      }
+    }
+  }
+
+  if (object(catalog.retest_rules)) {
+    for (const [rule, scenario] of Object.entries(catalog.retest_rules)) {
+      if (typeof rule === "string" && rule.trim() && typeof scenario === "string" && has(ACTIVE_SCENARIOS, scenario)) {
+        RETEST_SCENARIOS[rule.trim()] = scenario;
+      }
+    }
+  }
+  if (object(catalog.api?.rules)) {
+    for (const [checkName, ruleIds] of Object.entries(catalog.api.rules)) {
+      if (!has(ACTIVE_SCENARIOS, checkName) || !Array.isArray(ruleIds)) continue;
+      for (const rule of ruleIds) {
+        if (typeof rule === "string" && rule.trim()) {
+          RETEST_SCENARIOS[rule.trim()] = checkName;
+        }
+      }
+    }
+  }
+  return catalog;
+}
 
 /**
  * Map a recorded active finding rule ID to its re-test scenario name.
@@ -166,9 +507,39 @@ export function checkedReport(data) {
     ) {
       invalid();
     }
+    if (item.target_url !== undefined && !validText(item.target_url, 2048)) invalid();
+    if (item.other_url !== undefined && !validText(item.other_url, 2048)) invalid();
+    if (item.method !== undefined && !validText(item.method, 16)) invalid();
+    if (item.field !== undefined && !validText(item.field, 64)) invalid();
+    if (item.parameter !== undefined && !validText(item.parameter, 64)) invalid();
+    if (item.parameter_location !== undefined && !validText(item.parameter_location, 16)) invalid();
+    if (item.access_kind !== undefined && !validText(item.access_kind, 16)) invalid();
+    if (item.include_unauth !== undefined && typeof item.include_unauth !== "boolean") invalid();
+    if (
+      item.checks !== undefined &&
+      (!Array.isArray(item.checks) ||
+        item.checks.length > MAX_OUTCOMES ||
+        item.checks.some((c) => !validText(c, 64, true)))
+    ) {
+      invalid();
+    }
     findingIds.add(id);
-    return { id, assetId, source, rule, severity, title, evidence, recommendation, status, updatedAt };
+    const meta = buildFindingRetestMeta(item);
+    return {
+      id,
+      assetId,
+      source,
+      rule,
+      severity,
+      title,
+      evidence,
+      recommendation,
+      status,
+      updatedAt,
+      ...meta,
+    };
   });
+  const outcomeLimit = Math.max(MAX_OUTCOMES, Object.keys(ACTIVE_SCENARIOS).length);
   const checks = data.checks.map((item) => {
     if (!object(item)) invalid();
     const { assetId, kind, at, count, summary = "", outcomes = [] } = item;
@@ -181,7 +552,7 @@ export function checkedReport(data) {
       count > MAX_FINDINGS ||
       !validText(summary, 300) ||
       !Array.isArray(outcomes) ||
-      outcomes.length > 8 ||
+      outcomes.length > outcomeLimit ||
       (kind !== "active" && outcomes.length > 0)
     ) {
       invalid();
@@ -273,12 +644,13 @@ export function buildActivePayload({
   delayMs = 0,
 }) {
   const [request_method = "GET", parameter_location = "query"] = String(methodValue || "GET:query").split(":");
+  const effectiveBody = request_method === "GET" && !rawRequest ? "" : String(body ?? "");
   return {
     url: String(url || ""),
     request_method,
     parameter_location,
     parameter: String(parameter || "").trim(),
-    body: String(body ?? ""),
+    body: effectiveBody,
     raw_request: String(rawRequest ?? ""),
     scenarios: Array.isArray(scenarios) ? [...scenarios] : [],
     authorization: String(authorization ?? ""),
@@ -288,25 +660,153 @@ export function buildActivePayload({
 }
 
 /**
- * Prepare the active or API check form to re-test an existing finding without leaking state on errors.
+ * Build an access-comparison request payload (BOLA/BFLA) from form fields.
+ * @param {object} opts
+ * @returns {object}
+ */
+export function buildAccessPayload({
+  accessKind = "object",
+  requestMethod = "GET",
+  url = "",
+  otherUrl = "",
+  body = "",
+  rawRequest = "",
+  includeUnauth = false,
+  owner = {},
+  other = {},
+  delayMs = 0,
+}) {
+  const method = String(requestMethod || "GET").trim().toUpperCase();
+  const bodyStr = String(body ?? "");
+  const rawStr = String(rawRequest ?? "");
+  const trimmedBody = bodyStr.trim();
+  const inferredLocation =
+    method === "GET" || method === "DELETE"
+      ? "query"
+      : trimmedBody.startsWith("{") || !trimmedBody
+        ? "json"
+        : "form";
+  const payload = {
+    mode: "access",
+    access_kind: accessKind || "object",
+    request_method: method,
+    url: String(url || "").trim(),
+    delay_ms: parseQueueDelayMs(delayMs),
+    owner: {
+      authorization: String(owner?.authorization ?? ""),
+      cookie: String(owner?.cookie ?? ""),
+    },
+    other: {
+      authorization: String(other?.authorization ?? ""),
+      cookie: String(other?.cookie ?? ""),
+    },
+  };
+  if (bodyStr && !rawStr) {
+    payload.body = bodyStr;
+    payload.parameter_location = inferredLocation;
+    payload.content_type =
+      inferredLocation === "json" ? "application/json" : "application/x-www-form-urlencoded";
+  } else if (method === "POST" || method === "PUT" || method === "PATCH") {
+    payload.parameter_location = inferredLocation;
+  }
+  if (rawStr) payload.raw_request = rawStr;
+  const trimmedOtherUrl = String(otherUrl || "").trim();
+  if (trimmedOtherUrl) payload.other_url = trimmedOtherUrl;
+  if (includeUnauth) payload.include_unauth = true;
+  return payload;
+}
+
+/**
+ * Build an API-assessment request payload from form fields.
+ * @param {object} opts
+ * @returns {object}
+ */
+export function buildApiPayload({
+  url = "",
+  requestMethod = "GET",
+  checks = [],
+  authorization = "",
+  cookie = "",
+  customHeaders = "",
+  rawRequest = "",
+  jsonBody = "",
+  field = "",
+  readbackUrl = "",
+  openapiSpec = "",
+  delayMs = 0,
+}) {
+  const rawStr = String(rawRequest ?? "");
+  const parsedHeaders = parseCustomHeadersInput(customHeaders);
+  const methodFromRaw = rawStr ? extractMethodFromRawRequest(rawStr) : "";
+  const method = methodFromRaw || String(requestMethod || "GET").trim().toUpperCase();
+  const payload = {
+    mode: "api",
+    url: String(url || "").trim(),
+    request_method: method,
+    checks: Array.isArray(checks) ? [...checks] : [],
+    authorization: String(authorization ?? ""),
+    cookie: String(cookie ?? ""),
+    json_body: String(jsonBody ?? ""),
+    field: String(field || "").trim(),
+    readback_url: String(readbackUrl || "").trim(),
+    delay_ms: parseQueueDelayMs(delayMs),
+  };
+  if (Object.keys(parsedHeaders).length > 0) {
+    payload.custom_headers = parsedHeaders;
+  }
+  if (rawStr) {
+    payload.raw_request = rawStr;
+  }
+  if (String(openapiSpec ?? "").trim() && payload.checks.includes("openapi_inventory")) {
+    payload.openapi_spec = String(openapiSpec);
+  }
+  return payload;
+}
+
+/**
+ * Prepare the active, access, or API check form to re-test an existing finding without leaking state on errors.
  * @param {object} opts
  * @returns {{ok: boolean, reason?: string, error?: string, scenario?: string, formName?: string}}
  */
-export function prepareRetestForm({ finding, urlEl, methodEl = null, formEl, busy = false }) {
+export function prepareRetestForm({
+  finding,
+  urlEl,
+  methodEl = null,
+  parameterEl = null,
+  fieldEl = null,
+  accessKindEl = null,
+  otherUrlEl = null,
+  includeUnauthEl = null,
+  formEl,
+  busy = false,
+}) {
   if (busy) return { ok: false, reason: "busy" };
   const scenario = finding?.source === "active" ? getRetestScenario(finding.rule) : "";
   if (!scenario) return { ok: false, reason: "unsupported" };
   const isApi = String(finding.rule || "").startsWith("api.");
-  const formName = isApi ? "api" : "active";
+  const isAccess = !isApi && scenario === "access";
+  const formName = isApi ? "api" : isAccess ? "access" : "active";
 
-  const urlValue = String(urlEl?.value || "").trim();
-  if (!urlValue) {
+  const currentUrl = String(urlEl?.value || "").trim();
+  if (currentUrl && typeof urlEl?.checkValidity === "function" && !urlEl.checkValidity()) {
+    return {
+      ok: false,
+      reason: "invalid-url",
+      formName,
+      error: "Укажите корректный HTTP(S) URL для повторной проверки.",
+    };
+  }
+  const targetUrl = sanitizeNonSecretUrl(finding?.target_url || "");
+  if (!currentUrl && !targetUrl) {
     return {
       ok: false,
       reason: "missing-url",
       formName,
       error: "Укажите URL для повторной проверки.",
     };
+  }
+  if (targetUrl && urlEl) {
+    urlEl.value = targetUrl;
   }
   if (typeof urlEl?.checkValidity === "function" && !urlEl.checkValidity()) {
     return {
@@ -317,16 +817,69 @@ export function prepareRetestForm({ finding, urlEl, methodEl = null, formEl, bus
     };
   }
 
-  if (!isApi && GET_ONLY_SCENARIOS.has(scenario) && String(methodEl?.value || "").startsWith("POST:")) {
-    methodEl.value = "GET:query";
-    if (typeof methodEl.dispatchEvent === "function" && typeof Event === "function") {
-      methodEl.dispatchEvent(new Event("change"));
+  const findingMethod = String(finding?.method || "").trim().toUpperCase();
+  if (!isApi && !isAccess) {
+    if (methodEl) {
+      if (GET_ONLY_SCENARIOS.has(scenario) && !String(methodEl.value || "").startsWith("GET:")) {
+        methodEl.value = "GET:query";
+        if (typeof methodEl.dispatchEvent === "function" && typeof Event === "function") {
+          methodEl.dispatchEvent(new Event("change"));
+        }
+      } else if (findingMethod && !GET_ONLY_SCENARIOS.has(scenario)) {
+        const loc = finding?.parameter_location || (findingMethod === "GET" ? "query" : "json");
+        const candidate = `${findingMethod}:${loc}`;
+        const options = Array.isArray(methodEl.children) ? methodEl.children : [];
+        const matched =
+          options.find((opt) => opt.value === candidate)?.value ||
+          options.find((opt) => String(opt.value || "").startsWith(`${findingMethod}:`))?.value ||
+          "";
+        if (matched && methodEl.value !== matched) {
+          methodEl.value = matched;
+          if (typeof methodEl.dispatchEvent === "function" && typeof Event === "function") {
+            methodEl.dispatchEvent(new Event("change"));
+          }
+        }
+      }
+    }
+    if (parameterEl && finding?.parameter) {
+      parameterEl.value = finding.parameter;
+    }
+  } else if (isApi) {
+    if (methodEl && findingMethod && HTTP_METHODS.includes(findingMethod)) {
+      methodEl.value = findingMethod;
+      if (typeof methodEl.dispatchEvent === "function" && typeof Event === "function") {
+        methodEl.dispatchEvent(new Event("change"));
+      }
+    }
+    if (fieldEl && finding?.field) {
+      fieldEl.value = finding.field;
+    }
+  } else if (isAccess) {
+    const desiredKind =
+      finding?.access_kind ||
+      (finding.rule === "active.function-access" ? "function" : "object");
+    if (accessKindEl && (desiredKind === "object" || desiredKind === "function")) {
+      accessKindEl.value = desiredKind;
+    }
+    if (methodEl && findingMethod && HTTP_METHODS.includes(findingMethod)) {
+      methodEl.value = findingMethod;
+      if (typeof methodEl.dispatchEvent === "function" && typeof Event === "function") {
+        methodEl.dispatchEvent(new Event("change"));
+      }
+    }
+    if (otherUrlEl && finding?.other_url) {
+      otherUrlEl.value = sanitizeNonSecretUrl(finding.other_url);
+    }
+    if (includeUnauthEl && typeof finding?.include_unauth === "boolean") {
+      includeUnauthEl.checked = finding.include_unauth;
     }
   }
 
-  const selector = isApi ? 'input[name="api-check"]' : 'input[name="scenario"]';
-  for (const input of formEl?.querySelectorAll(selector) || []) {
-    input.checked = !input.disabled && input.value === scenario;
+  if (!isAccess) {
+    const selector = isApi ? 'input[name="api-check"]' : 'input[name="scenario"]';
+    for (const input of formEl?.querySelectorAll(selector) || []) {
+      input.checked = !input.disabled && input.value === scenario;
+    }
   }
   return { ok: true, scenario, formName };
 }
@@ -372,28 +925,48 @@ function buildAssessmentHeaders(
   return headers;
 }
 
-/**
- * Fetch fresh CSRF token if needed and submit an active/access assessment run to /api/assessment/run.
- * @param {object} payload
- * @param {object} [opts]
- * @returns {Promise<object>}
- */
-export async function sendAssessment(
-  payload,
-  {
-    fetchImpl = fetch,
-    getToken = getAuthToken,
-    getCsrf = getCsrfToken,
-    headersBuilder = buildApiHeaders,
-    signal = undefined,
-  } = {}
+async function fetchJsonWithSessionError(
+  path,
+  init,
+  { fetchImpl = fetch } = {}
 ) {
-  if (signal?.aborted) {
-    const err = new Error("Запрос отменён.");
-    err.name = "AbortError";
+  const response = await fetchImpl(path, init);
+  const { data, text } = await readJsonResponse(response);
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      const err = new Error(
+        data?.error ||
+          "Не удалось получить доступ с текущим токеном сессии. Откройте рабочую область по ссылке запуска."
+      );
+      err.status = response.status;
+      throw err;
+    }
+    if (data?.error || data?.detail || data?.message) {
+      throw buildApiError(response, data, text);
+    }
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    const messageText = trimmed && !trimmed.startsWith("<") ? trimmed : `Ошибка HTTP ${response.status}`;
+    const err = new Error(messageText);
+    err.status = response.status;
+    err.data = data;
     throw err;
   }
+  if (!data || typeof data !== "object") {
+    throw new Error(`Ошибка HTTP ${response.status}`);
+  }
+  return data;
+}
+
+async function ensureCsrfToken({
+  fetchImpl = fetch,
+  getToken = getAuthToken,
+  getCsrf = getCsrfToken,
+  headersBuilder = buildApiHeaders,
+  signal = undefined,
+  forceRefresh = false,
+} = {}) {
   let csrfToken = getCsrf();
+  if (!forceRefresh && csrfToken) return csrfToken;
   const stateHeaders = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
   const stateResponse = await fetchImpl("/api/state", {
     method: "GET",
@@ -416,34 +989,59 @@ export async function sendAssessment(
     captureCsrfToken(stateData);
     csrfToken = stateData.csrf_token;
   }
+  return csrfToken;
+}
 
+async function authorizedPostJson(
+  path,
+  payload,
+  {
+    fetchImpl = fetch,
+    getToken = getAuthToken,
+    getCsrf = getCsrfToken,
+    headersBuilder = buildApiHeaders,
+    signal = undefined,
+    refreshState = false,
+  } = {}
+) {
+  if (signal?.aborted) {
+    const err = new Error("Запрос отменён.");
+    err.name = "AbortError";
+    throw err;
+  }
+  const csrfToken = await ensureCsrfToken({
+    fetchImpl,
+    getToken,
+    getCsrf,
+    headersBuilder,
+    signal,
+    forceRefresh: refreshState,
+  });
   const postHeaders = buildAssessmentHeaders(
     { "Content-Type": "application/json" },
     { includeCsrf: true, csrfToken, getToken, headersBuilder }
   );
-  const response = await fetchImpl("/api/assessment/run", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: postHeaders,
-    body: JSON.stringify(payload),
-    ...(signal ? { signal } : {}),
-  });
-  const { data: result, text: rawText } = await readJsonResponse(response);
-  if (!response.ok) {
-    if (result?.error || result?.detail || result?.message) {
-      throw buildApiError(response, result, rawText);
-    }
-    const trimmed = typeof rawText === "string" ? rawText.trim() : "";
-    const messageText = trimmed && !trimmed.startsWith("<") ? trimmed : `Ошибка HTTP ${response.status}`;
-    const err = new Error(messageText);
-    err.status = response.status;
-    err.data = result;
-    throw err;
-  }
-  if (!result || typeof result !== "object") {
-    throw new Error(`Ошибка HTTP ${response.status}`);
-  }
-  return result;
+  return fetchJsonWithSessionError(
+    path,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      headers: postHeaders,
+      body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
+    },
+    { fetchImpl }
+  );
+}
+
+/**
+ * Fetch fresh CSRF token if needed and submit an active/access assessment run to /api/assessment/run.
+ * @param {object} payload
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function sendAssessment(payload, opts = {}) {
+  return authorizedPostJson("/api/assessment/run", payload, { ...opts, refreshState: true });
 }
 
 /**
@@ -451,51 +1049,55 @@ export async function sendAssessment(
  * @param {object} [opts]
  * @returns {Promise<object>}
  */
-export async function cancelAssessment({
+export async function cancelAssessment(opts = {}) {
+  return authorizedPostJson("/api/assessment/cancel", {}, { ...opts, refreshState: false });
+}
+
+/**
+ * Fetch canonical assessment catalog from GET /api/assessment/catalog.
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function fetchAssessmentCatalog({
   fetchImpl = fetch,
   getToken = getAuthToken,
-  getCsrf = getCsrfToken,
   headersBuilder = buildApiHeaders,
 } = {}) {
-  let csrfToken = getCsrf();
-  if (!csrfToken) {
-    const stateHeaders = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
-    const stateResponse = await fetchImpl("/api/state", {
-      method: "GET",
-      credentials: "same-origin",
-      headers: stateHeaders,
-    });
-    const { data: stateData, text: stateText } = await readJsonResponse(stateResponse);
-    if (!stateResponse.ok) {
-      if (stateResponse.status === 401 || stateResponse.status === 403) {
-        const err = new Error(
-          "Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска."
-        );
-        err.status = stateResponse.status;
-        throw err;
-      }
-      throw buildApiError(stateResponse, stateData, stateText);
-    }
-    if (stateData && typeof stateData.csrf_token === "string" && stateData.csrf_token) {
-      captureCsrfToken(stateData);
-      csrfToken = stateData.csrf_token;
-    }
-  }
-  const postHeaders = buildAssessmentHeaders(
-    { "Content-Type": "application/json" },
-    { includeCsrf: true, csrfToken, getToken, headersBuilder }
+  const headers = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+  const data = await fetchJsonWithSessionError(
+    "/api/assessment/catalog",
+    { method: "GET", credentials: "same-origin", headers },
+    { fetchImpl }
   );
-  const response = await fetchImpl("/api/assessment/cancel", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: postHeaders,
-    body: "{}",
-  });
-  const { data: result, text: rawText } = await readJsonResponse(response);
-  if (!response.ok) {
-    throw buildApiError(response, result, rawText);
-  }
-  return result && typeof result === "object" ? result : { ok: true };
+  return applyAssessmentCatalog(data) || data;
+}
+
+/**
+ * Fetch current SCOPE.md content from GET /api/scope.
+ * @param {object} [opts]
+ * @returns {Promise<{content: string, dirty_since_session?: boolean}>}
+ */
+export async function fetchScopeDocument({
+  fetchImpl = fetch,
+  getToken = getAuthToken,
+  headersBuilder = buildApiHeaders,
+} = {}) {
+  const headers = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+  return fetchJsonWithSessionError(
+    "/api/scope",
+    { method: "GET", credentials: "same-origin", headers },
+    { fetchImpl }
+  );
+}
+
+/**
+ * Submit an OpenAPI/Swagger spec (or scoped spec URL) to POST /api/assessment/openapi-parse.
+ * @param {object} payload
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function parseOpenApiSpecRequest(payload, opts = {}) {
+  return authorizedPostJson("/api/assessment/openapi-parse", payload, { ...opts, refreshState: false });
 }
 
 /**
@@ -565,6 +1167,7 @@ export function normalizeChatAssessmentEvent(payload) {
 
   const rawResults = Array.isArray(payload.results) ? payload.results : [];
   const outcomes = [];
+  const outcomeLimit = Math.max(MAX_OUTCOMES, Object.keys(ACTIVE_SCENARIOS).length);
   for (const item of rawResults) {
     if (!object(item)) continue;
     const scenario = typeof item.scenario === "string" && has(ACTIVE_SCENARIOS, item.scenario)
@@ -579,10 +1182,16 @@ export function normalizeChatAssessmentEvent(payload) {
       status,
       detail: String(item.detail || "").slice(0, 240),
     });
-    if (outcomes.length >= 8) break;
+    if (outcomes.length >= outcomeLimit) break;
   }
 
   const rawFindings = Array.isArray(payload.findings) ? payload.findings : [];
+  const basePayloadMeta = {
+    url: parsedUrl ? parsedUrl.href : "",
+    request_method: typeof payload.method === "string" ? payload.method : payload.request_method,
+    access_kind: payload.access_kind,
+    checks: payload.checks,
+  };
   const findings = [];
   for (const item of rawFindings) {
     if (!object(item)) continue;
@@ -591,14 +1200,15 @@ export function normalizeChatAssessmentEvent(payload) {
     const title = String(item.title || rule).trim().slice(0, 180) || rule;
     const evidence = String(item.evidence || title).trim().slice(0, 1400) || title;
     const recommendation = String(item.recommendation || "").trim().slice(0, 800);
-    findings.push({ rule, severity, title, evidence, recommendation });
+    const meta = buildFindingRetestMeta(item, basePayloadMeta);
+    findings.push({ rule, severity, title, evidence, recommendation, ...meta });
   }
 
   const requests = Number.isInteger(payload.requests) && payload.requests >= 0 ? payload.requests : 0;
   const mode = typeof payload.mode === "string" ? payload.mode : "http";
   const selectedNames =
     mode === "access"
-      ? ["Сравнение доступа"]
+      ? [payload.access_kind === "function" ? "Сравнение функции (BFLA)" : "Сравнение объекта (BOLA)"]
       : (mode === "api" ? payload.checks : payload.scenarios);
   const labelNames = Array.isArray(selectedNames) && selectedNames.length
     ? selectedNames.map((item) => (has(ACTIVE_SCENARIOS, item) ? ACTIVE_SCENARIOS[item] : String(item)))

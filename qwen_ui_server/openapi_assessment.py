@@ -1,0 +1,1153 @@
+"""Pure-stdlib OpenAPI/Swagger parser, safe spec fetcher, and schema/inventory diffing."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from .assessment_runner import (
+    AssessmentInputError,
+    DEFAULT_REQUEST_DEADLINE_SECONDS,
+    _fetch,
+    _in_scope,
+    _opener,
+    _origin,
+    _scoped_ip_policy,
+    _url,
+    _validate_target_ip_literal,
+)
+from .http_client import SSRFBlockedError
+
+try:  # Optional dependency; pure-stdlib YAML-subset parser works without PyYAML.
+    import yaml as _pyyaml  # type: ignore
+except ImportError:  # pragma: no cover - exercised when PyYAML is absent
+    _pyyaml = None
+
+
+MAX_OPENAPI_BYTES = 512 * 1024
+_MAX_YAML_NODES = 25000
+_MAX_YAML_DEPTH = 32
+_MAX_YAML_ANCHORS = 32
+_MAX_YAML_ALIASES = 64
+_MAX_ENDPOINTS = 200
+_HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
+_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_VERSION_SEGMENT_RE = re.compile(r"/(v\d+(?:\.\d+)?)(?=/|$)", re.IGNORECASE)
+_ENV_WRAPPERS = ("data", "item", "result", "results", "items", "user")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted YAML `#` comment from a single line."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _split_yaml_kv(text: str) -> tuple[str, str] | None:
+    """Split `key: value` outside quotes and flow brackets."""
+    in_single = False
+    in_double = False
+    escaped = False
+    brace_depth = 0
+    bracket_depth = 0
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == ":" and brace_depth == 0 and bracket_depth == 0:
+                if idx + 1 == len(text) or text[idx + 1].isspace():
+                    return text[:idx].strip(), text[idx + 1 :].strip()
+    return None
+
+
+def _unquote_yaml_scalar(text: str) -> tuple[str, bool]:
+    """Return (unquoted_text, was_quoted)."""
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1].replace("''", "'"), True
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        inner = text[1:-1]
+        out: list[str] = []
+        i = 0
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "/": "/"}
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                out.append(escapes.get(nxt, nxt))
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out), True
+    return text, False
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    """Split comma-separated YAML flow items respecting quotes and nested brackets."""
+    items: list[str] = []
+    start = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    depth = 0
+    for idx, ch in enumerate(inner):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]" and depth > 0:
+                depth -= 1
+            elif ch == "," and depth == 0:
+                items.append(inner[start:idx].strip())
+                start = idx + 1
+    tail = inner[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+class _YamlBudget:
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.anchors: dict[str, Any] = {}
+
+    def step(self) -> None:
+        self.nodes += 1
+        if self.nodes > _MAX_YAML_NODES:
+            raise AssessmentInputError("YAML-спецификация слишком сложна для разбора.")
+
+
+def _parse_yaml_scalar_or_flow(raw: str, budget: _YamlBudget, *, depth: int = 0) -> Any:
+    if depth > _MAX_YAML_DEPTH:
+        raise AssessmentInputError("Превышена максимальная глубина вложенности YAML.")
+    budget.step()
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("&"):
+        parts = text.split(None, 1)
+        anchor_name = parts[0][1:]
+        rest = parts[1] if len(parts) > 1 else ""
+        val = _parse_yaml_scalar_or_flow(rest, budget, depth=depth + 1) if rest else None
+        if anchor_name and len(budget.anchors) < _MAX_YAML_ANCHORS:
+            budget.anchors[anchor_name] = val
+        return val
+    if text.startswith("*"):
+        alias = text[1:].strip()
+        if alias in budget.anchors:
+            return budget.anchors[alias]
+        raise AssessmentInputError("Неразрешимая YAML-ссылка (*alias).")
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [
+            _parse_yaml_scalar_or_flow(item, budget, depth=depth + 1)
+            for item in _split_flow_items(inner)
+        ]
+    if text.startswith("{") and text.endswith("}"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict[str, Any] = {}
+        for item in _split_flow_items(inner):
+            kv = _split_yaml_kv(item)
+            if kv is None:
+                raise AssessmentInputError("Некорректный flow-объект YAML.")
+            k_raw, v_raw = kv
+            k_str, _ = _unquote_yaml_scalar(k_raw)
+            out[str(k_str)] = _parse_yaml_scalar_or_flow(v_raw, budget, depth=depth + 1)
+        return out
+    unquoted, quoted = _unquote_yaml_scalar(text)
+    if quoted:
+        return unquoted
+    lower = unquoted.lower()
+    if lower in ("null", "~"):
+        return None
+    if lower == "true":
+        return True
+    if lower == "false":
+        return False
+    if re.fullmatch(r"[+-]?\d+", unquoted):
+        try:
+            return int(unquoted)
+        except ValueError:
+            return unquoted
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", unquoted):
+        try:
+            return float(unquoted)
+        except ValueError:
+            return unquoted
+    return unquoted
+
+
+def _tokenize_yaml_lines(text: str) -> list[tuple[int, str, str]]:
+    """Return list of (indent, clean_text, raw_content_after_indent) skipping comments/blank."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    tokens: list[tuple[int, str, str]] = []
+    for raw_line in normalized.split("\n"):
+        if not raw_line.strip():
+            continue
+        stripped_leading = raw_line.lstrip(" ")
+        if stripped_leading.startswith("\t"):
+            raise AssessmentInputError("YAML не должен использовать табуляцию в отступах.")
+        indent = len(raw_line) - len(stripped_leading)
+        clean = _strip_yaml_comment(stripped_leading)
+        if not clean or clean in ("---", "..."):
+            continue
+        tokens.append((indent, clean, raw_line[indent:]))
+    return tokens
+
+
+def _consume_block_scalar(
+    tokens: list[tuple[int, str, str]], idx: int, parent_indent: int, indicator: str
+) -> tuple[str, int]:
+    lines: list[str] = []
+    base_indent: int | None = None
+    while idx < len(tokens):
+        t_indent, _, raw_content = tokens[idx]
+        if t_indent <= parent_indent:
+            break
+        if base_indent is None:
+            base_indent = t_indent
+        extra = " " * max(0, t_indent - base_indent)
+        lines.append(extra + raw_content.rstrip())
+        idx += 1
+    folded = indicator.startswith(">")
+    joined = " ".join(part.strip() for part in lines) if folded else "\n".join(lines)
+    if not indicator.endswith("-") and joined:
+        joined += "\n"
+    return joined, idx
+
+
+def _parse_yaml_block(
+    tokens: list[tuple[int, str, str]],
+    idx: int,
+    expected_indent: int,
+    budget: _YamlBudget,
+    *,
+    depth: int = 0,
+) -> tuple[Any, int]:
+    if depth > _MAX_YAML_DEPTH:
+        raise AssessmentInputError("Превышена максимальная глубина вложенности YAML.")
+    if idx >= len(tokens):
+        return None, idx
+    indent, clean, _ = tokens[idx]
+    if clean == "-" or clean.startswith("- "):
+        return _parse_yaml_seq(tokens, idx, indent, budget, depth=depth)
+    return _parse_yaml_map(tokens, idx, indent, budget, depth=depth)
+
+
+def _parse_yaml_seq(
+    tokens: list[tuple[int, str, str]],
+    idx: int,
+    seq_indent: int,
+    budget: _YamlBudget,
+    *,
+    depth: int,
+) -> tuple[list[Any], int]:
+    result: list[Any] = []
+    while idx < len(tokens):
+        indent, clean, _ = tokens[idx]
+        if indent < seq_indent:
+            break
+        if indent != seq_indent or not (clean == "-" or clean.startswith("- ")):
+            break
+        budget.step()
+        rest = clean[1:].strip()
+        idx += 1
+        if not rest:
+            if idx < len(tokens) and tokens[idx][0] > seq_indent:
+                child, idx = _parse_yaml_block(
+                    tokens, idx, tokens[idx][0], budget, depth=depth + 1
+                )
+            else:
+                child = None
+            result.append(child)
+            continue
+        if rest == "-" or rest.startswith("- "):
+            # Nested inline sequence item "- - x"
+            sub_tokens = [(seq_indent + 2, rest, rest)]
+            sub_val, _ = _parse_yaml_seq(
+                sub_tokens, 0, seq_indent + 2, budget, depth=depth + 1
+            )
+            result.append(sub_val)
+            continue
+        kv = _split_yaml_kv(rest)
+        if kv is not None:
+            key_raw, val_raw = kv
+            key_str, _ = _unquote_yaml_scalar(key_raw)
+            item_map: dict[str, Any] = {}
+            if val_raw in ("|", ">", "|-", "|+", ">-", ">+"):
+                val, idx = _consume_block_scalar(tokens, idx, seq_indent, val_raw)
+            elif val_raw:
+                val = _parse_yaml_scalar_or_flow(val_raw, budget, depth=depth + 1)
+            elif idx < len(tokens) and tokens[idx][0] > seq_indent:
+                # Look ahead: is next line a nested child of this key, or sibling key of this list item?
+                nxt_indent, nxt_clean, _ = tokens[idx]
+                if nxt_clean == "-" or nxt_clean.startswith("- ") or nxt_indent > seq_indent + 2:
+                    val, idx = _parse_yaml_block(
+                        tokens, idx, nxt_indent, budget, depth=depth + 1
+                    )
+                else:
+                    val = None
+            else:
+                val = None
+            item_map[str(key_str)] = val
+            if idx < len(tokens) and tokens[idx][0] > seq_indent:
+                more_map, idx = _parse_yaml_map(
+                    tokens, idx, tokens[idx][0], budget, depth=depth + 1
+                )
+                item_map.update(more_map)
+            result.append(item_map)
+            continue
+        result.append(_parse_yaml_scalar_or_flow(rest, budget, depth=depth + 1))
+    return result, idx
+
+
+def _parse_yaml_map(
+    tokens: list[tuple[int, str, str]],
+    idx: int,
+    map_indent: int,
+    budget: _YamlBudget,
+    *,
+    depth: int,
+) -> tuple[dict[str, Any], int]:
+    result: dict[str, Any] = {}
+    while idx < len(tokens):
+        indent, clean, _ = tokens[idx]
+        if indent < map_indent:
+            break
+        if indent > map_indent:
+            raise AssessmentInputError("Неожиданный отступ в YAML-спецификации.")
+        if clean == "-" or clean.startswith("- "):
+            break
+        kv = _split_yaml_kv(clean)
+        if kv is None:
+            raise AssessmentInputError("Ожидалась пара ключ: значение в YAML-спецификации.")
+        budget.step()
+        key_raw, val_raw = kv
+        key_str, _ = _unquote_yaml_scalar(key_raw)
+        idx += 1
+        anchor_name = ""
+        if val_raw.startswith("&"):
+            parts = val_raw.split(None, 1)
+            anchor_name = parts[0][1:]
+            val_raw = parts[1] if len(parts) > 1 else ""
+        if val_raw in ("|", ">", "|-", "|+", ">-", ">+"):
+            val, idx = _consume_block_scalar(tokens, idx, map_indent, val_raw)
+        elif val_raw:
+            val = _parse_yaml_scalar_or_flow(val_raw, budget, depth=depth + 1)
+        else:
+            if idx < len(tokens) and (
+                tokens[idx][0] > map_indent
+                or (
+                    tokens[idx][0] == map_indent
+                    and (tokens[idx][1] == "-" or tokens[idx][1].startswith("- "))
+                )
+            ):
+                val, idx = _parse_yaml_block(
+                    tokens, idx, tokens[idx][0], budget, depth=depth + 1
+                )
+            else:
+                val = None
+        if anchor_name and len(budget.anchors) < _MAX_YAML_ANCHORS:
+            budget.anchors[anchor_name] = val
+        result[str(key_str)] = val
+    return result, idx
+
+
+def _parse_yaml_subset(text: str) -> Any:
+    """Pure-stdlib bounded YAML-subset parser suitable for OpenAPI/Swagger specs."""
+    tokens = _tokenize_yaml_lines(text)
+    if not tokens:
+        raise AssessmentInputError("Спецификация OpenAPI пуста.")
+    budget = _YamlBudget()
+    value, next_idx = _parse_yaml_block(tokens, 0, tokens[0][0], budget, depth=0)
+    if next_idx != len(tokens):
+        raise AssessmentInputError("Не удалось полностью разобрать YAML-спецификацию.")
+    return value
+
+
+def _check_yaml_safety(text: str) -> None:
+    """Guard against YAML alias bombs or huge documents before parsing."""
+    if text.count("\n") > 20000:
+        raise AssessmentInputError("OpenAPI-спецификация содержит слишком много строк.")
+    anchors = len(re.findall(r"(?:^|\s)&[A-Za-z0-9_-]+", text))
+    aliases = len(re.findall(r"(?:^|\s)\*[A-Za-z0-9_-]+", text))
+    if anchors > _MAX_YAML_ANCHORS or aliases > _MAX_YAML_ALIASES:
+        raise AssessmentInputError("Слишком много YAML-якорей или ссылок в спецификации.")
+
+
+def _count_nodes_bounded(obj: Any, *, limit: int = _MAX_YAML_NODES, depth: int = 0) -> int:
+    if depth > _MAX_YAML_DEPTH:
+        raise AssessmentInputError("Превышена максимальная глубина вложенности спецификации.")
+    count = 1
+    if isinstance(obj, dict):
+        for v in obj.values():
+            count += _count_nodes_bounded(v, limit=limit - count, depth=depth + 1)
+            if count > limit:
+                raise AssessmentInputError("Спецификация превышает лимит сложности.")
+    elif isinstance(obj, list):
+        for item in obj:
+            count += _count_nodes_bounded(item, limit=limit - count, depth=depth + 1)
+            if count > limit:
+                raise AssessmentInputError("Спецификация превышает лимит сложности.")
+    return count
+
+
+def _load_spec_document(spec_text: str) -> dict[str, Any]:
+    if not isinstance(spec_text, str) or not spec_text.strip():
+        raise AssessmentInputError("Укажите текст OpenAPI/Swagger спецификации в формате JSON или YAML.")
+    raw_bytes = spec_text.encode("utf-8")
+    if len(raw_bytes) > MAX_OPENAPI_BYTES:
+        raise AssessmentInputError("OpenAPI-спецификация превышает лимит 512 КиБ.")
+    stripped = spec_text.lstrip("\ufeff \t\r\n")
+    doc: Any = None
+    if stripped.startswith(("{", "[")):
+        try:
+            doc = json.loads(spec_text.lstrip("\ufeff"))
+        except ValueError:
+            doc = None
+    if doc is None:
+        _check_yaml_safety(spec_text)
+        if _pyyaml is not None:
+            try:
+                doc = _pyyaml.safe_load(spec_text)
+            except Exception:
+                # Fall back to subset parser only to produce a clean error if malformed
+                doc = _parse_yaml_subset(spec_text)
+        else:
+            doc = _parse_yaml_subset(spec_text)
+    _count_nodes_bounded(doc)
+    if not isinstance(doc, dict):
+        raise AssessmentInputError("Корневой элемент OpenAPI-спецификации должен быть объектом.")
+    return doc
+
+
+def _resolve_pointer(doc: dict[str, Any], ref: str) -> Any:
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    cur: Any = doc
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _resolve_ref(
+    doc: dict[str, Any],
+    obj: Any,
+    *,
+    seen: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> Any:
+    if depth > 12 or not isinstance(obj, dict):
+        return obj
+    ref = obj.get("$ref")
+    if not isinstance(ref, str) or ref in seen:
+        return obj
+    target = _resolve_pointer(doc, ref)
+    if not isinstance(target, dict):
+        return obj
+    merged = _resolve_ref(doc, target, seen=seen | {ref}, depth=depth + 1)
+    if isinstance(merged, dict) and len(obj) > 1:
+        extra = {k: v for k, v in obj.items() if k != "$ref"}
+        return {**merged, **extra}
+    return merged
+
+
+def _schema_sample(
+    doc: dict[str, Any],
+    schema: Any,
+    *,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> Any:
+    if depth > 4 or not isinstance(schema, dict):
+        return {}
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        if ref in seen:
+            return {}
+        resolved = _resolve_pointer(doc, ref)
+        if isinstance(resolved, dict):
+            return _schema_sample(doc, resolved, depth=depth, seen=seen | {ref})
+    if "example" in schema:
+        return schema["example"]
+    if "default" in schema:
+        return schema["default"]
+    if isinstance(schema.get("enum"), list) and schema["enum"]:
+        return schema["enum"][0]
+    if isinstance(schema.get("allOf"), list):
+        merged: dict[str, Any] = {}
+        for branch in schema["allOf"][:6]:
+            part = _schema_sample(doc, branch, depth=depth + 1, seen=seen)
+            if isinstance(part, dict):
+                merged.update(part)
+        if merged:
+            return merged
+    for combo in ("oneOf", "anyOf"):
+        if isinstance(schema.get(combo), list) and schema[combo]:
+            for branch in schema[combo][:4]:
+                resolved_b = _resolve_ref(doc, branch, seen=seen)
+                if isinstance(resolved_b, dict) and resolved_b.get("type") != "null":
+                    return _schema_sample(doc, resolved_b, depth=depth + 1, seen=seen)
+    stype = schema.get("type")
+    if isinstance(stype, list):
+        stype = next((t for t in stype if t != "null"), stype[0] if stype else "string")
+    if stype == "object" or isinstance(schema.get("properties"), dict):
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k, prop_schema in list(props.items())[:24]:
+            if isinstance(k, str):
+                out[k] = _schema_sample(doc, prop_schema, depth=depth + 1, seen=seen)
+        return out
+    if stype == "array" or isinstance(schema.get("items"), dict):
+        items = schema.get("items")
+        return [_schema_sample(doc, items, depth=depth + 1, seen=seen)] if isinstance(items, dict) else []
+    if stype == "integer":
+        return 1
+    if stype == "number":
+        return 1.0
+    if stype == "boolean":
+        return False
+    fmt = str(schema.get("format") or "").lower()
+    if fmt == "uuid":
+        return "00000000-0000-4000-8000-000000000001"
+    if fmt == "email":
+        return "user@example.com"
+    if fmt in ("uri", "url"):
+        return "https://example.com"
+    if fmt == "date":
+        return "2026-01-01"
+    if fmt == "date-time":
+        return "2026-01-01T00:00:00Z"
+    return "example"
+
+
+def _schema_field_paths(
+    doc: dict[str, Any],
+    schema: Any,
+    *,
+    prefix: str = "",
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> tuple[set[str], bool]:
+    """Return (field_paths, has_defined_properties) from an OpenAPI schema."""
+    if depth > 6 or not isinstance(schema, dict):
+        return set(), False
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        if ref in seen:
+            return set(), False
+        resolved = _resolve_pointer(doc, ref)
+        if isinstance(resolved, dict):
+            return _schema_field_paths(doc, resolved, prefix=prefix, depth=depth, seen=seen | {ref})
+    paths: set[str] = set()
+    has_props = False
+    for combo in ("allOf", "oneOf", "anyOf"):
+        branches = schema.get(combo)
+        if isinstance(branches, list):
+            for branch in branches[:8]:
+                b_paths, b_has = _schema_field_paths(
+                    doc, branch, prefix=prefix, depth=depth + 1, seen=seen
+                )
+                paths.update(b_paths)
+                has_props = has_props or b_has
+    props = schema.get("properties")
+    if isinstance(props, dict) and props:
+        has_props = True
+        for key, child in props.items():
+            if not isinstance(key, str):
+                continue
+            path = f"{prefix}.{key}" if prefix else key
+            paths.add(path)
+            c_paths, _ = _schema_field_paths(
+                doc, child, prefix=path, depth=depth + 1, seen=seen
+            )
+            paths.update(c_paths)
+    items = schema.get("items")
+    if isinstance(items, dict):
+        i_paths, i_has = _schema_field_paths(
+            doc, items, prefix=prefix, depth=depth + 1, seen=seen
+        )
+        paths.update(i_paths)
+        has_props = has_props or i_has
+    return paths, has_props
+
+
+def _safe_server_url(raw_url: str, base_url: str) -> str:
+    val = str(raw_url or "").strip()
+    if not val:
+        return ""
+    if val.startswith(("http://", "https://")):
+        joined = val
+    elif base_url:
+        joined = urljoin(base_url.rstrip("/") + "/", val.lstrip("/")) if val.startswith("/") else urljoin(base_url, val)
+        # Preserve explicit server path prefix when base_url had its own path
+        if val.startswith("/"):
+            bp = urlsplit(base_url)
+            joined = urlunsplit((bp.scheme, bp.netloc, val, "", ""))
+    else:
+        return val
+    try:
+        sp = urlsplit(joined)
+    except ValueError:
+        return ""
+    if sp.scheme not in ("http", "https") or not sp.hostname:
+        return ""
+    host = f"[{sp.hostname}]" if ":" in sp.hostname else sp.hostname
+    netloc = host + (f":{sp.port}" if sp.port else "")
+    return urlunsplit((sp.scheme, netloc, sp.path or "", "", ""))
+
+
+def _expand_server_template(server_obj: dict[str, Any]) -> str:
+    raw_url = str(server_obj.get("url") or "").strip()
+    variables = server_obj.get("variables")
+    if isinstance(variables, dict) and "{" in raw_url:
+        for var_name, meta in variables.items():
+            if isinstance(var_name, str) and isinstance(meta, dict):
+                default_val = meta.get("default")
+                if isinstance(default_val, (str, int, float)):
+                    raw_url = raw_url.replace(f"{{{var_name}}}", str(default_val))
+    return raw_url
+
+
+def _join_url_path(server_url: str, path: str) -> str:
+    clean_path = path if path.startswith("/") else f"/{path}"
+    if not server_url:
+        return clean_path
+    if server_url.startswith(("http://", "https://")):
+        sp = urlsplit(server_url)
+        base_path = sp.path.rstrip("/")
+        if base_path and clean_path.startswith(base_path + "/"):
+            full_path = clean_path
+        elif base_path and clean_path == base_path:
+            full_path = clean_path
+        else:
+            full_path = (base_path + clean_path) if base_path else clean_path
+        return urlunsplit((sp.scheme, sp.netloc, full_path, "", ""))
+    base_rel = server_url.rstrip("/")
+    return f"{base_rel}{clean_path}" if base_rel and not clean_path.startswith(base_rel + "/") else clean_path
+
+
+def _extract_version_prefixes(paths: list[str]) -> list[str]:
+    found: set[str] = set()
+    for p in paths:
+        for match in _VERSION_SEGMENT_RE.finditer(str(p or "")):
+            found.add("/" + match.group(1).lower())
+    return sorted(found)
+
+
+def parse_openapi_spec(spec_text: str, *, base_url: str = "") -> dict[str, Any]:
+    """Parse OpenAPI 3.x or Swagger 2.0 JSON/YAML safely without external dependencies."""
+    if base_url:
+        _url(base_url)
+    doc = _load_spec_document(spec_text)
+
+    openapi_ver = doc.get("openapi")
+    swagger_ver = doc.get("swagger")
+    paths_obj = doc.get("paths")
+    if openapi_ver is None and swagger_ver is None and not isinstance(paths_obj, dict):
+        raise AssessmentInputError(
+            "Спецификация не распознана как OpenAPI/Swagger (отсутствуют openapi/swagger и paths)."
+        )
+    if paths_obj is None:
+        paths_obj = {}
+    if not isinstance(paths_obj, dict):
+        raise AssessmentInputError("Раздел paths спецификации должен быть объектом.")
+
+    fmt = "swagger2" if swagger_ver is not None and openapi_ver is None else "openapi3"
+    spec_version = str(openapi_ver if openapi_ver is not None else swagger_ver or "unknown")[:32]
+    info = doc.get("info") if isinstance(doc.get("info"), dict) else {}
+    title = str(info.get("title") or "")[:160]
+    api_version = str(info.get("version") or "")[:64]
+
+    servers: list[str] = []
+    warnings: list[str] = []
+    if fmt == "openapi3":
+        raw_servers = doc.get("servers")
+        if isinstance(raw_servers, list):
+            for entry in raw_servers[:10]:
+                if isinstance(entry, dict):
+                    expanded = _expand_server_template(entry)
+                    if "{" in expanded or "}" in expanded:
+                        warnings.append("URL сервера OpenAPI содержит незаполненные шаблонные переменные.")
+                    safe = _safe_server_url(expanded, base_url)
+                    if safe and safe not in servers:
+                        servers.append(safe)
+    else:
+        host = str(doc.get("host") or "").strip()
+        base_path = str(doc.get("basePath") or "").strip()
+        schemes = doc.get("schemes") if isinstance(doc.get("schemes"), list) else []
+        scheme = next((str(s).lower() for s in schemes if str(s).lower() in ("https", "http")), "")
+        if not scheme and base_url:
+            scheme = urlsplit(base_url).scheme
+        if host:
+            safe = _safe_server_url(f"{scheme or 'https'}://{host}{base_path}", base_url)
+            if safe:
+                servers.append(safe)
+        elif base_path:
+            safe = _safe_server_url(base_path, base_url)
+            if safe:
+                servers.append(safe)
+
+    if not servers and base_url:
+        bp = urlsplit(base_url)
+        servers.append(urlunsplit((bp.scheme, bp.netloc, "", "", "")))
+
+    for srv in servers:
+        if srv.startswith("http://"):
+            sp = urlsplit(srv)
+            if (sp.hostname or "").lower() not in ("localhost", "127.0.0.1", "::1"):
+                warnings.append(f"Сервер {srv} использует незашифрованный HTTP.")
+
+    primary_server = servers[0] if servers else ""
+    global_security = doc.get("security")
+    global_has_security = isinstance(global_security, list) and len(global_security) > 0
+
+    endpoints: list[dict[str, Any]] = []
+    for raw_path, raw_path_item in paths_obj.items():
+        if not isinstance(raw_path, str) or not isinstance(raw_path_item, dict):
+            continue
+        path_item = _resolve_ref(doc, raw_path_item)
+        if not isinstance(path_item, dict):
+            continue
+        path_params_raw = path_item.get("parameters") if isinstance(path_item.get("parameters"), list) else []
+
+        for method_lower in _HTTP_METHODS:
+            raw_op = path_item.get(method_lower)
+            if not isinstance(raw_op, dict):
+                continue
+            op = _resolve_ref(doc, raw_op)
+            if not isinstance(op, dict):
+                continue
+            method = method_lower.upper()
+
+            merged_params: dict[tuple[str, str], dict[str, Any]] = {}
+            op_params_raw = op.get("parameters") if isinstance(op.get("parameters"), list) else []
+            for p_raw in [*path_params_raw, *op_params_raw]:
+                p_obj = _resolve_ref(doc, p_raw)
+                if not isinstance(p_obj, dict):
+                    continue
+                pname = p_obj.get("name")
+                pin = p_obj.get("in")
+                if not isinstance(pname, str) or not isinstance(pin, str):
+                    continue
+                merged_params[(pname, pin)] = p_obj
+
+            params_out: list[dict[str, Any]] = []
+            query_params: list[str] = []
+            sample_query: dict[str, str] = {}
+            body_param_schema = None
+            form_sample_parts: dict[str, str] = {}
+            for (pname, pin), p_obj in merged_params.items():
+                if pin == "body" and fmt == "swagger2":
+                    body_param_schema = p_obj.get("schema")
+                    continue
+                pschema = _resolve_ref(doc, p_obj.get("schema")) if isinstance(p_obj.get("schema"), dict) else {}
+                ptype = str((pschema.get("type") if isinstance(pschema, dict) else None) or p_obj.get("type") or "string")
+                params_out.append(
+                    {
+                        "name": pname,
+                        "in": pin,
+                        "required": bool(p_obj.get("required", False)),
+                        "type": ptype,
+                    }
+                )
+                if pin == "query":
+                    query_params.append(pname)
+                    s_val = _schema_sample(doc, pschema) if isinstance(pschema, dict) and pschema else "test"
+                    sample_query[pname] = str(s_val)
+                elif pin == "formData" and fmt == "swagger2":
+                    form_sample_parts[pname] = "test"
+
+            request_content_type = ""
+            sample_body = ""
+            request_fields: list[str] = []
+            if fmt == "openapi3":
+                req_body = _resolve_ref(doc, op.get("requestBody"))
+                if isinstance(req_body, dict) and isinstance(req_body.get("content"), dict):
+                    content_map = req_body["content"]
+                    chosen_ct = (
+                        "application/json"
+                        if "application/json" in content_map
+                        else next((ct for ct in content_map if isinstance(ct, str) and "json" in ct.lower()), "")
+                    )
+                    if not chosen_ct:
+                        chosen_ct = next((ct for ct in content_map if isinstance(ct, str)), "")
+                    media = content_map.get(chosen_ct) if chosen_ct else None
+                    if isinstance(media, dict):
+                        request_content_type = chosen_ct
+                        r_schema = _resolve_ref(doc, media.get("schema"))
+                        if "example" in media:
+                            sample_obj = media["example"]
+                        elif isinstance(r_schema, dict):
+                            sample_obj = _schema_sample(doc, r_schema)
+                            req_paths, _ = _schema_field_paths(doc, r_schema)
+                            request_fields = sorted(p for p in req_paths if "." not in p)[:30]
+                        else:
+                            sample_obj = {}
+                        if "json" in chosen_ct.lower() and isinstance(sample_obj, (dict, list)):
+                            sample_body = json.dumps(sample_obj, ensure_ascii=False)
+                        elif "x-www-form-urlencoded" in chosen_ct.lower() and isinstance(sample_obj, dict):
+                            sample_body = "&".join(f"{k}={v}" for k, v in sample_obj.items())
+            else:
+                consumes = op.get("consumes") if isinstance(op.get("consumes"), list) else doc.get("consumes")
+                if isinstance(body_param_schema, dict):
+                    request_content_type = "application/json"
+                    sample_obj = _schema_sample(doc, body_param_schema)
+                    req_paths, _ = _schema_field_paths(doc, body_param_schema)
+                    request_fields = sorted(p for p in req_paths if "." not in p)[:30]
+                    if isinstance(sample_obj, (dict, list)):
+                        sample_body = json.dumps(sample_obj, ensure_ascii=False)
+                elif form_sample_parts:
+                    request_content_type = "application/x-www-form-urlencoded"
+                    sample_body = "&".join(f"{k}={v}" for k, v in form_sample_parts.items())
+                    request_fields = sorted(form_sample_parts.keys())[:30]
+                elif isinstance(consumes, list) and consumes:
+                    request_content_type = str(consumes[0])
+
+            # Extract documented 2xx response schema properties
+            response_fields: set[str] = set()
+            has_response_schema = False
+            responses_obj = op.get("responses")
+            if isinstance(responses_obj, dict):
+                for code in ("200", "201", "202", "default"):
+                    raw_resp = responses_obj.get(code)
+                    resp_obj = _resolve_ref(doc, raw_resp)
+                    if not isinstance(resp_obj, dict):
+                        continue
+                    resp_schema = None
+                    if fmt == "openapi3" and isinstance(resp_obj.get("content"), dict):
+                        c_map = resp_obj["content"]
+                        ct_key = "application/json" if "application/json" in c_map else next(
+                            (ct for ct in c_map if isinstance(ct, str) and "json" in ct.lower()), ""
+                        )
+                        if ct_key and isinstance(c_map.get(ct_key), dict):
+                            resp_schema = c_map[ct_key].get("schema")
+                    elif fmt == "swagger2":
+                        resp_schema = resp_obj.get("schema")
+                    if isinstance(resp_schema, dict):
+                        fields, has_props = _schema_field_paths(doc, resp_schema)
+                        if has_props:
+                            has_response_schema = True
+                            response_fields.update(fields)
+                            break
+
+            if "security" in op:
+                op_sec = op.get("security")
+                requires_auth = isinstance(op_sec, list) and len(op_sec) > 0
+            else:
+                requires_auth = global_has_security
+
+            deprecated = bool(op.get("deprecated", False))
+            if method in _MUTATING_HTTP_METHODS and not requires_auth:
+                warnings.append(f"Изменяющая операция {method} {raw_path} описана без схемы security.")
+            if deprecated:
+                warnings.append(f"Эндпоинт {method} {raw_path} отмечен как deprecated.")
+
+            full_url = _join_url_path(primary_server, raw_path)
+            endpoints.append(
+                {
+                    "path": raw_path,
+                    "method": method,
+                    "url": full_url,
+                    "operation_id": str(op.get("operationId") or "")[:128],
+                    "summary": str(op.get("summary") or op.get("description") or "").strip().splitlines()[0][:160]
+                    if str(op.get("summary") or op.get("description") or "").strip()
+                    else "",
+                    "requires_auth": requires_auth,
+                    "deprecated": deprecated,
+                    "tags": [str(t)[:48] for t in (op.get("tags") or []) if isinstance(t, str)][:8],
+                    "parameters": params_out[:32],
+                    "query_params": query_params[:20],
+                    "sample_query": sample_query,
+                    "request_content_type": request_content_type,
+                    "sample_body": sample_body,
+                    "request_fields": request_fields,
+                    "response_fields": sorted(response_fields)[:80] if has_response_schema else [],
+                }
+            )
+            if len(endpoints) >= _MAX_ENDPOINTS:
+                warnings.append(f"Количество эндпоинтов ограничено {_MAX_ENDPOINTS}.")
+                break
+        if len(endpoints) >= _MAX_ENDPOINTS:
+            break
+
+    version_prefixes = _extract_version_prefixes([*servers, *(ep["path"] for ep in endpoints)])
+    if len(version_prefixes) > 1:
+        warnings.append(f"В спецификации смешаны версии API: {', '.join(version_prefixes)}.")
+
+    dedup_warnings: list[str] = []
+    for w in warnings:
+        if w not in dedup_warnings:
+            dedup_warnings.append(w)
+
+    spec_summary = {
+        "format": fmt,
+        "spec_version": spec_version,
+        "title": title,
+        "api_version": api_version,
+        "path_count": len(paths_obj),
+        "endpoint_count": len(endpoints),
+        "server_urls": servers,
+        "version_prefixes": version_prefixes,
+    }
+    return {
+        "format": fmt,
+        "spec_version": spec_version,
+        "title": title,
+        "api_version": api_version,
+        "servers": servers,
+        "methods": sorted({ep["method"] for ep in endpoints}),
+        "endpoints": endpoints,
+        "warnings": dedup_warnings[:30],
+        "spec_summary": spec_summary,
+    }
+
+
+def _strip_server_prefix(path: str, servers: list[str]) -> list[str]:
+    candidates = [path or "/"]
+    for srv in servers:
+        if srv.startswith(("http://", "https://")):
+            srv_path = urlsplit(srv).path.rstrip("/")
+        else:
+            srv_path = srv.rstrip("/")
+        if srv_path and srv_path != "/" and (path == srv_path or path.startswith(srv_path + "/")):
+            trimmed = path[len(srv_path) :] or "/"
+            if trimmed not in candidates:
+                candidates.append(trimmed)
+    return candidates
+
+
+def _match_path_template(template: str, actual: str) -> tuple[bool, int]:
+    """Return (matched, literal_segment_score); higher score prefers exact matches over {id}."""
+    t_parts = [p for p in (template or "/").split("/") if p]
+    a_parts = [p for p in (actual or "/").split("/") if p]
+    if len(t_parts) != len(a_parts):
+        return False, -1
+    score = 0
+    for t_seg, a_seg in zip(t_parts, a_parts):
+        if t_seg == a_seg:
+            score += 2
+        elif t_seg.startswith("{") and t_seg.endswith("}") and a_seg:
+            score += 0
+        else:
+            return False, -1
+    return True, score
+
+
+def match_openapi_operation(
+    parsed_spec: dict[str, Any], target_url: str, method: str
+) -> dict[str, Any]:
+    """Match a live endpoint against parsed OpenAPI spec and detect version/inventory drift."""
+    target_path = urlsplit(target_url).path or "/"
+    servers = parsed_spec.get("servers") or []
+    candidate_paths = _strip_server_prefix(target_path, servers)
+    endpoints = parsed_spec.get("endpoints") or []
+
+    best_op = None
+    best_score = -1
+    same_path_other_methods: list[str] = []
+    for ep in endpoints:
+        ep_path = ep.get("path", "/")
+        for cand in candidate_paths:
+            ok, score = _match_path_template(ep_path, cand)
+            if ok:
+                if ep.get("method") == method.upper():
+                    if score > best_score:
+                        best_score = score
+                        best_op = ep
+                else:
+                    same_path_other_methods.append(ep.get("method", ""))
+
+    drift_reasons: list[str] = []
+    target_versions = _extract_version_prefixes([target_path])
+    spec_versions = parsed_spec.get("spec_summary", {}).get("version_prefixes") or []
+    if target_versions and spec_versions and not set(target_versions).issubset(set(spec_versions)):
+        drift_reasons.append(
+            f"версия пути {', '.join(target_versions)} не совпадает со спецификацией ({', '.join(spec_versions)})"
+        )
+
+    if best_op is None:
+        if same_path_other_methods:
+            drift_reasons.append(
+                f"метод {method.upper()} не описан для пути (в спецификации: {', '.join(sorted(set(same_path_other_methods)))})"
+            )
+        else:
+            # Check if path exists under a different version segment
+            target_no_ver = _VERSION_SEGMENT_RE.sub("", target_path) or "/"
+            alt_versions: list[str] = []
+            for ep in endpoints:
+                ep_path = ep.get("path", "/")
+                if _VERSION_SEGMENT_RE.sub("", ep_path) == target_no_ver and ep.get("method") == method.upper():
+                    alt_versions.extend(_extract_version_prefixes([ep_path]))
+            if alt_versions:
+                drift_reasons.append(
+                    f"путь {target_path} отличается версией от спецификации ({', '.join(sorted(set(alt_versions)))})"
+                )
+            else:
+                drift_reasons.append(f"операция {method.upper()} {target_path} отсутствует в OpenAPI (shadow/undocumented API)")
+    elif best_op.get("deprecated"):
+        drift_reasons.append(f"операция {method.upper()} {best_op.get('path')} отмечена в OpenAPI как deprecated")
+
+    return {
+        "matched": best_op is not None,
+        "operation": best_op,
+        "drift_reasons": drift_reasons,
+    }
+
+
+def _collect_actual_paths(
+    value: Any, *, prefix: str = "", depth: int = 0, out: set[str] | None = None
+) -> set[str]:
+    if out is None:
+        out = set()
+    if depth > 6:
+        return out
+    if isinstance(value, dict):
+        for k, child in value.items():
+            if not isinstance(k, str):
+                continue
+            path = f"{prefix}.{k}" if prefix else k
+            out.add(path)
+            _collect_actual_paths(child, prefix=path, depth=depth + 1, out=out)
+    elif isinstance(value, list):
+        for item in value[:25]:
+            _collect_actual_paths(item, prefix=prefix, depth=depth + 1, out=out)
+    return out
+
+
+def compare_response_against_schema(
+    operation: dict[str, Any] | None, response_json: Any
+) -> dict[str, Any]:
+    """Compare live JSON response property paths against documented OpenAPI response_fields."""
+    if not isinstance(operation, dict):
+        return {"documented": False, "undocumented_fields": []}
+    raw_documented = operation.get("response_fields") or []
+    if not raw_documented:
+        return {"documented": False, "undocumented_fields": []}
+    documented = set(raw_documented)
+
+    target_payload = response_json
+    if (
+        isinstance(response_json, dict)
+        and not any(key in documented or any(d.startswith(f"{key}.") for d in documented) for key in response_json)
+    ):
+        for env in _ENV_WRAPPERS:
+            if env in response_json and isinstance(response_json[env], (dict, list)):
+                target_payload = response_json[env]
+                break
+
+    actual_paths = _collect_actual_paths(target_payload)
+    # Identify untyped object containers (key is in documented, and no documented subkey "key.*")
+    untyped_containers = {
+        d for d in documented if not any(other.startswith(f"{d}.") for other in documented)
+    }
+
+    undocumented: list[str] = []
+    for path in sorted(actual_paths):
+        if path in documented:
+            continue
+        # If an ancestor is a documented untyped object container, skip nested keys under it
+        parts = path.split(".")
+        if any(".".join(parts[:i]) in untyped_containers for i in range(1, len(parts))):
+            continue
+        # Also skip intermediate container if a deeper documented child exists (handled normally)
+        if any(d.startswith(f"{path}.") for d in documented):
+            continue
+        undocumented.append(path)
+
+    return {
+        "documented": True,
+        "undocumented_fields": undocumented[:20],
+    }
+
+
+def fetch_and_parse_openapi_spec(
+    spec_url: str,
+    scope_text: str,
+    *,
+    base_url: str = "",
+    deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+) -> dict[str, Any]:
+    """Safely fetch an in-scope OpenAPI/Swagger spec URL under SSRF/size/deadline controls."""
+    parsed = _url(spec_url)
+    if not _in_scope(parsed, scope_text):
+        raise AssessmentInputError("URL OpenAPI отсутствует в разделе «Разрешённые цели» файла SCOPE.md.")
+    _validate_target_ip_literal(parsed, scope_text)
+    overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
+    with _scoped_ip_policy(scope_text, parsed), _opener() as client:
+        try:
+            status, headers, body = _fetch(
+                client,
+                spec_url,
+                "GET",
+                {"Accept": "application/json, application/yaml, text/yaml, text/plain"},
+                request_deadline=deadline_seconds,
+                overall_deadline=overall_deadline,
+                max_bytes=MAX_OPENAPI_BYTES,
+            )
+        except SSRFBlockedError as exc:
+            raise AssessmentInputError(str(exc)) from exc
+        except OSError as exc:
+            raise AssessmentInputError(f"Не удалось загрузить OpenAPI-спецификацию: {type(exc).__name__}") from exc
+    if status >= 400:
+        raise AssessmentInputError(f"Сервер вернул HTTP {status} при загрузке OpenAPI-спецификации.")
+    if len(body) > MAX_OPENAPI_BYTES:
+        raise AssessmentInputError("OpenAPI-спецификация превышает допустимый размер.")
+    try:
+        spec_text = body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AssessmentInputError("OpenAPI-спецификация должна быть в кодировке UTF-8.") from exc
+    return parse_openapi_spec(spec_text, base_url=base_url or spec_url)
