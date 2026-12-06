@@ -772,14 +772,11 @@ import {
   renderMessages,
 } from "../web/modules/messages.js";
 import {
-  appendLogToCaidoModal,
   appendLogToLogsModal,
   closeModal,
   isScopeModalDirty,
   openModal,
   openScopeModal,
-  renderCaidoLoginLogs,
-  renderCaidoLoginModal,
   renderLogsModal,
   resetModalStateForTest,
   syncScopeOriginalContent,
@@ -897,12 +894,6 @@ function installWorkbenchElements(env) {
     ["health-llm-key", "span", "health-llm-pills"],
     ["health-llm-detail", "div", "health-llm"],
 
-    ["health-caido", "article", "sidebar"],
-    ["health-caido-badge", "span", "health-caido"],
-    ["health-caido-token", "span", "health-caido"],
-    ["health-caido-cert", "span", "health-caido"],
-    ["health-caido-detail", "div", "health-caido"],
-
     ["health-docker", "article", "sidebar"],
     ["health-docker-badge", "span", "health-docker"],
     ["health-docker-image", "span", "health-docker"],
@@ -930,17 +921,13 @@ function installWorkbenchElements(env) {
     ["llm-restart-hint", "div", "sidebar", { hidden: true }],
 
     ["flags-dirty-badge", "span", "sidebar", { hidden: true }],
-    ["flag-caido", "input", "sidebar", { type: "checkbox" }],
-    ["flag-caido-token-warn", "div", "sidebar", { hidden: true }],
     ["flag-network", "input", "sidebar", { type: "checkbox" }],
     ["flag-network-warning", "span", "sidebar", { hidden: true }],
-    ["flag-proxy", "input", "sidebar", { type: "checkbox" }],
     ["flag-login", "input", "sidebar", { type: "checkbox" }],
     ["flag-bypass", "input", "sidebar", { type: "checkbox" }],
     ["flag-bypass-warning", "div", "sidebar", { hidden: true }],
     ["flag-security", "select", "sidebar", { value: "auto" }],
     ["security-effective-hint", "span", "sidebar"],
-    ["caido-login-active-dot", "span", "sidebar", { hidden: true }],
 
     ["session-start-btn", "button", "sidebar"],
     ["session-start-label", "span", "session-start-btn"],
@@ -1021,22 +1008,6 @@ function installWorkbenchElements(env) {
     ["scope-editor-stats", "span", "scope-modal"],
     ["scope-save-btn", "button", "scope-modal"],
 
-    ["caido-login-modal", "div", null, { hidden: true }],
-    ["caido-modal-token-badge", "span", "caido-login-modal"],
-    ["caido-modal-running-badge", "span", "caido-login-modal"],
-    ["caido-auth-box", "div", "caido-login-modal", { hidden: true }],
-    ["caido-url-row", "div", "caido-auth-box", { hidden: true }],
-    ["caido-auth-url", "a", "caido-url-row"],
-    ["caido-auth-url-text", "span", "caido-url-row", { hidden: true }],
-    ["caido-copy-url-btn", "button", "caido-url-row"],
-    ["caido-code-row", "div", "caido-auth-box", { hidden: true }],
-    ["caido-auth-code", "code", "caido-code-row"],
-    ["caido-copy-code-btn", "button", "caido-code-row"],
-    ["caido-login-start-btn", "button", "caido-login-modal"],
-    ["caido-login-stop-btn", "button", "caido-login-modal", { hidden: true }],
-    ["caido-login-refresh-btn", "button", "caido-login-modal"],
-    ["caido-login-logs", "div", "caido-login-modal"],
-
     ["logs-modal", "div", null, { hidden: true }],
     ["logs-build-status", "p", "logs-modal"],
     ["logs-filter-bar", "div", "logs-modal"],
@@ -1079,7 +1050,8 @@ function installAssessmentDom(env) {
     ["assessment-scope-dirty-hint", "span", { hidden: true }, "assessment-scope-viewer"],
     ["assessment-scope-viewer-message", "p", {}, "assessment-scope-viewer"],
     ["assessment-scope-targets", "ul", {}, "assessment-scope-viewer"],
-    ["assessment-scope-mutations", "ul", {}, "assessment-scope-viewer"],
+    ["assessment-scope-mutations-wrap", "div", { hidden: true }, "assessment-scope-viewer"],
+    ["assessment-scope-mutations", "ul", {}, "assessment-scope-mutations-wrap"],
     ["assessment-scope-private-wrap", "div", { hidden: true }, "assessment-scope-viewer"],
     ["assessment-scope-private", "ul", {}, "assessment-scope-private-wrap"],
     ["assessment-scope-raw", "pre", {}, "assessment-scope-viewer"],
@@ -1851,8 +1823,8 @@ describe("state.js, flags.js & security_hints.js", () => {
     assert.equal(normalizeProvider("unknown-provider"), "aimlapi");
 
     const diff = computeFlagsDiffState(
-      { provider: "aimlapi", model: "m1", base_url: "", caido: true, security: "auto" },
-      { provider: "openai", model: "m1", base_url: "", caido: true, security: "auto" }
+      { provider: "aimlapi", model: "m1", base_url: "", network: true, security: "auto" },
+      { provider: "openai", model: "m1", base_url: "", network: true, security: "auto" }
     );
     assert.equal(diff.isLlmDiff, true);
     assert.equal(diff.isContainerDiff, false);
@@ -2489,12 +2461,12 @@ describe("modals.js", () => {
     assert.equal(domEnv.doc.activeElement, els.editScopeBtn);
   });
 
-  it("renderLogsModal renders ARIA filter tabs and renderCaidoLoginModal sanitizes non-http URLs", () => {
+  it("renderLogsModal renders ARIA filter tabs and updates dynamic build status", () => {
     store.state.logs = [
       { seq: 1, ts: "12:00:00", source: "server", text: "booted" },
-      { seq: 2, ts: "12:00:01", source: "caido", text: "login required" },
+      { seq: 2, ts: "12:00:01", source: "docker", text: "container ready" },
     ];
-    store.logSources = new Set(["all", "server", "caido"]);
+    store.logSources = new Set(["all", "server", "docker"]);
     openModal(els.logsModal);
     const tabs = els.logsFilterBar.querySelectorAll('[role="tab"]');
     assert.equal(tabs.length, 3);
@@ -2504,54 +2476,44 @@ describe("modals.js", () => {
     assert.equal(els.logsStream.getAttribute("aria-labelledby"), tabs[0].id);
 
     tabs[2].click();
-    assert.equal(store.activeLogFilter, "caido");
+    assert.equal(store.activeLogFilter, "docker");
     assert.equal(els.logsStream.getAttribute("aria-labelledby"), tabs[2].id);
     assert.equal(els.logsStream.children.length, 1);
 
-    appendLogToLogsModal({ seq: 3, ts: "12:00:02", source: "caido", text: "token ok" });
+    appendLogToLogsModal({ seq: 3, ts: "12:00:02", source: "docker", text: "exec ok" });
     assert.equal(els.logsStream.children.length, 2);
     store.state.health.docker = { building: true, image: "custom/qwen:2.1" };
     renderLogsModal({ forceFull: true });
     assert.match(els.logsBuildStatus.textContent, /custom\/qwen:2\.1/);
     assert.equal(els.logsBuildStatus.textContent.includes("qwen-caido:1"), false);
     closeModal(els.logsModal);
-
-    store.state.caido_login = {
-      running: true,
-      url: "javascript:alert(1)",
-      code: "ABCD-1234",
-    };
-    renderCaidoLoginModal({ forceFull: true });
-    assert.equal(els.caidoAuthUrl.hidden, true);
-    assert.equal(els.caidoAuthUrlText.hidden, false);
-    assert.equal(els.caidoAuthCode.textContent, "ABCD-1234");
   });
 
-  it("unifies incremental tail-diffing and MAX_LOGS DOM cap across logs and Caido modals", () => {
+  it("renderLogsModal handles incremental tail-diffing and MAX_LOGS DOM cap", () => {
     store.logEpoch = 1;
     store.state.logs = [
-      { seq: 1, ts: "12:00:00", source: "caido", text: "starting caido" },
-      { seq: 2, ts: "12:00:01", source: "caido", text: "ready" },
+      { seq: 1, ts: "12:00:00", source: "docker", text: "starting" },
+      { seq: 2, ts: "12:00:01", source: "docker", text: "ready" },
     ];
-    openModal(els.caidoLoginModal);
-    assert.equal(els.caidoLoginLogs.children.length, 2);
+    openModal(els.logsModal);
+    assert.equal(els.logsStream.children.length, 2);
 
     // Incremental snapshot update appends only the new tail entry without full DOM clear
-    const firstNode = els.caidoLoginLogs.children[0];
+    const firstNode = els.logsStream.children[0];
     store.state.logs = [
       ...store.state.logs,
-      { seq: 3, ts: "12:00:02", source: "caido", text: "visit url" },
+      { seq: 3, ts: "12:00:02", source: "docker", text: "listening" },
     ];
-    renderCaidoLoginLogs({ forceFull: false });
-    assert.equal(els.caidoLoginLogs.children.length, 3);
-    assert.equal(els.caidoLoginLogs.children[0], firstNode);
+    renderLogsModal({ forceFull: false });
+    assert.equal(els.logsStream.children.length, 3);
+    assert.equal(els.logsStream.children[0], firstNode);
 
-    // Live appendLogToCaidoModal enforces MAX_LOGS DOM cap cleanly
+    // Live appendLogToLogsModal enforces MAX_LOGS DOM cap cleanly
     for (let i = 4; i <= MAX_LOGS + 5; i += 1) {
-      appendLogToCaidoModal({ seq: i, ts: "12:00:03", source: "caido", text: `line-${i}` });
+      appendLogToLogsModal({ seq: i, ts: "12:00:03", source: "docker", text: `line-${i}` });
     }
-    assert.equal(els.caidoLoginLogs.children.length, MAX_LOGS);
-    assert.match(els.caidoLoginLogs.lastElementChild.textContent, new RegExp(`line-${MAX_LOGS + 5}`));
+    assert.equal(els.logsStream.children.length, MAX_LOGS);
+    assert.match(els.logsStream.lastElementChild.textContent, new RegExp(`line-${MAX_LOGS + 5}`));
   });
 });
 
@@ -2579,15 +2541,13 @@ describe("views.js", () => {
         provider: "aimlapi",
         model: "aimlapi/qwen4-35b-a3b-uncensored",
         base_url: "",
-        caido: true,
         network: true,
-        proxy: false,
         login: false,
         security: "auto",
         bypass_permissions: false,
       },
-      tools: ["bash", "caido_list_requests"],
-      mcp_servers: { Shell: ["bash"], Caido: ["caido_list_requests"] },
+      tools: ["bash"],
+      mcp_servers: { Shell: ["bash"] },
       history_bytes: 9500,
       history_limit: 10000,
       last_error: null,
@@ -2604,8 +2564,7 @@ describe("views.js", () => {
         key_sources: { aimlapi: "session" },
         detail: "OK",
       },
-      caido: { ok: true, token_exists: true, cert_exists: true, detail: "Connected" },
-      docker: { ok: true, image: "qwen-caido-client:1", image_exists: true, apparmor_loaded: true },
+      docker: { ok: true, image: "qwen-client:1", image_exists: true, apparmor_loaded: true },
     };
     store.state.pending_approval = {
       id: "apr-1",
@@ -2620,11 +2579,11 @@ describe("views.js", () => {
     renderHealth();
     assert.equal(els.healthLlmTitle.textContent, "AI/ML API");
     assert.equal(els.healthLlmBadge.textContent, "Готов");
-    assert.equal(els.healthDockerImage.textContent, "qwen-caido-client:1");
+    assert.equal(els.healthDockerImage.textContent, "qwen-client:1");
     store.state.health.docker.image = "";
     renderHealth();
     assert.equal(els.healthDockerImage.textContent, "—");
-    store.state.health.docker.image = "qwen-caido-client:1";
+    store.state.health.docker.image = "qwen-client:1";
 
     renderFlags();
     assert.equal(els.llmKeySection.hidden, false);
@@ -2637,7 +2596,7 @@ describe("views.js", () => {
     assert.ok(els.contextBudgetFill.classList.contains("level-danger"));
 
     renderMcpTools();
-    assert.equal(els.toolsTotalBadge.textContent, "2");
+    assert.equal(els.toolsTotalBadge.textContent, "1");
 
     renderApprovalDock();
     assert.equal(els.approvalDock.hidden, false);
@@ -2666,11 +2625,11 @@ describe("views.js", () => {
 
     store.state.session.mcp_servers = {
       Shell: ["bash"],
-      Caido: ["caido_list_requests"],
+      Playwright: ["browser_navigate"],
     };
     store.state.session.tools = [
       "bash",
-      "caido_list_requests",
+      "browser_navigate",
       "assessment_catalog",
       "assessment_run",
       "custom_extra_tool",
@@ -2683,7 +2642,7 @@ describe("views.js", () => {
     assert.ok(groupTexts.some((t) => t.includes("Аудит") && t.includes("assessment_catalog") && t.includes("assessment_run")));
     assert.ok(groupTexts.some((t) => t.includes("Прочие") && t.includes("custom_extra_tool")));
     assert.ok(groupTexts.some((t) => t.includes("Shell") && t.includes("bash")));
-    assert.ok(groupTexts.some((t) => t.includes("Caido") && t.includes("caido_list_requests")));
+    assert.ok(groupTexts.some((t) => t.includes("Playwright") && t.includes("browser_navigate")));
   });
 
   it("renderApprovalDock highlights assessment_run fields and clearly flags state-changing checks", () => {
@@ -2881,9 +2840,7 @@ describe("views.js", () => {
           provider,
           model: "",
           base_url: "",
-          caido: false,
           network: false,
-          proxy: false,
           login: false,
           security: "auto",
           bypass_permissions: false,
@@ -2907,7 +2864,6 @@ describe("views.js", () => {
           key_sources: { aimlapi: "none", openai: "none" },
           detail: "",
         },
-        caido: { ok: false, token_exists: false, cert_exists: false, detail: "" },
         docker: { ok: true, image: "qwen:1", image_exists: true, apparmor_loaded: true },
       };
 
@@ -2997,12 +2953,15 @@ describe("actions.js", () => {
       model: " aimlapi/qwen4-35b-a3b-uncensored ",
       base_url: " https://api.aimlapi.com/v1 ",
       caido: true,
+      proxy: true,
       security: "invalid-mode",
     });
     assert.equal(payload.provider, "aimlapi");
     assert.equal(payload.model, "aimlapi/qwen4-35b-a3b-uncensored");
     assert.equal(payload.base_url, "https://api.aimlapi.com/v1");
     assert.equal(payload.security, "auto");
+    assert.equal(Object.hasOwn(payload, "caido"), false);
+    assert.equal(Object.hasOwn(payload, "proxy"), false);
 
     store.draftFlags = { provider: "openai", model: "gpt-4o", base_url: "https://custom.local/v1" };
     switchDraftProvider("aimlapi");
@@ -3192,7 +3151,6 @@ describe("actions.js", () => {
                   api_keys_set: { aimlapi: false, openai: currentKeySet },
                   key_sources: { aimlapi: "none", openai: currentKeySet ? "session" : "none" },
                 },
-                caido: { ok: false },
                 docker: { ok: true, image_exists: true },
               },
             },
@@ -4522,6 +4480,7 @@ describe("assessment.js", () => {
     await new Promise((r) => setTimeout(r, 15));
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/staging\.example\.org\/api/);
     assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/staging\.example\.org\/api\/orders\/101/);
+    assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, false);
     assert.match(domEnv.byId.get("assessment-scope-private").textContent, /127\.0\.0\.1/);
     assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, false);
     assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
@@ -4540,6 +4499,11 @@ describe("assessment.js", () => {
     assert.equal(domEnv.byId.get("assessment-api-method").value, "PUT");
     assert.match(domEnv.byId.get("assessment-api-json-body").value, /"status": "shipped"/);
     assert.equal(domEnv.byId.get("assessment-api-field").value, "status");
+    assert.match(domEnv.byId.get("assessment-api-hints").textContent, /может изменить состояние цели/);
+    assert.equal(
+      domEnv.byId.get("assessment-api-hints").textContent.includes("Разрешённые изменения"),
+      false
+    );
 
     domEnv.byId.get("assessment-openapi-fill-active").click();
     assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/api/orders/101?expand=items");
@@ -4830,7 +4794,15 @@ describe("assessment.js", () => {
 
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/live-sse\.example\.org\/api/);
     assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/live-sse\.example\.org\/api\/items/);
+    assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, false);
+    assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, true);
     assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
+
+    domEnv.byId.get("assessment-scope-refresh").click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /Не ограничено/);
+    assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, true);
+    assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, true);
   });
 
   it("preserves and renders non-error detail, diagnostics, comparison, and OWASP/CWE across asset switches & checkedReport", async () => {

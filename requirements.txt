@@ -1,4 +1,4 @@
-# Pinned Python dependencies for Qwen + Caido client Docker image (generated from requirements.in)
+# Pinned Python dependencies for Qwen client Docker image (generated from requirements.in)
 -r requirements-shell.txt
 nodejs-wheel==24.19.0
 nodejs-wheel-binaries==24.19.0

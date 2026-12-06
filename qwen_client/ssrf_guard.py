@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import socket
 import urllib.parse
 
@@ -12,7 +11,6 @@ from qwen_common import (
     is_metadata_host_or_ip,
     parse_ip_candidates,
     parse_ip_literal,
-    parse_scope_private_ip_opt_ins,
     safe_url_path,
     split_http_url as _common_split_http_url,
     strip_host_brackets_and_zone,
@@ -54,58 +52,23 @@ def resolve_host_ips(host: str) -> set[str]:
     return resolved
 
 
-def build_assessment_ip_validator(scope_text: str, *explicit_targets):
-    """Build strict SSRF validator matching assessment_runner._build_scope_ip_validator."""
-    optin_hosts, optin_nets = parse_scope_private_ip_opt_ins(scope_text)
-    explicit_localhost = False
-    explicit_target_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
-    for target in explicit_targets:
-        if target is None:
-            continue
-        host = (target.hostname or "").lower().rstrip(".")
-        if not host:
-            continue
-        if host == "localhost":
-            explicit_localhost = True
-            continue
-        lit = parse_ip_literal(host)
-        if lit is not None and lit[1]:
-            ip_obj = unwrap_ip_address(lit[0])
-            classified = try_classify_ip_address(str(ip_obj))
-            if classified is not None and classified[0] in ("loopback", "private"):
-                explicit_target_ips.add(ip_obj)
+def build_assessment_ip_validator(scope_text: str = "", *explicit_targets):
+    """Build SSRF validator allowing public, loopback, and private IPs while blocking metadata/reserved IPs."""
+    _ = scope_text, explicit_targets
 
-    def _validate(tool_name: str, host: str, ip_str: str) -> str | None:
+    def _validate(tool_name: str, _host: str, ip_str: str) -> str | None:
         classified = try_classify_ip_address(ip_str)
         if classified is None:
             return f"Ошибка безопасности: некорректный IP-адрес цели в {tool_name}."
         category, ip_obj = classified
-        if category == "public":
-            return None
-        if category in SSRF_BLOCKED_CATEGORIES:
-            return (
-                f"Ошибка безопасности: запрос к запрещённому адресу ({category}) "
-                f"{ip_obj} заблокирован для {tool_name}."
-            )
-        norm_host = strip_host_brackets_and_zone(host)
-        if category == "loopback" and norm_host == "localhost" and explicit_localhost:
-            return None
-        lit = parse_ip_literal(norm_host)
-        if (
-            lit is not None
-            and lit[1]
-            and unwrap_ip_address(lit[0]) == ip_obj
-            and ip_obj in explicit_target_ips
-        ):
-            return None
-        if norm_host in optin_hosts or any(ip_obj in net for net in optin_nets):
+        if category in ("public", "loopback", "private"):
             return None
         return (
-            f"Ошибка безопасности: обращение к локальному/приватному адресу ({category}) "
-            f"{ip_obj} для {norm_host or ip_str} заблокировано для {tool_name} (не указан в SCOPE.md)."
+            f"Ошибка безопасности: запрос к запрещённому адресу ({category}) "
+            f"{ip_obj} заблокирован для {tool_name}."
         )
 
-    return _validate, optin_hosts
+    return _validate, set()
 
 
 def check_assessment_host(
@@ -113,10 +76,11 @@ def check_assessment_host(
     raw_host: str,
     *,
     ip_validator,
-    optin_hosts: set[str],
-    explicit_localhost: bool,
+    optin_hosts: set[str] | None = None,
+    explicit_localhost: bool = True,
 ) -> str | None:
     """Validate an assessment_run host literal and its DNS resolutions against SSRF policy."""
+    _ = optin_hosts, explicit_localhost
     norm_host = strip_host_brackets_and_zone(raw_host)
     if not norm_host:
         return f"Ошибка безопасности: пустой хост в {tool_name}."
@@ -144,18 +108,6 @@ def check_assessment_host(
                 )
         return ip_validator(tool_name, norm_host, str(ip_obj))
 
-    is_exact_localhost = norm_host == "localhost"
-    is_sub_localhost = norm_host.endswith(".localhost")
-    if is_exact_localhost and not (explicit_localhost or "localhost" in optin_hosts):
-        return (
-            f"Ошибка безопасности: обращение к локальному хосту {norm_host} "
-            f"заблокировано для {tool_name} (не указан в SCOPE.md)."
-        )
-    if is_sub_localhost and norm_host not in optin_hosts:
-        return (
-            f"Ошибка безопасности: обращение к локальному хосту {norm_host} "
-            f"заблокировано для {tool_name} (не указан в SCOPE.md)."
-        )
     for resolved_ip in resolve_host_ips(norm_host):
         err = ip_validator(tool_name, norm_host, resolved_ip)
         if err is not None:

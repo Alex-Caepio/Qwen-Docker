@@ -63,8 +63,6 @@ export const store = {
     build: false,
     scopeSave: false,
     prompt: false,
-    caidoStart: false,
-    caidoStop: false,
     bypass: false,
     models: false,
     llmKey: false,
@@ -83,10 +81,8 @@ const DEFAULT_CALLBACKS = {
   onRenderMessages: () => {},
   onRenderApprovalDock: () => {},
   onRenderComposer: () => {},
-  onRenderCaidoLoginModal: () => {},
   onRenderLogsModal: () => {},
   onRenderLogs: () => {},
-  onRenderCaidoLogs: () => {},
   onRenderLogsBadge: () => {},
   onUpdateTimers: () => {},
   onInitialModels: () => {},
@@ -95,7 +91,6 @@ const DEFAULT_CALLBACKS = {
   onApprovalChanged: () => {},
   onAssessmentEvent: () => {},
   isLogsModalOpen: () => false,
-  isCaidoLoginModalOpen: () => false,
 };
 
 const callbacks = { ...DEFAULT_CALLBACKS };
@@ -178,7 +173,6 @@ export function normalizeHealth(rawHealth) {
           : {}),
       },
     },
-    caido: { ...DEFAULT_STATE.health.caido, ...(h.caido || {}) },
     docker: { ...DEFAULT_STATE.health.docker, ...(h.docker || {}) },
   };
 }
@@ -234,10 +228,6 @@ export function normalizeState(raw) {
     },
     messages: Array.isArray(next.messages) ? next.messages : [],
     pending_approval: next.pending_approval || null,
-    caido_login: {
-      ...DEFAULT_STATE.caido_login,
-      ...(next.caido_login || {}),
-    },
     logs: Array.isArray(next.logs) ? next.logs.slice(-MAX_LOGS) : [],
   };
 }
@@ -498,9 +488,6 @@ export function applyIncrementalEvent(eventName, raw) {
     if (store.state.messages.length === 0) {
       callbacks.onRenderMessages();
     }
-    if (callbacks.isCaidoLoginModalOpen()) {
-      callbacks.onRenderCaidoLoginModal();
-    }
     if (callbacks.isLogsModalOpen()) {
       callbacks.onRenderLogsModal();
     }
@@ -510,15 +497,6 @@ export function applyIncrementalEvent(eventName, raw) {
   if (eventName === "scope" && raw.scope && typeof raw.scope === "object") {
     store.state.scope = { ...DEFAULT_STATE.scope, ...raw.scope };
     callbacks.onRenderScopeCard();
-    return true;
-  }
-
-  if (eventName === "caido_login" && raw.caido_login && typeof raw.caido_login === "object") {
-    store.state.caido_login = { ...DEFAULT_STATE.caido_login, ...raw.caido_login };
-    callbacks.onRenderFlags();
-    if (callbacks.isCaidoLoginModalOpen()) {
-      callbacks.onRenderCaidoLoginModal();
-    }
     return true;
   }
 
@@ -625,12 +603,6 @@ export function appendLog(entry) {
     callbacks.onRenderLogsBadge();
   } else {
     callbacks.onRenderLogs(item);
-  }
-  if (callbacks.isCaidoLoginModalOpen()) {
-    const src = String(item.source || "").toLowerCase();
-    if (src.includes("caido")) {
-      callbacks.onRenderCaidoLogs(item);
-    }
   }
 }
 

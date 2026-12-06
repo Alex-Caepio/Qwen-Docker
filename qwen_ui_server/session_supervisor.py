@@ -8,7 +8,6 @@ import os
 import secrets
 import subprocess
 import threading
-import time
 from typing import TYPE_CHECKING
 import uuid
 
@@ -105,7 +104,6 @@ class SessionSupervisor:
         return build_client_container_cmd(
             base_dir=ctrl.base_dir,
             scope_path=ctrl.scope_path,
-            caido_cert_path=ctrl.caido_cert_path,
             client_name=client_name,
             ipc_vol=ipc_vol,
             flags=flags,
@@ -188,7 +186,7 @@ class SessionSupervisor:
         if not isinstance(req_flags, dict):
             return None, "Параметры сессии должны быть JSON-объектом"
 
-        for key in ("caido", "network", "proxy", "login"):
+        for key in ("network", "login"):
             if key in req_flags:
                 val = req_flags[key]
                 if not isinstance(val, bool):
@@ -351,7 +349,6 @@ class SessionSupervisor:
                 ctrl._pending_approval = None
                 ctrl._pending_args_by_id.clear()
                 ctrl._scope["dirty_since_session"] = False
-                ctrl._caido_token_cache = None
 
                 prov = str(new_flags.get("provider") or "aimlapi")
                 eff_key, key_source = ctrl._effective_api_key_unlocked(prov)
@@ -513,22 +510,6 @@ class SessionSupervisor:
                 )
                 return
 
-            if flags.get("caido"):
-                token_exists = ctrl.check_caido_token_exists(docker_probe)
-                if token_exists is not None:
-                    with ctrl._lock:
-                        ctrl._caido_token_cache = (
-                            token_exists,
-                            time.monotonic(),
-                            docker_probe.get("client_image"),
-                        )
-                if token_exists is False:
-                    ctrl._fail_session(
-                        gen,
-                        "Токен Caido не найден в томе qwen-state. Выполните «Авторизация Caido» перед запуском с --caido.",
-                    )
-                    return
-
             if ctrl._is_session_aborted(gen, res):
                 return
 
@@ -640,7 +621,7 @@ class SessionSupervisor:
                 extra_secrets = ctrl._all_known_secrets_unlocked()
 
             apparmor_loaded = bool(docker_probe.get("apparmor_loaded"))
-            if live_flags.get("login") and not live_flags.get("caido"):
+            if live_flags.get("login"):
                 prof_ok, prof_err = ensure_profiles_volume(client_image)
                 if not prof_ok:
                     ctrl._fail_session(
@@ -684,7 +665,7 @@ class SessionSupervisor:
             eff_model = resolve_model(provider, str(live_flags.get("model") or ""))
             ctrl.append_log(
                 "session",
-                f"Запуск контейнеров (провайдер={provider}, модель={eff_model}, изоляция={eff_sec}, сеть_клиента={client_network}, сеть_bash={net_mode}, caido={live_flags.get('caido')}, proxy={live_flags.get('proxy')}, login={live_flags.get('login')})",
+                f"Запуск контейнеров (провайдер={provider}, модель={eff_model}, изоляция={eff_sec}, сеть_клиента={client_network}, сеть_bash={net_mode}, login={live_flags.get('login')})",
             )
 
             net_warnings: list[str] = []
@@ -694,7 +675,6 @@ class SessionSupervisor:
                 base_url=str(live_flags.get("base_url") or ""),
                 api_key_override=key_override,
                 client_network=client_network,
-                warn_caido=bool(live_flags.get("caido") or live_flags.get("proxy")),
                 warnings_out=net_warnings,
             )
             for w in net_warnings:

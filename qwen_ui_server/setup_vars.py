@@ -171,7 +171,7 @@ def validate_setup_request(
     )
     if s_method in MUTATING_METHOD_SET and not mutation_allowed(setup_parsed, scope):
         raise AssessmentInputError(
-            "Для изменяющего setup_request добавьте его URL в раздел «Разрешённые изменения» SCOPE.md."
+            "URL setup_request вне разрешённого scope (раздел «Разрешённые цели» SCOPE.md или некорректный путь)."
         )
 
     raw_extract = raw_setup.get("extract") or {}

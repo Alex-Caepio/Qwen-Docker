@@ -5,10 +5,8 @@ from __future__ import annotations
 from qwen_client.app import cli_main, main
 from qwen_client.config import (
     APP_DIR,
-    CAIDO_MCP_SERVER_PATH,
     DEFAULT_AIMLAPI_MODEL,
     DEFAULT_AIMLAPI_URL,
-    DEFAULT_CAIDO_URL,
     DEFAULT_CLOUD_HISTORY_LIMIT,
     DEFAULT_CLOUD_MAX_TOKENS,
     DEFAULT_CLOUD_MAX_TOOL_STEPS,
@@ -44,13 +42,10 @@ from qwen_client.config import (
     _write_stream_end,
     build_parser,
     decode_utf8_bounded,
-    default_auth_home,
-    default_caido_url,
     format_system_prompt,
     get_client_override,
     set_client_parsed_args,
     show,
-    validate_caido_token_file,
 )
 from qwen_client.history import (
     _compact_history_if_needed,
@@ -104,10 +99,8 @@ from qwen_client.rpc import (
 
 __all__ = [
     "APP_DIR",
-    "CAIDO_MCP_SERVER_PATH",
     "DEFAULT_AIMLAPI_MODEL",
     "DEFAULT_AIMLAPI_URL",
-    "DEFAULT_CAIDO_URL",
     "DEFAULT_CLOUD_HISTORY_LIMIT",
     "DEFAULT_CLOUD_MAX_TOKENS",
     "DEFAULT_CLOUD_MAX_TOOL_STEPS",
@@ -180,8 +173,6 @@ __all__ = [
     "cli_main",
     "close_http_clients",
     "decode_utf8_bounded",
-    "default_auth_home",
-    "default_caido_url",
     "ensure_valid_history_tail",
     "format_mcp_result",
     "format_system_prompt",
@@ -190,5 +181,4 @@ __all__ = [
     "normalize_schema",
     "set_client_parsed_args",
     "show",
-    "validate_caido_token_file",
 ]

@@ -348,7 +348,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       hints.push("Для массового назначения укажите JSON-тело (и при необходимости URL чтения readback_url).");
     }
     if (selected.includes("ssrf_probe")) {
-      hints.push("SSRF-проба проверяет заданный URL-параметр или поле JSON строго на адресах из SCOPE.md.");
+      hints.push("SSRF-проба проверяет заданный URL-параметр или поле JSON на разрешённых HTTP(S)-адресах (или в пределах SCOPE.md, если он задан; cloud metadata заблокированы).");
     }
     if (selected.includes("openapi_inventory")) {
       hints.push("OpenAPI-инвентаризация использует вставленную выше спецификацию или проверяет стандартные пути (/openapi.json).");
@@ -358,7 +358,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       selected.includes("nosql_operator") ||
       selected.includes("mass_assignment")
     ) {
-      hints.push(`Метод ${method} / изменяющая проба требует точного URL в разделе «Разрешённые изменения» SCOPE.md.`);
+      hints.push(`Внимание: метод ${method} / выбранная проба может изменить состояние цели (при запуске через чат без Bypass Permissions потребуется подтверждение).`);
     }
     hintsEl.textContent = hints.join(" ");
   }

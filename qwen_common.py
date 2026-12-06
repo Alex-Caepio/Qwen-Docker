@@ -7,7 +7,6 @@ import os
 import re
 import socket
 import urllib.parse
-from pathlib import Path
 from typing import Iterable, Mapping
 
 VALID_PROVIDERS = ("aimlapi", "openai")
@@ -26,7 +25,6 @@ CURATED_AIMLAPI_MODELS = (
 
 DEFAULT_AIMLAPI_URL = "https://api.aimlapi.com/v1"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
-DEFAULT_CAIDO_URL = "http://127.0.0.1:8080"
 
 DEFAULT_CLOUD_HISTORY_LIMIT = 240000
 HISTORY_LIMIT = DEFAULT_CLOUD_HISTORY_LIMIT
@@ -76,7 +74,6 @@ _SENSITIVE_HEADER_NAMES = frozenset(
         "private-token",
         "x-gitlab-token",
         "x-github-token",
-        "x-caido-token",
         "api-secret",
         "cookie",
         "set-cookie",
@@ -85,7 +82,7 @@ _SENSITIVE_HEADER_NAMES = frozenset(
 _SENSITIVE_KEY_HEADER_PATTERN = (
     "x-api-key|api-key|x-auth-token|x-api-token|x-access-token|"
     "x-secret-key|x-csrf-token|x-xsrf-token|private-token|"
-    "x-gitlab-token|x-github-token|x-caido-token|api-secret"
+    "x-gitlab-token|x-github-token|api-secret"
 )
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;}\]]+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
@@ -390,18 +387,6 @@ def should_send_api_key(url: str) -> bool:
     if scheme == "http" and is_loopback_host(parsed.hostname):
         return True
     return False
-
-
-def normalize_caido_url(
-    raw: str | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> str:
-    """Resolve CAIDO_URL treating empty/whitespace values as DEFAULT_CAIDO_URL."""
-    source = os.environ if env is None else env
-    candidate = raw if raw is not None else source.get("CAIDO_URL", "")
-    cleaned = normalize_base_url(candidate)
-    return cleaned or DEFAULT_CAIDO_URL
 
 
 def resolve_model(
@@ -1233,20 +1218,3 @@ def decode_utf8_bounded(data: bytes, *, truncated: bool = False) -> str:
             if expected > 1 and (n - idx) < expected:
                 buf = buf[:idx]
     return buf.decode("utf-8", errors="replace")
-
-
-def default_auth_home(
-    app_dir: str | Path | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-    state_auth_dir: str | Path = "/state/auth",
-) -> str:
-    """Return auth state directory honoring CAIDO_AUTH_HOME, /state/auth, or <app_dir>/.auth."""
-    environ = os.environ if env is None else env
-    env_home = (environ.get("CAIDO_AUTH_HOME") or "").strip()
-    if env_home:
-        return env_home
-    if Path(state_auth_dir).exists():
-        return str(state_auth_dir)
-    base_dir = Path(app_dir) if app_dir is not None else Path(__file__).resolve().parent
-    return str((base_dir / ".auth").resolve())

@@ -8,7 +8,8 @@ from dataclasses import dataclass
 import ipaddress
 from urllib.parse import SplitResult
 
-from qwen_common import (
+from qwen_common import (  # noqa: F401 - re-exported for callers/tests
+    is_metadata_host_or_ip,
     normalized_url_origin,
     parse_scope_private_ip_opt_ins,
     parse_scope_target_entries,
@@ -21,7 +22,7 @@ from qwen_common import (
 from .constants import MAX_URL_LENGTH
 from .http_client import (
     SSRFBlockedError,
-    classify_ip_address,
+    default_ip_validator,
     parse_ip_literal,
     unwrap_ip_address,
     validate_header_value,
@@ -137,27 +138,19 @@ def _ensure_policy(scope: ScopePolicy | str) -> ScopePolicy:
 
 
 def target_in_scope(target: SplitResult, scope: ScopePolicy | str) -> bool:
-    """Return True if parsed target matches an explicit entry under Allowed Targets."""
+    """Return True if parsed path is safe and optional Allowed Targets allowlist matches (or is empty)."""
+    target_path = target.path or "/"
+    if not safe_url_path(target_path):
+        return False
     policy = _ensure_policy(scope)
+    if not policy.allowed_targets:
+        return True
     return url_in_scope_targets(target, policy.allowed_targets, check_query=True)
 
 
 def mutation_allowed(parsed: SplitResult, scope: ScopePolicy | str) -> bool:
-    """Return True if state-changing probe path has an exact match under Allowed Mutations."""
-    target_path = parsed.path or "/"
-    if not safe_url_path(target_path):
-        return False
-    policy = _ensure_policy(scope)
-    parsed_orig = normalized_url_origin(parsed)
-    for entry in policy.allowed_mutations:
-        entry_path = entry.path or "/"
-        if (
-            normalized_url_origin(entry) == parsed_orig
-            and entry_path == target_path
-            and query_matches_scope(parsed.query, entry.query)
-        ):
-            return True
-    return False
+    """Return True if state-changing request path is safe and within optional target scope."""
+    return target_in_scope(parsed, scope)
 
 
 def parse_private_ip_opt_ins(
@@ -169,62 +162,24 @@ def parse_private_ip_opt_ins(
 
 
 def build_scope_ip_validator(scope: ScopePolicy | str, *targets):
-    """Build a host/IP validator honoring SCOPE.md explicit target literals and opt-ins."""
-    policy = _ensure_policy(scope)
-    optin_hosts = policy.private_optin_hosts
-    optin_nets = policy.private_optin_nets
-    explicit_localhost = False
-    explicit_target_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
-    for target in targets:
-        if target is None:
-            continue
-        host = (target.hostname or "").lower().rstrip(".")
-        if not host:
-            continue
-        if host == "localhost":
-            explicit_localhost = True
-            continue
-        lit = parse_ip_literal(host)
-        if lit is not None and lit[1]:
-            ip_obj = unwrap_ip_address(lit[0])
-            cat, _ = classify_ip_address(str(ip_obj))
-            if cat in ("loopback", "private"):
-                explicit_target_ips.add(ip_obj)
-
-    def _validate(host: str, ip_str: str) -> None:
-        category, ip_obj = classify_ip_address(ip_str)
-        if category == "public":
-            return
-        if category in ("link_local", "multicast", "unspecified", "reserved"):
-            raise SSRFBlockedError(
-                f"Запрос к запрещённому адресу ({category}) заблокирован политикой SSRF."
-            )
-        norm_host = str(host or "").strip().lower().rstrip(".")
-        if category == "loopback" and norm_host == "localhost" and explicit_localhost:
-            return
-        lit = parse_ip_literal(norm_host)
-        if (
-            lit is not None
-            and lit[1]
-            and unwrap_ip_address(lit[0]) == ip_obj
-            and ip_obj in explicit_target_ips
-        ):
-            return
-        if norm_host in optin_hosts or any(ip_obj in net for net in optin_nets):
-            return
-        raise SSRFBlockedError(
-            f"Запрос к локальному/приватному адресу ({category}) для {norm_host} не разрешён в SCOPE.md."
-        )
-
-    return _validate
+    """Return SSRF IP validator allowing public/loopback/private IPs and blocking metadata/reserved."""
+    _ = scope, targets
+    return default_ip_validator
 
 
 def validate_target_ip_literal(parsed: SplitResult, scope: ScopePolicy | str, validator=None) -> None:
-    """Reject disallowed IP literals (including obfuscated forms) before any network call."""
+    """Reject blocked metadata hosts, disallowed IP literals, and obfuscated forms before network."""
     host = (parsed.hostname or "").lower().rstrip(".")
+    stripped = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if is_metadata_host_or_ip(stripped):
+        raise AssessmentInputError(
+            "Запрос к метаданным облака или запрещённому адресу заблокирован политикой SSRF."
+        )
     lit = parse_ip_literal(host)
     if lit is None:
         return
+    if not lit[1]:
+        raise AssessmentInputError("Обфусцированный IP-адрес цели запрещён политикой SSRF.")
     ip_obj = unwrap_ip_address(lit[0])
     check = validator or build_scope_ip_validator(scope, parsed)
     try:

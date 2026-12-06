@@ -10,7 +10,6 @@ from qwen_common import (  # noqa: F401
     CURATED_AIMLAPI_MODELS,
     DEFAULT_AIMLAPI_MODEL,
     DEFAULT_AIMLAPI_URL,
-    DEFAULT_CAIDO_URL,
     DEFAULT_CLOUD_HISTORY_LIMIT,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_OPENAI_URL,
@@ -19,7 +18,6 @@ from qwen_common import (  # noqa: F401
     history_limit_for_provider,
     is_loopback_host,
     normalize_base_url,
-    normalize_caido_url,
     normalize_provider,
     openai_models_url,
     provider_env_key_name,
@@ -34,7 +32,6 @@ from qwen_common import (  # noqa: F401
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
 SCOPE_PATH = BASE_DIR / "SCOPE.md"
-CAIDO_CERT_PATH = BASE_DIR / "caido.crt"
 
 IMAGE_NAME = "qwen-caido:1"
 CLIENT_IMAGE_NAME = "qwen-caido-client:1"
@@ -58,9 +55,7 @@ WATCH_FILES = (
     "qwen_common.py",
     "client.py",
     "shell.py",
-    "caido-check.py",
     "start",
-    "caido.patch",
     "package.json",
     "package-lock.json",
     "qwen_client/__init__.py",
@@ -163,15 +158,6 @@ STATIC_ROUTES: dict[str, tuple[str, str]] = {
 ALLOWED_MODULE_RE = re.compile(r"^[A-Za-z0-9_.-]+\.js$")
 ALLOWED_STYLE_RE = re.compile(r"^[a-z0-9_]+\.css$")
 
-URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
-CODE_LABELED_RE = re.compile(
-    r"(?:code|код)\s*[:=#]\s*([A-Za-z0-9]{3,16}(?:-[A-Za-z0-9]{3,16})*)",
-    re.IGNORECASE,
-)
-CODE_IS_RE = re.compile(
-    r"(?:code|код)(?:\s+is)?\s+([A-Z0-9]{4,12}(?:-[A-Z0-9]{3,12})*)\b"
-)
-CODE_HYPHEN_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 

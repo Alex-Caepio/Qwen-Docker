@@ -103,11 +103,14 @@ def test_json_exposure_and_graphql_schema_do_not_store_values(fake_http):
     assert all(call.headers["Authorization"] == "Bearer hidden-token" for call in fake_http)
 
 
-def test_graphql_post_requires_mutation_grant_and_get_works_read_only(fake_http):
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_api_assessment({"url": URL, "checks": ["graphql_schema"]}, SCOPE)
-    assert fake_http == []
+def test_graphql_post_and_get_work_without_mutation_grant_and_honor_optional_targets(fake_http):
+    # GraphQL POST works with empty SCOPE.md and target-only SCOPE (no ## Разрешённые изменения required)
+    result_no_scope = run_api_assessment({"url": URL, "checks": ["graphql_schema"]}, "")
+    assert result_no_scope["requests"] == len(fake_http) == 4
+    assert fake_http[0].get_method() == "POST"
+    assert result_no_scope["findings"][0]["rule"] == "api.graphql-introspection"
 
+    fake_http.clear()
     result_get = run_api_assessment(
         {"url": URL, "checks": ["graphql_schema"], "request_method": "GET"},
         SCOPE,
@@ -116,10 +119,16 @@ def test_graphql_post_requires_mutation_grant_and_get_works_read_only(fake_http)
     assert all(call.get_method() == "GET" for call in fake_http)
     assert result_get["findings"][0]["rule"] == "api.graphql-introspection"
 
-    english_mutation = f"## allowed targets\n- {URL}\n## allowed mutations\n- {URL}?tenant=acme\n"
+    # Optional ## allowed targets still enforces allowlist when populated
+    english_targets = f"## allowed targets\n- {URL}?tenant=acme\n"
+    with pytest.raises(AssessmentInputError, match="Разрешённые цели"):
+        run_api_assessment(
+            {"url": f"{URL}?id=5&tenant=other", "checks": ["graphql_schema"]},
+            english_targets,
+        )
     result_post = run_api_assessment(
         {"url": f"{URL}?id=5&tenant=acme", "checks": ["graphql_schema"]},
-        english_mutation,
+        english_targets,
     )
     assert result_post["requests"] == 4
     assert len(fake_http) == 7
@@ -127,13 +136,10 @@ def test_graphql_post_requires_mutation_grant_and_get_works_read_only(fake_http)
     assert result_post["findings"][0]["rule"] == "api.graphql-introspection"
 
 
-def test_nosql_probe_requires_exact_mutation_grant_and_preserves_other_fields(fake_http):
+def test_nosql_probe_works_without_mutation_grant_and_preserves_other_fields(fake_http):
     body = '{"filter":{"name":"test"},"safe":"unchanged"}'
     data = {"url": URL, "checks": ["nosql_operator"], "json_body": body, "field": "filter.name"}
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_api_assessment(data, SCOPE)
-    assert fake_http == []
-    result = run_api_assessment(data, MUTATION_SCOPE)
+    result = run_api_assessment(data, SCOPE)
     assert result["requests"] == len(fake_http) == 3
     first, second, third = [json.loads(call.data) for call in fake_http]
     assert first["filter"]["name"] == "test"
@@ -182,7 +188,7 @@ def test_invalid_checks_and_body_fail_before_network(fake_http):
         {"url": URL, "checks": [{"bad": 1}]},
         {"url": URL, "checks": ["json_exposure", "json_exposure"]},
         {"url": URL, "checks": ["nosql_operator"], "json_body": "{}", "field": "q"},
-        {"url": URL, "checks": ["mass_assignment"], "json_body": "{}", "readback_url": READBACK},
+        {"url": URL, "checks": ["mass_assignment"], "json_body": "[]", "readback_url": READBACK},
         {"url": URL, "checks": ["jwt_none"], "authorization": "Bearer invalid"},
         {"url": "https://other.example.org/api/items", "checks": ["json_exposure"]},
     ]
@@ -214,9 +220,20 @@ def test_controller_uses_current_scope_for_api_mode(tmp_path, fake_http):
     controller = AppController(base_dir=tmp_path, token="api-test-token")
     try:
         payload = {"mode": "api", "url": URL, "checks": ["json_exposure"], "authorization": "Bearer tok"}
+        # Missing SCOPE.md permits public target by default
+        status_default, result_default = controller.run_http_assessment(payload)
+        assert status_default == 200
+        assert result_default["requests"] == 1
+        assert len(fake_http) == 1
+
+        # Populated ## Разрешённые цели rejects mismatched target before network
+        controller.scope_path.write_text(
+            "## Разрешённые цели\n- https://other.example.org/\n", encoding="utf-8"
+        )
         status, _ = controller.run_http_assessment(payload)
         assert status == 400
-        assert fake_http == []
+        assert len(fake_http) == 1
+
         controller.scope_path.write_text(SCOPE, encoding="utf-8")
         status, result = controller.run_http_assessment(payload)
         assert status == 200
@@ -345,9 +362,7 @@ def test_jwt_none_unauth_control_mixed_case_post_and_volatile_json(monkeypatch):
         "\r\n"
         '{"ping":1}'
     )
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_api_assessment({"url": URL, "checks": ["jwt_none"], "raw_request": raw_post}, SCOPE)
-    res_post = run_api_assessment({"url": URL, "checks": ["jwt_none"], "raw_request": raw_post}, MUTATION_SCOPE)
+    res_post = run_api_assessment({"url": URL, "checks": ["jwt_none"], "raw_request": raw_post}, SCOPE)
     assert res_post["requests"] == 4
     assert all(c.get_method() == "POST" and c.data == b'{"ping":1}' for c in calls)
     assert all(c.headers["X-csrf-token"] == "tok-csrf" for c in calls)
@@ -1057,13 +1072,10 @@ def test_setup_request_extract_substitution_and_traversal_block(monkeypatch):
         yield Client()
 
     monkeypatch.setattr(api_assessment, "_opener", opener)
-    scope = (
-        "## Разрешённые цели\n- https://staging.example.org/api/\n"
-        "## Разрешённые изменения\n- https://staging.example.org/api/items\n- https://staging.example.org/api/items/42\n"
-    )
+    scope = "## Разрешённые цели\n- https://staging.example.org/api/\n"
 
-    # Setup mutation requires _mutation_allowed
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+    # Optional ## Разрешённые цели still rejects setup_request outside populated allowlist
+    with pytest.raises(AssessmentInputError, match="Разрешённые цели"):
         run_api_assessment(
             {
                 "url": "https://staging.example.org/api/items/{{item_id}}",
@@ -1071,17 +1083,17 @@ def test_setup_request_extract_substitution_and_traversal_block(monkeypatch):
                 "checks": ["mass_assignment"],
                 "json_body": '{"id":"{{item_id}}","name":"ok"}',
                 "setup_request": {
-                    "url": "https://staging.example.org/api/items",
+                    "url": "https://staging.example.org/other/items",
                     "request_method": "POST",
                     "body": '{"name":"seed"}',
                     "extract": {"item_id": "data.id"},
                 },
             },
-            "## Разрешённые цели\n- https://staging.example.org/api/\n",
+            scope,
         )
     assert calls == []
 
-    # Successful setup -> extract -> substitute in url & json_body
+    # Mutating setup_request + PATCH target succeed without ## Разрешённые изменения
     res = run_api_assessment(
         {
             "url": "https://staging.example.org/api/items/{{item_id}}",
@@ -1489,11 +1501,54 @@ def test_live_threading_server_api_assessment_all_checks():
             assert secret not in json.dumps(res_put)
 
 
-def test_p0_ssrf_probe_json_and_form_require_mutation_grant(fake_http):
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+def test_p0_ssrf_probe_json_and_form_work_without_mutation_grant(fake_http):
+    # JSON and form POST ssrf_probe succeed without ## Разрешённые изменения
+    res_json = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "parameter_location": "json",
+            "field": "webhook",
+            "json_body": '{"webhook":"https://example.com"}',
+            "checks": ["ssrf_probe"],
+        },
+        SCOPE,
+    )
+    assert res_json["requests"] >= 1
+    assert all(req.get_method() == "POST" for req in fake_http)
+
+    fake_http.clear()
+    res_post_auto = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "json_body": '{"webhook":"https://example.com"}',
+            "checks": ["ssrf_probe"],
+        },
+        "",
+    )
+    assert res_post_auto["requests"] >= 1
+
+    fake_http.clear()
+    res_form = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "parameter_location": "form",
+            "parameter": "callback",
+            "body": "callback=https://example.com",
+            "checks": ["ssrf_probe"],
+        },
+        SCOPE,
+    )
+    assert res_form["requests"] >= 1
+
+    # Optional ## Разрешённые цели allowlist still rejects out-of-scope mutating ssrf_probe
+    fake_http.clear()
+    with pytest.raises(AssessmentInputError, match="Разрешённые цели"):
         run_api_assessment(
             {
-                "url": URL,
+                "url": "https://other.example.org/api/items",
                 "request_method": "POST",
                 "parameter_location": "json",
                 "field": "webhook",
@@ -1502,33 +1557,9 @@ def test_p0_ssrf_probe_json_and_form_require_mutation_grant(fake_http):
             },
             SCOPE,
         )
-
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_api_assessment(
-            {
-                "url": URL,
-                "request_method": "POST",
-                "json_body": '{"webhook":"https://example.com"}',
-                "checks": ["ssrf_probe"],
-            },
-            SCOPE,
-        )
-
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_api_assessment(
-            {
-                "url": URL,
-                "request_method": "POST",
-                "parameter_location": "form",
-                "parameter": "callback",
-                "body": "callback=https://example.com",
-                "checks": ["ssrf_probe"],
-            },
-            SCOPE,
-        )
-
     assert fake_http == []
 
+    fake_http.clear()
     res_query = run_api_assessment(
         {
             "url": f"{URL}?url=https://example.com/cb",

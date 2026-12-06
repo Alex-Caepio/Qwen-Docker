@@ -38,7 +38,6 @@ import {
   openMobileSidebar,
   openModal,
   openScopeModal,
-  renderCaidoLoginModal,
   syncScopeOriginalContent,
   updateScopeStats,
 } from "./modals.js";
@@ -59,9 +58,7 @@ export function collectFlagsPayload(flags = store.draftFlags) {
     provider,
     model: String(flags.model || "").trim(),
     base_url: String(flags.base_url || "").trim(),
-    caido: Boolean(flags.caido),
     network: Boolean(flags.network),
-    proxy: Boolean(flags.proxy),
     login: Boolean(flags.login),
     security: normalizeSecurityMode(flags.security),
     bypass_permissions: Boolean(flags.bypass_permissions),
@@ -468,34 +465,6 @@ export async function handleScopeSave() {
   }
 }
 
-export async function handleCaidoLoginStart() {
-  if (store.inFlight.caidoStart) return;
-  store.inFlight.caidoStart = true;
-  renderCaidoLoginModal();
-  try {
-    await apiPost("/api/caido-login", {});
-  } catch (err) {
-    showToast(`Ошибка запуска авторизации Caido: ${err.message}`, "error");
-  } finally {
-    store.inFlight.caidoStart = false;
-    renderCaidoLoginModal();
-  }
-}
-
-export async function handleCaidoLoginStop() {
-  if (store.inFlight.caidoStop) return;
-  store.inFlight.caidoStop = true;
-  renderCaidoLoginModal();
-  try {
-    await apiPost("/api/caido-login/stop", {});
-  } catch (err) {
-    showToast(`Ошибка остановки авторизации Caido: ${err.message}`, "error");
-  } finally {
-    store.inFlight.caidoStop = false;
-    renderCaidoLoginModal();
-  }
-}
-
 export function switchDraftProvider(nextProviderRaw) {
   const prevProv = normalizeProvider(store.draftFlags.provider);
   const nextProv = normalizeProvider(nextProviderRaw);
@@ -523,11 +492,6 @@ export function handleGlobalKeydown(ev) {
     if (els.logsModal && !els.logsModal.hidden) {
       ev.preventDefault();
       closeModal(els.logsModal);
-      return;
-    }
-    if (els.caidoLoginModal && !els.caidoLoginModal.hidden) {
-      ev.preventDefault();
-      closeModal(els.caidoLoginModal);
       return;
     }
     if (els.scopeModal && !els.scopeModal.hidden) {
@@ -640,9 +604,7 @@ export function bindEvents() {
       provider,
       model,
       base_url: baseUrl,
-      caido: Boolean(els.flagCaido?.checked),
       network: Boolean(els.flagNetwork?.checked),
-      proxy: Boolean(els.flagProxy?.checked),
       login: Boolean(els.flagLogin?.checked),
       security: normalizeSecurityMode(els.flagSecurity?.value),
     };
@@ -672,9 +634,7 @@ export function bindEvents() {
   });
   els.llmKeyClearBtn?.addEventListener("click", handleLlmKeyClear);
 
-  els.flagCaido?.addEventListener("change", onFlagChange);
   els.flagNetwork?.addEventListener("change", onFlagChange);
-  els.flagProxy?.addEventListener("change", onFlagChange);
   els.flagLogin?.addEventListener("change", onFlagChange);
   els.flagSecurity?.addEventListener("change", onFlagChange);
   els.flagBypass?.addEventListener("change", () => {
@@ -734,19 +694,6 @@ export function bindEvents() {
       els.composerInput.focus();
     });
   });
-
-  const openCaidoModal = () => openModal(els.caidoLoginModal);
-  els.openCaidoLoginBtn?.addEventListener("click", openCaidoModal);
-  els.inlineCaidoLoginBtn?.addEventListener("click", openCaidoModal);
-  els.caidoLoginStartBtn?.addEventListener("click", handleCaidoLoginStart);
-  els.caidoLoginStopBtn?.addEventListener("click", handleCaidoLoginStop);
-  els.caidoLoginRefreshBtn?.addEventListener("click", handleRefreshHealth);
-  els.caidoCopyUrlBtn?.addEventListener("click", () =>
-    copyText(store.state.caido_login.url || "", els.caidoCopyUrlBtn)
-  );
-  els.caidoCopyCodeBtn?.addEventListener("click", () =>
-    copyText(store.state.caido_login.code || "", els.caidoCopyCodeBtn)
-  );
 
   els.openLogsBtn?.addEventListener("click", () => openModal(els.logsModal));
   els.logsCopyBtn?.addEventListener("click", () => {

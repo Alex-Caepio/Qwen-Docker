@@ -19,9 +19,11 @@ from typing import Callable
 
 from qwen_common import (  # noqa: F401 - shared primitives & backward-compatible re-exports
     SENSITIVE_HEADER_MARKERS as _SENSITIVE_HEADER_MARKERS,
+    SSRF_BLOCKED_CATEGORIES,
     _SENSITIVE_HEADER_NAMES,
     classify_ip_address as _common_classify_ip_address,
     is_loopback_host,
+    is_metadata_host_or_ip,
     is_sensitive_header_name,
     parse_ip_literal,
     should_send_api_key,
@@ -32,7 +34,7 @@ from qwen_common import (  # noqa: F401 - shared primitives & backward-compatibl
 
 
 class SSRFBlockedError(ValueError):
-    """Raised when a target resolves to or specifies a blocked non-public IP."""
+    """Raised when a target matches a blocked SSRF metadata/non-routable IP or obfuscated IP literal."""
 
 
 class RequestCancelledError(OSError):
@@ -106,7 +108,6 @@ SENSITIVE_CUSTOM_HEADERS = frozenset(
         "private-token",
         "x-gitlab-token",
         "x-github-token",
-        "x-caido-token",
         "api-secret",
     }
 )
@@ -192,12 +193,39 @@ def classify_ip_address(
         raise SSRFBlockedError("Некорректный IP-адрес цели.") from exc
 
 
+def is_local_or_private_http_host(hostname: str | None) -> bool:
+    """Return True for loopback hosts and explicit non-obfuscated private/loopback IP literals."""
+    if is_loopback_host(hostname):
+        return True
+    norm = strip_host_brackets_and_zone(hostname or "")
+    if not norm or is_metadata_host_or_ip(norm):
+        return False
+    lit = parse_ip_literal(norm)
+    if lit is None or not lit[1]:
+        return False
+    try:
+        category, _ = classify_ip_address(str(unwrap_ip_address(lit[0])))
+    except SSRFBlockedError:
+        return False
+    return category in ("loopback", "private")
+
+
 def default_ip_validator(host: str, ip_str: str) -> None:
-    """Fail-closed validator that allows only public globally routable IPs."""
-    category, _ = classify_ip_address(ip_str)
-    if category != "public":
+    """SSRF validator allowing public/loopback/private IPs while blocking metadata/reserved/multicast."""
+    norm_host = strip_host_brackets_and_zone(host)
+    if is_metadata_host_or_ip(norm_host):
         raise SSRFBlockedError(
-            f"Запрос к непубличному адресу ({category}) заблокирован политикой SSRF."
+            "Запрос к метаданным облака или запрещённому адресу заблокирован политикой SSRF."
+        )
+    lit = parse_ip_literal(norm_host)
+    if lit is not None and not lit[1]:
+        raise SSRFBlockedError(
+            "Обфусцированный IP-адрес цели заблокирован политикой SSRF."
+        )
+    category, _ = classify_ip_address(ip_str)
+    if category in SSRF_BLOCKED_CATEGORIES or category not in ("public", "loopback", "private"):
+        raise SSRFBlockedError(
+            f"Запрос к запрещённому адресу ({category}) заблокирован политикой SSRF."
         )
 
 

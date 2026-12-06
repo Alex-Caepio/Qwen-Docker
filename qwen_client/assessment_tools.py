@@ -188,7 +188,7 @@ TOOL_DEFINITIONS = {
                 "Запустить выбранные активные проверки указанного пользователем URL. "
                 "Сервер проверяет SCOPE.md и лимиты. Режим http: scenarios и при проверке параметров parameter; "
                 "поддерживаются GET/POST/PUT/PATCH/DELETE, body/content_type и parameter_location json/form, custom_headers, "
-                "raw_request для копии запроса Caido, setup_request для предзапроса с извлечением переменных. "
+                "raw_request для сырого HTTP-запроса, setup_request для предзапроса с извлечением переменных. "
                 "Режим access: access_kind (object/function), учётные записи owner/other (с отдельными url/method/body/raw_request), "
                 "other_url, include_unauth, verb_tampering. "
                 "Режим api: checks (включая rate_limit, ssrf_probe, openapi_inventory), json_body/field, readback_url, "

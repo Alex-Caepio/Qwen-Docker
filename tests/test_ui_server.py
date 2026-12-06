@@ -41,7 +41,6 @@ from qwen_ui_server import (
 )
 from qwen_ui_server.docker_ops import (
     SessionResources,
-    build_caido_login_cmd,
     build_child_env,
     build_client_container_cmd,
     build_shell_container_cmd,
@@ -50,11 +49,10 @@ from qwen_ui_server.docker_ops import (
 )
 from qwen_ui_server.host_probe import (
     _acl_grants_uid_read,
-    check_caido_cert_readable,
     ensure_scope_file,
 )
 from qwen_ui_server import docker_probe, llm_probe
-from qwen_ui_server.llm_probe import fetch_llm_models, probe_caido, probe_llm
+from qwen_ui_server.llm_probe import fetch_llm_models, probe_llm
 
 
 class _FakeProc:
@@ -100,7 +98,7 @@ class _FakeProc:
 
 @pytest.fixture
 def isolated_controller(tmp_path):
-    """Create an AppController isolated from repo SCOPE.md/caido.crt, serving real web/."""
+    """Create an AppController isolated from repo SCOPE.md, serving real web/."""
     ctrl = AppController(base_dir=tmp_path, token="test-secret-token")
     ctrl.web_dir = REPO_ROOT / "web"
     try:
@@ -343,7 +341,7 @@ class TestSsrfRedirectsAndValidation:
             )
             assert r_post_http.status_code == 400
 
-    def test_strict_flag_api_key_and_caido_url_validation(self, isolated_controller, monkeypatch):
+    def test_strict_flag_and_api_key_validation(self, isolated_controller):
         # Non-latin1 or whitespace API key rejected
         st, _ = isolated_controller.set_api_key("ключ-не-ascii")
         assert st == 400
@@ -351,14 +349,8 @@ class TestSsrfRedirectsAndValidation:
         assert st2 == 400
 
         # String "false" must NOT coerce to True in start_session
-        ok, err = isolated_controller.start_session({"caido": "false"})  # type: ignore[dict-item]
+        ok, err = isolated_controller.start_session({"network": "false"})  # type: ignore[dict-item]
         assert not ok and err
-
-        # probe_caido validates CAIDO_URL and rejects file://
-        monkeypatch.setenv("CAIDO_URL", "file:///etc/passwd")
-        caido_res = probe_caido(isolated_controller.caido_cert_path, {"ok": False})
-        assert not caido_res["ok"]
-        assert "Некорректный CAIDO_URL" in caido_res["detail"]
 
 
 class TestConcurrencyLifecycleAndSse:
@@ -550,25 +542,19 @@ class TestConcurrencyLifecycleAndSse:
         assert st_byp == 500
         assert isolated_controller.get_state()["session"]["flags"]["bypass_permissions"] is False
 
-    def test_active_provider_only_keys_xauth_caido_crt_and_caido_login_parsing(
+    def test_active_provider_only_keys_and_xauth(
         self, isolated_controller, tmp_path, monkeypatch
     ):
-        """Env key isolation, QWEN_XAUTH/caido.crt validation, and caido-login URL parsing."""
+        """Env key isolation and QWEN_XAUTH validation."""
         xauth_file = tmp_path / "xauth.cookie"
         xauth_file.write_text("cookie", encoding="utf-8")
         os.chmod(xauth_file, 0o644)
         monkeypatch.setenv("QWEN_XAUTH", str(xauth_file))
         monkeypatch.setenv("DISPLAY", ":99")
 
-        cert = tmp_path / "caido.crt"
-        cert.write_text("CERT", encoding="utf-8")
-        os.chmod(cert, 0o600)  # Unreadable by UID 10001
-
-        logs = []
         cmd_aiml_rpc = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=cert,
             client_name="c1",
             ipc_vol="v1",
             flags={"provider": "aimlapi", "login": True, "security": "seccomp"},
@@ -576,18 +562,14 @@ class TestConcurrencyLifecycleAndSse:
             apparmor_enabled=False,
             selinux_enforcing=True,
             client_image=CLIENT_IMAGE_NAME,
-            log_fn=lambda s, m: logs.append(m),
         )
         assert "AIMLAPI_API_KEY" not in cmd_aiml_rpc
         assert "OPENAI_API_KEY" not in cmd_aiml_rpc
         assert f"{xauth_file}:/xauth:ro,z" in cmd_aiml_rpc
-        assert "/ca.crt" not in " ".join(cmd_aiml_rpc)  # 0600 caido.crt skipped with warning
-        assert any("caido.crt" in m for m in logs)
 
         cmd_aiml_env = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=cert,
             client_name="c1-env",
             ipc_vol="v1",
             flags={"provider": "aimlapi", "login": True, "security": "seccomp"},
@@ -603,7 +585,6 @@ class TestConcurrencyLifecycleAndSse:
         cmd_openai = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=cert,
             client_name="c2",
             ipc_vol="v2",
             flags={"provider": "openai", "login": False, "security": "seccomp"},
@@ -622,7 +603,6 @@ class TestConcurrencyLifecycleAndSse:
             build_client_container_cmd(
                 base_dir=REPO_ROOT,
                 scope_path=tmp_path / "SCOPE.md",
-                caido_cert_path=cert,
                 client_name="c-bad",
                 ipc_vol="v-bad",
                 flags={"provider": "ollama", "login": False, "security": "seccomp"},
@@ -642,7 +622,6 @@ class TestConcurrencyLifecycleAndSse:
         build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "missing.crt",
             client_name="c3",
             ipc_vol="v3",
             flags={"provider": "aimlapi", "login": True, "security": "seccomp"},
@@ -653,14 +632,6 @@ class TestConcurrencyLifecycleAndSse:
             log_fn=lambda s, m: headless_logs.append(m),
         )
         assert any("headless" in m.lower() for m in headless_logs)
-
-        # caido-login URL refinement & user_code preservation
-        isolated_controller._parse_caido_login_text(
-            "Open https://dashboard.caido.io/oauth?user_code=ABCD-1234"
-        )
-        assert isolated_controller.get_state()["caido_login"]["code"] == "ABCD-1234"
-        isolated_controller._parse_caido_login_text("Some unrelated text WXYZ-9999 here")
-        assert isolated_controller.get_state()["caido_login"]["code"] == "ABCD-1234"
 
     def test_shutdown_terminates_build_proc_and_refresh_health_checks_staleness(
         self, isolated_controller, monkeypatch
@@ -693,7 +664,6 @@ class TestConcurrencyLifecycleAndSse:
 
         monkeypatch.setattr(isolated_controller, "_probe_llm", slow_probe)
         monkeypatch.setattr(isolated_controller, "_probe_docker", lambda: {"ok": False, "detail": "skip"})
-        monkeypatch.setattr(isolated_controller, "_probe_caido", lambda _d: {"ok": False, "detail": "skip"})
         health = isolated_controller.refresh_health()
         assert health["llm"].get("detail") != "stale"
 
@@ -756,109 +726,6 @@ class TestStage1Hardening:
         cleanup_session_resources(fake_proc, None, None, None)
         assert fake_proc.stdin.closed
         assert fake_proc.stderr.closed
-
-    def test_caido_login_abort_releases_lock_before_docker_rm_and_caps_buffer(
-        self, isolated_controller, monkeypatch
-    ):
-        lock_acquirable = []
-        popen_entered = threading.Event()
-        release_popen = threading.Event()
-
-        def fake_rm(name, timeout=5.0):
-            acquired = False
-            done = threading.Event()
-
-            def _probe():
-                nonlocal acquired
-                acquired = isolated_controller._lock.acquire(blocking=False)
-                if acquired:
-                    isolated_controller._lock.release()
-                done.set()
-
-            th = threading.Thread(target=_probe)
-            th.start()
-            done.wait(timeout=1.0)
-            lock_acquirable.append(acquired)
-            return True, ""
-
-        class _FakeStdout:
-            def __init__(self):
-                self.closed = False
-                self._chunks = [b"A" * 70000, b"\nOpen https://dashboard.caido.io/oauth?user_code=TEST-9999\n"]
-
-            def read(self, _n):
-                if self._chunks:
-                    return self._chunks.pop(0)
-                return b""
-
-            def close(self):
-                self.closed = True
-
-        class _FakeLoginProc:
-            def __init__(self, *a, **kw):
-                self.stdout = _FakeStdout()
-                self.terminated = False
-                self.waited = False
-                popen_entered.set()
-                release_popen.wait(timeout=2.0)
-
-            def terminate(self):
-                self.terminated = True
-
-            def wait(self, timeout=None):
-                self.waited = True
-                return 0
-
-            def kill(self):
-                pass
-
-        created_procs = []
-
-        def fake_popen(*a, **kw):
-            p = _FakeLoginProc(*a, **kw)
-            created_procs.append(p)
-            return p
-
-        monkeypatch.setattr("qwen_ui_server.controller.docker_rm_force", fake_rm)
-        monkeypatch.setattr(subprocess, "Popen", fake_popen)
-        monkeypatch.setattr(isolated_controller, "refresh_health", lambda: {})
-
-        st, _ = isolated_controller.start_caido_login()
-        assert st == 200
-        assert popen_entered.wait(timeout=2.0)
-        # Advance _login_gen before Popen returns so _run_caido_login_thread aborts early.
-        isolated_controller.stop_caido_login()
-        release_popen.set()
-
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and (
-            not created_procs or not created_procs[0].stdout.closed
-        ):
-            time.sleep(0.01)
-
-        assert len(lock_acquirable) == 2 and all(lock_acquirable)
-        assert created_procs and created_procs[0].terminated
-        assert created_procs[0].waited
-        assert created_procs[0].stdout.closed
-
-        # Also test bounded line buffering on long output without newlines.
-        release_popen.set()
-        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeLoginProc(*a, **kw))
-        st2, _ = isolated_controller.start_caido_login()
-        assert st2 == 200
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            state = isolated_controller.get_state()
-            if not state["caido_login"]["running"] and state["caido_login"]["code"] == "TEST-9999":
-                break
-            time.sleep(0.01)
-        state = isolated_controller.get_state()
-        assert state["caido_login"]["code"] == "TEST-9999"
-        assert any("...[truncated]" in entry["text"] for entry in state["logs"])
-
-        isolated_controller.shutdown()
-        st_after_shutdown, _ = isolated_controller.start_caido_login()
-        assert st_after_shutdown == 503
 
     def test_approval_deny_and_error_clear_waiting_approval_phase(self, isolated_controller):
         class _RecordingPipe:
@@ -1029,11 +896,6 @@ class TestStage1Hardening:
             "_probe_docker",
             lambda: {"ok": False, "detail": "skip"},
         )
-        monkeypatch.setattr(
-            isolated_controller,
-            "_probe_caido",
-            lambda _d: {"ok": False, "detail": "skip"},
-        )
         refreshed = isolated_controller.refresh_health()["llm"]
         assert refreshed["api_keys_set"] == {"aimlapi": True, "openai": True}
         assert refreshed["key_sources"] == {"aimlapi": "session", "openai": "session"}
@@ -1127,31 +989,6 @@ class TestStage1Hardening:
         finally:
             isolated_controller.remove_subscriber(q)
 
-    def test_probe_caido_redacts_url_credentials_from_errors(
-        self, isolated_controller, monkeypatch
-    ):
-        monkeypatch.setenv(
-            "CAIDO_URL",
-            "http://alice:supersecretpass@127.0.0.1:1/?token=secretquery",
-        )
-
-        class _BoomOpener:
-            def open(self, req, timeout=2.0):
-                raise OSError(
-                    "connect failed for http://alice:supersecretpass@127.0.0.1:1/?token=secretquery pass=supersecretpass"
-                )
-
-        monkeypatch.setattr(
-            "qwen_ui_server.docker_probe.build_safe_opener",
-            lambda *args: _BoomOpener(),
-        )
-        res = probe_caido(isolated_controller.caido_cert_path, {"ok": False})
-        assert not res["ok"]
-        assert "supersecretpass" not in res["url"]
-        assert "secretquery" not in res["url"]
-        assert "supersecretpass" not in res["detail"]
-        assert "secretquery" not in res["detail"]
-
     def test_http_get_500_logs_traceback_without_leaking_query_token(
         self, running_server, monkeypatch, capsys
     ):
@@ -1192,7 +1029,6 @@ class TestStage2SecurityHardening:
         cmd = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-def",
             ipc_vol="v-def",
             flags={"provider": "aimlapi", "security": "seccomp"},
@@ -1246,7 +1082,6 @@ class TestStage2SecurityHardening:
         cmd = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-url",
             ipc_vol="v-url",
             flags={
@@ -1263,14 +1098,13 @@ class TestStage2SecurityHardening:
         assert cmd[url_idx + 1] == "https://custom.invalid:8443/v1"
 
     def test_conditional_state_mounts_and_qwen_profiles_init(self, tmp_path, monkeypatch):
-        # Neither caido nor login -> tmpfs /state only
+        # login=False -> tmpfs /state only
         cmd_anon = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-anon",
             ipc_vol="v1",
-            flags={"provider": "aimlapi", "caido": False, "login": False, "security": "seccomp"},
+            flags={"provider": "aimlapi", "login": False, "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -1280,14 +1114,13 @@ class TestStage2SecurityHardening:
         assert "qwen-profiles:/state/profiles" not in cmd_anon
         assert "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m" in cmd_anon
 
-        # login without caido -> tmpfs /state + qwen-profiles:/state/profiles
+        # login=True -> tmpfs /state + qwen-profiles:/state/profiles
         cmd_login = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-login",
             ipc_vol="v2",
-            flags={"provider": "aimlapi", "caido": False, "login": True, "security": "seccomp"},
+            flags={"provider": "aimlapi", "login": True, "security": "seccomp"},
             apparmor_loaded=False,
             apparmor_enabled=False,
             selinux_enforcing=False,
@@ -1296,31 +1129,6 @@ class TestStage2SecurityHardening:
         assert "qwen-state:/state" not in cmd_login
         assert "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m" in cmd_login
         assert "qwen-profiles:/state/profiles" in cmd_login
-
-        # caido enabled -> qwen-state:/state
-        cmd_caido = build_client_container_cmd(
-            base_dir=REPO_ROOT,
-            scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
-            client_name="c-caido",
-            ipc_vol="v3",
-            flags={"provider": "aimlapi", "caido": True, "login": False, "security": "seccomp"},
-            apparmor_loaded=False,
-            apparmor_enabled=False,
-            selinux_enforcing=False,
-            client_image=CLIENT_IMAGE_NAME,
-        )
-        assert "qwen-state:/state" in cmd_caido
-
-        # build_caido_login_cmd preserves qwen-state:/state
-        cmd_cl = build_caido_login_cmd(
-            base_dir=REPO_ROOT,
-            caido_cert_path=tmp_path / "caido.crt",
-            name="cl-1",
-            selinux_enforcing=False,
-            client_image=CLIENT_IMAGE_NAME,
-        )
-        assert "qwen-state:/state" in cmd_cl
 
         # ensure_profiles_volume creates and chowns 10001:10001 when missing
         calls = []
@@ -1345,7 +1153,6 @@ class TestStage2SecurityHardening:
             build_client_container_cmd(
                 base_dir=REPO_ROOT,
                 scope_path=tmp_path / "SCOPE.md",
-                caido_cert_path=tmp_path / "caido.crt",
                 client_name="c-aa",
                 ipc_vol="v-aa",
                 flags={"provider": "aimlapi", "security": "auto", "require_apparmor": True},
@@ -1384,7 +1191,6 @@ class TestStage2SecurityHardening:
         build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-warn",
             ipc_vol="v-w",
             flags={"provider": "aimlapi", "security": "auto", "require_apparmor": False},
@@ -1474,10 +1280,6 @@ class TestStage2SecurityHardening:
         xauth_file.write_text("cookie", encoding="utf-8")
         os.chmod(xauth_file, 0o600)
 
-        cert_file = tmp_path / "caido.crt"
-        cert_file.write_text("CERT", encoding="utf-8")
-        os.chmod(cert_file, 0o600)
-
         scope_file = tmp_path / "SCOPE.md"
         scope_file.write_text("scope", encoding="utf-8")
         os.chmod(scope_file, 0o600)
@@ -1495,9 +1297,6 @@ class TestStage2SecurityHardening:
         xp, _, warns = validate_xauth_env(str(xauth_file), ":99")
         assert xp == str(xauth_file)
         assert not any("o+r" in w for w in warns)
-
-        cert_ok, cert_msg = check_caido_cert_readable(cert_file)
-        assert cert_ok and cert_msg == ""
 
         ensure_scope_file(scope_file)
         assert (scope_file.stat().st_mode & 0o777) == 0o600
@@ -1757,11 +1556,6 @@ class TestStage3ReliabilityAndPerf:
             stored_tool = json.loads(ev_json)["message"]
             assert len(stored_tool["content"]) == MAX_TOOL_OUTPUT_CHARS
             assert stored_tool["content"].endswith("...[вывод инструмента обрезан]")
-
-            ctrl._parse_caido_login_text("Visit https://auth.caido.io/?user_code=XYZZ-1234")
-            ev_name, ev_json = q.get(timeout=1.0)
-            assert ev_name == "caido_login"
-            assert json.loads(ev_json)["caido_login"]["code"] == "XYZZ-1234"
         finally:
             ctrl.remove_subscriber(q)
 
@@ -1938,10 +1732,10 @@ class TestStage3ReliabilityAndPerf:
         assert "sk-rotated-handoff" not in scrubbed
         assert "sk-boot-999" not in scrubbed
 
-    def test_refresh_health_coalescing_parallel_caido_cached_token_and_build_guards(
+    def test_refresh_health_coalescing_and_build_guards(
         self, isolated_controller, monkeypatch
     ):
-        probe_calls = {"docker": 0, "llm": 0, "token": 0, "caido_http": 0}
+        probe_calls = {"docker": 0, "llm": 0}
         entered_probe = threading.Event()
         release_probe = threading.Event()
 
@@ -1978,25 +1772,8 @@ class TestStage3ReliabilityAndPerf:
                 "detail": "ok",
             }
 
-        def fake_caido_http(_cert_path):
-            probe_calls["caido_http"] += 1
-            return {
-                "valid": True,
-                "reachable": True,
-                "reach_err": "",
-                "url": "http://127.0.0.1:8080",
-                "cert_exists": False,
-                "cert_warn": "",
-            }
-
-        def fake_check_token(_docker_info):
-            probe_calls["token"] += 1
-            return True
-
         monkeypatch.setattr(isolated_controller, "_probe_docker", fake_docker)
         monkeypatch.setattr(isolated_controller, "_probe_llm", slow_llm)
-        monkeypatch.setattr("qwen_ui_server.controller.probe_caido_http", fake_caido_http)
-        monkeypatch.setattr(isolated_controller, "check_caido_token_exists", fake_check_token)
 
         waiters_ready = threading.Event()
         waiter_count = {"n": 0}
@@ -2027,23 +1804,9 @@ class TestStage3ReliabilityAndPerf:
 
         assert len(results) == 3
         assert "ollama" not in results[0]
+        assert "caido" not in results[0]
         assert probe_calls["docker"] == 1
         assert probe_calls["llm"] == 1
-        assert probe_calls["caido_http"] == 1
-        assert probe_calls["token"] == 1
-        assert results[0]["caido"]["token_exists"] is True
-
-        # Second refresh reuses cached Caido token within TTL
-        isolated_controller.refresh_health()
-        assert probe_calls["llm"] == 2
-        assert probe_calls["caido_http"] == 2
-        assert probe_calls["token"] == 1
-
-        # Cache invalidated once caido_token_cache cleared
-        with isolated_controller._lock:
-            isolated_controller._caido_token_cache = None
-        isolated_controller.refresh_health()
-        assert probe_calls["token"] == 2
 
         # start_build blocked during active session or shutdown
         with isolated_controller._lock:
@@ -2123,12 +1886,10 @@ class TestStage4DecompositionAndApiPolish:
         assert not hasattr(AppController, "add_subscriber")
         assert isinstance(isolated_controller._event_bus, EventBus)
         assert ui_server.probe_docker is docker_probe.probe_docker
-        assert ui_server.probe_caido is docker_probe.probe_caido
-        assert llm_probe.probe_caido is docker_probe.probe_caido
         assert llm_probe.probe_docker is docker_probe.probe_docker
         assert "requirements-shell.txt" in ui_server.WATCH_FILES
 
-    def test_build_shell_and_caido_login_container_commands(self, tmp_path):
+    def test_build_shell_container_commands(self, tmp_path):
         (tmp_path / "seccomp.json").write_text("{}", encoding="utf-8")
         shell_cmd = build_shell_container_cmd(
             shell_name="sh-1",
@@ -2156,35 +1917,6 @@ class TestStage4DecompositionAndApiPolish:
             base_dir=tmp_path,
         )
         assert not any(str(a).startswith("seccomp=") for a in shell_cmd_plain)
-
-        cert = tmp_path / "caido.crt"
-        cert.write_text("CERT", encoding="utf-8")
-        os.chmod(cert, 0o644)
-        login_cmd = build_caido_login_cmd(
-            base_dir=tmp_path,
-            caido_cert_path=cert,
-            name="cl-test",
-            selinux_enforcing=True,
-            client_image=CLIENT_IMAGE_NAME,
-        )
-        assert "--caido-login" in login_cmd
-        assert "qwen-state:/state" in login_cmd
-        assert f"{cert}:/ca.crt:ro,z" in login_cmd
-        assert login_cmd[login_cmd.index("--network") + 1] == "bridge"
-        assert "--add-host=host.docker.internal:host-gateway" in login_cmd
-        assert login_cmd[login_cmd.index("--cap-drop") + 1] == "ALL"
-        assert f"seccomp={tmp_path / 'seccomp.json'}" in login_cmd
-
-        login_cmd_host = build_caido_login_cmd(
-            base_dir=tmp_path,
-            caido_cert_path=cert,
-            name="cl-host",
-            selinux_enforcing=False,
-            client_image=CLIENT_IMAGE_NAME,
-            client_network="host",
-        )
-        assert login_cmd_host[login_cmd_host.index("--network") + 1] == "host"
-        assert "--add-host=host.docker.internal:host-gateway" not in login_cmd_host
 
     def test_styles_static_routing_and_traversal_rejection(
         self, running_server, tmp_path, monkeypatch
@@ -2248,10 +1980,6 @@ class TestStage4DecompositionAndApiPolish:
                 return 0
 
         monkeypatch.setattr("qwen_ui_server.runners.subprocess.Popen", _FakeBuildProc)
-        monkeypatch.setattr(
-            "qwen_ui_server.runners.resolve_runtime_images",
-            lambda: (CLIENT_IMAGE_NAME, SHELL_IMAGE_NAME),
-        )
         orig_refresh = ctrl.refresh_health
 
         def _fake_refresh():
@@ -2452,7 +2180,6 @@ class TestWave1P0BackendFixes:
 
         monkeypatch.delenv("QWEN_CLIENT_NETWORK", raising=False)
         monkeypatch.delenv("OLLAMA_URL", raising=False)
-        monkeypatch.delenv("CAIDO_URL", raising=False)
         assert resolve_client_network() == "bridge"
         assert rewrite_loopback_url_for_bridge("http://127.0.0.1:11434/v1") == (
             "http://host.docker.internal:11434/v1",
@@ -2466,7 +2193,6 @@ class TestWave1P0BackendFixes:
         cmd_bridge = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-br",
             ipc_vol="v-br",
             flags={
@@ -2486,7 +2212,6 @@ class TestWave1P0BackendFixes:
         cmd_host_flag = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-host",
             ipc_vol="v-host",
             flags={
@@ -2515,7 +2240,7 @@ class TestWave1P0BackendFixes:
         assert "OLLAMA_URL" not in env_bridge
         assert "LLM_NUM_CTX" not in env_bridge
         assert "LLM_NUM_PREDICT" not in env_bridge
-        assert env_bridge["CAIDO_URL"] == "http://host.docker.internal:8080"
+        assert "CAIDO_URL" not in env_bridge
         assert env_bridge["LLM_BASE_URL"] == "http://host.docker.internal:8000/v1"
         assert "OLLAMA_URL" not in os.environ
         assert warnings
@@ -2562,38 +2287,6 @@ class TestWave1P0BackendFixes:
         )
         monkeypatch.setenv("QWEN_IMAGE", "single-custom:9")
         assert BuildRunner.build_plan() == ((None, "single-custom:9"),)
-
-    def test_check_caido_token_exists_distinguishes_absent_from_docker_errors(
-        self, isolated_controller, monkeypatch
-    ):
-        outcomes = iter(
-            [
-                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=0, stdout="", stderr="")),
-                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=1, stdout="", stderr="")),
-                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=125, stdout="", stderr="docker daemon error")),
-                (types.SimpleNamespace(returncode=0, stdout="", stderr=""), types.SimpleNamespace(returncode=1, stdout="", stderr="docker: error response from daemon")),
-            ]
-        )
-
-        def fake_run(cmd, **kw):
-            vol_res, test_res = next(outcomes) if cmd[:3] == ["docker", "volume", "inspect"] else (None, None)
-            if cmd[:3] == ["docker", "volume", "inspect"]:
-                fake_run._pending = test_res
-                return vol_res
-            return fake_run._pending
-
-        fake_run._pending = None
-        monkeypatch.setattr("qwen_ui_server.docker_probe.subprocess.run", fake_run)
-
-        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is True
-        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is False
-        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is None
-        assert docker_probe.check_caido_token_exists({"ok": True, "image_exists": True}, image_name=CLIENT_IMAGE_NAME) is None
-
-        # When token probe returns None, _cached_caido_token_exists must not cache False
-        monkeypatch.setattr(isolated_controller, "check_caido_token_exists", lambda _d: None)
-        assert isolated_controller._cached_caido_token_exists({"ok": True, "client_image": CLIENT_IMAGE_NAME}) is None
-        assert isolated_controller._caido_token_cache is None
 
     def test_build_and_start_session_mutual_exclusion_and_abort_volume_cleanup(
         self, isolated_controller, monkeypatch
@@ -2899,7 +2592,6 @@ class TestWave2Fixes:
         cmd = docker_ops.build_client_container_cmd(
             base_dir=tmp_path,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "ca.crt",
             client_name="c1",
             ipc_vol="qwen-ipc-1",
             flags={"network": False, "security": "docker"},
@@ -3179,7 +2871,7 @@ class TestWave2Fixes:
         finally:
             isolated_controller.remove_subscriber(q)
 
-    def test_refresh_health_per_provider_keys_and_parallel_token_probe(
+    def test_refresh_health_per_provider_keys_and_parallel_probes(
         self, isolated_controller, monkeypatch
     ):
         monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
@@ -3187,14 +2879,14 @@ class TestWave2Fixes:
         st_k, _ = isolated_controller.set_api_key("sk-aiml-wave2-9999", provider="aimlapi")
         assert st_k == 200
 
-        caido_started = threading.Event()
-        token_checked = threading.Event()
-        release_caido = threading.Event()
+        docker_started = threading.Event()
+        llm_checked = threading.Event()
+        release_docker = threading.Event()
 
-        monkeypatch.setattr(
-            isolated_controller,
-            "_probe_docker",
-            lambda: {
+        def blocking_docker():
+            docker_started.set()
+            assert release_docker.wait(timeout=2.0)
+            return {
                 "ok": True,
                 "image": CLIENT_IMAGE_NAME,
                 "client_image": CLIENT_IMAGE_NAME,
@@ -3209,12 +2901,13 @@ class TestWave2Fixes:
                 "rootless": False,
                 "building": False,
                 "detail": "ok",
-            },
-        )
-        monkeypatch.setattr(
-            isolated_controller,
-            "_probe_llm",
-            lambda **_kw: {
+            }
+
+        def concurrent_llm(**_kw):
+            assert docker_started.wait(timeout=2.0)
+            llm_checked.set()
+            release_docker.set()
+            return {
                 "ok": True,
                 "provider": "aimlapi",
                 "url": "https://api.aimlapi.com/v1",
@@ -3222,34 +2915,14 @@ class TestWave2Fixes:
                 "api_key_set": True,
                 "key_source": "session",
                 "detail": "ok",
-            },
-        )
-
-        def blocking_caido_http(_cert):
-            caido_started.set()
-            assert release_caido.wait(timeout=2.0)
-            return {
-                "valid": True,
-                "reachable": True,
-                "reach_err": "",
-                "url": "http://127.0.0.1:8080",
-                "cert_exists": False,
-                "cert_warn": "",
             }
 
-        def concurrent_token(_docker_info):
-            assert caido_started.wait(timeout=2.0)
-            token_checked.set()
-            release_caido.set()
-            return True
-
-        monkeypatch.setattr("qwen_ui_server.controller.probe_caido_http", blocking_caido_http)
-        monkeypatch.setattr(isolated_controller, "check_caido_token_exists", concurrent_token)
+        monkeypatch.setattr(isolated_controller, "_probe_docker", blocking_docker)
+        monkeypatch.setattr(isolated_controller, "_probe_llm", concurrent_llm)
 
         health = isolated_controller.refresh_health()
-        assert token_checked.is_set()
-        assert set(health.keys()) == {"llm", "caido", "docker"}
-        assert health["caido"]["token_exists"] is True
+        assert llm_checked.is_set()
+        assert set(health.keys()) == {"llm", "docker"}
         assert health["llm"]["api_key_set"] is True
         assert health["llm"]["key_source"] == "session"
         assert health["llm"]["api_keys_set"] == {"aimlapi": True, "openai": False}
@@ -3278,66 +2951,12 @@ class TestWave2Fixes:
             llm_probe.http_get_json(FailOpener(), "http://127.0.0.1:8000/v1/models")  # type: ignore[arg-type]
         assert closed["done"] is True
 
-    def test_caido_login_runner_incremental_utf8_and_oauth_url(
-        self, isolated_controller, monkeypatch
-    ):
-        import qwen_ui_server.runners as runners
-
-        runner = isolated_controller._caido_login_runner
-        runner.parse_text("Caido UI listening on http://localhost:8080")
-        assert runner.state["url"] == "http://localhost:8080"
-        runner.parse_text("Visit https://auth.caido.io/oauth2/verify?user_code=ABCD-EFGH")
-        assert (
-            runner.state["url"]
-            == "https://auth.caido.io/oauth2/verify?user_code=ABCD-EFGH"
-        )
-        assert runner.state["code"] == "ABCD-EFGH"
-
-        payload = "Авторизация: Привет мир\n".encode("utf-8")
-        # Split right in the middle of a 2-byte Cyrillic UTF-8 character
-        split_at = payload.index("Привет".encode("utf-8")) + 1
-        chunks = iter([payload[:split_at], payload[split_at:], b""])
-
-        class FakeStdout:
-            closed = False
-
-            def read(self, _n):
-                return next(chunks, b"")
-
-            def close(self):
-                self.closed = True
-
-        fake_proc = types.SimpleNamespace(
-            stdout=FakeStdout(),
-            wait=lambda: 0,
-            poll=lambda: 0,
-            terminate=lambda: None,
-            kill=lambda: None,
-        )
-        monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: fake_proc)
-        monkeypatch.setattr(
-            runners, "resolve_runtime_images", lambda: (CLIENT_IMAGE_NAME, SHELL_IMAGE_NAME)
-        )
-        monkeypatch.setattr(
-            isolated_controller,
-            "_probe_docker",
-            lambda: {"ok": True, "client_image": CLIENT_IMAGE_NAME},
-        )
-        with isolated_controller._lock:
-            runner._gen += 1
-            lgen = runner._gen
-            runner._state.update({"running": True, "url": None, "code": None})
-        runner.run(lgen, "qwen-caido-login-test")
-        logs = [e["text"] for e in isolated_controller.get_state()["logs"] if e["source"] == "caido-login"]
-        assert any("Авторизация: Привет мир" in line and "\ufffd" not in line for line in logs)
-
 
 class TestWave3Fixes:
     def test_shared_http_client_and_qwen_common_dedup(self, isolated_controller):
         import qwen_common
         import qwen_ui_server.assessment_runner as assessment_runner
         import qwen_ui_server.constants as constants
-        import qwen_ui_server.docker_probe as docker_probe
         import qwen_ui_server.http_client as http_client
         import qwen_ui_server.llm_probe as llm_probe
         from qwen_ui_server.health_coordinator import HealthCoordinator
@@ -3346,12 +2965,11 @@ class TestWave3Fixes:
         assert constants.is_loopback_host is qwen_common.is_loopback_host
         assert http_client.should_send_api_key is qwen_common.should_send_api_key
         assert llm_probe.build_safe_opener is http_client.build_safe_opener
-        assert docker_probe.build_safe_opener is http_client.build_safe_opener
         assert assessment_runner._NoRedirect is http_client.NoRedirectHandler
         assert isinstance(isolated_controller._health_coordinator, HealthCoordinator)
         assert isinstance(isolated_controller._session_supervisor, SessionSupervisor)
 
-    def test_centralized_require_apparmor_and_ca_cert_mount(self, tmp_path, monkeypatch):
+    def test_centralized_require_apparmor(self, tmp_path, monkeypatch):
         import qwen_ui_server.docker_ops as docker_ops
 
         monkeypatch.setenv("QWEN_REQUIRE_APPARMOR", "YES")
@@ -3361,22 +2979,6 @@ class TestWave3Fixes:
             assert ctrl.get_state()["session"]["flags"]["require_apparmor"] is True
         finally:
             ctrl.shutdown()
-
-        cert = tmp_path / "ca.crt"
-        cert.write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", encoding="utf-8")
-        monkeypatch.setattr(docker_ops, "check_caido_cert_readable", lambda _p: (True, ""))
-        cmd: list[str] = []
-        docker_ops.append_ca_cert_mount(cmd, cert, ro_opt="ro,z", log_source="session")
-        assert cmd == ["-v", f"{cert}:/ca.crt:ro,z"]
-
-        warns: list[tuple[str, str]] = []
-        monkeypatch.setattr(docker_ops, "check_caido_cert_readable", lambda _p: (False, ": unreadable"))
-        cmd2: list[str] = []
-        docker_ops.append_ca_cert_mount(
-            cmd2, cert, ro_opt="ro", log_source="caido-login", log_fn=lambda s, m: warns.append((s, m))
-        )
-        assert cmd2 == []
-        assert warns and warns[0][0] == "caido-login" and "unreadable" in warns[0][1]
 
     def test_http_origin_netloc_userinfo_duplicates_and_sec_fetch_site(self, running_server):
         _, ctrl, base = running_server
@@ -3583,7 +3185,6 @@ class TestAssessmentRpcCancelAndSseSync:
         cmd_enabled = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-rpc",
             ipc_vol="v-rpc",
             flags={"provider": "aimlapi", "security": "seccomp"},
@@ -3601,7 +3202,6 @@ class TestAssessmentRpcCancelAndSseSync:
         cmd_disabled = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="c-norpc",
             ipc_vol="v-norpc",
             flags={"provider": "aimlapi", "security": "seccomp"},
@@ -5331,7 +4931,7 @@ class TestApiKeyOnlyProviders:
             active_provider="aimlapi",
         )
         assert env["OLLAMA_URL"] == "http://127.0.0.1:11434"
-        assert env["CAIDO_URL"] == "http://host.docker.internal:8080"
+        assert "CAIDO_URL" not in env
         assert all("OLLAMA_URL" not in w for w in warns)
 
         monkeypatch.setattr(
@@ -5357,7 +4957,7 @@ class TestApiKeyOnlyProviders:
         info, _, _ = docker_probe.probe_docker(
             tmp_path, building=False, cached_apparmor_ok=False
         )
-        assert "CAIDO_URL" in info["detail"]
+        assert "CAIDO_URL" not in info["detail"]
         assert "OLLAMA_URL" not in info["detail"]
 
 
@@ -6091,6 +5691,72 @@ class TestP2ServerModularizationAndDiagnostics:
         assert res["requests"] == 1
         assert len(seen) == 1
         assert "api" in isolated_controller.get_assessment_catalog()
+
+
+def test_optional_scope_policy_and_local_private_ip_ssrf_defaults():
+    from urllib.parse import urlsplit
+    from qwen_ui_server import http_client, scope_policy
+
+    # Public, loopback, and private IPs allowed by default without SCOPE.md opt-in
+    validator = scope_policy.build_scope_ip_validator("")
+    for host, ip_str in (
+        ("93.184.216.34", "93.184.216.34"),
+        ("localhost", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("::1", "::1"),
+        ("10.0.0.5", "10.0.0.5"),
+        ("172.16.5.4", "172.16.5.4"),
+        ("192.168.1.50", "192.168.1.50"),
+        ("fc00::1", "fc00::1"),
+        ("internal.local", "192.168.1.50"),
+    ):
+        http_client.default_ip_validator(host, ip_str)
+        validator(host, ip_str)
+
+    # Cloud metadata, link-local, unspecified, multicast, reserved, and obfuscated IPs remain blocked
+    for host, ip_str in (
+        ("169.254.169.254", "169.254.169.254"),
+        ("100.64.0.1", "100.64.0.1"),
+        ("fd00:ec2::254", "fd00:ec2::254"),
+        ("fe80::1", "fe80::1"),
+        ("0.0.0.0", "0.0.0.0"),
+        ("224.0.0.1", "224.0.0.1"),
+        ("240.0.0.1", "240.0.0.1"),
+        ("fec0::1", "fec0::1"),
+        ("metadata.google.internal", "127.0.0.1"),
+        ("0x7f000001", "127.0.0.1"),
+    ):
+        with pytest.raises(http_client.SSRFBlockedError):
+            http_client.default_ip_validator(host, ip_str)
+        with pytest.raises(http_client.SSRFBlockedError):
+            validator(host, ip_str)
+
+    # Plaintext credential host helper allows loopback & explicit private LAN IPs, rejects public/metadata/obfuscated
+    assert http_client.is_local_or_private_http_host("localhost") is True
+    assert http_client.is_local_or_private_http_host("192.168.1.50") is True
+    assert http_client.is_local_or_private_http_host("10.1.2.3") is True
+    assert http_client.is_local_or_private_http_host("fd12::1") is True
+    assert http_client.is_local_or_private_http_host("fd00:ec2::254") is False
+    assert http_client.is_local_or_private_http_host("0x7f000001") is False
+    assert http_client.is_local_or_private_http_host("app.example.com") is False
+
+    # Missing, empty, free-form, or empty-targets SCOPE.md allows valid paths & mutations
+    tgt = urlsplit("http://192.168.1.50:3000/api/orders")
+    for blank_scope in ("", "# Notes only\nTesting local app\n", "## Разрешённые цели\n# - http://other\n"):
+        assert scope_policy.target_in_scope(tgt, blank_scope) is True
+        assert scope_policy.mutation_allowed(tgt, blank_scope) is True
+
+    # Traversal path rejected regardless of optional scope
+    assert scope_policy.target_in_scope(urlsplit("http://192.168.1.50/api/../admin"), "") is False
+    assert scope_policy.mutation_allowed(urlsplit("http://192.168.1.50/api/%2e%2e/admin"), "") is False
+
+    # Populated ## Разрешённые цели works as optional allowlist for both reads and mutations
+    restricted = "## Разрешённые цели\n- http://192.168.1.50:3000/api/\n"
+    assert scope_policy.target_in_scope(tgt, restricted) is True
+    assert scope_policy.mutation_allowed(tgt, restricted) is True
+    assert scope_policy.target_in_scope(urlsplit("https://other.example.com/api"), restricted) is False
+    assert scope_policy.mutation_allowed(urlsplit("https://other.example.com/api"), restricted) is False
+
 
 
 

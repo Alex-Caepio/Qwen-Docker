@@ -72,7 +72,9 @@ def test_assessment_html_csp_and_no_inline_handlers():
         "assessment-scope-viewer",
         "assessment-scope-refresh",
         "assessment-scope-targets",
+        "assessment-scope-mutations-wrap",
         "assessment-scope-mutations",
+        "assessment-scope-private-wrap",
         "assessment-scope-raw",
         "assessment-credentials-panel",
         "assessment-profile-role",
@@ -108,6 +110,8 @@ def test_assessment_html_csp_and_no_inline_handlers():
         assert f'id="{elem_id}"' in html, f"Missing #{elem_id} in web/assessment.html"
     for check_val in ("rate_limit", "ssrf_probe", "openapi_inventory"):
         assert f'value="{check_val}"' in html, f"Missing api-check {check_val!r} in web/assessment.html"
+    assert "требуют точного URL в разделе «Разрешённые изменения»" not in html
+    assert "Раздел «Разрешённые цели» в SCOPE.md необязателен" in html
 
 
 def test_index_html_preserves_open_assessment():
@@ -140,9 +144,12 @@ def test_styles_css_preserves_assessment_styles():
 
 
 def test_readme_preserves_assessment_section():
-    """README.md preserves the 'Защитный аудит' documentation section."""
+    """README.md preserves 'Защитный аудит' and documents optional SCOPE.md, local/private allowance, and metadata SSRF blocks."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "## Защитный аудит" in readme
+    assert "необязательн" in readme.lower()
+    assert "169.254.0.0/16" in readme
+    assert "добавьте точный URL в раздел «Разрешённые изменения»" not in readme
 
 
 def test_ui_server_preserves_assessment_routes():

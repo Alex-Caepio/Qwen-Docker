@@ -42,9 +42,6 @@ html[data-theme="dark"] {
   --danger-border: rgba(244, 63, 94, 0.32);
   --danger-text: #fb7185;
 
-  --caido: #a78bfa;
-  --caido-soft: rgba(167, 139, 250, 0.15);
-  --caido-border: rgba(167, 139, 250, 0.28);
 
   --playwright: #38bdf8;
   --playwright-soft: rgba(56, 189, 248, 0.15);
@@ -103,9 +100,6 @@ html[data-theme="light"] {
   --danger-border: rgba(225, 29, 72, 0.28);
   --danger-text: #be123c;
 
-  --caido: #7c3aed;
-  --caido-soft: rgba(124, 58, 237, 0.10);
-  --caido-border: rgba(124, 58, 237, 0.26);
 
   --playwright: #0284c7;
   --playwright-soft: rgba(2, 132, 199, 0.11);

@@ -25,13 +25,6 @@ export const SCOPE_TEMPLATES = {
     "- Скорость активного сканирования: не более 10 запросов/сек.",
     "- Секреты, пароли, токены и cookies не выводить в чат в открытом виде.",
   ].join("\n"),
-  "caido-passive": [
-    "# Только пассивный анализ истории Caido",
-    "",
-    "- Разрешено анализировать только уже записанные запросы в Caido (caido_list_requests, caido_get_request).",
-    "- Активная отправка запросов через caido_send_request, Playwright и сетевые сканеры в Bash запрещена.",
-    "- Секреты и токены в ответе маскировать.",
-  ].join("\n"),
 };
 
 export const VALID_LLM_PROVIDERS = ["aimlapi", "openai"];
@@ -91,9 +84,7 @@ export const DEFAULT_STATE = {
       provider: "aimlapi",
       model: "",
       base_url: "",
-      caido: false,
       network: false,
-      proxy: false,
       login: false,
       security: "auto",
       bypass_permissions: false,
@@ -114,13 +105,6 @@ export const DEFAULT_STATE = {
       key_source: "none",
       api_keys_set: { aimlapi: false, openai: false },
       key_sources: { aimlapi: "none", openai: "none" },
-      detail: "Ожидание проверки...",
-    },
-    caido: {
-      ok: false,
-      url: "http://127.0.0.1:8080",
-      token_exists: false,
-      cert_exists: false,
       detail: "Ожидание проверки...",
     },
     docker: {
@@ -144,10 +128,5 @@ export const DEFAULT_STATE = {
   },
   messages: [],
   pending_approval: null,
-  caido_login: {
-    running: false,
-    url: null,
-    code: null,
-  },
   logs: [],
 };

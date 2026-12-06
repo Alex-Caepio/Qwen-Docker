@@ -50,7 +50,6 @@ const transportCallbacks = {
   onRenderFlags: () => {},
   onRenderMessages: () => {},
   onRenderScopeCard: () => {},
-  onRenderCaidoLoginModal: () => {},
   onRenderComposer: () => {},
   onCancelStreamingFlush: () => {},
 };
@@ -609,9 +608,6 @@ export async function apiPost(path, body = {}) {
         transportCallbacks.onRenderFlags();
         transportCallbacks.onRenderComposer();
         transportCallbacks.onRenderMessages();
-        if (els.caidoLoginModal && !els.caidoLoginModal.hidden) {
-          transportCallbacks.onRenderCaidoLoginModal();
-        }
       }
       if (typeof data.content === "string" && "dirty_since_session" in data) {
         store.state.scope = { ...DEFAULT_STATE.scope, ...data };
@@ -685,7 +681,7 @@ export function setSseStatus(status) {
       "SSE-соединение активно (обновления в реальном времени). Нажмите для повторного подключения.",
     connecting: "Установка SSE-соединения с сервером... Нажмите для повторной попытки.",
     fallback:
-      "SSE не ответил (проверьте прокси браузера для 127.0.0.1, например Caido на 127.0.0.1:8080) — активен опрос HTTP. Нажмите для повтора SSE.",
+      "SSE не ответил — активен опрос HTTP. Нажмите для повтора SSE.",
     disconnected: store.authFailed
       ? "Ошибка авторизации (403). Введите токен в баннере ниже или откройте URL из терминала."
       : "Нет связи с сервером (SSE и опрос /api/state недоступны). Нажмите для повторной попытки.",
@@ -941,7 +937,6 @@ const INCREMENTAL_SSE_EVENTS = new Set([
   "health",
   "scope",
   "session_status",
-  "caido_login",
   "message",
   "assessment_started",
   "assessment_finished",
@@ -1200,7 +1195,6 @@ export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
     "health",
     "scope",
     "session_status",
-    "caido_login",
     "message",
     "assistant_delta",
     "log",

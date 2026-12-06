@@ -125,9 +125,6 @@ export function getToolCategory(name) {
   if (n === "bash" || n.startsWith("shell_")) {
     return { id: "shell", label: "Shell", cls: "cat-shell" };
   }
-  if (n.startsWith("caido_")) {
-    return { id: "caido", label: "Caido", cls: "cat-caido" };
-  }
   if (n.startsWith("browser_")) {
     return { id: "playwright", label: "Playwright", cls: "cat-playwright" };
   }

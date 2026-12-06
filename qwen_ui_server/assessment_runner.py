@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from qwen_common import is_loopback_host, parse_raw_http_head
+from qwen_common import parse_raw_http_head
 
 from .constants import (
     ACCESS_KINDS,
@@ -50,6 +50,7 @@ from .http_client import (
     SSRFBlockedError,
     build_safe_opener,
     format_network_error,
+    is_local_or_private_http_host,
     is_sensitive_header_name,
     scoped_cancel_event,
     validate_custom_headers,
@@ -328,8 +329,10 @@ def _request_template(
     cookie = _private_header(cookie, "Cookie")
     has_sensitive_replay = any(is_sensitive_header_name(key) for key in replay_headers)
     if authorization or cookie or has_sensitive_replay:
-        if parsed.scheme != "https" and not is_loopback_host(parsed.hostname):
-            raise AssessmentInputError("Учётные данные можно отправлять только по HTTPS или на loopback-адрес.")
+        if parsed.scheme != "https" and not is_local_or_private_http_host(parsed.hostname):
+            raise AssessmentInputError(
+                "Учётные данные можно отправлять только по HTTPS или на локальный/приватный адрес."
+            )
     return method, location, body, content_type, authorization, cookie, replay_headers
 
 
@@ -596,7 +599,7 @@ def run_assessment(
     delay = validate_delay_ms(data)
     if method in MUTATING_METHOD_SET and not has_url_placeholders and not mutation_allowed(parsed, policy):
         raise AssessmentInputError(
-            f"Для {method}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+            "URL цели вне разрешённого scope (раздел «Разрешённые цели» SCOPE.md или некорректный путь)."
         )
     validate_target_ip_literal(parsed, policy)
     if method in MUTATING_METHOD_SET and any(item in GET_ONLY_SCENARIOS for item in scenarios):
@@ -639,7 +642,7 @@ def run_assessment(
                 )
                 if method in MUTATING_METHOD_SET and not mutation_allowed(parsed, policy):
                     raise AssessmentInputError(
-                        f"Для {method}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+                        "URL цели вне разрешённого scope (раздел «Разрешённые цели» SCOPE.md или некорректный путь)."
                     )
                 if method in MUTATING_METHOD_SET and location in ("json", "form"):
                     mutate_body(request_body_template, location, parameter, "")
@@ -1184,7 +1187,7 @@ def run_access_comparison(
     for req_method, req_parsed in required_mutations:
         if req_method in MUTATING_METHOD_SET and not mutation_allowed(req_parsed, policy):
             raise AssessmentInputError(
-                f"Для {req_method}-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+                "URL цели вне разрешённого scope (раздел «Разрешённые цели» SCOPE.md или некорректный путь)."
             )
 
     validate_target_ip_literal(parsed, policy)

@@ -23,8 +23,6 @@ from qwen_client.raw_http_guard import (
 )
 from qwen_client.redaction import (
     _build_redaction_secrets,
-    _read_caido_access_token,
-    _read_caido_tokens,
     _redact_arg_value,
     _tool_start_args,
     collect_auth_value_secrets as _collect_auth_value_secrets,
@@ -78,8 +76,6 @@ __all__ = [
     "_invoke_wait_for_approval",
     "_is_mutating_assessment",
     "_parse_valid_http_url",
-    "_read_caido_access_token",
-    "_read_caido_tokens",
     "_redact_arg_value",
     "_resolve_host_ips",
     "_rpc_emit",

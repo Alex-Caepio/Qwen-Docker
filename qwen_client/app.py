@@ -13,20 +13,16 @@ import httpx
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from qwen_common import provider_env_key_name, redact_secret, validate_base_url
+from qwen_common import provider_env_key_name, redact_secret
 from qwen_client.config import (
-    CAIDO_MCP_SERVER_PATH,
     MCP_STARTUP_TIMEOUT,
     RuntimeConfig,
     TOOL_CALL_TIMEOUT,
     _emit,
     build_parser,
-    default_auth_home,
-    default_caido_url,
     get_client_override,
     set_client_parsed_args,
     show,
-    validate_caido_token_file,
 )
 from qwen_client.mcp_tools import (
     add_mcp_server,
@@ -48,22 +44,7 @@ from qwen_client.providers import (
 from qwen_client.rpc import _run_cli, _run_rpc
 
 
-_INITIAL_CAIDO_URL = default_caido_url()
-_INITIAL_AUTH_HOME = default_auth_home()
 _SENSITIVE_LLM_ENV_VARS = ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY")
-_CAIDO_LOGIN_SAFE_ENV_KEYS = (
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TZ",
-    "TMPDIR",
-    "SSL_CERT_FILE",
-    "NODE_EXTRA_CA_CERTS",
-    "DISPLAY",
-    "XAUTHORITY",
-)
 _ORIG_POST_CHAT = _post_chat
 _ORIG_POST_CHAT_OPENAI = _providers._post_chat_openai
 _ORIG_RUN_RPC = _run_rpc
@@ -221,13 +202,8 @@ async def main(args=None) -> int:
     cur = RuntimeConfig.resolve_args(args)
     is_rpc = bool(getattr(cur, "rpc", False))
     is_check = bool(getattr(cur, "check", False))
-    is_caido_login = bool(getattr(cur, "caido_login", False))
     try:
-        runtime_cfg = RuntimeConfig.from_args(
-            cur,
-            initial_caido_url=_INITIAL_CAIDO_URL,
-            initial_auth_home=_INITIAL_AUTH_HOME,
-        )
+        runtime_cfg = RuntimeConfig.from_args(cur)
     except ValueError as exc:
         if is_rpc:
             _emit({"event": "error", "message": str(exc)})
@@ -239,7 +215,6 @@ async def main(args=None) -> int:
     if (
         not is_rpc
         and not is_check
-        and not is_caido_login
         and not str(llm_cfg.get("api_key") or "").strip()
     ):
         env_key = provider_env_key_name(llm_cfg.get("provider") or "aimlapi")
@@ -257,9 +232,6 @@ async def main(args=None) -> int:
         and get_assessment_dispatcher() is None
     ):
         assessment_runtime = None
-
-    caido_url = runtime_cfg.caido_url
-    auth_home = runtime_cfg.auth_home
 
     def display(x) -> None:
         if not is_rpc:
@@ -414,26 +386,7 @@ async def main(args=None) -> int:
                 ),
                 "bash",
             )
-            pw_args = build_playwright_args(cur, caido_url=caido_url)
-            if getattr(cur, "caido", False):
-                caido_env = {"CAIDO_URL": caido_url, "HOME": auth_home}
-                for env_k in ("PATH", "SSL_CERT_FILE"):
-                    if env_k in os.environ:
-                        caido_env[env_k] = os.environ[env_k]
-                stdio_fn = get_client_override(
-                    "stdio_client", stdio_client, _ORIG_STDIO_CLIENT
-                )
-                await register_server(
-                    "Caido",
-                    lambda: stdio_fn(
-                        StdioServerParameters(
-                            command=str(CAIDO_MCP_SERVER_PATH.resolve()),
-                            args=["serve"],
-                            env=caido_env,
-                        )
-                    ),
-                    "caido_list_requests caido_get_request caido_list_replay_sessions caido_get_replay_entry caido_send_request",
-                )
+            pw_args = build_playwright_args(cur)
             await register_server(
                 "Playwright",
                 lambda: local("node", pw_args),
@@ -493,12 +446,6 @@ async def main(args=None) -> int:
             )
 
         if getattr(cur, "check", False):
-            if getattr(cur, "caido", False):
-                await call(
-                    "caido_list_requests",
-                    {"limit": 1, "httpql": 'req.host.eq:"mcp-check.invalid"'},
-                )
-                display("Caido: запрос истории с фильтром выполнен.")
             result = await call(
                 "bash",
                 {
@@ -590,60 +537,10 @@ async def main(args=None) -> int:
 
 
 def cli_main(argv: list[str] | None = None) -> int:
-    """Parse CLI arguments, handle --caido-login / token checks, and run async main."""
+    """Parse CLI arguments and run async main."""
     parser = build_parser()
     parsed = parser.parse_args(argv)
     set_client_parsed_args(parsed)
-
-    caido_url = RuntimeConfig.resolve_caido_url(_INITIAL_CAIDO_URL)
-    auth_home = RuntimeConfig.resolve_auth_home(_INITIAL_AUTH_HOME)
-    is_rpc = bool(getattr(parsed, "rpc", False))
-
-    if getattr(parsed, "caido_login", False):
-        from pathlib import Path
-
-        if not validate_base_url(caido_url):
-            err_msg = "Некорректный CAIDO_URL (ожидается http:// или https:// без userinfo)."
-            if is_rpc:
-                _emit({"event": "error", "message": err_msg})
-                print(err_msg, file=sys.stderr)
-                return 2
-            parser.error(err_msg)
-
-        caido_path = CAIDO_MCP_SERVER_PATH.resolve()
-        if not caido_path.is_file() or not os.access(caido_path, os.X_OK):
-            err_msg = f"Исполняемый файл caido-mcp-server не найден: {caido_path}"
-            if is_rpc:
-                _emit({"event": "error", "message": err_msg})
-                print(err_msg, file=sys.stderr)
-                return 2
-            parser.error(err_msg)
-
-        Path(auth_home).mkdir(mode=0o700, parents=True, exist_ok=True)
-        login_env = {
-            k: os.environ[k]
-            for k in _CAIDO_LOGIN_SAFE_ENV_KEYS
-            if k in os.environ
-        }
-        login_env["HOME"] = str(auth_home)
-        login_env["CAIDO_URL"] = caido_url
-        os.execle(
-            str(caido_path),
-            "caido-mcp-server",
-            "login",
-            "-u",
-            caido_url,
-            login_env,
-        )
-
-    if getattr(parsed, "caido", False):
-        ok, err_msg = validate_caido_token_file(auth_home)
-        if not ok:
-            if is_rpc:
-                _emit({"event": "error", "message": err_msg})
-                print(err_msg, file=sys.stderr)
-                return 2
-            parser.error(err_msg)
 
     try:
         return int(asyncio.run(main(parsed)) or 0)

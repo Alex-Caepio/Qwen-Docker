@@ -7,7 +7,7 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
   />
-  <title>Qwen + Caido — AppSec Workbench</title>
+  <title>Qwen — AppSec Workbench</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M16 4L6 8.5v7.2c0 6.4 4.3 11.9 10 13.3 5.7-1.4 10-6.9 10-13.3V8.5L16 4z' fill='none' stroke='%2322d3ee' stroke-width='2.2'/%3E%3Cpath d='M11.5 16.5l3 3 6-6.5' fill='none' stroke='%2310b981' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles/tokens.css" />
   <link rel="stylesheet" href="/styles/base.css" />
@@ -30,7 +30,7 @@
             </svg>
           </span>
           <div class="brand-text">
-            <h1 class="brand-title">Qwen + Caido</h1>
+            <h1 class="brand-title">Qwen</h1>
             <span class="brand-badge">Docker MCP</span>
           </div>
         </div>
@@ -110,22 +110,6 @@
                   <span id="health-llm-key" class="mini-pill is-warn">Ключ: не задан</span>
                 </div>
                 <div id="health-llm-detail" class="health-detail">Ожидание данных</div>
-              </article>
-
-              <!-- Caido -->
-              <article id="health-caido" class="health-card" data-state="unknown">
-                <div class="health-top">
-                  <span class="health-name">
-                    <span class="dot" aria-hidden="true"></span>
-                    Caido
-                  </span>
-                  <span id="health-caido-badge" class="badge badge-neutral">Проверка...</span>
-                </div>
-                <div class="health-pills">
-                  <span id="health-caido-token" class="mini-pill">Токен: —</span>
-                  <span id="health-caido-cert" class="mini-pill">caido.crt: —</span>
-                </div>
-                <div id="health-caido-detail" class="health-detail">Ожидание данных</div>
               </article>
 
               <!-- Docker -->
@@ -261,18 +245,6 @@
             </div>
 
             <div class="flags-list">
-              <label class="flag-row" for="flag-caido">
-                <span class="flag-info">
-                  <span class="flag-label">Caido MCP <code class="inline-flag">--caido</code></span>
-                  <span class="flag-desc">Подключить инструменты анализа трафика Caido</span>
-                </span>
-                <input type="checkbox" id="flag-caido" class="switch" />
-              </label>
-              <div id="flag-caido-token-warn" class="inline-alert inline-alert-amber" hidden>
-                <span>Токен Caido отсутствует.</span>
-                <button type="button" id="inline-caido-login-btn" class="link-btn">Авторизоваться</button>
-              </div>
-
               <label class="flag-row" for="flag-network">
                 <span class="flag-info">
                   <span class="flag-label">
@@ -282,14 +254,6 @@
                   <span class="flag-desc">Bridge-сеть без фильтра доменов для команд Bash</span>
                 </span>
                 <input type="checkbox" id="flag-network" class="switch" />
-              </label>
-
-              <label class="flag-row" for="flag-proxy">
-                <span class="flag-info">
-                  <span class="flag-label">Прокси <code class="inline-flag">--proxy</code></span>
-                  <span class="flag-desc">Проксировать браузер Playwright через Caido</span>
-                </span>
-                <input type="checkbox" id="flag-proxy" class="switch" />
               </label>
 
               <label class="flag-row" for="flag-login">
@@ -308,7 +272,7 @@
                 <input type="checkbox" id="flag-bypass" class="switch switch-amber" />
               </label>
               <div id="flag-bypass-warning" class="inline-alert inline-alert-amber" hidden>
-                <span>Режим Bypass активен: bash, Caido и Playwright запускаются автоматически без запроса [y/N]</span>
+                <span>Режим Bypass активен: bash, Playwright и аудит запускаются автоматически без запроса [y/N]</span>
               </div>
 
               <div class="flag-select-row">
@@ -323,12 +287,6 @@
                   <option value="seccomp">seccomp — Строгий seccomp.json (без sandbox)</option>
                 </select>
               </div>
-
-              <button type="button" id="open-caido-login-btn" class="btn btn-secondary btn-sm btn-full">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M11 12l9-9M17 6l2.5 2.5M14.5 8.5L17 11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                <span>Авторизация Caido</span>
-                <span id="caido-login-active-dot" class="pulse-mini" hidden></span>
-              </button>
             </div>
           </section>
 
@@ -487,7 +445,7 @@
                     <path d="M9 12l2 2 4-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
                 </div>
-                <h2 class="empty-hero-title">Рабочее пространство Qwen + Caido</h2>
+                <h2 class="empty-hero-title">Рабочее пространство Qwen</h2>
                 <p>Автономный AppSec-ассистент в изолированных Docker-контейнерах с поддержкой ручного подтверждения инструментов или режима Bypass.</p>
               </div>
 
@@ -501,17 +459,17 @@
                 </article>
                 <article class="cap-card">
                   <div class="cap-head">
-                    <span class="cat-badge cat-caido">Caido</span>
-                    <strong>HTTP-история и Replay</strong>
+                    <span class="cat-badge cat-mcp">Аудит</span>
+                    <strong>Защитный аудит API и HTTP</strong>
                   </div>
-                  <p>Поиск запросов по HTTPQL, разбор сырых HTTP-пакетов и повторная отправка через MCP Caido.</p>
+                  <p>Пассивные и активные HTTP-пробы, разбор OpenAPI и проверки OWASP API Top 10.</p>
                 </article>
                 <article class="cap-card">
                   <div class="cap-head">
                     <span class="cat-badge cat-playwright">Playwright</span>
                     <strong>Браузер Chromium</strong>
                   </div>
-                  <p>Навигация, снимки DOM, клики и JS-проверки под профилем browser-seccomp/AppArmor и прокси Caido.</p>
+                  <p>Навигация, снимки DOM, клики и JS-проверки под профилем browser-seccomp/AppArmor.</p>
                 </article>
               </div>
 
@@ -535,7 +493,7 @@
                 <span class="suggestions-label">Примеры задач (вставить в поле ввода):</span>
                 <div class="suggestions-row">
                   <button type="button" class="chip-btn prompt-chip" data-prompt="Проверь доступные инструменты и текущие ограничения SCOPE.md.">Проверить SCOPE и инструменты</button>
-                  <button type="button" class="chip-btn prompt-chip" data-prompt="Покажи последние 10 запросов в Caido и выдели интересные эндпоинты.">Обзор последних запросов Caido</button>
+                  <button type="button" class="chip-btn prompt-chip" data-prompt="Выполни пассивный защитный аудит локального сервиса и опиши найденные проблемы.">Пассивный аудит сервиса</button>
                   <button type="button" class="chip-btn prompt-chip" data-prompt="Выполни pwd и проверь содержимое рабочего каталога /data через bash.">Проверить каталог /data</button>
                 </div>
               </div>
@@ -635,7 +593,7 @@
       <div class="modal-header">
         <div>
           <h3 id="scope-modal-title">Редактор SCOPE.md</h3>
-          <p class="modal-subtitle">Системные границы разрешённых целей и ограничений для Qwen</p>
+          <p class="modal-subtitle">Необязательный фильтр целей (<code>## Разрешённые цели</code>) и системные ограничения для Qwen</p>
         </div>
         <button type="button" class="icon-btn modal-close-btn" data-close-modal="scope-modal" aria-label="Закрыть">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -647,7 +605,6 @@
           <span class="template-label">Шаблоны:</span>
           <button type="button" class="chip-btn scope-template-btn" data-template="local">Только локальный тест</button>
           <button type="button" class="chip-btn scope-template-btn" data-template="web-audit">Авторизованный веб-аудит</button>
-          <button type="button" class="chip-btn scope-template-btn" data-template="caido-passive">Только анализ Caido</button>
         </div>
 
         <textarea id="scope-editor-textarea" class="scope-textarea mono" rows="12" spellcheck="false" aria-label="Содержимое SCOPE.md"></textarea>
@@ -661,61 +618,6 @@
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" data-close-modal="scope-modal">Отмена</button>
         <button type="button" id="scope-save-btn" class="btn btn-primary">Сохранить SCOPE.md</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Modal: Caido Login -->
-  <div id="caido-login-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="caido-login-modal-title">
-    <div class="modal-dialog modal-md">
-      <div class="modal-header">
-        <div>
-          <h3 id="caido-login-modal-title">Авторизация Caido MCP</h3>
-          <p class="modal-subtitle">Запуск <code>--caido-login</code> для сохранения токена в <code>qwen-state</code></p>
-        </div>
-        <button type="button" class="icon-btn modal-close-btn" data-close-modal="caido-login-modal" aria-label="Закрыть">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        </button>
-      </div>
-
-      <div class="modal-body">
-        <div class="caido-status-row">
-          <span id="caido-modal-token-badge" class="badge badge-neutral">Токен: —</span>
-          <span id="caido-modal-running-badge" class="badge badge-neutral">Процесс остановлен</span>
-        </div>
-
-        <div id="caido-auth-box" class="caido-auth-box" hidden>
-          <div class="caido-auth-field" id="caido-url-row" hidden>
-            <span class="field-label">Ссылка авторизации:</span>
-            <div class="field-value-row">
-              <a id="caido-auth-url" href="#" target="_blank" rel="noopener noreferrer" class="mono caido-link"></a>
-              <span id="caido-auth-url-text" class="mono caido-link-text" hidden></span>
-              <button type="button" id="caido-copy-url-btn" class="btn btn-ghost btn-xs">Копировать</button>
-            </div>
-          </div>
-          <div class="caido-auth-field" id="caido-code-row" hidden>
-            <span class="field-label">Код подтверждения:</span>
-            <div class="field-value-row">
-              <code id="caido-auth-code" class="mono caido-code-pill"></code>
-              <button type="button" id="caido-copy-code-btn" class="btn btn-ghost btn-xs">Копировать</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="caido-modal-actions">
-          <button type="button" id="caido-login-start-btn" class="btn btn-primary btn-sm">Начать авторизацию</button>
-          <button type="button" id="caido-login-stop-btn" class="btn btn-danger-outline btn-sm" hidden>Остановить</button>
-          <button type="button" id="caido-login-refresh-btn" class="btn btn-secondary btn-sm">Проверить статус</button>
-        </div>
-
-        <div class="modal-logs-wrap">
-          <div class="modal-logs-head">Журнал авторизации</div>
-          <div id="caido-login-logs" class="logs-stream mono" tabindex="0" aria-label="Журнал авторизации Caido"></div>
-        </div>
-      </div>
-
-      <div class="modal-footer">
-        <button type="button" class="btn btn-ghost" data-close-modal="caido-login-modal">Закрыть</button>
       </div>
     </div>
   </div>

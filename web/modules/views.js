@@ -21,7 +21,6 @@ import { formatBytes, formatElapsed, getToolCategory, parseArguments } from "./u
 import { store } from "./state.js";
 import { renderMessages } from "./messages.js";
 import {
-  renderCaidoLoginModal,
   renderLogsBadge,
   renderLogsModal,
 } from "./modals.js";
@@ -172,7 +171,7 @@ export function renderApparmorBanner() {
 }
 
 export function renderHealth() {
-  const { llm, caido, docker } = store.state.health;
+  const { llm, docker } = store.state.health;
   const provider = normalizeProvider(
     (llm && llm.provider) || store.state.session?.flags?.provider
   );
@@ -224,23 +223,6 @@ export function renderHealth() {
     els.healthLlmModel.title = llmUrl ? `${llmModel} (${llmUrl})` : llmModel;
   }
   if (els.healthLlmDetail) els.healthLlmDetail.textContent = llmDetail;
-
-  // Caido
-  const caidoState = caido.ok ? (caido.token_exists ? "ok" : "warn") : "err";
-  if (els.healthCaido) els.healthCaido.dataset.state = caidoState;
-  if (els.healthCaidoBadge) {
-    els.healthCaidoBadge.className = `badge ${caido.ok ? "badge-ok" : "badge-neutral"}`;
-    els.healthCaidoBadge.textContent = caido.ok ? "В сети" : "Не запущен";
-  }
-  if (els.healthCaidoToken) {
-    els.healthCaidoToken.className = `mini-pill ${caido.token_exists ? "is-ok" : "is-warn"}`;
-    els.healthCaidoToken.textContent = caido.token_exists ? "Токен: есть" : "Токен: нет";
-  }
-  if (els.healthCaidoCert) {
-    els.healthCaidoCert.className = `mini-pill ${caido.cert_exists ? "is-ok" : ""}`;
-    els.healthCaidoCert.textContent = caido.cert_exists ? "caido.crt: есть" : "caido.crt: нет";
-  }
-  if (els.healthCaidoDetail) els.healthCaidoDetail.textContent = caido.detail || caido.url || "";
 
   // Docker
   let dockerState = "ok";
@@ -396,9 +378,7 @@ export function renderFlags() {
   renderLlmKeyControls();
   renderModelDatalist();
 
-  if (els.flagCaido) els.flagCaido.checked = Boolean(store.draftFlags.caido);
   if (els.flagNetwork) els.flagNetwork.checked = Boolean(store.draftFlags.network);
-  if (els.flagProxy) els.flagProxy.checked = Boolean(store.draftFlags.proxy);
   if (els.flagLogin) els.flagLogin.checked = Boolean(store.draftFlags.login);
   const securityMode = normalizeSecurityMode(store.draftFlags.security);
   if (els.flagSecurity && els.flagSecurity.value !== securityMode) {
@@ -406,9 +386,6 @@ export function renderFlags() {
   }
 
   if (els.flagNetworkWarning) els.flagNetworkWarning.hidden = !store.draftFlags.network;
-  if (els.flagCaidoTokenWarn) {
-    els.flagCaidoTokenWarn.hidden = !(store.draftFlags.caido && !store.state.health.caido.token_exists);
-  }
 
   const secHint = getSecurityHint(securityMode, store.state.health.docker);
   if (els.securityEffectiveHint) {
@@ -422,7 +399,6 @@ export function renderFlags() {
   const { isLlmDiff, isDiff } = computeFlagsDiffState();
   if (els.flagsDirtyBadge) els.flagsDirtyBadge.hidden = !(isRunning && isDiff);
   if (els.llmRestartHint) els.llmRestartHint.hidden = !(isRunning && isLlmDiff);
-  if (els.caidoLoginActiveDot) els.caidoLoginActiveDot.hidden = !store.state.caido_login.running;
 
   renderBypassControls();
   renderApparmorBanner();
@@ -532,7 +508,7 @@ export function renderMcpTools() {
   }
   const entries = Array.from(groupMap.entries()).filter(([, list]) => list.length > 0);
 
-  const preferredOrder = ["Shell", "Caido", "Playwright", "Аудит"];
+  const preferredOrder = ["Shell", "Playwright", "Аудит"];
   entries.sort(([a], [b]) => {
     const ia = preferredOrder.indexOf(a);
     const ib = preferredOrder.indexOf(b);
@@ -566,11 +542,9 @@ export function renderMcpTools() {
     const cls =
       low === "shell"
         ? "cat-shell"
-        : low === "caido"
-          ? "cat-caido"
-          : low === "playwright"
-            ? "cat-playwright"
-            : "cat-mcp";
+        : low === "playwright"
+          ? "cat-playwright"
+          : "cat-mcp";
     badge.className = `cat-badge ${cls}`;
     badge.textContent = label;
 
@@ -776,27 +750,26 @@ export function renderApprovalDock() {
   const baseSpecs = [
     { key: "command", label: "Команда Bash", cls: "is-command" },
     { key: "url", label: "URL", cls: "is-url" },
-    { key: "httpql", label: "Фильтр HTTPQL", cls: "is-httpql" },
-    { key: "raw", label: "Сырой HTTP-запрос", cls: "is-httpql" },
+    { key: "raw", label: "Сырой HTTP-запрос", cls: "is-accent" },
     { key: "function", label: "JS-выражение", cls: "is-url" },
   ];
   const assessmentSpecs = [
-    { key: "mode", label: "Режим проверки", cls: "is-httpql" },
+    { key: "mode", label: "Режим проверки", cls: "is-accent" },
     { key: "request_method", label: "HTTP-метод", cls: "is-command" },
-    { key: "content_type", label: "Content-Type", cls: "is-httpql" },
+    { key: "content_type", label: "Content-Type", cls: "is-accent" },
     { key: "url", label: "URL", cls: "is-url" },
     { key: "owner_url", label: "URL владельца (owner_url)", cls: "is-url" },
     { key: "other_url", label: "URL второй записи (other_url)", cls: "is-url" },
-    { key: "checks", label: "Проверки API", cls: "is-httpql" },
-    { key: "scenarios", label: "Сценарии", cls: "is-httpql" },
-    { key: "access_kind", label: "Тип доступа", cls: "is-httpql" },
-    { key: "include_unauth", label: "Сравнение без авторизации", cls: "is-httpql" },
+    { key: "checks", label: "Проверки API", cls: "is-accent" },
+    { key: "scenarios", label: "Сценарии", cls: "is-accent" },
+    { key: "access_kind", label: "Тип доступа", cls: "is-accent" },
+    { key: "include_unauth", label: "Сравнение без авторизации", cls: "is-accent" },
     { key: "parameter", label: "Параметр", cls: "is-url" },
     { key: "field", label: "Поле JSON", cls: "is-command" },
     { key: "readback_url", label: "URL чтения (readback_url)", cls: "is-url" },
     { key: "body_keys", label: "Ключи тела (body_keys)", cls: "is-command" },
     { key: "json_body_keys", label: "Ключи JSON (json_body_keys)", cls: "is-command" },
-    { key: "raw_request_summary", label: "Сырой запрос (raw_request)", cls: "is-httpql" },
+    { key: "raw_request_summary", label: "Сырой запрос (raw_request)", cls: "is-accent" },
     { key: "setup_summary", label: "Подготовка (setup_request)", cls: "is-command" },
   ];
   const highlightSpecs = isAssessmentRun ? assessmentSpecs : baseSpecs;
@@ -931,9 +904,6 @@ export function renderAll() {
   renderApprovalDock();
   renderComposer();
   renderLogsBadge();
-  if (els.caidoLoginModal && !els.caidoLoginModal.hidden) {
-    renderCaidoLoginModal();
-  }
   if (els.logsModal && !els.logsModal.hidden) {
     renderLogsModal();
   }

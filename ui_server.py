@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Local Web UI server and Docker container supervisor for Qwen + Caido."""
+"""Local Web UI server and Docker container supervisor for Qwen."""
 
 from __future__ import annotations
 
 from qwen_ui_server import (
     ALLOWED_STYLE_RE,
     BASE_DIR,
-    CAIDO_CERT_PATH,
     CLIENT_IMAGE_NAME,
     COMMON_DOCKER_FLAGS,
     CSP_POLICY,
@@ -38,16 +37,12 @@ from qwen_ui_server import (
     QwenUIHTTPServer,
     TooManySubscribersError,
     build_arg_parser,
-    build_caido_status,
     build_safe_opener,
-    check_caido_token_exists,
     create_http_server,
     detect_apparmor_loaded,
     detect_host_capabilities,
     main,
     probe_apparmor_via_docker,
-    probe_caido,
-    probe_caido_http,
     probe_docker,
     resolve_runtime_images,
     should_send_api_key,
@@ -55,10 +50,6 @@ from qwen_ui_server import (
 )
 from qwen_ui_server.cli import _open_browser_async
 from qwen_ui_server.constants import (
-    CODE_HYPHEN_RE as _CODE_HYPHEN_RE,
-    CODE_IS_RE as _CODE_IS_RE,
-    CODE_LABELED_RE as _CODE_LABELED_RE,
-    URL_RE as _URL_RE,
     ANSI_RE as _ANSI_RE,
     history_limit_for_provider as _history_limit_for_provider,
     now_iso as _now_iso,
@@ -82,7 +73,6 @@ __all__ = [
     "ALLOWED_STYLE_RE",
     "AppController",
     "BASE_DIR",
-    "CAIDO_CERT_PATH",
     "CLIENT_IMAGE_NAME",
     "COMMON_DOCKER_FLAGS",
     "CSP_POLICY",
@@ -113,16 +103,12 @@ __all__ = [
     "WATCH_FILES",
     "WEB_DIR",
     "build_arg_parser",
-    "build_caido_status",
     "build_safe_opener",
-    "check_caido_token_exists",
     "create_http_server",
     "detect_apparmor_loaded",
     "detect_host_capabilities",
     "main",
     "probe_apparmor_via_docker",
-    "probe_caido",
-    "probe_caido_http",
     "probe_docker",
     "resolve_runtime_images",
     "should_send_api_key",

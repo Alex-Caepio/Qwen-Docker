@@ -232,7 +232,7 @@ def test_catalog_and_runtime_registration(monkeypatch, tmp_path):
     assert "assessment_run" in assessment_tools.TOOL_DEFINITIONS
     assert "assessment_catalog" in assessment_tools.TOOL_DEFINITIONS
     cmd = build_client_container_cmd(
-        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md", caido_cert_path=tmp_path / "caido.crt",
+        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md",
         client_name="client", ipc_vol="ipc", flags={"security": "seccomp"},
         apparmor_loaded=False, apparmor_enabled=False, selinux_enforcing=False,
         client_image="qwen-caido-client:1", enable_assessment_tool=True,
@@ -241,7 +241,7 @@ def test_catalog_and_runtime_registration(monkeypatch, tmp_path):
     assert not any("QWEN_ASSESSMENT_TOKEN" in item for item in cmd)
     assert not any("QWEN_ASSESSMENT_PORT" in item for item in cmd)
     cmd_disabled = build_client_container_cmd(
-        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md", caido_cert_path=tmp_path / "caido.crt",
+        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md",
         client_name="client", ipc_vol="ipc", flags={"security": "seccomp"},
         apparmor_loaded=False, apparmor_enabled=False, selinux_enforcing=False,
         client_image="qwen-caido-client:1", enable_assessment_tool=False,
@@ -317,7 +317,7 @@ def test_chat_executes_original_arguments_but_hides_credentials(monkeypatch):
 
     history, _ = asyncio.run(rpc._run_turn(
         [], "Проверь URL", assessment_tools.TOOL_DEFINITIONS, chat, call,
-        is_rpc=True, bypass_state={"enabled": True}, max_steps=3,
+        is_rpc=True, bypass_state={"enabled": False}, max_steps=3,
     ))
     assert len(approval_prompts) == 1
     assert executed == [("assessment_run", args)]
@@ -696,10 +696,10 @@ def test_assessment_run_pre_validation_blocks_before_approval_and_host(monkeypat
         {"mode": "http", "url": "file:///etc/passwd", "scenarios": ["headers"]},
         {"mode": "http", "url": "javascript:alert(1)", "scenarios": ["headers"]},
         {"mode": "http", "url": "http://169.254.169.254/latest/meta-data/", "scenarios": ["headers"]},
-        {"mode": "http", "url": "http://127.0.0.1:8080/admin", "scenarios": ["headers"]},
-        {"mode": "http", "url": "http://10.0.0.5/internal", "scenarios": ["headers"]},
-        {"mode": "http", "url": "http://localhost:8080/admin", "scenarios": ["headers"]},
-        {"mode": "http", "url": "https://rebind-loopback.example/api", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://100.100.100.200/latest/", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://[fe80::1]/", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://[fec0::1]/", "scenarios": ["headers"]},
+        {"mode": "http", "url": "http://0.0.0.0:8080/", "scenarios": ["headers"]},
         {"mode": "http", "url": "https://rebind-meta.example/api", "scenarios": ["headers"]},
         {"mode": "http", "url": "https://disallowed.example/api", "scenarios": ["headers"]},
         {"mode": "http", "url": "https://example.org/api/%2e%2e/secret", "scenarios": ["headers"]},
@@ -785,58 +785,29 @@ def test_assessment_run_pre_validation_blocks_before_approval_and_host(monkeypat
         )
         assert '"results"' in ok_msg["content"]
 
-        # Explicitly scoped 127.0.0.1 is allowed
-        ok_local, _ = await tool_guardrails._handle_tool_call(
-            {
-                "id": "ok_local",
-                "function": {
-                    "name": "assessment_run",
-                    "arguments": {"mode": "http", "url": "http://127.0.0.1:8080/api", "scenarios": ["headers"]},
-                },
-            },
-            2,
-            0,
-            registry,
-            fake_call_fn,
-            is_rpc=True,
-            reader=None,
-            history_bytes=10,
-            bypass_state={"enabled": False},
-            scope_text="## Разрешённые цели\n- http://127.0.0.1:8080\n",
-        )
-        assert '"results"' in ok_local["content"]
-
-        # Comments/prose mentioning localhost/127.0.0.1/::1 do NOT bypass SSRF checks
-        comment_scope = (
-            "# Example: localhost 127.0.0.1 ::1\n"
-            "## Разрешённые цели\n"
-            "- https://rebind-loopback.example/api\n"
-            "## Разрешённые локальные адреса\n"
-            "# - 127.0.0.1\n"
-            "# - localhost\n"
-            "# - rebind-loopback.example\n"
-        )
-        for idx, bad_comment_arg in enumerate(
+        # Loopback and private targets are allowed when SCOPE.md omits targets or lists them cleanly
+        for ok_idx, (ok_url_args, ok_scope) in enumerate(
             [
-                {"mode": "http", "url": "http://127.0.0.1:8080/api", "scenarios": ["headers"]},
-                {"mode": "http", "url": "http://localhost:8080/api", "scenarios": ["headers"]},
-                {"mode": "http", "url": "http://[::1]:8080/api", "scenarios": ["headers"]},
-                {"mode": "http", "url": "https://rebind-loopback.example/api", "scenarios": ["headers"]},
+                ({"mode": "http", "url": "http://127.0.0.1:8080/api", "scenarios": ["headers"]}, ""),
+                ({"mode": "http", "url": "http://10.0.0.5/internal", "scenarios": ["headers"]}, "## Разрешённые цели\n# - https://other.test\n"),
+                ({"mode": "http", "url": "http://localhost:8080/api", "scenarios": ["headers"]}, ""),
+                ({"mode": "http", "url": "http://[::1]:8080/api", "scenarios": ["headers"]}, ""),
+                ({"mode": "http", "url": "https://rebind-loopback.example/api", "scenarios": ["headers"]}, ""),
             ]
         ):
-            msg_c, _ = await tool_guardrails._handle_tool_call(
-                {"id": f"cmt_{idx}", "function": {"name": "assessment_run", "arguments": bad_comment_arg}},
-                3,
-                idx,
+            ok_local, _ = await tool_guardrails._handle_tool_call(
+                {"id": f"ok_local_{ok_idx}", "function": {"name": "assessment_run", "arguments": ok_url_args}},
+                2,
+                ok_idx,
                 registry,
                 fake_call_fn,
                 is_rpc=True,
                 reader=None,
                 history_bytes=10,
                 bypass_state={"enabled": False},
-                scope_text=comment_scope,
+                scope_text=ok_scope,
             )
-            assert "Ошибка безопасности" in msg_c["content"], bad_comment_arg
+            assert '"results"' in ok_local["content"], (ok_url_args, ok_local)
 
         # Unconditional block on link_local/metadata/multicast/unspecified/reserved even with opt-in
         optin_meta_scope = (
@@ -874,7 +845,7 @@ def test_assessment_run_pre_validation_blocks_before_approval_and_host(monkeypat
             )
             assert "Ошибка безопасности" in msg_m["content"], bad_meta_arg
 
-        # Hostname bullet opt-in in ## Разрешённые локальные адреса allows private DNS resolution
+        # Private DNS resolution (10.20.30.40) allowed without ## Разрешённые локальные адреса
         monkeypatch.setattr(
             tool_guardrails.socket,
             "getaddrinfo",
@@ -898,18 +869,13 @@ def test_assessment_run_pre_validation_blocks_before_approval_and_host(monkeypat
             reader=None,
             history_bytes=10,
             bypass_state={"enabled": False},
-            scope_text=(
-                "## Разрешённые цели\n"
-                "- https://internal.example.local\n"
-                "## Разрешённые локальные адреса\n"
-                "- internal.example.local\n"
-            ),
+            scope_text="## Разрешённые цели\n- https://internal.example.local\n",
         )
         assert '"results"' in ok_optin_host["content"]
 
     asyncio.run(_run())
-    assert len(approval_prompts) == 3
-    assert len(host_calls) == 3
+    assert len(approval_prompts) == 7
+    assert len(host_calls) == 7
 
 
 def test_assessment_run_redacts_target_credentials_in_downstream_outputs(monkeypatch):
@@ -1249,7 +1215,7 @@ def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
             finally:
                 await disp_ro.close()
 
-        # 3) Mutating assessment_run (including graphql_schema without explicit GET) NEVER auto-approves
+        # 3) Mutating assessment_run asks confirmation when Bypass is OFF and auto-approves when Bypass is ON
         mutating_cases = [
             {"mode": "api", "url": "https://example.org/graphql", "checks": ["graphql_schema"]},
             {"mode": "api", "url": "https://example.org/api", "checks": ["nosql_operator"], "json_body": '{"k":"v"}', "field": "k"},
@@ -1265,7 +1231,7 @@ def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
             events.clear()
             executed.clear()
             pipe_m = _TestPipeReader()
-            bypass_state = {"enabled": True}
+            bypass_state = {"enabled": False}
             disp_m = rpc_protocol._AsyncStdinDispatcher(pipe_m, bypass_state)
             disp_m.start()
             try:
@@ -1288,12 +1254,8 @@ def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
                     lambda evs: any(e.get("event") == "approval_request" and e.get("id") == call_id for e in evs),
                     timeout=1.0,
                 )
-                assert any(e.get("event") == "approval_request" and e.get("id") == call_id for e in events), mut_args
-                # Even sending set_bypass=True mid-wait must NOT approve mutating assessment_run
-                pipe_m.push({"cmd": "set_bypass", "enabled": True})
-                await events.wait_for(lambda evs: any(e.get("event") == "bypass_changed" for e in evs), timeout=1.0)
-                assert not task.done(), mut_args
-                assert executed == []
+                app_req = next(e for e in events if e.get("event") == "approval_request" and e.get("id") == call_id)
+                assert app_req["allow_bypass"] is True, mut_args
                 # Deny on odd indices, approve on even indices
                 allow = idx % 2 == 0
                 pipe_m.push({"cmd": "approval", "id": call_id, "allow": allow})
@@ -1310,9 +1272,41 @@ def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
             finally:
                 await disp_m.close()
 
+        # When Bypass Permissions is ON, mutating assessment_run auto-approves cleanly
+        events.clear()
+        executed.clear()
+        pipe_mb = _TestPipeReader()
+        disp_mb = rpc_protocol._AsyncStdinDispatcher(pipe_mb, {"enabled": True})
+        disp_mb.start()
+        try:
+            msg_mb, _ = await tool_guardrails._handle_tool_call(
+                {
+                    "id": "mut_bypass_ok",
+                    "function": {
+                        "name": "assessment_run",
+                        "arguments": {"mode": "http", "url": "https://example.org/api", "request_method": "DELETE", "scenarios": ["headers"]},
+                    },
+                },
+                9,
+                0,
+                registry,
+                call_fn,
+                is_rpc=True,
+                reader=disp_mb,
+                history_bytes=10,
+                bypass_state={"enabled": True},
+                scope_text="",
+            )
+            assert not any(e.get("event") == "approval_request" for e in events)
+            tr_mb = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "mut_bypass_ok")
+            assert tr_mb["approved"] is True and tr_mb["auto_approved"] is True
+            assert len(executed) == 1
+        finally:
+            await disp_mb.close()
+
     asyncio.run(_scenario())
 
-    # 4) CLI mode: assessment_catalog auto-allows without input(), while mutating assessment_run still prompts even under bypass=True
+    # 4) CLI mode: assessment_catalog auto-allows without input(), while mutating assessment_run prompts unless bypass=True
     cli_shown = []
     monkeypatch.setattr(tool_guardrails, "_show_output", cli_shown.append)
     cli_prompts = []
@@ -1354,11 +1348,32 @@ def test_non_bypass_mutating_confirmation_and_catalog_auto_allow(monkeypatch):
             is_rpc=False,
             reader=None,
             history_bytes=10,
-            bypass_state={"enabled": True},
-            scope_text="## Разрешённые цели\n- https://example.org\n",
+            bypass_state={"enabled": False},
+            scope_text="",
         )
         assert len(cli_prompts) == 1
         assert msg_mut["content"] == "Отказано"
+
+        msg_mut_byp, _ = await tool_guardrails._handle_tool_call(
+            {
+                "id": "cli_mut_byp",
+                "function": {
+                    "name": "assessment_run",
+                    "arguments": {"mode": "http", "url": "https://example.org/api", "request_method": "DELETE", "scenarios": ["reflection"], "parameter": "q"},
+                },
+            },
+            0,
+            2,
+            registry,
+            call_fn,
+            is_rpc=False,
+            reader=None,
+            history_bytes=10,
+            bypass_state={"enabled": True},
+            scope_text="",
+        )
+        assert len(cli_prompts) == 1
+        assert json.loads(msg_mut_byp["content"]) == {"ok": True}
 
     asyncio.run(_cli_scenario())
 
@@ -2269,7 +2284,7 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
 
     # 4) Multi-step tool_calls preserve dict arguments in history, format cleanly for OpenAI,
     #    redact non-assessment calls, and keep session-wide active_secrets isolated across turns
-    non_assess_secret = "Bearer caido-req-secret-444"
+    non_assess_secret = "Bearer shell-req-secret-444"
     turn_args = {
         "mode": "http",
         "url": "https://example.org/api",
@@ -2291,11 +2306,11 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
             "tool_calls": [
                 {"id": "tc_assess", "function": {"name": "assessment_run", "arguments": turn_args}},
                 {
-                    "id": "tc_caido",
+                    "id": "tc_bash",
                     "function": {
-                        "name": "caido_send_request",
+                        "name": "bash",
                         "arguments": {
-                            "raw": f"GET / HTTP/1.1\r\nHost: example.org\r\nAuthorization: {non_assess_secret}\r\n\r\n"
+                            "command": f"curl -H 'Authorization: {non_assess_secret}' https://example.org"
                         },
                     },
                 },
@@ -2313,11 +2328,11 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
                     "requests": 1,
                 }
             ), False
-        return f"caido saw {non_assess_secret}", False
+        return f"shell saw {non_assess_secret}", False
 
     registry = {
         "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
-        "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+        "bash": (None, {"type": "function", "function": {"name": "bash"}}),
     }
 
     hist_turn1, _ = asyncio.run(
@@ -2342,8 +2357,8 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
     assert isinstance(formatted_asst["tool_calls"][0]["function"]["arguments"], str)
     # Non-assessment tool_calls in assistant event and history are redacted while execution receives raw args
     asst_ev = next(e for e in events if e.get("event") == "assistant" and e.get("tool_calls"))
-    assert "caido-req-secret-444" not in json.dumps(asst_ev["tool_calls"])
-    assert "caido-req-secret-444" in executed_calls[1][1]["raw"]
+    assert "shell-req-secret-444" not in json.dumps(asst_ev["tool_calls"])
+    assert "shell-req-secret-444" in executed_calls[1][1]["command"]
     # "light" and "true" were NOT corrupted while turn_cookie_secret_555 WAS redacted
     assess_tool_msg = next(m for m in hist_turn1 if m.get("tool_name") == "assessment_run")
     assert "light true ***" in assess_tool_msg["content"]

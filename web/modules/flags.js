@@ -29,9 +29,7 @@ export function computeFlagsDiffState(
     draftBaseUrl !== sfBaseUrl;
 
   const isContainerDiff =
-    Boolean(draft.caido) !== Boolean(serverFlags.caido) ||
     Boolean(draft.network) !== Boolean(serverFlags.network) ||
-    Boolean(draft.proxy) !== Boolean(serverFlags.proxy) ||
     Boolean(draft.login) !== Boolean(serverFlags.login) ||
     securityMode !== sfSecurityMode;
 
@@ -82,7 +80,7 @@ export function syncDraftFlagsFromState(prevFlags, nextFlags) {
     store.draftFlags.base_url = String(nextFlags.base_url ?? "");
   }
 
-  for (const boolKey of ["caido", "network", "proxy", "login"]) {
+  for (const boolKey of ["network", "login"]) {
     if (Boolean(store.draftFlags[boolKey]) === Boolean(prevFlags[boolKey])) {
       store.draftFlags[boolKey] = Boolean(nextFlags[boolKey]);
     }
@@ -123,7 +121,7 @@ export function reconcileSubmittedFlags(submittedFlags) {
     };
   }
 
-  for (const boolKey of ["caido", "network", "proxy", "login"]) {
+  for (const boolKey of ["network", "login"]) {
     if (Boolean(store.draftFlags[boolKey]) === Boolean(submittedFlags[boolKey])) {
       store.draftFlags[boolKey] = Boolean(sf[boolKey]);
     }

@@ -8,7 +8,7 @@ import urllib.parse
 from qwen_common import parse_raw_http_head, safe_url_path, strip_host_port
 from qwen_client.scope_policy import (
     assessment_url_in_scope_targets,
-    scope_has_targets_section,
+    scope_has_active_targets,
 )
 from qwen_client.ssrf_guard import (
     build_assessment_ip_validator,
@@ -18,9 +18,7 @@ from qwen_client.ssrf_guard import (
     parse_valid_http_url,
 )
 
-_URL_GUARDED_TOOLS = frozenset(
-    {"browser_navigate", "caido_send_request", "assessment_run"}
-)
+_URL_GUARDED_TOOLS = frozenset({"browser_navigate", "assessment_run"})
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READ_ONLY_RAW_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MUTATING_ASSESSMENT_CHECKS = frozenset({"nosql_operator", "mass_assignment"})
@@ -386,8 +384,8 @@ def validate_assessment_target_urls(
     if parse_err is not None or parsed_url is None:
         return parse_err
 
-    has_targets_section = scope_has_targets_section(scope_text)
-    if has_targets_section and not assessment_url_in_scope_targets(
+    has_active_targets = scope_has_active_targets(scope_text)
+    if has_active_targets and not assessment_url_in_scope_targets(
         parsed_url, scope_text
     ):
         return (
@@ -416,23 +414,15 @@ def validate_assessment_target_urls(
             raw_val,
             label,
             scope_text=scope_text,
-            has_targets_section=has_targets_section,
+            has_targets_section=has_active_targets,
         )
         if opt_err is not None:
             return opt_err
         parsed_extras[key] = parsed_opt
 
     all_parsed = (parsed_url, *parsed_extras.values())
-    scoped_targets = (
-        tuple(p for p in all_parsed if p is not None) if has_targets_section else ()
-    )
-    ip_validator, optin_hosts = build_assessment_ip_validator(
-        scope_text, *scoped_targets
-    )
-    explicit_localhost = any(
-        (p.hostname or "").lower().rstrip(".") == "localhost" for p in scoped_targets
-    )
-    policy = (ip_validator, optin_hosts, explicit_localhost)
+    ip_validator, optin_hosts = build_assessment_ip_validator(scope_text, *all_parsed)
+    policy = (ip_validator, optin_hosts, True)
 
     for parsed_target in all_parsed:
         if parsed_target is None:
@@ -519,30 +509,6 @@ def validate_tool_target_url(
             if err is not None:
                 return err
 
-    if tool_name == "caido_send_request":
-        for hkey in ("host", "hostname", "address"):
-            hval = args.get(hkey)
-            if isinstance(hval, str):
-                cleaned = hval.strip()
-                if not cleaned:
-                    return f"Ошибка безопасности: пустой {hkey} в {tool_name}."
-                if any(
-                    ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
-                ):
-                    return f"Ошибка безопасности: недопустимый {hkey} в {tool_name}."
-                err = check_metadata_host(
-                    tool_name, strip_host_port(hval), scope_text=scope_text
-                )
-                if err is not None:
-                    return err
-        for rkey in ("raw", "raw_request", "rawRequest"):
-            raw_http = args.get(rkey)
-            if isinstance(raw_http, str) and raw_http:
-                err = validate_raw_http_request(
-                    tool_name, raw_http, scope_text=scope_text
-                )
-                if err is not None:
-                    return err
     return None
 
 

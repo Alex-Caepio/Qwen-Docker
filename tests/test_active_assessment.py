@@ -250,13 +250,22 @@ def test_authenticated_route_uses_current_scope_and_rejects_missing_auth(tmp_pat
 
     try:
         assert call({})[0] == 403
+        # Without SCOPE.md, public target runs cleanly
+        status_default, result_default = call({"X-Qwen-Token": controller.token})
+        assert status_default == 200
+        assert result_default["requests"] == 1
+        assert len(fake_http) == 1
+
+        # Populated ## Разрешённые цели rejects mismatched targets before network
+        controller.scope_path.write_text("## Разрешённые цели\n- https://other.example.org/\n", encoding="utf-8")
         assert call({"X-Qwen-Token": controller.token})[0] == 400
-        assert fake_http == []
+        assert len(fake_http) == 1
+
         controller.scope_path.write_text("## Разрешённые цели\n- https://staging.example.org/search\n", encoding="utf-8")
         status, result = call({"X-Qwen-Token": controller.token})
         assert status == 200
         assert result["requests"] == 1
-        assert len(fake_http) == 1
+        assert len(fake_http) == 2
     finally:
         controller.shutdown()
 
@@ -293,7 +302,7 @@ def test_post_mutates_only_selected_field_and_keeps_credentials_out_of_report(mo
     assert "hidden" not in json.dumps(result)
 
 
-def test_caido_copy_replays_scoped_post_without_untrusted_headers(monkeypatch):
+def test_raw_http_copy_replays_scoped_post_without_untrusted_headers(monkeypatch):
     calls = []
 
     class Client:
@@ -702,7 +711,7 @@ def test_wave2_multi_csp_redirect_host_prefix_and_200_sql_error(monkeypatch):
     assert res_sqli["findings"]
 
 
-def test_path_null_byte_and_mutation_grants_enforced(fake_http):
+def test_path_null_byte_and_optional_target_scope_for_mutations(fake_http):
     assert assessment_runner._safe_path("/app/%00") is False
     assert assessment_runner._safe_path("/app/%2500/admin") is False
     assert assessment_runner._safe_path("/app/file%00.txt") is False
@@ -710,31 +719,32 @@ def test_path_null_byte_and_mutation_grants_enforced(fake_http):
     scope = "## Разрешённые цели\n- https://staging.example.org/search\n"
     with pytest.raises(AssessmentInputError):
         run_assessment({"url": "https://staging.example.org/search/%00", "scenarios": ["headers"]}, scope)
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_assessment({
+
+    # POST checks and comparisons succeed without ## Разрешённые изменения (both with target-only SCOPE and empty SCOPE)
+    for cur_scope in ("", scope):
+        res_post = run_assessment({
             "url": "https://staging.example.org/search",
             "request_method": "POST",
             "parameter_location": "form",
             "body": "q=1",
             "parameter": "q",
             "scenarios": ["reflection"],
-        }, scope)
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_access_comparison({
+        }, cur_scope)
+        assert res_post["requests"] >= 1
+        res_cmp = run_access_comparison({
             "url": "https://staging.example.org/search",
             "request_method": "POST",
             "parameter_location": "json",
             "body": '{"id":1}',
             "owner": {"authorization": "Bearer a"},
             "other": {"authorization": "Bearer b"},
-        }, scope)
-    assert fake_http == []
+        }, cur_scope)
+        assert res_cmp["requests"] >= 2
 
-    english_scope = (
-        "## allowed targets\n- https://staging.example.org/search\n"
-        "## allowed mutations\n- https://staging.example.org/search?tenant=acme\n"
-    )
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+    fake_http.clear()
+    # Optional ## allowed targets allowlist still restricts mismatched query when populated
+    english_scope = "## allowed targets\n- https://staging.example.org/search?tenant=acme\n"
+    with pytest.raises(AssessmentInputError, match="Разрешённые цели"):
         run_assessment({
             "url": "https://staging.example.org/search?tenant=other",
             "request_method": "POST",
@@ -823,18 +833,14 @@ def test_access_comparison_handles_204_and_volatile_json_keys(monkeypatch):
 
 
 @pytest.mark.parametrize("bad_ip", [
-    "127.0.0.1",
     "169.254.169.254",
-    "10.0.0.5",
-    "172.16.0.1",
-    "192.168.1.10",
-    "::1",
+    "100.64.0.1",
+    "fd00:ec2::254",
     "fe80::1",
-    "fc00::1",
     "0.0.0.0",
     "224.0.0.1",
     "240.0.0.1",
-    "::ffff:127.0.0.1",
+    "fec0::1",
 ])
 def test_ssrf_blocks_disallowed_resolved_ips_without_socket_connect(monkeypatch, bad_ip):
     import socket
@@ -867,31 +873,34 @@ def test_ssrf_blocks_disallowed_resolved_ips_without_socket_connect(monkeypatch,
 
     res = run_assessment(
         {"url": "http://app.example.com/api", "scenarios": ["headers", "cors"]},
-        "## Разрешённые цели\n- http://app.example.com/\n",
+        "",
     )
     assert [item["status"] for item in res["results"]] == ["error", "error"]
-    assert "SSRF" in res["results"][0]["detail"] or "заблокирован" in res["results"][0]["detail"] or "не разрешён" in res["results"][0]["detail"]
+    assert "SSRF" in res["results"][0]["detail"] or "заблокирован" in res["results"][0]["detail"]
     assert res["results"][0]["detail"] == res["results"][1]["detail"]
     assert res["findings"] == []
     assert connect_calls == []
 
 
-def test_ssrf_literal_blocking_dns_pinning_and_scope_opt_ins(monkeypatch):
+def test_ssrf_literal_blocking_dns_pinning_and_local_private_defaults(monkeypatch):
     import socket
     from qwen_ui_server import http_client
 
     # Disallowed metadata/obfuscated/unspecified/multicast literals fail closed before network
     for bad_url in (
         "http://169.254.169.254/latest/meta-data",
+        "http://[fd00:ec2::254]/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1/",
         "http://0x7f000001/admin",
         "http://0.0.0.0/status",
         "http://224.0.0.1/status",
     ):
+        with pytest.raises(AssessmentInputError):
+            run_assessment({"url": bad_url, "scenarios": ["headers"]}, "")
         scope_for_bad = f"## Разрешённые цели\n- {bad_url}\n"
         with pytest.raises(AssessmentInputError):
             run_assessment({"url": bad_url, "scenarios": ["headers"]}, scope_for_bad)
 
-    # Explicit private IP literal in SCOPE.md target entry is permitted, while hostname -> 10.0.0.5 without opt-in is blocked
     connected_addrs = []
 
     class FakeSocket:
@@ -923,21 +932,38 @@ def test_ssrf_literal_blocking_dns_pinning_and_scope_opt_ins(monkeypatch):
         def close(self):
             pass
 
+    # Loopback and private LAN IPs + private LAN hostnames work by default WITHOUT SCOPE.md opt-in
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 80))])
     monkeypatch.setattr(socket, "socket", FakeSocket)
     res_priv_literal = run_assessment(
-        {"url": "http://10.0.0.5/internal", "scenarios": ["headers"]},
-        "## Разрешённые цели\n- http://10.0.0.5/internal\n",
+        {"url": "http://10.0.0.5/internal", "scenarios": ["headers"], "authorization": "Bearer lan-tok"},
+        "",
     )
     assert res_priv_literal["results"][0]["status"] == "clear"
     assert connected_addrs == [("10.0.0.5", 80)]
 
-    # DNS rebinding across requests: 1st request connects to pinned 93.184.216.34, 2nd rebinds to 127.0.0.1 and blocks
+    connected_addrs.clear()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 80))])
+    res_priv_host = run_assessment(
+        {"url": "http://internal.example.local/api", "scenarios": ["headers"]},
+        "",
+    )
+    assert connected_addrs == [("10.1.2.3", 80)]
+    assert res_priv_host["results"][0]["status"] == "clear"
+
+    # Plaintext HTTP with Authorization is allowed on private LAN IP literals, blocked on public hosts
+    with pytest.raises(AssessmentInputError, match="HTTPS"):
+        run_assessment(
+            {"url": "http://app.example.com/api", "scenarios": ["headers"], "authorization": "Bearer sec"},
+            "",
+        )
+
+    # DNS rebinding across requests: 1st connects to pinned 93.184.216.34, 2nd rebinds to metadata 169.254.169.254 and blocks
     connected_addrs.clear()
     dns_calls = []
     dns_answers = [
         [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
-        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))],
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))],
     ]
 
     def fake_getaddrinfo(host, port, *args, **kwargs):
@@ -955,29 +981,21 @@ def test_ssrf_literal_blocking_dns_pinning_and_scope_opt_ins(monkeypatch):
     assert res["results"][0]["status"] == "clear"
     assert res["results"][1]["status"] == "error"
 
-    # Empty opt-in section still blocks private IP behind hostname, while explicit opt-in allows RFC1918/loopback
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 80))])
-    res_empty_optin = run_assessment(
-        {"url": "http://internal.example.local/api", "scenarios": ["headers"]},
-        "## Разрешённые цели\n- http://internal.example.local/api\n## Разрешённые локальные адреса\n# comment\n",
-    )
-    assert res_empty_optin["results"][0]["status"] == "error"
-
-    connected_addrs.clear()
-    res_with_optin = run_assessment(
-        {"url": "http://internal.example.local/api", "scenarios": ["headers"]},
-        "## Разрешённые цели\n- http://internal.example.local/api\n## allow private ips\n- 10.0.0.0/8\n",
-    )
-    assert connected_addrs == [("10.1.2.3", 80)]
-    assert res_with_optin["results"][0]["status"] == "clear"
-
-    # Explicit opt-in for hostname still blocks metadata link-local 169.254.169.254
+    # Explicit metadata IP 169.254.169.254 remains blocked even with allow-private opt-in section
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))])
     res_meta = run_assessment(
         {"url": "http://internal.example.local/api", "scenarios": ["headers"]},
         "## Разрешённые цели\n- http://internal.example.local/api\n## allow private ips\n- internal.example.local\n",
     )
     assert res_meta["results"][0]["status"] == "error"
+
+    # Metadata hostname mapped to 127.0.0.1 is still blocked by SSRF policy
+    connected_addrs.clear()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))])
+    opener = http_client.build_safe_opener(raise_on_redirect=False, enforce_ssrf=True)
+    with pytest.raises(http_client.SSRFBlockedError):
+        opener.open("http://metadata.google.internal/computeMetadata/v1/", timeout=1.0)
+    assert connected_addrs == []
     assert isinstance(http_client.SSRFBlockedError("x"), ValueError)
 
 
@@ -1025,7 +1043,7 @@ def test_real_threading_http_server_loopback_and_localhost_pass():
 
 
 @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
-def test_put_patch_delete_require_mutation_grant_and_work_with_body_or_query(monkeypatch, method):
+def test_put_patch_delete_work_without_mutation_grant_and_enforce_optional_targets(monkeypatch, method):
     calls = []
 
     class Client:
@@ -1045,7 +1063,7 @@ def test_put_patch_delete_require_mutation_grant_and_work_with_body_or_query(mon
     monkeypatch.setattr(assessment_runner, "_opener", opener)
     url = "https://staging.example.org/items/7"
     target_only_scope = f"## Разрешённые цели\n- {url}\n"
-    full_scope = target_only_scope + f"## Разрешённые изменения\n- {url}\n"
+    mismatched_scope = "## Разрешённые цели\n- https://staging.example.org/other\n"
 
     payload = (
         {"url": f"{url}?q=init", "request_method": method, "parameter": "q", "scenarios": ["reflection"]}
@@ -1060,15 +1078,21 @@ def test_put_patch_delete_require_mutation_grant_and_work_with_body_or_query(mon
         }
     )
 
-    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
-        run_assessment(payload, target_only_scope)
+    with pytest.raises(AssessmentInputError, match="Разрешённые цели"):
+        run_assessment(payload, mismatched_scope)
     assert calls == []
 
     with pytest.raises(AssessmentInputError, match="GET"):
-        run_assessment({**payload, "scenarios": ["headers"]}, full_scope)
+        run_assessment({**payload, "scenarios": ["headers"]}, target_only_scope)
     assert calls == []
 
-    res = run_assessment(payload, full_scope)
+    # Works with empty SCOPE.md and with target-only SCOPE.md (no ## Разрешённые изменения needed)
+    res_no_scope = run_assessment(payload, "")
+    assert res_no_scope["method"] == method
+    assert res_no_scope["requests"] == len(calls) == 2
+
+    calls.clear()
+    res = run_assessment(payload, target_only_scope)
     assert res["method"] == method
     assert res["requests"] == len(calls) == 2
     assert all(call.get_method() == method for call in calls)
@@ -2221,8 +2245,9 @@ def test_p2_run_assessment_setup_request_secrets_mutation_scope_and_baseline_bud
 
     monkeypatch.setattr(assessment_runner, "_opener", opener)
     scope = (
-        "## Разрешённые цели\n- https://staging.example.org/\n"
-        "## Разрешённые изменения\n- https://staging.example.org/api/search\n- https://staging.example.org/login\n"
+        "## Разрешённые цели\n"
+        "- https://staging.example.org/api/\n"
+        "- https://staging.example.org/login\n"
     )
 
     # 1. Mutating POST with {{ep}} and {{sess}} substitutes into URL, header & body while scrubbing setup_tok
@@ -2252,9 +2277,9 @@ def test_p2_run_assessment_setup_request_secrets_mutation_scope_and_baseline_bud
     )
     assert setup_tok not in json.dumps(res_ok)
 
-    # 2. Post-substitution mutation_allowed check blocks POST when resolved path lacks mutation grant
+    # 2. Post-substitution target_in_scope check blocks escaped path traversal / out-of-scope target
     seen.clear()
-    mode["ep"] = "ungranted-write"
+    mode["ep"] = "../ungranted-write"
     res_denied = run_assessment(
         {
             "url": "https://staging.example.org/api/{{ep}}",
@@ -2272,7 +2297,7 @@ def test_p2_run_assessment_setup_request_secrets_mutation_scope_and_baseline_bud
     )
     assert len(seen) == 1  # Only setup_request executed; post-substitution target was never hit
     assert res_denied["results"][0]["status"] == "error"
-    assert "Разрешённые изменения" in res_denied["results"][0]["detail"]
+    assert "Разрешённые цели" in res_denied["results"][0]["detail"]
 
     # 3. setup_request exhausting MAX_HTTP_REQUESTS prevents even baseline fetch with deterministic error
     seen.clear()

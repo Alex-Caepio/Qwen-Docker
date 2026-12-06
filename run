@@ -32,11 +32,8 @@ usage() {
 Запускает изолированные Docker-контейнеры Qwen (serve-shell + client).
 
 Флаги:
-  --caido               Включить MCP-сервер Caido и прокси браузера
-  --caido-login         Авторизовать caido-mcp-server в Caido и выйти
   --network             Включить сеть Docker bridge для контейнера Bash
   --host-network        Запустить контейнер client в --network host (без сетевой изоляции; по умолчанию bridge)
-  --proxy               Направить трафик браузера через прокси Caido без MCP Caido
   --login               Использовать постоянный профиль браузера (logged-in)
   --check               Проверить окружение и запуск браузера без LLM
   --test                Проверить выполнение команды через LLM
@@ -161,11 +158,8 @@ if [[ -z "$client_net" ]]; then
 fi
 sec_mode="${QWEN_SECURITY:-auto}"
 active_provider="${LLM_PROVIDER:-aimlapi}"
-is_caido_login=0
 is_check=0
 is_rpc=0
-has_caido=0
-has_proxy=0
 has_login=0
 require_apparmor=0
 if qwen_is_truthy "${QWEN_REQUIRE_APPARMOR:-}"; then
@@ -190,24 +184,12 @@ while [[ $idx -lt $# ]]; do
         --host-network)
             client_net="host"
             ;;
-        --caido-login)
-            is_caido_login=1
-            forward_args+=("$arg")
-            ;;
-        --caido)
-            has_caido=1
-            forward_args+=("$arg")
-            ;;
         --login)
             has_login=1
             forward_args+=("$arg")
             ;;
         --require-apparmor)
             require_apparmor=1
-            ;;
-        --proxy)
-            has_proxy=1
-            forward_args+=("$arg")
             ;;
         --check)
             is_check=1
@@ -274,7 +256,7 @@ if [[ $require_apparmor -eq 1 && ( "$sec_mode" == "unconfined" || "$sec_mode" ==
     exit 2
 fi
 
-if [[ $is_rpc -eq 0 && $is_check -eq 0 && $is_caido_login -eq 0 ]]; then
+if [[ $is_rpc -eq 0 && $is_check -eq 0 ]]; then
     required_api_key_var=""
     case "$active_provider" in
         aimlapi) required_api_key_var="AIMLAPI_API_KEY" ;;
@@ -289,7 +271,7 @@ if [[ $is_rpc -eq 0 && $is_check -eq 0 && $is_caido_login -eq 0 ]]; then
     fi
 fi
 
-if [[ $is_caido_login -eq 0 && ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
+if [[ ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
     echo "Ошибка: отсутствует seccomp.json для изолированного контейнера shell." >&2
     exit 1
 fi
@@ -307,7 +289,7 @@ case "$sec_mode" in
         fi
         ;;
     auto)
-        if [[ $is_caido_login -eq 1 || ! -f "$SCRIPT_DIR/browser-seccomp.json" ]] && [[ ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
+        if [[ ! -f "$SCRIPT_DIR/browser-seccomp.json" && ! -f "$SCRIPT_DIR/seccomp.json" ]]; then
             echo "Ошибка: отсутствует seccomp.json для режима auto." >&2
             exit 1
         fi
@@ -349,11 +331,11 @@ if ! docker image inspect "$client_image" >/dev/null 2>&1; then
     echo "Ошибка: образ клиента '$client_image' не найден. Запустите ./qwen-ui или соберите образы через docker build." >&2
     exit 1
 fi
-if [[ $is_caido_login -eq 0 ]] && ! docker image inspect "$shell_image" >/dev/null 2>&1; then
+if ! docker image inspect "$shell_image" >/dev/null 2>&1; then
     echo "Ошибка: образ shell '$shell_image' не найден. Запустите ./qwen-ui или соберите образы через docker build." >&2
     exit 1
 fi
-if [[ "$client_image" == "$LEGACY_IMAGE" ]] || [[ $is_caido_login -eq 0 && "$shell_image" == "$LEGACY_IMAGE" ]]; then
+if [[ "$client_image" == "$LEGACY_IMAGE" || "$shell_image" == "$LEGACY_IMAGE" ]]; then
     echo "Внимание: используется единый fallback-образ '$LEGACY_IMAGE' (client и pentest-утилиты в одном контейнере) вместо раздельных $CLIENT_IMAGE_DEFAULT / $SHELL_IMAGE_DEFAULT." >&2
 fi
 
@@ -393,7 +375,7 @@ if qwen_detect_docker_aa_enabled "$docker_sec_opts"; then
 fi
 
 aa_loaded=0
-if [[ ( "$sec_mode" == "auto" || "$sec_mode" == "apparmor" || $require_apparmor -eq 1 ) && $aa_enabled -eq 1 && $is_caido_login -eq 0 ]]; then
+if [[ ( "$sec_mode" == "auto" || "$sec_mode" == "apparmor" || $require_apparmor -eq 1 ) && $aa_enabled -eq 1 ]]; then
     if qwen_detect_apparmor_loaded "$client_image"; then
         aa_loaded=1
     fi
@@ -408,7 +390,7 @@ if qwen_has_apparmor_abi4; then
     has_abi4=1
 fi
 
-if [[ ( $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ) && $is_caido_login -eq 0 ]]; then
+if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
     if [[ $aa_enabled -eq 0 ]]; then
         echo "Ошибка: требуется AppArmor для режима '$sec_mode', но AppArmor в Docker не активен." >&2
         exit 1
@@ -435,9 +417,7 @@ case "$sec_mode" in
         sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
         ;;
     auto)
-        if [[ $is_caido_login -eq 1 ]]; then
-            sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
-        elif [[ $aa_loaded -eq 1 ]] && [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
+        if [[ $aa_loaded -eq 1 ]] && [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
             sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json" --security-opt apparmor=qwen-browser)
         elif [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
             sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json")
@@ -458,18 +438,6 @@ case "$sec_mode" in
         fi
         ;;
 esac
-
-if [[ -e caido.crt ]]; then
-    if [[ -d caido.crt ]] || [[ ! -f caido.crt ]]; then
-        echo "Ошибка: caido.crt должен быть обычным файлом PEM, а не директорией." >&2
-        exit 1
-    fi
-    if ! is_container_readable caido.crt; then
-        echo "Ошибка: файл caido.crt должен быть читаем для UID 10001 (выполните: chmod a+r caido.crt или setfacl -m u:10001:r caido.crt)." >&2
-        exit 1
-    fi
-    extra+=(-v "$SCRIPT_DIR/caido.crt:/ca.crt:$ro_opt")
-fi
 
 if [[ -n "${QWEN_XAUTH:-}" ]]; then
     if [[ -z "${DISPLAY:-}" ]]; then
@@ -515,18 +483,13 @@ common=(--init --cap-drop ALL --security-opt no-new-privileges --read-only --pid
 shell_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=512m" --memory "${QWEN_SHELL_MEMORY:-2g}" --cpus "${QWEN_SHELL_CPUS:-2}")
 client_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=1g" --memory "${QWEN_CLIENT_MEMORY:-4g}" --cpus "${QWEN_CLIENT_CPUS:-2}" --shm-size 1g)
 
-caido_url_container=""
-caido_loopback=0
 rewrote_loopback_base_url=0
 http_api_key_note=0
 client_net_args=()
-caido_login_env_args=()
 
 if [[ "$client_net" == "host" ]]; then
     client_net_args=(--network host)
-    caido_login_env_args=(-e CAIDO_URL)
     env_args=(
-        -e CAIDO_URL
         -e LLM_PROVIDER -e LLM_MODEL -e LLM_BASE_URL
         -e AIMLAPI_BASE_URL -e OPENAI_BASE_URL
         -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
@@ -535,21 +498,7 @@ if [[ "$client_net" == "host" ]]; then
 else
     client_net_args=(--network bridge --add-host=host.docker.internal:host-gateway)
 
-    if [[ -n "${CAIDO_URL:-}" ]]; then
-        if rewritten_url="$(rewrite_loopback_url_for_bridge "$CAIDO_URL")"; then
-            caido_url_container="$rewritten_url"
-            caido_loopback=1
-        else
-            caido_url_container="$rewritten_url"
-        fi
-    else
-        caido_url_container="http://host.docker.internal:8080"
-        caido_loopback=1
-    fi
-
-    caido_login_env_args=(-e "CAIDO_URL=$caido_url_container")
     env_args=(
-        -e "CAIDO_URL=$caido_url_container"
         -e LLM_PROVIDER -e LLM_MODEL
     )
 
@@ -611,8 +560,8 @@ else
         forward_args=("${rewritten_forward[@]}")
     fi
 
-    if [[ ( ( $has_caido -eq 1 || $is_caido_login -eq 1 || $has_proxy -eq 1 ) && $caido_loopback -eq 1 ) || $rewrote_loopback_base_url -eq 1 ]]; then
-        echo "Примечание: client запущен в --network bridge с host.docker.internal (loopback-адреса перенаправлены на хост-шлюз). На Linux сервисы, слушающие только 127.0.0.1 (например, Caido) или caido.crt без SAN host.docker.internal, требуют прослушивания на шлюзе/интерфейсе или --host-network (QWEN_CLIENT_NETWORK=host)." >&2
+    if [[ $rewrote_loopback_base_url -eq 1 ]]; then
+        echo "Примечание: client запущен в --network bridge с host.docker.internal (loopback-адреса перенаправлены на хост-шлюз). На Linux сервисы, слушающие только 127.0.0.1, требуют прослушивания на шлюзе/интерфейсе или --host-network (QWEN_CLIENT_NETWORK=host)." >&2
     fi
     if [[ $http_api_key_note -eq 1 ]]; then
         echo "Внимание: HTTP API-ключ не отправляется на не-loopback host.docker.internal; используйте HTTPS или --host-network (QWEN_CLIENT_NETWORK=host)." >&2
@@ -626,9 +575,7 @@ case "$active_provider" in
 esac
 
 state_mounts=()
-if [[ $has_caido -eq 1 || $is_caido_login -eq 1 ]]; then
-    state_mounts=(-v qwen-state:/state)
-elif [[ $has_login -eq 1 ]]; then
+if [[ $has_login -eq 1 ]]; then
     if ! docker volume inspect qwen-profiles >/dev/null 2>&1; then
         docker volume create qwen-profiles >/dev/null
         docker run --rm --user 0:0 --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges --read-only --network none -v qwen-profiles:/state/profiles --entrypoint chown "$client_image" 10001:10001 /state/profiles >/dev/null
@@ -669,17 +616,6 @@ trap cleanup EXIT INT TERM
 
 tty_flag=(-i)
 if [[ -t 0 && -t 1 ]]; then tty_flag=(-it); fi
-
-if [[ $is_caido_login -eq 1 ]]; then
-    active_client="$client_name"
-    rc=0
-    docker run --rm "${tty_flag[@]}" --name "$client_name" "${common[@]}" \
-        --tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=256m" --memory "${QWEN_CLIENT_MEMORY:-1g}" --cpus "${QWEN_CLIENT_CPUS:-1}" \
-        "${client_net_args[@]}" ${sec_opts[@]+"${sec_opts[@]}"} \
-        "${state_mounts[@]}" "${caido_login_env_args[@]}" ${extra[@]+"${extra[@]}"} "$client_image" ${forward_args[@]+"${forward_args[@]}"} || rc=$?
-    active_client=""
-    exit "$rc"
-fi
 
 ipc_name="qwen-ipc-$$-$(date +%s)"
 ipc=$(docker volume create --label qwen.ephemeral=1 "$ipc_name")

@@ -46,7 +46,7 @@ jobs:
       - name: Lint Python with ruff and check types with mypy
         run: |
           ruff check .
-          mypy --follow-imports=silent qwen_common.py caido-check.py
+          mypy --follow-imports=silent qwen_common.py
 
       - name: Validate seccomp JSON profiles
         run: |
@@ -94,4 +94,4 @@ jobs:
             --cache-to type=gha,mode=max,scope=client \
             -t qwen-caido-client:ci .
           docker run --rm --entrypoint /venv/bin/python qwen-caido-client:ci -c "import client, qwen_common, qwen_client.app, qwen_client.assessment_tools, qwen_client.tool_guardrails, qwen_client.rpc_protocol, qwen_client.redaction, mcp, httpx"
-          docker run --rm --entrypoint /bin/bash qwen-caido-client:ci -c "test -x /app/caido-mcp-server && chromium --version >/dev/null"
+          docker run --rm --entrypoint /bin/bash qwen-caido-client:ci -c "chromium --version >/dev/null"

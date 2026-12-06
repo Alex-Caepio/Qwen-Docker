@@ -1,12 +1,6 @@
 FROM golang:1.27@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS builder
 RUN CGO_ENABLED=0 GOSUMDB=sum.golang.org go install -trimpath -ldflags="-s -w" github.com/tomnomnom/waybackurls@v0.1.0 \
     && CGO_ENABLED=0 GOSUMDB=sum.golang.org go install -trimpath -ldflags="-s -w" github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0
-COPY caido.patch /caido.patch
-RUN git clone --depth 1 --branch v1.1.0 https://github.com/c0tton-fluff/caido-mcp-server /src \
-    && cd /src \
-    && test "$(git rev-parse HEAD)" = c426aab833b70fbc67bdbed1ecd05020dbce513a \
-    && git apply /caido.patch \
-    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /caido-mcp-server .
 
 FROM kalilinux/kali-rolling@sha256:007d88a0c53beea522372fcb259cf07e2134e1fbeb10ac5dcfdaf2b56a3ee8cd AS base
 RUN apt-get update \
@@ -40,7 +34,7 @@ ENTRYPOINT ["/bin/bash", "/app/start"]
 FROM base AS client
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        chromium fonts-liberation libnss3-tools \
+        chromium fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} + || true
 COPY requirements-shell.txt requirements.txt ./
@@ -51,10 +45,8 @@ RUN touch SCOPE.md \
     && npm ci --ignore-scripts \
     && rm -rf /tmp/home/.npm \
     && ln -s /state/profiles profiles \
-    && ln -s /state/auth .auth \
     && ln -s /tmp/snapshots .playwright-mcp
-COPY --from=builder /caido-mcp-server ./
-COPY qwen_common.py client.py caido-check.py ./
+COPY qwen_common.py client.py ./
 COPY --chmod=0755 start ./
 COPY qwen_client/ ./qwen_client/
 USER 10001:10001

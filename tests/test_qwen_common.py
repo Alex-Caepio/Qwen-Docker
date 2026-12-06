@@ -158,12 +158,6 @@ class TestUrlAndRedaction:
         assert not qwen_common.validate_base_url("https://example.com/v1\nX-Inject: 1")
         assert not qwen_common.validate_base_url("https://example.com/v1 bad")
 
-    def test_normalize_caido_url_treats_empty_as_default(self):
-        """Empty or whitespace CAIDO_URL resolves to DEFAULT_CAIDO_URL."""
-        assert qwen_common.normalize_caido_url(env={"CAIDO_URL": ""}) == qwen_common.DEFAULT_CAIDO_URL
-        assert qwen_common.normalize_caido_url(env={"CAIDO_URL": "   "}) == qwen_common.DEFAULT_CAIDO_URL
-        assert qwen_common.normalize_caido_url(env={"CAIDO_URL": "http://127.0.0.1:9000/"}) == "http://127.0.0.1:9000"
-
     def test_openai_endpoints_handle_versioned_paths(self):
         """openai_chat_url and openai_models_url do not double-append /v1 on /v1beta/openai."""
         assert qwen_common.openai_chat_url("https://api.openai.com") == "https://api.openai.com/v1/chat/completions"
@@ -275,39 +269,11 @@ class TestUrlAndRedaction:
         assert "socks5://***@proxy.internal:1080/foo" in redacted
         assert "Basic auth check failed with invalid token" in redacted
 
-    def test_decode_utf8_bounded_and_default_auth_home(self, tmp_path):
-        """decode_utf8_bounded trims broken multi-byte tails and default_auth_home checks env/state/fallback."""
+    def test_decode_utf8_bounded(self):
+        """decode_utf8_bounded trims broken multi-byte UTF-8 tails when truncated."""
         raw = "Привет".encode("utf-8")
         assert qwen_common.decode_utf8_bounded(raw[:-1], truncated=True) == "Приве"
         assert qwen_common.decode_utf8_bounded(raw, truncated=False) == "Привет"
-
-        state_dir = tmp_path / "state-auth"
-        app_dir = tmp_path / "app"
-        assert (
-            qwen_common.default_auth_home(
-                app_dir=app_dir,
-                env={"CAIDO_AUTH_HOME": "/custom/caido"},
-                state_auth_dir=state_dir,
-            )
-            == "/custom/caido"
-        )
-        assert (
-            qwen_common.default_auth_home(
-                app_dir=app_dir,
-                env={},
-                state_auth_dir=state_dir,
-            )
-            == str((app_dir / ".auth").resolve())
-        )
-        state_dir.mkdir()
-        assert (
-            qwen_common.default_auth_home(
-                app_dir=app_dir,
-                env={},
-                state_auth_dir=state_dir,
-            )
-            == str(state_dir)
-        )
 
     def test_redaction_covers_non_bearer_auth_json_secrets_and_url_fragments(self):
         """Redacts ApiKey/Digest/AWS4 auth headers, extended headers, JSON keys, URL fragments, and malformed URLs."""
@@ -318,7 +284,7 @@ class TestUrlAndRedaction:
                 "X-Access-Token": "tok-xacc",
                 "X-CSRF-Token": "tok-csrf",
                 "Private-Token": "tok-priv",
-                "X-Caido-Token": "tok-caido",
+                "X-Auth-Token": "tok-xauth",
             }
         )
         assert headers["Authorization"] == "***"
@@ -326,13 +292,13 @@ class TestUrlAndRedaction:
         assert headers["X-Access-Token"] == "***"
         assert headers["X-CSRF-Token"] == "***"
         assert headers["Private-Token"] == "***"
-        assert headers["X-Caido-Token"] == "***"
+        assert headers["X-Auth-Token"] == "***"
 
         raw = (
             "Authorization: ApiKey custom-secret-111\n"
             'Authorization: Digest username="admin", realm="app", response="deadbeef999"\n'
             '{"Authorization": "AWS4-HMAC-SHA256 Credential=AKIA123/s3, Signature=sig999"}\n'
-            '{"accessToken": "caido-acc-1", "refreshToken": "caido-ref-2", "client_secret": "cs-3"}\n'
+            '{"accessToken": "tok-acc-1", "refreshToken": "tok-ref-2", "client_secret": "cs-3"}\n'
             "X-Api-Token: hdr-tok-4\n"
             "https://app.example/cb#access_token=frag-jwt-5&state=ok\n"
             "https://alice:pw777@[bad?api_key=q8#token=f9\n"
@@ -345,8 +311,8 @@ class TestUrlAndRedaction:
             "deadbeef999",
             "AKIA123",
             "sig999",
-            "caido-acc-1",
-            "caido-ref-2",
+            "tok-acc-1",
+            "tok-ref-2",
             "cs-3",
             "hdr-tok-4",
             "frag-jwt-5",

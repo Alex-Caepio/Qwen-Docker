@@ -53,11 +53,9 @@ def _open_browser_async(url: str) -> None:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Локальный Web UI сервер для Qwen + Caido Docker"
+        description="Локальный Web UI сервер для Qwen Docker"
     )
-    parser.add_argument("--caido", action="store_true", help="Включить MCP Caido")
     parser.add_argument("--network", action="store_true", help="Включить сеть Bash")
-    parser.add_argument("--proxy", action="store_true", help="Включить прокси браузера")
     parser.add_argument("--login", action="store_true", help="Постоянный профиль браузера")
     parser.add_argument(
         "--bypass-permissions",
@@ -160,9 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     initial_flags: dict = {
-        "caido": args.caido,
         "network": args.network,
-        "proxy": args.proxy,
         "login": args.login,
         "security": args.security,
         "bypass_permissions": bool(args.bypass_permissions),
