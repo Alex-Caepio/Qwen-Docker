@@ -1,5 +1,11 @@
 # Qwen в Docker
 
+Изолированная рабочая среда и Web UI для анализа безопасности веб-приложений и API с помощью LLM (`aimlapi` / `openai`):
+
+- **Двухконтейнерная изоляция Docker**: клиентский контейнер с Chromium (`@playwright/mcp`) и MCP-инструментами без локальных сканеров, плюс отдельный изолированный shell-контейнер (`--network none` по умолчанию) с утилитами анализа.
+- **Web UI (`qwen-ui`) и консоль «Защитный аудит»**: интерактивный чат с подтверждением вызовов инструментов (`Bypass Permissions` выключен по умолчанию), редактор `SCOPE.md`, разбор OpenAPI/Swagger, активные HTTP-проверки, сравнение доступа (IDOR/BOLA/BFLA), API-пробы (`json_exposure`, `graphql_schema`, `jwt_none`, `nosql_operator`, `mass_assignment`, `rate_limit`, `ssrf_probe`, `openapi_inventory`), теги OWASP API Top 10 / CWE и экспорт в JSON / SARIF 2.1.0 / HTML.
+- **Гибкая политика целей и защита от SSRF**: публичные и локальные/приватные HTTP(S)-адреса (`localhost`, `127.0.0.1`, LAN) разрешены по умолчанию, `## Разрешённые цели` в `SCOPE.md` работает как необязательный белый список, а cloud-metadata (`169.254.0.0/16`, `100.64.0.0/10`, `fe80::/10`), `0.0.0.0/8`, IPv6 `fec0::/10`, multicast и редиректы заблокированы на клиенте и сервере.
+
 Основная платформа — Linux (`x86_64` / `arm64`) с Docker Engine, Bash, Python `3.10+` (в CI тестируется `3.12`), Node.js `>=20` (для `npm run check`/`npm test` и Playwright MCP) и включёнными непривилегированными user namespaces для песочницы Chromium. Скрипты переносимы между дистрибутивами Linux (Debian, Kali, Ubuntu, Fedora/RHEL/Arch и др.) и Docker Desktop (Linux containers + Bash + Host networking `4.34+`; разрешение путей работает и на macOS `< 12.3` без `readlink -f`): автоматически учитывают AppArmor (профиль `qwen-browser.apparmor` для AppArmor `4.0+` и резервный `qwen-browser-aa3.apparmor` для систем 3.x без `abi/4.0` при `apparmor_restrict_unprivileged_userns=0`), SELinux (`:ro,z`), права чтения `SCOPE.md` для UID `10001` и отсутствие дисплея на headless/SSH-серверы. Базовые образы в `Dockerfile`, зависимости Python (`requirements-shell.txt` для shell и `requirements.txt` для client) и Node (`package-lock.json`) зафиксированы по версиям/дайджестам; для переноса на другую машину без сети можно перенести готовые образы через `docker save`/`docker load`.
 
 ## Установка на новом компьютере Linux

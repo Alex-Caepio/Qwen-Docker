@@ -1,6 +1,7 @@
 [project]
 name = "qwen-docker"
 version = "0.1.0"
+description = "Portable Dockerized Qwen AppSec Workbench (Playwright MCP, Defensive Assessment Web UI, and CLI) for Linux"
 requires-python = ">=3.10"
 
 [project.optional-dependencies]
