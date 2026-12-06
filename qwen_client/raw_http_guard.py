@@ -18,9 +18,7 @@ from qwen_client.ssrf_guard import (
     parse_valid_http_url,
 )
 
-_URL_GUARDED_TOOLS = frozenset(
-    {"browser_navigate", "caido_send_request", "assessment_run"}
-)
+_URL_GUARDED_TOOLS = frozenset({"browser_navigate", "assessment_run"})
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READ_ONLY_RAW_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MUTATING_ASSESSMENT_CHECKS = frozenset({"nosql_operator", "mass_assignment"})
@@ -519,30 +517,6 @@ def validate_tool_target_url(
             if err is not None:
                 return err
 
-    if tool_name == "caido_send_request":
-        for hkey in ("host", "hostname", "address"):
-            hval = args.get(hkey)
-            if isinstance(hval, str):
-                cleaned = hval.strip()
-                if not cleaned:
-                    return f"Ошибка безопасности: пустой {hkey} в {tool_name}."
-                if any(
-                    ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
-                ):
-                    return f"Ошибка безопасности: недопустимый {hkey} в {tool_name}."
-                err = check_metadata_host(
-                    tool_name, strip_host_port(hval), scope_text=scope_text
-                )
-                if err is not None:
-                    return err
-        for rkey in ("raw", "raw_request", "rawRequest"):
-            raw_http = args.get(rkey)
-            if isinstance(raw_http, str) and raw_http:
-                err = validate_raw_http_request(
-                    tool_name, raw_http, scope_text=scope_text
-                )
-                if err is not None:
-                    return err
     return None
 
 

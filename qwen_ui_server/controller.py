@@ -40,7 +40,6 @@ from .constants import (
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
     history_limit_for_provider,
-    normalize_caido_url,
     now_iso,
     now_utc_iso,
     provider_env_key_name,
@@ -57,10 +56,8 @@ from .constants import (
 from .docker_ops import (
     SessionResources,
     cleanup_session_resources,  # noqa: F401 - monkeypatch hook for SessionSupervisor
-    docker_rm_force,
     env_require_apparmor,
 )
-from .docker_probe import probe_caido_http  # noqa: F401 - monkeypatch hook for HealthCoordinator
 from .event_bus import EventBus, TooManySubscribersError
 from .health_coordinator import HealthCoordinator
 from .host_probe import (
@@ -82,7 +79,7 @@ from .scope_policy import (  # noqa: F401 - exception re-exports preserved for e
     ResponseTooLarge,
 )
 from .rpc_reducer import RpcEventReducer, new_assistant_message, truncate_tool_output
-from .runners import BuildRunner, CaidoLoginRunner
+from .runners import BuildRunner
 from .session_supervisor import SessionSupervisor
 
 
@@ -100,7 +97,6 @@ class AppController:
         self.base_dir = base_dir
         self.web_dir = base_dir / "web"
         self.scope_path = base_dir / "SCOPE.md"
-        self.caido_cert_path = base_dir / "caido.crt"
         self.token = token or secrets.token_urlsafe(24)
         self._cookie_token = secrets.token_urlsafe(24)
         self._csrf_token = secrets.token_urlsafe(24)
@@ -150,9 +146,7 @@ class AppController:
 
         env_req_aa = env_require_apparmor()
         flags: dict = {
-            "caido": False,
             "network": False,
-            "proxy": False,
             "login": False,
             "security": "auto",
             "bypass_permissions": False,
@@ -171,9 +165,7 @@ class AppController:
                 flags[k] = v
 
         for bkey in (
-            "caido",
             "network",
-            "proxy",
             "login",
             "bypass_permissions",
             "require_apparmor",
@@ -210,7 +202,6 @@ class AppController:
         active_url = resolve_base_url(provider, flags["base_url"])
         active_model = resolve_model(provider, flags["model"])
         eff_key, key_source = resolve_api_key(provider, session_override="")
-        caido_url = redact_url_credentials(normalize_caido_url())
         env_all_img = (os.getenv("QWEN_IMAGE") or "").strip()
         if env_all_img:
             client_img = shell_img = env_all_img
@@ -255,13 +246,6 @@ class AppController:
                 "api_keys_set": {},
                 "key_sources": {},
                 "detail": initial_llm_detail,
-            },
-            "caido": {
-                "ok": False,
-                "url": caido_url,
-                "token_exists": False,
-                "cert_exists": self.caido_cert_path.is_file(),
-                "detail": "Проверка не выполнялась",
             },
             "docker": {
                 "ok": False,
@@ -311,16 +295,11 @@ class AppController:
         self._health_committed_ok = False
         self._health_gen = 0
         self._health_commit_gen = 0
-        self._caido_token_cache: tuple[bool | None, float, str | None] | None = None
 
         self._rpc_reducer = RpcEventReducer(self)
         self._health_coordinator = HealthCoordinator(self)
         self._session_supervisor = SessionSupervisor(self)
         self._build_runner = BuildRunner(self)
-        self._caido_login_runner = CaidoLoginRunner(
-            self,
-            docker_rm_fn=lambda name, **kw: docker_rm_force(name, **kw),
-        )
         self._docker_apparmor_ok: bool = False
 
         self._opener = build_safe_opener()
@@ -540,7 +519,6 @@ class AppController:
             "scope": dict(self._scope),
             "messages": copy.deepcopy(self._messages),
             "pending_approval": copy.deepcopy(self._pending_approval),
-            "caido_login": dict(self._caido_login),
             "logs": [dict(entry) for entry in self._logs],
         }
 
@@ -558,34 +536,6 @@ class AppController:
     @_build_proc.setter
     def _build_proc(self, proc: subprocess.Popen | None) -> None:
         self._build_runner._proc = proc
-
-    @property
-    def _caido_login(self) -> dict:
-        return self._caido_login_runner._state
-
-    @property
-    def _login_gen(self) -> int:
-        return self._caido_login_runner._gen
-
-    @_login_gen.setter
-    def _login_gen(self, val: int) -> None:
-        self._caido_login_runner._gen = val
-
-    @property
-    def _login_proc(self) -> subprocess.Popen | None:
-        return self._caido_login_runner._proc
-
-    @_login_proc.setter
-    def _login_proc(self, proc: subprocess.Popen | None) -> None:
-        self._caido_login_runner._proc = proc
-
-    @property
-    def _login_name(self) -> str | None:
-        return self._caido_login_runner._name
-
-    @_login_name.setter
-    def _login_name(self, name: str | None) -> None:
-        self._caido_login_runner._name = name
 
     def get_state(self) -> dict:
         self._sync_scope_from_disk()
@@ -672,8 +622,6 @@ class AppController:
                 "session": copy.deepcopy(self._session),
                 "pending_approval": copy.deepcopy(self._pending_approval),
             }
-        elif event_name == "caido_login":
-            payload_obj = {"state_seq": seq, "caido_login": dict(self._caido_login)}
         elif event_name == "message":
             payload_obj = {
                 "state_seq": seq,
@@ -971,31 +919,11 @@ class AppController:
     def _probe_docker(self) -> dict:
         return self._health_coordinator.probe_docker()
 
-    def check_caido_token_exists(self, docker_info: dict | None = None) -> bool | None:
-        return self._health_coordinator.check_caido_token_exists(docker_info)
-
-    def _cached_caido_token_exists(
-        self, docker_info: dict | None, *, force: bool = False
-    ) -> bool | None:
-        return self._health_coordinator.cached_caido_token_exists(
-            docker_info, force=force
-        )
-
-    def _probe_caido_http(self) -> dict:
-        return probe_caido_http(self.caido_cert_path)
-
-    def _probe_caido(self, docker_info: dict) -> dict:
-        return self._health_coordinator.probe_caido(docker_info)
-
     def _health_probe_key_unlocked(self) -> tuple:
         return self._health_coordinator.health_probe_key_unlocked()
 
     def refresh_health(self) -> dict:
-        custom_caido = (
-            "_probe_caido" in self.__dict__
-            or type(self)._probe_caido is not AppController._probe_caido
-        )
-        return self._health_coordinator.refresh_health(custom_caido=custom_caido)
+        return self._health_coordinator.refresh_health()
 
     # ------------------------------------------------------------------
     # SCOPE.md API
@@ -1429,7 +1357,7 @@ class AppController:
         return 200, {"ok": True}
 
     # ------------------------------------------------------------------
-    # Background docker build & caido-login (delegated to runners.py)
+    # Background docker build (delegated to runners.py)
     # ------------------------------------------------------------------
     @staticmethod
     def _build_plan() -> tuple[tuple[str | None, str], ...]:
@@ -1446,18 +1374,6 @@ class AppController:
     ) -> None:
         self._build_runner.run(builds, no_cache=no_cache)
 
-    def _parse_caido_login_text(self, text: str) -> None:
-        self._caido_login_runner.parse_text(text)
-
-    def start_caido_login(self) -> tuple[int, dict]:
-        return self._caido_login_runner.start()
-
-    def _run_caido_login_thread(self, lgen: int, name: str) -> None:
-        self._caido_login_runner.run(lgen, name)
-
-    def stop_caido_login(self) -> tuple[int, dict]:
-        return self._caido_login_runner.stop()
-
     def shutdown(self) -> None:
         if self._shutdown_event.is_set():
             return
@@ -1465,7 +1381,6 @@ class AppController:
         with self._lock:
             self._cancel_active_assessment_unlocked()
             self._assessment_cancel_event.set()
-        self._caido_login_runner.stop()
         self._build_runner.shutdown()
         with self._lifecycle_lock:
             self._stop_session_under_lifecycle_lock(reset_status=False)

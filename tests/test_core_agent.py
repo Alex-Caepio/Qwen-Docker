@@ -74,20 +74,6 @@ class TestClientConfigAndScope:
         assert "загружен в блоке ниже" not in empty_prompt
         assert "не задан или пуст" in empty_prompt
 
-    def test_validate_caido_token_file(self, tmp_path):
-        """validate_caido_token_file checks file type, valid JSON, and accessToken."""
-        ok, msg = qconfig.validate_caido_token_file(tmp_path)
-        assert not ok and msg
-
-        token_dir = tmp_path / ".caido-mcp"
-        token_dir.mkdir()
-        (token_dir / "token.json").write_text("{bad", encoding="utf-8")
-        assert not qconfig.validate_caido_token_file(tmp_path)[0]
-        (token_dir / "token.json").write_text('{"accessToken": ""}', encoding="utf-8")
-        assert not qconfig.validate_caido_token_file(tmp_path)[0]
-        (token_dir / "token.json").write_text('{"accessToken": "abc123"}', encoding="utf-8")
-        assert qconfig.validate_caido_token_file(tmp_path) == (True, "")
-
 
 class TestSecretRedaction:
     """Tests ensuring API keys and URL secrets never survive HTTPStatusError sanitization."""
@@ -649,17 +635,18 @@ class TestMcpToolsAndAsyncRpc:
 
     def test_playwright_args_use_isolated_unless_login(self, monkeypatch):
         monkeypatch.delenv("DISPLAY", raising=False)
-        args_anon = qmcp.build_playwright_args(types.SimpleNamespace(login=False, caido=True, proxy=False))
+        args_anon = qmcp.build_playwright_args(types.SimpleNamespace(login=False))
         assert "--isolated" in args_anon
         assert "--user-data-dir" not in args_anon
         assert "--headless" in args_anon
-        assert "--proxy-server" in args_anon
+        assert "--proxy-server" not in args_anon
 
         monkeypatch.setenv("DISPLAY", ":0")
-        args_login = qmcp.build_playwright_args(types.SimpleNamespace(login=True, caido=False, proxy=False))
+        args_login = qmcp.build_playwright_args(types.SimpleNamespace(login=True))
         assert "--isolated" not in args_login
         assert "--user-data-dir" in args_login
         assert "--headless" not in args_login
+        assert "--proxy-server" not in args_login
 
     def test_validate_tool_args_rejects_raw_and_format_mcp_result_surfaces_is_error(self):
         parsed, err = qrpc._validate_tool_args("bash", {"_raw": "{broken"})
@@ -872,17 +859,6 @@ class TestMcpToolsAndAsyncRpc:
             await dispatcher.close()
 
         asyncio.run(_scenario())
-
-    def test_cli_main_caido_rpc_missing_token_emits_json_error(self, tmp_path, monkeypatch, capsys):
-        """--caido --rpc with missing token.json emits JSON error event and exits 2."""
-        from qwen_client import app as qapp
-
-        monkeypatch.setattr(client, "home", str(tmp_path))
-        rc = qapp.cli_main(["--caido", "--rpc"])
-        assert rc == 2
-        out = capsys.readouterr().out
-        first_line = json.loads(out.strip().splitlines()[0])
-        assert first_line["event"] == "error"
 
     def test_add_mcp_server_does_not_emit_mcp_ready_when_no_allowed_tools(self, monkeypatch):
         """add_mcp_server raises RuntimeError before emitting mcp_ready if allowed tools are empty."""
@@ -1104,7 +1080,9 @@ class TestMcpToolsAndAsyncRpc:
         assert "api_key=***" in ready_ev["base_url"]
 
     def test_tool_url_guardrails_block_dangerous_schemes_and_metadata_unless_scoped(self, monkeypatch):
-        """browser_navigate and caido_send_request reject unsafe schemes and metadata hosts before approval."""
+        """browser_navigate and assessment_run reject unsafe schemes and metadata hosts before approval."""
+        from qwen_client import tool_guardrails as qtg
+
         emitted = []
         monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
 
@@ -1116,7 +1094,10 @@ class TestMcpToolsAndAsyncRpc:
 
         registry = {
             "browser_navigate": (None, {"type": "function", "function": {"name": "browser_navigate"}}),
-            "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+            "assessment_run": (
+                None,
+                {"type": "function", "function": {"name": "assessment_run"}},
+            ),
         }
 
         blocked_cases = [
@@ -1130,10 +1111,37 @@ class TestMcpToolsAndAsyncRpc:
             ("browser_navigate", {"url": "http://[::ffff:169.254.169.254]/latest/meta-data/"}),
             ("browser_navigate", {"url": "http://169.254.170.2/v2/credentials"}),
             ("browser_navigate", {"url": "http://metadata.google.internal/computeMetadata/v1/"}),
-            ("caido_send_request", {"url": "http://169.254.169.254/latest/meta-data/"}),
-            ("caido_send_request", {"host": "169.254.169.254:80"}),
-            ("caido_send_request", {"raw": "GET / HTTP/1.1\r\nHost: metadata.google.internal\r\n\r\n"}),
+            (
+                "assessment_run",
+                {"mode": "http", "url": "http://169.254.169.254/latest/meta-data/", "scenarios": ["headers"]},
+            ),
+            (
+                "assessment_run",
+                {
+                    "mode": "http",
+                    "url": "https://example.com/api",
+                    "scenarios": ["headers"],
+                    "raw_request": "GET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                },
+            ),
+            (
+                "assessment_run",
+                {
+                    "mode": "http",
+                    "url": "https://example.com/api",
+                    "scenarios": ["headers"],
+                    "raw_request": "GET / HTTP/1.1\r\nHost: metadata.google.internal\r\n\r\n",
+                },
+            ),
         ]
+        assert (
+            qtg._validate_raw_http_request(
+                "assessment_run",
+                "GET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                scope_text="Allow: https://example.com",
+            )
+            is not None
+        )
 
         async def _run_cases():
             for idx, (tool_name, args) in enumerate(blocked_cases):
@@ -1202,15 +1210,10 @@ class TestMcpToolsAndAsyncRpc:
         assert called[0][1] == {"url": "about:blank"}
         assert called[1][1] == {"url": "http://localhost:3000/app"}
 
-    def test_set_api_key_rpc_updates_live_config_and_scrubs_tool_outputs_and_caido_token(
-        self, tmp_path, monkeypatch
+    def test_set_api_key_rpc_updates_live_config_and_scrubs_tool_outputs(
+        self, monkeypatch
     ):
-        """set_api_key updates matching provider key cleanly, and tool_result/arg errors scrub API key + Caido token."""
-        caido_secret = "caido-live-access-token-98765"
-        tok_dir = tmp_path / ".caido-mcp"
-        tok_dir.mkdir(parents=True)
-        (tok_dir / "token.json").write_text(json.dumps({"accessToken": caido_secret}), encoding="utf-8")
-        monkeypatch.setattr(client, "home", str(tmp_path))
+        """set_api_key updates matching provider key cleanly, and tool_result/arg errors scrub API key and cookies."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
 
         emitted = []
@@ -1241,7 +1244,7 @@ class TestMcpToolsAndAsyncRpc:
             return {"role": "assistant", "content": f"done with key={cfg['api_key'] != ''}"}
 
         async def call_fn(name, args):
-            return f"API={api_secret} CAIDO={caido_secret} Cookie: sid=xyz", False
+            return f"API={api_secret} Authorization: Bearer {api_secret} Cookie: sid=xyz", False
 
         stdin_lines = [
             json.dumps({"cmd": "set_api_key", "provider": "aimlapi", "api_key": "sk-wrong-prov"}),
@@ -1270,7 +1273,6 @@ class TestMcpToolsAndAsyncRpc:
         non_assistant_events = [e for e in emitted if e.get("event") != "assistant"]
         serialized_non_assistant = json.dumps(non_assistant_events, ensure_ascii=False)
         assert api_secret not in serialized_non_assistant
-        assert caido_secret not in serialized_non_assistant
         assert "sid=xyz" not in serialized_non_assistant
 
         tool_results = [e for e in emitted if e.get("event") == "tool_result"]
@@ -1278,7 +1280,7 @@ class TestMcpToolsAndAsyncRpc:
         assert "***" in tool_results[0]["output"]
         assert api_secret not in tool_results[0]["output"]
         assert "API=***" in tool_results[1]["output"]
-        assert "CAIDO=***" in tool_results[1]["output"]
+        assert "Bearer ***" in tool_results[1]["output"]
         assert "Cookie: ***" in tool_results[1]["output"]
 
         # Verify clearing api_key via set_api_key also clears cfg['api_key'] and emits api_key_status=False
@@ -1566,14 +1568,10 @@ class TestMcpToolsAndAsyncRpc:
         custom_scope.write_text("custom.example", encoding="utf-8")
         custom_timeout = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
         monkeypatch.setattr(client, "SCOPE_PATH", custom_scope)
-        monkeypatch.setattr(client, "url", "http://127.0.0.1:9090/")
-        monkeypatch.setattr(client, "home", str(tmp_path / "auth"))
         monkeypatch.setattr(client, "OPENAI_TIMEOUT", custom_timeout)
 
         cfg = qconfig.RuntimeConfig.from_args(client.build_parser().parse_args([]))
         assert cfg.scope_path == custom_scope
-        assert cfg.caido_url == "http://127.0.0.1:9090"
-        assert cfg.auth_home == str(tmp_path / "auth")
         assert cfg.openai_timeout is custom_timeout
 
     def test_rpc_turn_emits_retry_event_on_transient_error(self, monkeypatch):
@@ -1723,15 +1721,15 @@ class TestMcpToolsAndAsyncRpc:
         assert calls == [("bash", {"command": "id"})]
         assert any("All done" in line for line in shown)
 
-    def test_app_check_caido_reuses_call_mcp_tool(self, monkeypatch, tmp_path):
-        """qwen_client.app.main --check --caido invokes caido_list_requests via call_mcp_tool."""
+    def test_app_check_reuses_call_mcp_tool(self, monkeypatch):
+        """qwen_client.app.main --check invokes bash and browser_navigate without launching Caido."""
         from qwen_client import app as qapp
 
         shown: list[str] = []
         monkeypatch.setattr(qapp, "show", shown.append)
-        monkeypatch.setattr(client, "home", str(tmp_path / "auth"))
 
         tool_calls: list[tuple[str, dict]] = []
+        commands_started: list[str] = []
 
         class _FakeStdioCtx:
             async def __aenter__(self):
@@ -1762,9 +1760,6 @@ class TestMcpToolsAndAsyncRpc:
                         types.SimpleNamespace(
                             name="browser_navigate", description="nav", inputSchema={}
                         ),
-                        types.SimpleNamespace(
-                            name="caido_list_requests", description="list", inputSchema={}
-                        ),
                     ]
                 )
 
@@ -1779,16 +1774,18 @@ class TestMcpToolsAndAsyncRpc:
                     isError=False,
                 )
 
-        monkeypatch.setattr(client, "stdio_client", lambda _p: _FakeStdioCtx())
+        def fake_stdio(params):
+            commands_started.append(params.command)
+            return _FakeStdioCtx()
+
+        monkeypatch.setattr(client, "stdio_client", fake_stdio)
         monkeypatch.setattr(client, "ClientSession", _FakeSession)
 
-        rc = asyncio.run(qapp.main(client.build_parser().parse_args(["--check", "--caido"])))
+        rc = asyncio.run(qapp.main(client.build_parser().parse_args(["--check"])))
         assert rc == 0
-        assert (
-            "caido_list_requests",
-            {"limit": 1, "httpql": 'req.host.eq:"mcp-check.invalid"'},
-        ) in tool_calls
-        assert any("Caido: запрос истории с фильтром выполнен." in str(s) for s in shown)
+        assert ("bash", {"command": "pwd; which curl jq nmap ffuf nuclei sqlmap httpx subfinder waybackurls"}) in tool_calls
+        assert ("browser_navigate", {"url": "about:blank"}) in tool_calls
+        assert not any("caido" in c for c in commands_started)
 
     def test_mcp_stubs_fixture_provides_isolated_modules(self, mcp_stubs):
         """mcp_stubs fixture installs package-complete lightweight MCP stubs under monkeypatch."""
@@ -1822,7 +1819,7 @@ class TestWave1Hardening:
         monkeypatch.setattr(qrpc, "_emit", lambda _p: None)
         registry = {
             "browser_navigate": (None, {"type": "function", "function": {"name": "browser_navigate"}}),
-            "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+            "assessment_run": (None, {"type": "function", "function": {"name": "assessment_run"}}),
         }
         called = []
 
@@ -1851,19 +1848,34 @@ class TestWave1Hardening:
             ("browser_navigate", {"url": "http://rebind6.example/latest/"}),
             ("browser_navigate", {"url": ""}),
             ("browser_navigate", {"url": "   "}),
-            ("caido_send_request", {"url": ""}),
-            ("caido_send_request", {"host": "user:pass@169.254.169.254:80"}),
+            ("assessment_run", {"mode": "http", "url": "", "scenarios": ["headers"]}),
+            ("assessment_run", {"mode": "http", "url": "https://user:pass@169.254.169.254:80/x", "scenarios": ["headers"]}),
             (
-                "caido_send_request",
-                {"raw": "GET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n"},
+                "assessment_run",
+                {
+                    "mode": "http",
+                    "url": "https://example.com/api",
+                    "scenarios": ["headers"],
+                    "raw_request": "GET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                },
             ),
             (
-                "caido_send_request",
-                {"raw": "GET file:///etc/passwd HTTP/1.1\r\nHost: example.com\r\n\r\n"},
+                "assessment_run",
+                {
+                    "mode": "http",
+                    "url": "https://example.com/api",
+                    "scenarios": ["headers"],
+                    "raw_request": "GET file:///etc/passwd HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                },
             ),
             (
-                "caido_send_request",
-                {"raw": f"GET / HTTP/1.1\r\n{long_headers}Host: metadata.google.internal\r\n\r\n"},
+                "assessment_run",
+                {
+                    "mode": "http",
+                    "url": "https://example.com/api",
+                    "scenarios": ["headers"],
+                    "raw_request": f"GET / HTTP/1.1\r\n{long_headers}Host: metadata.google.internal\r\n\r\n",
+                },
             ),
         ]
 
@@ -1910,21 +1922,12 @@ class TestWave1Hardening:
         assert len(called) == 1
 
     def test_dict_tool_start_and_approval_request_redact_secrets_without_mutating_exec_args(
-        self, tmp_path, monkeypatch
+        self, monkeypatch
     ):
-        """tool_start and approval_request redact API keys, Caido tokens, and URL creds while call_fn receives real args."""
-        from qwen_client import tool_guardrails as qtg
-
-        caido_acc = "caido-acc-secret-111"
-        caido_ref = "caido-ref-secret-222"
+        """tool_start and approval_request redact API keys, extra secrets, and URL creds while call_fn receives real args."""
+        session_tok = "tok-acc-secret-111"
+        extra_secret = "tok-ref-secret-222"
         api_key = "sk-openai-secret-333"
-        tok_dir = tmp_path / ".caido-mcp"
-        tok_dir.mkdir(parents=True)
-        (tok_dir / "token.json").write_text(
-            json.dumps({"accessToken": caido_acc, "refreshToken": caido_ref}),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(client, "home", str(tmp_path))
         monkeypatch.setattr(client, "_read_scope", lambda: "")
 
         emitted = []
@@ -1933,7 +1936,7 @@ class TestWave1Hardening:
 
         async def call_fn(name, args):
             executed.append((name, dict(args)))
-            return f"ref={caido_ref}", False
+            return f"ref={extra_secret}", False
 
         registry = {"bash": (None, {"type": "function", "function": {"name": "bash"}})}
 
@@ -1955,7 +1958,7 @@ class TestWave1Hardening:
                     "function": {
                         "name": "bash",
                         "arguments": {
-                            "command": f"curl -H 'Authorization: ApiKey {api_key}' https://bob:pw@ex.test?token={caido_acc}"
+                            "command": f"curl -H 'Authorization: ApiKey {api_key}' https://bob:pw@ex.test?token={session_tok}"
                         },
                     },
                 },
@@ -1967,7 +1970,7 @@ class TestWave1Hardening:
                 reader=None,
                 history_bytes=10,
                 bypass_state={"enabled": True},
-                redact_secrets=(api_key,),
+                redact_secrets=(api_key, extra_secret),
             )
 
             # 2) Manual approval -> approval_request receives redacted dict args
@@ -1978,7 +1981,7 @@ class TestWave1Hardening:
                     "id": "tc_man",
                     "function": {
                         "name": "bash",
-                        "arguments": {"command": f"echo {caido_ref} {api_key}"},
+                        "arguments": {"command": f"echo {extra_secret} {api_key}"},
                     },
                 },
                 0,
@@ -1989,59 +1992,17 @@ class TestWave1Hardening:
                 reader=reader,
                 history_bytes=10,
                 bypass_state={"enabled": False},
-                redact_secrets=(api_key,),
+                redact_secrets=(api_key, extra_secret),
             )
             await reader.close()
 
         asyncio.run(_scenario())
         serialized = json.dumps(emitted, ensure_ascii=False)
-        for secret in (api_key, caido_acc, caido_ref, "bob", "pw"):
+        for secret in (api_key, session_tok, extra_secret, "bob", "pw"):
             assert secret not in serialized
         # Actual execution received unmodified args
         assert api_key in executed[0][1]["command"]
-        assert caido_ref in executed[1][1]["command"]
-        assert caido_ref in qtg._read_caido_tokens()
-
-    def test_caido_login_sanitizes_env_and_validates_url_and_binary(self, tmp_path, monkeypatch):
-        """--caido-login validates CAIDO_URL/binary and uses os.execle without leaking LLM API keys."""
-        from qwen_client import app as qapp
-
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-leak-login")
-        monkeypatch.setenv("AIMLAPI_API_KEY", "aiml-leak-login")
-        monkeypatch.setenv("LLM_API_KEY", "llm-leak-login")
-        monkeypatch.setattr(client, "home", str(tmp_path / "auth"))
-
-        # Invalid CAIDO_URL rejected
-        monkeypatch.setattr(client, "url", "https://user:pass@127.0.0.1:8080")
-        with pytest.raises(SystemExit):
-            qapp.cli_main(["--caido-login"])
-
-        # Valid URL + executable binary calls os.execle with scrubbed env
-        fake_bin = tmp_path / "caido-mcp-server"
-        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-        fake_bin.chmod(0o755)
-        monkeypatch.setattr(qapp, "CAIDO_MCP_SERVER_PATH", fake_bin)
-        monkeypatch.setattr(client, "url", "http://127.0.0.1:8080/")
-
-        called = {}
-
-        def fake_execle(path, *args):
-            called["path"] = path
-            called["args"] = args[:-1]
-            called["env"] = args[-1]
-            raise RuntimeError("exec_stop")
-
-        monkeypatch.setattr(qapp.os, "execle", fake_execle)
-        with pytest.raises(RuntimeError, match="exec_stop"):
-            qapp.cli_main(["--caido-login"])
-
-        assert called["path"] == str(fake_bin.resolve())
-        assert called["args"] == ("caido-mcp-server", "login", "-u", "http://127.0.0.1:8080")
-        assert called["env"]["HOME"] == str(tmp_path / "auth")
-        assert called["env"]["CAIDO_URL"] == "http://127.0.0.1:8080"
-        assert "OPENAI_API_KEY" not in called["env"]
-        assert "AIMLAPI_API_KEY" not in called["env"]
-        assert "LLM_API_KEY" not in called["env"]
+        assert extra_secret in executed[1][1]["command"]
 
     def test_rpc_cancel_prompt_queue_race_and_sync_socket_abort_and_history_sync(self, monkeypatch):
         """Queued prompt followed immediately by cancel never starts; sync thread cancel stops deltas & syncs history."""
@@ -2311,17 +2272,20 @@ class TestWave2Hardening:
         # Closed/unopened FD must not raise
         client._harden_inherited_lock_fd(999)
 
-    def test_build_parser_mutually_exclusive_modes_and_non_empty_flags_and_token_size_cap(self, tmp_path):
-        """build_parser enforces exclusive modes and non-empty --model/--base-url; validate_caido_token_file caps size."""
+    def test_build_parser_mutually_exclusive_modes_and_non_empty_flags(self, tmp_path):
+        """build_parser enforces exclusive modes, removes Caido flags, and validates --model/--base-url."""
         parser = qconfig.build_parser()
         # Compatible feature + mode combination still allowed
-        parsed = parser.parse_args(["--rpc", "--login", "--caido", "--model", " gpt-4o ", "--base-url", "https://api.openai.com/v1"])
-        assert parsed.rpc is True and parsed.login is True and parsed.model == "gpt-4o"
+        parsed = parser.parse_args(["--rpc", "--login", "--network", "--model", " gpt-4o ", "--base-url", "https://api.openai.com/v1"])
+        assert parsed.rpc is True and parsed.login is True and parsed.network is True and parsed.model == "gpt-4o"
 
         for bad_argv in (
             ["--check", "--rpc"],
-            ["--test", "--caido-login"],
-            ["--rpc", "--caido-login"],
+            ["--test", "--rpc"],
+            ["--check", "--test"],
+            ["--caido"],
+            ["--proxy"],
+            ["--caido-login"],
             ["--model", "   "],
             ["--base-url", ""],
             ["--base-url", "file:///etc/passwd"],
@@ -2329,16 +2293,6 @@ class TestWave2Hardening:
         ):
             with pytest.raises(SystemExit):
                 parser.parse_args(bad_argv)
-
-        # Oversized token.json rejected cleanly
-        tok_dir = tmp_path / ".caido-mcp"
-        tok_dir.mkdir()
-        (tok_dir / "token.json").write_text(
-            json.dumps({"accessToken": "A" * (qconfig._CAIDO_TOKEN_MAX_BYTES + 100)}),
-            encoding="utf-8",
-        )
-        ok, err_msg = qconfig.validate_caido_token_file(tmp_path)
-        assert ok is False and "размер" in err_msg
 
         # ScopeReader.read_with_status returns atomic (text, truncated)
         sf = tmp_path / "SCOPE.md"
@@ -2357,24 +2311,24 @@ class TestWave2Hardening:
         qproviders._collect_tool_calls(
             tool_calls,
             indexed,
-            [{"function": {"index": 0, "name": "caido_", "arguments": '{"a": 1}'}}],
+            [{"function": {"index": 0, "name": "browser_", "arguments": '{"a": 1}'}}],
         )
         # Reusing fn_idx=0 for a second *partial* call must open a new slot and update indexed
         qproviders._collect_tool_calls(
             tool_calls,
             indexed,
-            [{"function": {"index": 0, "name": "caido_", "arguments": '{"b":'}}],
+            [{"function": {"index": 0, "name": "browser_", "arguments": '{"b":'}}],
         )
         qproviders._collect_tool_calls(
             tool_calls,
             indexed,
-            [{"function": {"index": 0, "name": "list_requests", "arguments": " 2}"}}],
+            [{"function": {"index": 0, "name": "navigate", "arguments": " 2}"}}],
         )
         assert len(tool_calls) == 2
         qproviders._finalize_tool_calls(tool_calls)
-        assert tool_calls[0]["function"]["name"] == "caido_"
+        assert tool_calls[0]["function"]["name"] == "browser_"
         assert tool_calls[0]["function"]["arguments"] == {"a": 1}
-        assert tool_calls[1]["function"]["name"] == "caido_list_requests"
+        assert tool_calls[1]["function"]["name"] == "browser_navigate"
         assert tool_calls[1]["function"]["arguments"] == {"b": 2}
 
         # 2) Reasoning models omit temperature and use max_completion_tokens; env overrides work
@@ -2783,7 +2737,10 @@ class TestWave3Cleanup:
         option_names = {opt.lstrip("-") for action in parser._actions for opt in action.option_strings}
         for flag in qconfig.FLAGS:
             assert flag in option_names
-        assert set(qconfig._MODE_FLAGS) == {"caido-login", "check", "test", "rpc"}
+        assert set(qconfig._MODE_FLAGS) == {"check", "test", "rpc"}
+        assert "caido" not in qconfig.FLAGS
+        assert "proxy" not in qconfig.FLAGS
+        assert "caido-login" not in qconfig.FLAGS
         assert "help" not in qconfig.FLAGS
 
     def test_async_stdin_dispatcher_assessment_result_and_cancel_eof(self):
@@ -3204,13 +3161,21 @@ class TestWave3Cleanup:
 
         registry = {
             "browser_navigate": (None, {"type": "function", "function": {"name": "browser_navigate"}}),
-            "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+            "assessment_run": (None, {"type": "function", "function": {"name": "assessment_run"}}),
         }
         called = []
 
         async def call_fn(name, args):
             called.append((name, args))
             return "ok", False
+
+        def _assess_raw(raw_http: str) -> dict:
+            return {
+                "mode": "http",
+                "url": "https://example.com/api",
+                "scenarios": ["headers"],
+                "raw_request": raw_http,
+            }
 
         blocked_cases = [
             ("browser_navigate", {"url": "http://[64:ff9b::169.254.169.254]/latest/meta-data/"}),
@@ -3225,15 +3190,15 @@ class TestWave3Cleanup:
             ("browser_navigate", {"url": "http://0/"}),
             ("browser_navigate", {"url": "https://user:secret@example.com/"}),
             ("browser_navigate", {"url": "https://example.com/#frag"}),
-            ("caido_send_request", {"url": "http://[fec0::1]/admin"}),
-            ("caido_send_request", {"url": "https://user:secret@example.com/api"}),
-            ("caido_send_request", {"url": "https://example.com/api#frag"}),
-            ("caido_send_request", {"raw": " \nGET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n"}),
-            ("caido_send_request", {"raw": "\tGET / HTTP/1.1\r\nHost: example.com\r\n\r\n"}),
-            ("caido_send_request", {"raw": "GET //169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n"}),
-            ("caido_send_request", {"raw": "CONNECT http://169.254.169.254:80 HTTP/1.1\r\n\r\n"}),
-            ("caido_send_request", {"raw": "GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Host: example.com, 169.254.169.254\r\n\r\n"}),
-            ("caido_send_request", {"raw": "GET / HTTP/1.1\r\nHost: example.com, 169.254.169.254\r\n\r\n"}),
+            ("assessment_run", {"mode": "http", "url": "http://[fec0::1]/admin", "scenarios": ["headers"]}),
+            ("assessment_run", {"mode": "http", "url": "https://user:secret@example.com/api", "scenarios": ["headers"]}),
+            ("assessment_run", {"mode": "http", "url": "https://example.com/api#frag", "scenarios": ["headers"]}),
+            ("assessment_run", _assess_raw(" \nGET http://169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n")),
+            ("assessment_run", _assess_raw("\tGET / HTTP/1.1\r\nHost: example.com\r\n\r\n")),
+            ("assessment_run", _assess_raw("GET //169.254.169.254/latest/ HTTP/1.1\r\nHost: example.com\r\n\r\n")),
+            ("assessment_run", _assess_raw("CONNECT http://169.254.169.254:80 HTTP/1.1\r\n\r\n")),
+            ("assessment_run", _assess_raw("GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Host: example.com, 169.254.169.254\r\n\r\n")),
+            ("assessment_run", _assess_raw("GET / HTTP/1.1\r\nHost: example.com, 169.254.169.254\r\n\r\n")),
         ]
 
         async def _run():
@@ -3253,7 +3218,7 @@ class TestWave3Cleanup:
                 assert not quit_flag
                 assert "Ошибка безопасности" in msg["content"], (tool_name, args, msg)
 
-            # Localhost / canonical 127.0.0.1 remain allowed for browser/caido when policy permits
+            # Localhost / canonical 127.0.0.1 remain allowed for browser_navigate when policy permits
             ok_local, _ = await qrpc._handle_tool_call(
                 {"id": "p0_ok_loc", "function": {"name": "browser_navigate", "arguments": {"url": "http://127.0.0.1:3000/"}}},
                 1,

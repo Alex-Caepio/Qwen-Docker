@@ -183,7 +183,10 @@ class TestIndexHtmlCspAndA11y:
         assert re.search(r'id="open-logs-btn"[^>]*aria-label=', html)
         assert re.search(r'id="context-budget-bar"[^>]*aria-label=', html)
         assert re.search(r'id="logs-stream"[^>]*tabindex="0"', html)
-        assert re.search(r'id="caido-login-logs"[^>]*tabindex="0"', html)
+        assert "caido" not in html.lower()
+        assert 'id="flag-proxy"' not in html
+        assert 'id="flag-caido"' not in html
+        assert 'id="caido-login-modal"' not in html
 
     def test_assessment_html_csp_and_no_inline_code(self):
         html = (WEB_DIR / "assessment.html").read_text(encoding="utf-8")

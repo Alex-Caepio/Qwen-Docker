@@ -9,8 +9,6 @@
 **/*.py[cod]
 !client.py
 !shell.py
-!caido-check.py
 !start
 !package.json
 !package-lock.json
-!caido.patch

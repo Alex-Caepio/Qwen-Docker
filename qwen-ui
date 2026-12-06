@@ -30,13 +30,11 @@ usage() {
     cat <<'EOF'
 Использование: qwen-ui [флаги]
 
-Запускает локальный Web UI и супервизор контейнеров Qwen + Caido Docker.
+Запускает локальный Web UI и супервизор контейнеров Qwen Docker.
 
 Флаги:
-  --caido               Включить MCP-сервер Caido и прокси браузера
   --network             Включить сеть Docker bridge для контейнера Bash
   --host-network        Запустить контейнер client в --network host (без сетевой изоляции; по умолчанию bridge)
-  --proxy               Направить трафик браузера через прокси Caido без MCP Caido
   --login               Использовать постоянный профиль браузера (logged-in)
   --no-bypass           Явно отключить Bypass Permissions (запрашивать подтверждение инструментов; по умолчанию выключено)
   --bypass-permissions  Включить Bypass Permissions (последний переданный флаг побеждает)
@@ -166,7 +164,7 @@ while [[ $i -lt $# ]]; do
         --host-network)
             client_net="host"
             ;;
-        --caido|--network|--proxy|--login|--no-bypass|--bypass-permissions|--no-open|--no-start)
+        --network|--login|--no-bypass|--bypass-permissions|--no-open|--no-start)
             forward_args+=("$arg")
             ;;
         --rebuild)
@@ -311,7 +309,7 @@ if [[ -d qwen_client ]]; then
     mapfile -t qwen_client_files < <(find qwen_client -type f ! -path '*/__pycache__/*' ! -name '*.py[cod]' 2>/dev/null | sort)
 fi
 shell_watch_files=(Dockerfile requirements-shell.txt qwen_common.py shell.py start)
-client_watch_files=(Dockerfile requirements-shell.txt requirements.txt qwen_common.py client.py start caido-check.py caido.patch package.json)
+client_watch_files=(Dockerfile requirements-shell.txt requirements.txt qwen_common.py client.py start package.json)
 if [[ -f package-lock.json ]]; then
     client_watch_files+=(package-lock.json)
 fi

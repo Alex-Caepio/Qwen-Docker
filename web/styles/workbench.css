@@ -734,11 +734,6 @@
   color: var(--shell);
   border: 1px solid var(--shell-border);
 }
-.cat-caido {
-  background: var(--caido-soft);
-  color: var(--caido);
-  border: 1px solid var(--caido-border);
-}
 .cat-playwright {
   background: var(--playwright-soft);
   color: var(--playwright);
@@ -1632,8 +1627,8 @@
 .highlight-box.is-command {
   border-left-color: var(--shell);
 }
-.highlight-box.is-httpql {
-  border-left-color: var(--caido);
+.highlight-box.is-accent {
+  border-left-color: var(--accent);
 }
 .highlight-box.is-url {
   border-left-color: var(--playwright);
@@ -1927,68 +1922,6 @@ kbd {
   gap: 8px;
   font-size: 11.5px;
   color: var(--text-muted);
-}
-
-/* Caido Login Modal */
-.caido-status-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.caido-auth-box {
-  background: var(--bg-inset);
-  border: 1px solid var(--accent-border);
-  border-radius: 10px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.caido-auth-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.field-label {
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  color: var(--text-muted);
-}
-
-.field-value-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.caido-link,
-.caido-link-text {
-  font-size: 12.5px;
-  word-break: break-all;
-  color: var(--accent);
-}
-
-.caido-code-pill {
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  padding: 4px 10px;
-  border-radius: 7px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  color: var(--ok-text);
-}
-
-.caido-modal-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .modal-logs-wrap {

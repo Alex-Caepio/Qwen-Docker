@@ -15,7 +15,6 @@ from .constants import (
     BASE_DIR,
     CLIENT_RESOURCE_FLAGS,
     COMMON_DOCKER_FLAGS,
-    DEFAULT_CAIDO_URL,
     IMAGE_NAME,
     LOGIN_RESOURCE_FLAGS,
     SHELL_RESOURCE_FLAGS,
@@ -26,10 +25,7 @@ from .constants import (
     provider_env_key_name,
     resolve_api_key,
 )
-from .host_probe import (
-    check_caido_cert_readable,
-    validate_xauth_env,
-)
+from .host_probe import validate_xauth_env
 
 
 def env_require_apparmor() -> bool:
@@ -40,22 +36,6 @@ def env_require_apparmor() -> bool:
         "yes",
         "on",
     )
-
-
-def append_ca_cert_mount(
-    cmd: list[str],
-    caido_cert_path: Path,
-    *,
-    ro_opt: str,
-    log_source: str,
-    log_fn: Callable[[str, str], None] | None = None,
-) -> None:
-    """Append `/ca.crt` bind mount when readable by container UID 10001."""
-    cert_ok, cert_warn = check_caido_cert_readable(caido_cert_path)
-    if cert_ok:
-        cmd += ["-v", f"{caido_cert_path}:/ca.crt:{ro_opt}"]
-    elif cert_warn and log_fn:
-        log_fn(log_source, f"Сертификат CA пропущен{cert_warn}")
 
 
 class SessionResources:
@@ -416,34 +396,13 @@ def apply_bridge_network_urls(
     env: dict[str, str],
     *,
     client_network: str,
-    include_caido: bool = True,
     include_llm_bases: bool = True,
     active_provider: str = "",
-    warn_caido: bool = True,
 ) -> list[str]:
-    """Rewrite loopback service URLs in container env when using bridge networking."""
+    """Rewrite loopback LLM service URLs in container env when using bridge networking."""
     if client_network != "bridge":
         return []
     warnings: list[str] = []
-
-    if include_caido:
-        explicit_caido = (env.get("CAIDO_URL") or "").strip()
-        raw_caido = explicit_caido or DEFAULT_CAIDO_URL
-        rewritten_caido, changed_caido = rewrite_loopback_url_for_bridge(raw_caido)
-        if changed_caido:
-            env["CAIDO_URL"] = rewritten_caido
-            if warn_caido:
-                if raw_caido.lower().startswith("https://"):
-                    warnings.append(
-                        f"Внимание: в режиме bridge CAIDO_URL ({raw_caido}) перенаправлен на {rewritten_caido}; "
-                        "если caido.crt выписан только на 127.0.0.1/localhost или Caido слушает только 127.0.0.1, "
-                        "используйте QWEN_CLIENT_NETWORK=host (--host-network)."
-                    )
-                else:
-                    warnings.append(
-                        f"Внимание: в режиме bridge CAIDO_URL ({raw_caido}) перенаправлен на {rewritten_caido}; "
-                        "убедитесь, что Caido доступен с Docker bridge, или используйте QWEN_CLIENT_NETWORK=host (--host-network)."
-                    )
 
     if include_llm_bases:
         for var_name in ("LLM_BASE_URL", "AIMLAPI_BASE_URL", "OPENAI_BASE_URL"):
@@ -471,7 +430,6 @@ def build_client_container_cmd(
     *,
     base_dir: Path,
     scope_path: Path,
-    caido_cert_path: Path,
     client_name: str,
     ipc_vol: str,
     flags: dict,
@@ -547,11 +505,8 @@ def build_client_container_cmd(
     if provider not in VALID_PROVIDERS:
         raise ValueError(f"Неизвестный провайдер: {provider}")
 
-    use_caido = bool(flags.get("caido"))
     use_login = bool(flags.get("login"))
-    if use_caido:
-        state_mounts = ["-v", "qwen-state:/state"]
-    elif use_login:
+    if use_login:
         state_mounts = [
             "--tmpfs",
             "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m",
@@ -581,8 +536,6 @@ def build_client_container_cmd(
         "-v",
         f"{scope_path}:/app/SCOPE.md:{ro_opt}",
         "-e",
-        "CAIDO_URL",
-        "-e",
         "LLM_PROVIDER",
         "-e",
         "LLM_MODEL",
@@ -610,14 +563,6 @@ def build_client_container_cmd(
     if enable_assessment_tool:
         cmd += ["-e", "QWEN_ASSESSMENT_RPC=1"]
 
-    append_ca_cert_mount(
-        cmd,
-        caido_cert_path,
-        ro_opt=ro_opt,
-        log_source="session",
-        log_fn=log_fn,
-    )
-
     xauth_path, socket_path, x11_warnings = validate_xauth_env(
         os.environ.get("QWEN_XAUTH", ""),
         os.environ.get("DISPLAY", ""),
@@ -644,7 +589,7 @@ def build_client_container_cmd(
             cmd += ["-v", f"{socket_path}:{socket_path}:ro"]
 
     cmd += [client_image, "--rpc"]
-    for flag in ("caido", "network", "proxy", "login"):
+    for flag in ("network", "login"):
         if flags.get(flag):
             cmd.append(f"--{flag}")
     if flags.get("bypass_permissions", False):
@@ -673,7 +618,6 @@ def build_child_env(
     api_key_override: str | None,
     pass_api_key_via_env: bool = False,
     client_network: str | None = None,
-    warn_caido: bool = True,
     warnings_out: list[str] | None = None,
 ) -> dict[str, str]:
     """Prepare child environment forwarding LLM config (and key only when explicitly enabled)."""
@@ -695,12 +639,14 @@ def build_child_env(
     else:
         child_env["LLM_HISTORY_LIMIT"] = str(history_limit_for_provider(norm_provider))
 
-    # Strip provider keys, removed Ollama vars, and assessment capability env vars from host copy.
+    # Strip provider keys, removed Ollama/Caido vars, and assessment capability env vars from host copy.
     active_key_var = provider_env_key_name(norm_provider)
     for env_name in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY"):
         if not pass_api_key_via_env or env_name != active_key_var:
             child_env.pop(env_name, None)
     for env_name in (
+        "CAIDO_URL",
+        "CAIDO_AUTH_HOME",
         "OLLAMA_URL",
         "LLM_NUM_CTX",
         "LLM_NUM_PREDICT",
@@ -720,53 +666,10 @@ def build_child_env(
     net_warnings = apply_bridge_network_urls(
         child_env,
         client_network=eff_net,
-        include_caido=True,
         include_llm_bases=True,
         active_provider=norm_provider,
-        warn_caido=warn_caido,
     )
     if warnings_out is not None:
         warnings_out.extend(net_warnings)
 
     return child_env
-
-
-def build_caido_login_cmd(
-    *,
-    base_dir: Path,
-    caido_cert_path: Path,
-    name: str,
-    selinux_enforcing: bool,
-    client_image: str,
-    client_network: str | None = None,
-    log_fn: Callable[[str, str], None] | None = None,
-) -> list[str]:
-    """Build `docker run` command for `--caido-login`."""
-    ro_opt = "ro,z" if selinux_enforcing else "ro"
-    eff_net = resolve_client_network(client_network)
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "-i",
-        "--name",
-        name,
-        *COMMON_DOCKER_FLAGS,
-        *LOGIN_RESOURCE_FLAGS,
-        *_client_network_flags(eff_net),
-        "--security-opt",
-        f"seccomp={base_dir / 'seccomp.json'}",
-        "-v",
-        "qwen-state:/state",
-        "-e",
-        "CAIDO_URL",
-    ]
-    append_ca_cert_mount(
-        cmd,
-        caido_cert_path,
-        ro_opt=ro_opt,
-        log_source="caido-login",
-        log_fn=log_fn,
-    )
-    cmd += [client_image, "--caido-login"]
-    return cmd

@@ -232,7 +232,7 @@ def test_catalog_and_runtime_registration(monkeypatch, tmp_path):
     assert "assessment_run" in assessment_tools.TOOL_DEFINITIONS
     assert "assessment_catalog" in assessment_tools.TOOL_DEFINITIONS
     cmd = build_client_container_cmd(
-        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md", caido_cert_path=tmp_path / "caido.crt",
+        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md",
         client_name="client", ipc_vol="ipc", flags={"security": "seccomp"},
         apparmor_loaded=False, apparmor_enabled=False, selinux_enforcing=False,
         client_image="qwen-caido-client:1", enable_assessment_tool=True,
@@ -241,7 +241,7 @@ def test_catalog_and_runtime_registration(monkeypatch, tmp_path):
     assert not any("QWEN_ASSESSMENT_TOKEN" in item for item in cmd)
     assert not any("QWEN_ASSESSMENT_PORT" in item for item in cmd)
     cmd_disabled = build_client_container_cmd(
-        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md", caido_cert_path=tmp_path / "caido.crt",
+        base_dir=REPO_ROOT, scope_path=tmp_path / "SCOPE.md",
         client_name="client", ipc_vol="ipc", flags={"security": "seccomp"},
         apparmor_loaded=False, apparmor_enabled=False, selinux_enforcing=False,
         client_image="qwen-caido-client:1", enable_assessment_tool=False,
@@ -2269,7 +2269,7 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
 
     # 4) Multi-step tool_calls preserve dict arguments in history, format cleanly for OpenAI,
     #    redact non-assessment calls, and keep session-wide active_secrets isolated across turns
-    non_assess_secret = "Bearer caido-req-secret-444"
+    non_assess_secret = "Bearer shell-req-secret-444"
     turn_args = {
         "mode": "http",
         "url": "https://example.org/api",
@@ -2291,11 +2291,11 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
             "tool_calls": [
                 {"id": "tc_assess", "function": {"name": "assessment_run", "arguments": turn_args}},
                 {
-                    "id": "tc_caido",
+                    "id": "tc_bash",
                     "function": {
-                        "name": "caido_send_request",
+                        "name": "bash",
                         "arguments": {
-                            "raw": f"GET / HTTP/1.1\r\nHost: example.org\r\nAuthorization: {non_assess_secret}\r\n\r\n"
+                            "command": f"curl -H 'Authorization: {non_assess_secret}' https://example.org"
                         },
                     },
                 },
@@ -2313,11 +2313,11 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
                     "requests": 1,
                 }
             ), False
-        return f"caido saw {non_assess_secret}", False
+        return f"shell saw {non_assess_secret}", False
 
     registry = {
         "assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"]),
-        "caido_send_request": (None, {"type": "function", "function": {"name": "caido_send_request"}}),
+        "bash": (None, {"type": "function", "function": {"name": "bash"}}),
     }
 
     hist_turn1, _ = asyncio.run(
@@ -2342,8 +2342,8 @@ def test_p0_mutating_gating_openai_history_and_redaction_isolation(monkeypatch):
     assert isinstance(formatted_asst["tool_calls"][0]["function"]["arguments"], str)
     # Non-assessment tool_calls in assistant event and history are redacted while execution receives raw args
     asst_ev = next(e for e in events if e.get("event") == "assistant" and e.get("tool_calls"))
-    assert "caido-req-secret-444" not in json.dumps(asst_ev["tool_calls"])
-    assert "caido-req-secret-444" in executed_calls[1][1]["raw"]
+    assert "shell-req-secret-444" not in json.dumps(asst_ev["tool_calls"])
+    assert "shell-req-secret-444" in executed_calls[1][1]["command"]
     # "light" and "true" were NOT corrupted while turn_cookie_secret_555 WAS redacted
     assess_tool_msg = next(m for m in hist_turn1 if m.get("tool_name") == "assessment_run")
     assert "light true ***" in assess_tool_msg["content"]

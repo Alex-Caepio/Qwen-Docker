@@ -7,7 +7,6 @@ import json
 import os
 from mcp import ClientSession
 
-from qwen_common import normalize_caido_url
 from qwen_client.config import (
     MCP_STARTUP_TIMEOUT,
     PLAYWRIGHT_CLI_PATH,
@@ -30,7 +29,7 @@ def normalize_schema(schema) -> dict:
     return params
 
 
-def build_playwright_args(cur, *, caido_url: str | None = None) -> list[str]:
+def build_playwright_args(cur) -> list[str]:
     """Build @playwright/mcp CLI args using --isolated when not --login."""
     pw_args = [
         str(PLAYWRIGHT_CLI_PATH.resolve()),
@@ -48,9 +47,6 @@ def build_playwright_args(cur, *, caido_url: str | None = None) -> list[str]:
 
     if not getattr(cur, "login", False) or not (os.getenv("DISPLAY") or "").strip():
         pw_args += ["--headless"]
-
-    if getattr(cur, "caido", False) or getattr(cur, "proxy", False):
-        pw_args += ["--proxy-server", normalize_caido_url(caido_url)]
 
     return pw_args
 

@@ -647,7 +647,6 @@ const EXPLICIT_SENSITIVE_HEADER_NAMES = new Set([
   "private-token",
   "x-gitlab-token",
   "x-github-token",
-  "x-caido-token",
   "api-secret",
 ]);
 

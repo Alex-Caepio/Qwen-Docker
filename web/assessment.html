@@ -7,7 +7,7 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
   />
-  <title>Защитный аудит — Qwen + Caido</title>
+  <title>Защитный аудит — Qwen</title>
   <link rel="stylesheet" href="/styles/tokens.css" />
   <link rel="stylesheet" href="/styles/base.css" />
   <link rel="stylesheet" href="/styles/assessment.css" />
@@ -227,7 +227,7 @@
             </select>
             <label for="assessment-active-body">Тело POST/PUT/PATCH (до 16 КиБ)</label>
             <textarea id="assessment-active-body" class="text-input mono" rows="3" placeholder='{"q":"тест"}'></textarea>
-            <label for="assessment-active-raw">Или вставьте HTTP/1.x запрос из Caido Replay</label>
+            <label for="assessment-active-raw">Или вставьте Raw HTTP/1.x запрос</label>
             <textarea id="assessment-active-raw" class="text-input mono" rows="5" placeholder="POST /search HTTP/1.1&#10;Host: staging.example.org&#10;Content-Type: application/json&#10;&#10;{&quot;q&quot;:&quot;test&quot;}"></textarea>
             <p>Путь и Host должны совпадать с URL выше. Из копии используются метод, тело, Content-Type, Authorization, Cookie, Accept, Accept-Language, X-Requested-With и X-CSRF-Token; остальные заголовки не воспроизводятся.</p>
             <label for="assessment-active-authorization">Authorization для этой проверки (необязательно)</label>
@@ -290,7 +290,7 @@
             <input id="assessment-access-other-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/api/orders/102" />
             <label for="assessment-access-body">Тело запроса (для POST/PUT/PATCH, необязательно)</label>
             <textarea id="assessment-access-body" class="text-input mono" rows="3" placeholder='{"action":"approve"}'></textarea>
-            <label for="assessment-access-raw">Или вставьте HTTP/1.x запрос из Caido Replay (необязательно)</label>
+            <label for="assessment-access-raw">Или вставьте Raw HTTP/1.x запрос (необязательно)</label>
             <textarea id="assessment-access-raw" class="text-input mono" rows="4" placeholder="GET /api/orders/101 HTTP/1.1&#10;Host: staging.example.org"></textarea>
             <label for="assessment-access-owner-auth">Authorization владельца или разрешённой роли</label>
             <input id="assessment-access-owner-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" />
@@ -337,7 +337,7 @@
             <input id="assessment-api-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" />
             <label for="assessment-api-headers">Дополнительные заголовки (Header: Value или JSON, необязательно)</label>
             <textarea id="assessment-api-headers" class="text-input mono" rows="2" placeholder="X-API-Key: ...&#10;X-Tenant-ID: tenant-1"></textarea>
-            <label for="assessment-api-raw">Или вставьте HTTP/1.x запрос из Caido Replay (необязательно)</label>
+            <label for="assessment-api-raw">Или вставьте Raw HTTP/1.x запрос (необязательно)</label>
             <textarea id="assessment-api-raw" class="text-input mono" rows="4" placeholder="PATCH /api/items/1 HTTP/1.1&#10;Host: staging.example.org&#10;Content-Type: application/json&#10;&#10;{&quot;name&quot;:&quot;test&quot;}"></textarea>
             <fieldset id="assessment-api-checks-box">
               <legend>Сценарии</legend>

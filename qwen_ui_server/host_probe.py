@@ -419,30 +419,6 @@ def resolve_runtime_images() -> tuple[str, str]:
     return client_img, shell_img
 
 
-def check_caido_cert_readable(cert_path: Path) -> tuple[bool, str]:
-    """Check if caido.crt exists as a regular file readable by host and container UID 10001."""
-    if not cert_path.exists():
-        return False, ""
-    if not cert_path.is_file():
-        return False, " (caido.crt не является файлом)"
-    try:
-        st = cert_path.stat()
-        mode = st.st_mode
-    except OSError:
-        return False, " (caido.crt недоступен для чтения)"
-    if not os.access(cert_path, os.R_OK):
-        return False, " (caido.crt недоступен для чтения)"
-    readable, _ = is_container_readable(
-        cert_path, mode=mode, st_uid=st.st_uid, st_gid=st.st_gid
-    )
-    if not readable:
-        return (
-            False,
-            " (caido.crt недоступен UID 10001 — выполните setfacl -m u:10001:r caido.crt или chmod 644 caido.crt)",
-        )
-    return True, ""
-
-
 def validate_xauth_env(
     xauth_raw: str,
     display_raw: str,

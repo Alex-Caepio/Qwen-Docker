@@ -11,10 +11,8 @@ from mcp.client.stdio import stdio_client
 import qwen_common
 from qwen_client import (
     APP_DIR,
-    CAIDO_MCP_SERVER_PATH,
     DEFAULT_AIMLAPI_MODEL,
     DEFAULT_AIMLAPI_URL,
-    DEFAULT_CAIDO_URL,
     DEFAULT_CLOUD_HISTORY_LIMIT,
     DEFAULT_CLOUD_MAX_TOKENS,
     DEFAULT_CLOUD_MAX_TOOL_STEPS,
@@ -85,15 +83,12 @@ from qwen_client import (
     call_mcp_tool,
     cli_main,
     close_http_clients,
-    default_auth_home,
-    default_caido_url,
     ensure_valid_history_tail,
     format_mcp_result,
     format_system_prompt,
     main,
     normalize_schema,
     show,
-    validate_caido_token_file,
 )
 
 def _harden_inherited_lock_fd(fd: int = 9) -> None:
@@ -112,8 +107,6 @@ _harden_inherited_lock_fd(9)
 
 p = build_parser()
 a = None
-url = default_caido_url()
-home = default_auth_home()
 model = DEFAULT_AIMLAPI_MODEL
 
 

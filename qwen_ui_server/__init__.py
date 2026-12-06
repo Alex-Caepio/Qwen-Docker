@@ -1,10 +1,9 @@
-"""Modular backend package for the Qwen + Caido local Web UI and container supervisor."""
+"""Modular backend package for the Qwen local Web UI and container supervisor."""
 
 from .cli import build_arg_parser, main
 from .constants import (
     ALLOWED_STYLE_RE,
     BASE_DIR,
-    CAIDO_CERT_PATH,
     CLIENT_IMAGE_NAME,
     COMMON_DOCKER_FLAGS,
     CSP_POLICY,
@@ -31,13 +30,7 @@ from .constants import (
     WEB_DIR,
 )
 from .controller import AppController
-from .docker_probe import (
-    build_caido_status,
-    check_caido_token_exists,
-    probe_caido,
-    probe_caido_http,
-    probe_docker,
-)
+from .docker_probe import probe_docker
 from .event_bus import EventBus, TooManySubscribersError
 from .host_probe import (
     detect_apparmor_loaded,
@@ -53,7 +46,6 @@ __all__ = [
     "ALLOWED_STYLE_RE",
     "AppController",
     "BASE_DIR",
-    "CAIDO_CERT_PATH",
     "CLIENT_IMAGE_NAME",
     "COMMON_DOCKER_FLAGS",
     "CSP_POLICY",
@@ -84,16 +76,12 @@ __all__ = [
     "WATCH_FILES",
     "WEB_DIR",
     "build_arg_parser",
-    "build_caido_status",
     "build_safe_opener",
-    "check_caido_token_exists",
     "create_http_server",
     "detect_apparmor_loaded",
     "detect_host_capabilities",
     "main",
     "probe_apparmor_via_docker",
-    "probe_caido",
-    "probe_caido_http",
     "probe_docker",
     "resolve_runtime_images",
     "should_send_api_key",

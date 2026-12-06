@@ -196,23 +196,24 @@ class TestRepoMetadataAndDockerfile:
     """Assertions for .gitignore, SCOPE.md.example, package.json, and Dockerfile."""
 
     def test_gitignore_required_entries(self):
-        """Verify .gitignore excludes secrets, local files, node_modules, venv, and xauth."""
+        """Verify .gitignore excludes secrets, local files, node_modules, venv, and xauth, and drops Caido entries."""
         lines = {
             line.strip()
             for line in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.strip().startswith("#")
         }
         assert "SCOPE.md" in lines
-        assert "caido.crt" in lines
+        assert "caido.crt" not in lines
         assert "node_modules/" in lines or "node_modules" in lines
         assert any("venv" in entry for entry in lines), ".gitignore must exclude .venv/ or venv/"
         assert any("xauth" in entry for entry in lines), ".gitignore must exclude xauth files"
 
-    def test_scope_example_no_caido_port_collision(self):
-        """SCOPE.md.example must not target 127.0.0.1:8080 (collides with Caido)."""
+    def test_scope_example_uses_safe_placeholder_targets(self):
+        """SCOPE.md.example uses safe non-Caido placeholder targets."""
         text = (REPO_ROOT / "SCOPE.md.example").read_text(encoding="utf-8")
         assert "127.0.0.1:8080" not in text
         assert "localhost:8080" not in text
+        assert "caido" not in text.lower()
 
     def test_package_json_valid_and_private(self):
         """package.json is valid JSON, named, private, and defines JS check/test scripts."""
@@ -225,7 +226,7 @@ class TestRepoMetadataAndDockerfile:
         assert "tests/test_web_unit.mjs" in scripts.get("test", "")
 
     def test_dockerfile_basic_hardening_and_copies(self):
-        """Dockerfile pins Python/image deps, builds shell/client/full stages, and runs as UID 10001."""
+        """Dockerfile pins Python/image deps, builds shell/client/full stages without Caido, and runs as UID 10001."""
         text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
         assert "USER 10001:10001" in text
         assert "FROM base AS shell" in text
@@ -233,7 +234,9 @@ class TestRepoMetadataAndDockerfile:
         assert "FROM client AS full" in text
         shell_stage = text.split("FROM base AS shell", 1)[1].split("FROM base AS client", 1)[0]
         assert "qwen_common.py" in shell_stage, "shell stage must copy qwen_common.py required by shell.py"
-        assert "caido-check.py" in text
+        assert "caido" not in text.lower()
+        assert "libnss3-tools" not in text
+        assert "/state/auth" not in text
         assert "qwen_common.py" in text
         assert "qwen_client" in text
         assert "requirements.txt" in text
@@ -272,16 +275,17 @@ class TestRepoMetadataAndDockerfile:
         for entry in (
             "!qwen_common.py",
             "!qwen_client",
-            "!caido-check.py",
             "!requirements-shell.txt",
             "!requirements.txt",
             "!shell.py",
             "!start",
         ):
             assert entry in dockerignore, f"Missing {entry} in .dockerignore"
+        assert "!caido-check.py" not in dockerignore
+        assert "!caido.patch" not in dockerignore
 
     def test_run_and_qwen_ui_cli_validation(self, tmp_path):
-        """run rejects invalid QWEN_SECURITY and qwen-ui validates flags before docker calls."""
+        """run rejects invalid QWEN_SECURITY/Caido flags and qwen-ui validates flags before docker calls."""
         run_text = (REPO_ROOT / "run").read_text(encoding="utf-8")
         for var in (
             "AIMLAPI_BASE_URL",
@@ -291,8 +295,19 @@ class TestRepoMetadataAndDockerfile:
             "LLM_MAX_TOKENS",
         ):
             assert var in run_text, f"run missing env forwarding for {var}"
-        for removed_var in ("OLLAMA_URL", "LLM_NUM_CTX", "LLM_NUM_PREDICT"):
-            assert removed_var not in run_text, f"run must not forward {removed_var}"
+        for removed_var in (
+            "OLLAMA_URL",
+            "LLM_NUM_CTX",
+            "LLM_NUM_PREDICT",
+            "CAIDO_URL",
+            "CAIDO_AUTH_HOME",
+            "caido.crt",
+            "qwen-state",
+            "--caido",
+            "--caido-login",
+            "--proxy",
+        ):
+            assert removed_var not in run_text, f"run must not contain {removed_var}"
         assert "trap cleanup EXIT INT TERM" in run_text
         assert "--memory" in run_text and "--cpus" in run_text
         assert "size=" in run_text
@@ -302,6 +317,8 @@ class TestRepoMetadataAndDockerfile:
         assert "qwen_common.py" in qwen_ui_text
         assert "qwen_client" in qwen_ui_text
         assert "ollama" not in qwen_ui_text.lower()
+        for removed_ui in ("--caido", "--proxy", "caido-check.py", "caido.patch", "Qwen + Caido"):
+            assert removed_ui not in qwen_ui_text, f"qwen-ui must not contain {removed_ui}"
 
         # shell_helpers.sh qwen_validate_provider allows only aimlapi/openai and rejects ollama
         helpers_path = REPO_ROOT / "shell_helpers.sh"
@@ -337,6 +354,8 @@ class TestRepoMetadataAndDockerfile:
 
         for bad_args in (
             ["--unknown-flag"],
+            ["--caido"],
+            ["--proxy"],
             ["--port", "abc"],
             ["--port", "09"],
             ["--port=09"],
@@ -359,6 +378,16 @@ class TestRepoMetadataAndDockerfile:
             )
             assert bad_ui.returncode == 2, f"Expected exit 2 for qwen-ui {bad_args}, got {bad_ui.returncode}"
 
+        for removed_run_flag in (["--caido"], ["--caido-login"], ["--proxy"]):
+            bad_run_flag = subprocess.run(
+                ["bash", str(REPO_ROOT / "run"), *removed_run_flag],
+                env={**os.environ, "PATH": "/bin:/usr/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_run_flag.returncode == 2, f"Expected exit 2 for run {removed_run_flag}"
+
         help_ui = subprocess.run(
             ["bash", str(REPO_ROOT / "qwen-ui"), "--help"],
             capture_output=True,
@@ -370,12 +399,12 @@ class TestRepoMetadataAndDockerfile:
         assert "aimlapi" in help_ui.stdout
         assert "openai" in help_ui.stdout
         assert "ollama" not in help_ui.stdout.lower()
+        assert "caido" not in help_ui.stdout.lower().replace("qwen-caido-", "")
 
         start_text = (REPO_ROOT / "start").read_text(encoding="utf-8")
         assert "flock" in start_text
-        assert "[[ ! -r /ca.crt ]]" in start_text
-        assert "SSL_CERT_FILE=" in start_text
-        assert "NODE_EXTRA_CA_CERTS=" in start_text
+        for removed_start in ("/ca.crt", "/state/auth", "certutil", "--caido-login", "caido"):
+            assert removed_start not in start_text.lower()
 
     def test_start_socat_reconnect_and_snapshots_order(self):
         """start keeps serve-shell socket alive across reconnects and defers /tmp/snapshots."""
@@ -386,14 +415,16 @@ class TestRepoMetadataAndDockerfile:
         assert snap_idx > serve_idx, "/tmp/snapshots should be created after serve-shell branch"
 
     def test_dockerfile_layer_cache_ordering_and_npm_cleanup(self):
-        """Dockerfile strips Go symbols, installs Go tools before caido.patch, orders caido-mcp-server after npm ci, and cleans /tmp/home/.npm."""
+        """Dockerfile strips Go tools without caido-mcp-server, orders client Python/App copies after npm ci, and cleans /tmp/home/.npm."""
         text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-        assert text.index("go install ") < text.index("COPY caido.patch")
+        assert "waybackurls" in text and "subfinder" in text
+        assert "caido.patch" not in text
+        assert "caido-mcp-server" not in text
         assert "-trimpath" in text
         assert '-ldflags="-s -w"' in text
         assert "rm -rf /tmp/home/.npm" in text
         client_stage = text.split("FROM base AS client", 1)[1].split("FROM client AS full", 1)[0]
-        assert client_stage.index("npm ci") < client_stage.index("COPY --from=builder /caido-mcp-server")
+        assert client_stage.index("npm ci") < client_stage.index("COPY qwen_client/")
         full_stage = text.split("FROM client AS full", 1)[1]
         assert "chmod 0755 /app/start" not in full_stage
 
@@ -648,9 +679,23 @@ class TestStage2SecurityHardening:
         assert "LLM_NUM_PREDICT" not in readme
         assert "AIMLAPI_API_KEY" in readme
         assert "OPENAI_API_KEY" in readme
+        for removed_readme in (
+            "--caido",
+            "--caido-login",
+            "--proxy",
+            "caido.crt",
+            "CAIDO_URL",
+            "CAIDO_AUTH_HOME",
+            "caido-check.py",
+            "caido-mcp-server",
+            "caido.patch",
+            "Caido Replay",
+            "qwen-state",
+        ):
+            assert removed_readme not in readme, f"README.md must not document {removed_readme}"
 
     def test_run_conditional_state_mounts_and_legacy_fallback_warning(self, tmp_path):
-        """run mounts qwen-state only for --caido/--caido-login, qwen-profiles for --login, tmpfs otherwise."""
+        """run mounts qwen-profiles for --login, tmpfs /state otherwise (never qwen-state), and warns on qwen-caido:1."""
         docker_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -708,7 +753,7 @@ class TestStage2SecurityHardening:
         assert "qwen-profiles:/state/profiles" not in client_iso
         assert "apparmor" in res_iso.stderr.lower()
 
-        # 2. --login without --caido: initializes qwen-profiles with hardened chown helper + mounts tmpfs /state (noexec) + qwen-profiles
+        # 2. --login: initializes qwen-profiles with hardened chown helper + mounts tmpfs /state (noexec) + qwen-profiles
         docker_log.unlink()
         res_login = subprocess.run(
             ["bash", str(app_dir / "run"), "--login", "--check"],
@@ -731,22 +776,7 @@ class TestStage2SecurityHardening:
         assert "qwen-profiles:/state/profiles" in client_login
         assert "qwen-state:/state" not in client_login
 
-        # 3. --caido: mounts qwen-state:/state
-        docker_log.unlink()
-        res_caido = subprocess.run(["bash", str(app_dir / "run"), "--caido", "--check"], env=base_env, capture_output=True, text=True, check=False)
-        assert res_caido.returncode == 0, res_caido.stderr
-        client_caido = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1 --caido --check" in l][-1]
-        assert "qwen-state:/state" in client_caido
-        assert "qwen-profiles:/state/profiles" not in client_caido
-
-        # 4. --caido-login: mounts qwen-state:/state
-        docker_log.unlink()
-        res_cl = subprocess.run(["bash", str(app_dir / "run"), "--caido-login"], env=base_env, capture_output=True, text=True, check=False)
-        assert res_cl.returncode == 0, res_cl.stderr
-        client_cl = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1 --caido-login" in l][-1]
-        assert "qwen-state:/state" in client_cl
-
-        # 5. Legacy qwen-caido:1 fallback emits warning
+        # 3. Legacy qwen-caido:1 fallback emits warning
         docker_log.unlink()
         res_legacy = subprocess.run(
             ["bash", str(app_dir / "run"), "--check"],
@@ -875,20 +905,6 @@ class TestStage2SecurityHardening:
             assert "qwen-browser" in ui_env_req.stderr
             assert not py_log.exists()
 
-        # --require-apparmor is stripped from forwarded container args (verified via --caido-login)
-        docker_log.unlink()
-        res_cl_req = subprocess.run(
-            ["bash", str(app_dir / "run"), "--require-apparmor", "--caido-login"],
-            env=base_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert res_cl_req.returncode == 0, res_cl_req.stderr
-        cl_lines = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l]
-        assert cl_lines and cl_lines[-1].endswith("--caido-login")
-        assert "--require-apparmor" not in cl_lines[-1]
-
         # --bypass-permissions and --no-bypass pass through run forward_args
         docker_log.unlink()
         res_byp = subprocess.run(
@@ -902,11 +918,12 @@ class TestStage2SecurityHardening:
         byp_lines = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l]
         assert byp_lines and "--bypass-permissions --check" in byp_lines[-1]
 
-        # When AppArmor IS enabled & loaded (mock probe when profiles unreadable, or host profile present):
+        # When AppArmor IS enabled & loaded (mock probe when profiles unreadable, or host profile present),
+        # --require-apparmor succeeds and is stripped from forwarded container args:
         if not aa_profiles_readable or host_has_qwen_browser:
             docker_log.unlink()
             res_ok = subprocess.run(
-                ["bash", str(app_dir / "run"), "--require-apparmor", "--check"],
+                ["bash", str(app_dir / "run"), "--require-apparmor", "--login", "--check"],
                 env={**base_env, "MOCK_AA_ENABLED": "1", "MOCK_AA_LOADED": "1"},
                 capture_output=True,
                 text=True,
@@ -914,7 +931,8 @@ class TestStage2SecurityHardening:
             )
             assert res_ok.returncode == 0, res_ok.stderr
             client_lines = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l and "--entrypoint true" not in l]
-            assert client_lines and "--require-apparmor" not in client_lines[-1]
+            assert client_lines and client_lines[-1].endswith("--login --check")
+            assert "--require-apparmor" not in client_lines[-1]
             assert "apparmor=qwen-browser" in client_lines[-1]
 
             ui_ok = subprocess.run(
@@ -1138,7 +1156,7 @@ class TestStage3PortabilityAndExecution:
         assert "Использование: run" in res_aa.stdout
 
     def test_run_missing_seccomp_and_provider_network_forwarding(self, tmp_path):
-        """run defaults to aimlapi, enforces CLI API key, allows --check/--caido-login/--rpc without key, and isolates provider keys."""
+        """run defaults to aimlapi, enforces CLI API key, allows --check/--rpc without key, and isolates provider keys."""
         docker_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -1232,8 +1250,8 @@ class TestStage3PortabilityAndExecution:
             )
             assert res_with_key.returncode == 0, res_with_key.stderr
 
-        # --check, --caido-login, and --rpc work without any API key in env
-        for exempt_args in (["--check"], ["--caido-login"], ["--rpc"], ["--provider", "openai", "--rpc"]):
+        # --check and --rpc work without any API key in env
+        for exempt_args in (["--check"], ["--rpc"], ["--provider", "openai", "--rpc"]):
             res_exempt = subprocess.run(
                 ["bash", str(app_dir / "run"), *exempt_args],
                 env=clean_env,
@@ -1255,8 +1273,8 @@ class TestStage3PortabilityAndExecution:
         assert res_missing.returncode == 1
         assert "seccomp.json" in res_missing.stderr
 
-    def test_start_serve_shell_ca_crt_and_flock_execution(self, tmp_path):
-        """Execute start for serve-shell, unreadable/readable /ca.crt + certutil bundle, and flock contention."""
+    def test_start_serve_shell_and_flock_execution(self, tmp_path):
+        """Execute start for serve-shell, client argument forwarding without cert/auth setup, and flock contention."""
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         home_dir = tmp_path / "home"
@@ -1282,12 +1300,10 @@ class TestStage3PortabilityAndExecution:
         assert res_shell.returncode == 0, res_shell.stderr
         assert "UNIX-LISTEN:/ipc/mcp,mode=600,fork,unlink-early" in socat_log.read_text(encoding="utf-8")
 
-        # 2. Remap container root paths (/state, /ca.crt, /tmp/..., /venv/bin/python, /app/client.py) into tmp_path
+        # 2. Remap container root paths (/state, /tmp/snapshots, /venv/bin/python, /app/client.py) into tmp_path
         sandbox_root = tmp_path / "rootfs"
         state_dir = sandbox_root / "state"
         snaps_dir = sandbox_root / "snapshots"
-        ca_crt = sandbox_root / "ca.crt"
-        ca_bundle = sandbox_root / "ca-bundle.crt"
         stub_client = sandbox_root / "client.py"
         sandbox_root.mkdir()
         stub_client.write_text("# stub\n", encoding="utf-8")
@@ -1295,26 +1311,13 @@ class TestStage3PortabilityAndExecution:
         start_src = (REPO_ROOT / "start").read_text(encoding="utf-8")
         remapped = (
             start_src.replace("/state", str(state_dir))
-            .replace("/ca.crt", str(ca_crt))
             .replace("/tmp/snapshots", str(snaps_dir))
-            .replace("/tmp/ca-bundle.crt", str(ca_bundle))
             .replace("/venv/bin/python", str(bin_dir / "mock_python"))
             .replace("/app/client.py", str(stub_client))
-            .replace("/etc/ssl/certs/ca-certificates.crt", str(sandbox_root / "sys-ca.crt"))
         )
         start_copy = tmp_path / "start_sandbox"
         start_copy.write_text(remapped, encoding="utf-8")
         os.chmod(start_copy, 0o755)
-
-        certutil_log = tmp_path / "certutil.log"
-        mock_certutil = bin_dir / "certutil"
-        mock_certutil.write_text(
-            "#!/usr/bin/env bash\n"
-            "printf '%s\\n' \"$*\" >> \"$CERTUTIL_LOG\"\n"
-            "exit 0\n",
-            encoding="utf-8",
-        )
-        os.chmod(mock_certutil, 0o755)
 
         client_env_log = tmp_path / "client_env.log"
         mock_python = bin_dir / "mock_python"
@@ -1330,56 +1333,18 @@ class TestStage3PortabilityAndExecution:
             **os.environ,
             "PATH": f"{bin_dir}:/bin:/usr/bin",
             "HOME": str(home_dir),
-            "CERTUTIL_LOG": str(certutil_log),
             "CLIENT_ENV_LOG": str(client_env_log),
         }
 
-        ca_crt.write_text("-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n", encoding="utf-8")
-
-        # Unreadable /ca.crt (0000) fails cleanly with UID error (skip if running as root where -r is always true)
-        if os.geteuid() != 0:
-            os.chmod(ca_crt, 0o000)
-            res_unreadable = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
-            assert res_unreadable.returncode == 1
-            assert "недоступен для чтения" in res_unreadable.stderr
-
-        # Readable /ca.crt generates certutil NSS DB + SSL_CERT_FILE bundle + NODE_EXTRA_CA_CERTS
-        os.chmod(ca_crt, 0o644)
-        (sandbox_root / "sys-ca.crt").write_text("SYSTEM_CA\n", encoding="utf-8")
-        res_ca_ok = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
-        assert res_ca_ok.returncode == 0, res_ca_ok.stderr
-        cu_lines = certutil_log.read_text(encoding="utf-8")
-        assert "-N --empty-password" in cu_lines
-        assert "-A -d sql:" in cu_lines and "-n Caido" in cu_lines
-        assert "SYSTEM_CA" in ca_bundle.read_text(encoding="utf-8")
-        assert "MOCK" in ca_bundle.read_text(encoding="utf-8")
+        res_ok = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
+        assert res_ok.returncode == 0, res_ok.stderr
+        assert (state_dir / "profiles").is_dir()
+        assert not (state_dir / "auth").exists()
+        assert snaps_dir.is_dir()
         cenv = client_env_log.read_text(encoding="utf-8")
-        assert f"SSL={ca_bundle}" in cenv
-        assert f"NODE={ca_crt}" in cenv
-
-        # Multi-cert CRLF /ca.crt imports all certificates cleanly
-        certutil_log.unlink()
-        ca_crt.write_text(
-            "-----BEGIN CERTIFICATE-----\r\nC1\r\n-----END CERTIFICATE-----\r\n"
-            "-----BEGIN CERTIFICATE-----\r\nC2\r\n-----END CERTIFICATE-----\r\n",
-            encoding="utf-8",
-        )
-        res_multi = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
-        assert res_multi.returncode == 0, res_multi.stderr
-        cu_multi = certutil_log.read_text(encoding="utf-8")
-        assert "-n Caido " in cu_multi
-        assert "-n Caido-1 " in cu_multi
-
-        # Corrupted / non-PEM /ca.crt fails with clear diagnostic
-        ca_crt.write_text("NOT A PEM CERT\n", encoding="utf-8")
-        res_bad_pem = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
-        assert res_bad_pem.returncode == 1
-        assert "PEM" in res_bad_pem.stderr
-
-        ca_crt.write_text("-----BEGIN CERTIFICATE-----\nTRUNCATED\n", encoding="utf-8")
-        res_trunc_pem = subprocess.run(["bash", str(start_copy), "--check"], env=start_env, capture_output=True, text=True, check=False)
-        assert res_trunc_pem.returncode == 1
-        assert "PEM" in res_trunc_pem.stderr
+        assert "SSL=\n" in cenv
+        assert "NODE=\n" in cenv
+        assert f"ARGS={stub_client} --check" in cenv
 
         # --login flock contention fails with exit 1 when lock is held
         lock_path = state_dir / "profiles" / "logged-in.lock"
@@ -1419,7 +1384,10 @@ class TestStage4DevExAndTooling:
         assert "cancel-in-progress: true" in ci_text
         assert "requirements-dev.txt" in ci_text or "requirements-shell.txt" in ci_text
         assert "ruff check" in ci_text
-        assert "mypy --follow-imports=silent qwen_common.py caido-check.py" in ci_text
+        assert "mypy --follow-imports=silent qwen_common.py" in ci_text
+        assert "caido-check.py" not in ci_text
+        assert "caido-mcp-server" not in ci_text
+        assert "chromium --version >/dev/null" in ci_text
         assert "jq empty seccomp.json browser-seccomp.json" in ci_text
         assert "shellcheck is required in CI" in ci_text
         assert "node is required in CI" in ci_text
@@ -1486,7 +1454,7 @@ class TestStage4DevExAndTooling:
         assert "REBUILD=1" in py_log.read_text(encoding="utf-8")
 
     def test_client_network_defaults_to_bridge_and_rewrites_loopback_urls(self, tmp_path):
-        """run defaults client and --caido-login to bridge + host.docker.internal while keeping host opt-in."""
+        """run defaults client to bridge + host.docker.internal while keeping host opt-in and dropping CAIDO_URL."""
         docker_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -1535,12 +1503,11 @@ class TestStage4DevExAndTooling:
         )
         assert bad_ui.returncode == 2
 
-        # Default bridge mode rewrites loopback URLs and --base-url to host.docker.internal without forwarding OLLAMA_URL/LLM_NUM_*
+        # Default bridge mode rewrites loopback URLs and --base-url to host.docker.internal without forwarding OLLAMA_URL/LLM_NUM_*/CAIDO_URL
         res_bridge = subprocess.run(
             [
                 "bash",
                 str(app_dir / "run"),
-                "--caido",
                 "--provider",
                 "openai",
                 "--base-url",
@@ -1570,26 +1537,11 @@ class TestStage4DevExAndTooling:
         assert "OLLAMA_URL" not in client_cmd
         assert "LLM_NUM_CTX" not in client_cmd
         assert "LLM_NUM_PREDICT" not in client_cmd
-        assert "CAIDO_URL=http://host.docker.internal:8081" in client_cmd
+        assert "CAIDO_URL" not in client_cmd
         assert "LLM_BASE_URL=http://host.docker.internal:5000" in client_cmd
         assert "--base-url http://host.docker.internal:4000/v1" in client_cmd
         assert "OPENAI_BASE_URL=http://host.docker.internal" not in client_cmd
         assert "host.docker.internal" in res_bridge.stderr
-
-        # --caido-login defaults to bridge + host.docker.internal:8080
-        docker_log.unlink()
-        res_login = subprocess.run(
-            ["bash", str(app_dir / "run"), "--caido-login"],
-            env=base_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert res_login.returncode == 0, res_login.stderr
-        login_cmd = docker_log.read_text(encoding="utf-8").splitlines()[-1]
-        assert "--network bridge" in login_cmd
-        assert "--add-host=host.docker.internal:host-gateway" in login_cmd
-        assert "CAIDO_URL=http://host.docker.internal:8080" in login_cmd
 
         # Explicit opt-in --host-network keeps --network host and strips flag from container/ui argv
         docker_log.unlink()
@@ -1675,13 +1627,13 @@ class TestStage4DevExAndTooling:
         # IPv4-mapped IPv6 loopback ::ffff:127.0.0.1 rewritten to host.docker.internal
         r_v6m = subprocess.run(
             ["bash", str(app_dir / "run"), "--check"],
-            env={**base_env, "CAIDO_URL": "http://[::ffff:127.0.0.1]:8080"},
+            env={**base_env, "LLM_BASE_URL": "http://[::ffff:127.0.0.1]:4000/v1"},
             capture_output=True,
             text=True,
             check=False,
         )
         assert r_v6m.returncode == 0, r_v6m.stderr
-        assert "CAIDO_URL=http://host.docker.internal:8080" in docker_log.read_text(encoding="utf-8")
+        assert "LLM_BASE_URL=http://host.docker.internal:4000/v1" in docker_log.read_text(encoding="utf-8")
 
         # Symlink SCOPE.md is rejected before running containers
         (app_dir / "SCOPE.md").unlink()
@@ -1754,7 +1706,7 @@ class TestStage4DevExAndTooling:
             "exit 0\n"
         )
         app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
-        for f in ("Dockerfile", "requirements-shell.txt", "requirements.txt", "qwen_common.py", "client.py", "shell.py", "start", "caido-check.py", "caido.patch", "package.json"):
+        for f in ("Dockerfile", "requirements-shell.txt", "requirements.txt", "qwen_common.py", "client.py", "shell.py", "start", "package.json"):
             p = app_dir / f
             p.write_text("# stub\n", encoding="utf-8")
             os.utime(p, (1700000000, 1700000000))
@@ -1838,7 +1790,6 @@ class TestStage4DevExAndTooling:
         cmd = build_client_container_cmd(
             base_dir=REPO_ROOT,
             scope_path=tmp_path / "SCOPE.md",
-            caido_cert_path=tmp_path / "caido.crt",
             client_name="sec-client",
             ipc_vol="sec-ipc",
             flags={"provider": "aimlapi", "security": "seccomp"},
@@ -1851,6 +1802,8 @@ class TestStage4DevExAndTooling:
         assert "QWEN_ASSESSMENT_RPC=1" in cmd
         assert "QWEN_ASSESSMENT_TOKEN" not in cmd
         assert "QWEN_ASSESSMENT_PORT" not in cmd
+        assert not any("/ca.crt" in part for part in cmd)
+        assert "qwen-state:/state" not in cmd
         child_env = build_child_env(
             provider="aimlapi",
             model="",

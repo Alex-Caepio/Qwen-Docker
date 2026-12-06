@@ -15,11 +15,9 @@ import {
   scheduleStreamingFlush,
 } from "./modules/messages.js";
 import {
-  appendLogToCaidoModal,
   appendLogToLogsModal,
   handleOverlayFocusTrap,
   initSidebarResponsiveness,
-  renderCaidoLoginModal,
   renderLogsBadge,
   renderLogsModal,
 } from "./modules/modals.js";
@@ -57,10 +55,8 @@ function init() {
     onRenderMessages: renderMessages,
     onRenderApprovalDock: renderApprovalDock,
     onRenderComposer: renderComposer,
-    onRenderCaidoLoginModal: renderCaidoLoginModal,
     onRenderLogsModal: renderLogsModal,
     onRenderLogs: appendLogToLogsModal,
-    onRenderCaidoLogs: appendLogToCaidoModal,
     onRenderLogsBadge: renderLogsBadge,
     onUpdateTimers: renderPhaseTimersOnly,
     onInitialModels: () => handleRefreshModels({ quiet: true }),
@@ -76,7 +72,6 @@ function init() {
       renderPhaseBanner();
     },
     isLogsModalOpen: () => Boolean(els.logsModal && !els.logsModal.hidden),
-    isCaidoLoginModalOpen: () => Boolean(els.caidoLoginModal && !els.caidoLoginModal.hidden),
   });
 
   registerTransportCallbacks({
@@ -86,7 +81,6 @@ function init() {
     onRenderFlags: renderFlags,
     onRenderMessages: renderMessages,
     onRenderScopeCard: renderScopeCard,
-    onRenderCaidoLoginModal: renderCaidoLoginModal,
     onRenderComposer: renderComposer,
     onCancelStreamingFlush: cancelScheduledStreamingFlush,
   });

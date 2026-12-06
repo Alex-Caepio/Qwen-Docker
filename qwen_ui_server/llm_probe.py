@@ -286,9 +286,5 @@ def probe_llm(
 # Backwards-compatible re-exports moved to qwen_ui_server.docker_probe.
 from .docker_probe import (  # noqa: E402, F401
     _iter_watch_paths,
-    build_caido_status,
-    check_caido_token_exists,
-    probe_caido,
-    probe_caido_http,
     probe_docker,
 )

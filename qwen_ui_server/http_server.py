@@ -776,16 +776,6 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self._send_json(status, payload)
             return
 
-        if path == "/api/caido-login":
-            status, payload = self.controller.start_caido_login()
-            self._send_json(status, payload)
-            return
-
-        if path == "/api/caido-login/stop":
-            status, payload = self.controller.stop_caido_login()
-            self._send_json(status, payload)
-            return
-
         self._send_json(404, {"error": "Not found"})
 
 

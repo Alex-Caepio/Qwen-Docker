@@ -716,7 +716,6 @@ export function createMessageEntry(msg) {
       (toolName === "assessment_run" && argsObj.request_method && safePreviewUrl
         ? `${argsObj.request_method} ${safePreviewUrl}`
         : safePreviewUrl) ||
-      argsObj.httpql ||
       (Object.keys(argsObj).length ? JSON.stringify(argsObj) : "");
     titleGroup.append(catBadge, nameEl);
     if (previewText) {

@@ -15,7 +15,6 @@ import httpx
 from qwen_common import (
     DEFAULT_AIMLAPI_MODEL,
     DEFAULT_AIMLAPI_URL,
-    DEFAULT_CAIDO_URL,
     DEFAULT_CLOUD_HISTORY_LIMIT,
     DEFAULT_CLOUD_MAX_TOKENS,
     DEFAULT_CLOUD_MAX_TOOL_STEPS,
@@ -25,8 +24,6 @@ from qwen_common import (
     MAX_TOOL_STEPS,
     VALID_PROVIDERS,
     decode_utf8_bounded,
-    default_auth_home as _common_default_auth_home,
-    normalize_caido_url,
     parse_positive_int_env,
     provider_env_key_name,
     resolve_llm_config,
@@ -36,18 +33,14 @@ from qwen_common import (
 APP_DIR = Path(__file__).resolve().parent.parent
 _DEFAULT_SCOPE_PATH = APP_DIR / "SCOPE.md"
 SCOPE_PATH = _DEFAULT_SCOPE_PATH
-CAIDO_MCP_SERVER_PATH = APP_DIR / "caido-mcp-server"
 PLAYWRIGHT_CLI_PATH = APP_DIR / "node_modules" / "@playwright" / "mcp" / "cli.js"
 PROFILES_DIR = APP_DIR / "profiles"
 
 _FEATURE_FLAGS = [
     "network",
-    "caido",
-    "proxy",
     "login",
 ]
 _MODE_FLAGS = [
-    "caido-login",
     "check",
     "test",
     "rpc",
@@ -125,16 +118,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def default_caido_url() -> str:
-    """Return normalized CAIDO_URL defaulting empty values to http://127.0.0.1:8080."""
-    return normalize_caido_url()
-
-
-def default_auth_home() -> str:
-    """Return resolved auth state path honoring CAIDO_AUTH_HOME, /state/auth, or APP_DIR/.auth."""
-    return _common_default_auth_home(app_dir=APP_DIR)
-
-
 def get_client_override(name: str, default=None, orig=None):
     """Return attribute overridden on ``sys.modules['client']`` (or ``default``)."""
     client_mod = sys.modules.get("client")
@@ -158,8 +141,6 @@ class RuntimeConfig:
 
     args: object
     llm: dict
-    caido_url: str
-    auth_home: str
     scope_path: Path
     bypass_state: dict
     openai_timeout: httpx.Timeout
@@ -181,22 +162,6 @@ class RuntimeConfig:
         return SCOPE_PATH
 
     @staticmethod
-    def resolve_caido_url(initial_url: str | None = None) -> str:
-        """Resolve Caido URL honoring monkeypatched client.url or live CAIDO_URL env."""
-        raw = get_client_override("url", initial_url)
-        if raw is not None and (initial_url is None or raw != initial_url):
-            return normalize_caido_url(raw)
-        return normalize_caido_url()
-
-    @staticmethod
-    def resolve_auth_home(initial_home: str | None = None) -> str:
-        """Resolve Caido auth directory honoring client.home or default_auth_home()."""
-        raw = get_client_override("home", initial_home)
-        if raw is not None and (initial_home is None or raw != initial_home):
-            return str(raw)
-        return default_auth_home()
-
-    @staticmethod
     def resolve_args(args=None):
         """Resolve parsed CLI arguments from explicit args, client.a, or parser."""
         if args is not None:
@@ -207,20 +172,12 @@ class RuntimeConfig:
         return build_parser().parse_args()
 
     @classmethod
-    def from_args(
-        cls,
-        args=None,
-        *,
-        initial_caido_url: str | None = None,
-        initial_auth_home: str | None = None,
-    ) -> RuntimeConfig:
+    def from_args(cls, args=None) -> RuntimeConfig:
         """Build a resolved RuntimeConfig from CLI args or client.a."""
         cur = cls.resolve_args(args)
         return cls(
             args=cur,
             llm=_resolve_llm_config(cur),
-            caido_url=cls.resolve_caido_url(initial_caido_url),
-            auth_home=cls.resolve_auth_home(initial_auth_home),
             scope_path=cls.resolve_scope_path(),
             bypass_state=_resolve_bypass_state(cur),
             openai_timeout=cls.resolve_timeout("OPENAI_TIMEOUT", OPENAI_TIMEOUT),
@@ -449,66 +406,10 @@ def cap_scope_for_history(
     return best, True
 
 
-_CAIDO_TOKEN_MAX_BYTES = 65536
-
-
-def validate_caido_token_file(auth_home: str | Path) -> tuple[bool, str]:
-    """Validate that .caido-mcp/token.json is a bounded regular JSON file containing accessToken."""
-    token_path = Path(auth_home) / ".caido-mcp" / "token.json"
-    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(token_path, open_flags)
-    except OSError:
-        return (
-            False,
-            "Сначала выполните ./run --caido-login или используйте --proxy без MCP Caido.",
-        )
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return (
-                False,
-                "Файл .caido-mcp/token.json не является обычным файлом. Повторите --caido-login.",
-            )
-        if st.st_size > _CAIDO_TOKEN_MAX_BYTES:
-            return (
-                False,
-                "Файл .caido-mcp/token.json превышает допустимый размер. Повторите --caido-login.",
-            )
-        with os.fdopen(fd, "rb", closefd=True) as fh:
-            fd = -1
-            raw_bytes = fh.read(_CAIDO_TOKEN_MAX_BYTES + 1)
-        if len(raw_bytes) > _CAIDO_TOKEN_MAX_BYTES:
-            return (
-                False,
-                "Файл .caido-mcp/token.json превышает допустимый размер. Повторите --caido-login.",
-            )
-        obj = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return (
-            False,
-            "Файл .caido-mcp/token.json повреждён или нечитаем. Повторите --caido-login.",
-        )
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    if not isinstance(obj, dict) or not isinstance(obj.get("accessToken"), str) or not obj["accessToken"].strip():
-        return (
-            False,
-            "В .caido-mcp/token.json отсутствует accessToken. Повторите --caido-login.",
-        )
-    return True, ""
-
-
 __all__ = [
     "APP_DIR",
-    "CAIDO_MCP_SERVER_PATH",
     "DEFAULT_AIMLAPI_MODEL",
     "DEFAULT_AIMLAPI_URL",
-    "DEFAULT_CAIDO_URL",
     "DEFAULT_CLOUD_HISTORY_LIMIT",
     "DEFAULT_CLOUD_MAX_TOKENS",
     "DEFAULT_CLOUD_MAX_TOOL_STEPS",
@@ -547,11 +448,8 @@ __all__ = [
     "build_parser",
     "cap_scope_for_history",
     "decode_utf8_bounded",
-    "default_auth_home",
-    "default_caido_url",
     "format_system_prompt",
     "get_client_override",
     "set_client_parsed_args",
     "show",
-    "validate_caido_token_file",
 ]

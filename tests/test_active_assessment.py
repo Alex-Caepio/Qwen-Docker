@@ -293,7 +293,7 @@ def test_post_mutates_only_selected_field_and_keeps_credentials_out_of_report(mo
     assert "hidden" not in json.dumps(result)
 
 
-def test_caido_copy_replays_scoped_post_without_untrusted_headers(monkeypatch):
+def test_raw_http_copy_replays_scoped_post_without_untrusted_headers(monkeypatch):
     calls = []
 
     class Client:

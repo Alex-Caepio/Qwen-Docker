@@ -1,7 +1,6 @@
 import { MAX_LOGS } from "./constants.js";
 import { els } from "./dom.js";
-import { formatBytes, formatTimestamp, isSafeHttpUrl } from "./utils.js";
-import { isScrolledNearBottom } from "./messages.js";
+import { formatBytes, formatTimestamp } from "./utils.js";
 import { store } from "./state.js";
 
 const FOCUSABLE_SELECTOR = [
@@ -22,13 +21,6 @@ let backdropPointerDownModal = null;
 let renderedFilterKey = "";
 const logsRenderState = {
   filter: "all",
-  epoch: -1,
-  lastSeq: 0,
-  lastTailKey: "",
-  count: 0,
-};
-
-const caidoRenderState = {
   epoch: -1,
   lastSeq: 0,
   lastTailKey: "",
@@ -77,14 +69,12 @@ function trapTabKey(ev, container) {
 export function hasOpenModal() {
   return Boolean(
     (els.scopeModal && !els.scopeModal.hidden) ||
-      (els.caidoLoginModal && !els.caidoLoginModal.hidden) ||
       (els.logsModal && !els.logsModal.hidden)
   );
 }
 
 export function getTopOpenModal() {
   if (els.logsModal && !els.logsModal.hidden) return els.logsModal;
-  if (els.caidoLoginModal && !els.caidoLoginModal.hidden) return els.caidoLoginModal;
   if (els.scopeModal && !els.scopeModal.hidden) return els.scopeModal;
   return null;
 }
@@ -130,21 +120,11 @@ export function openModal(modalEl) {
     store.unreadLogsCount = 0;
     renderLogsBadge();
     renderLogsModal({ forceFull: true });
-  } else if (modalEl === els.caidoLoginModal) {
-    renderCaidoLoginModal({ forceFull: true });
   }
 
   let initialTarget = null;
   if (modalEl === els.scopeModal && els.scopeEditorTextarea) {
     initialTarget = els.scopeEditorTextarea;
-  } else if (modalEl === els.caidoLoginModal) {
-    const candidate =
-      els.caidoLoginStartBtn && !els.caidoLoginStartBtn.hidden && !els.caidoLoginStartBtn.disabled
-        ? els.caidoLoginStartBtn
-        : els.caidoLoginStopBtn && !els.caidoLoginStopBtn.hidden && !els.caidoLoginStopBtn.disabled
-          ? els.caidoLoginStopBtn
-          : null;
-    initialTarget = candidate || getFocusableElements(modalEl)[0] || null;
   } else {
     initialTarget = getFocusableElements(modalEl)[0] || null;
   }
@@ -294,7 +274,7 @@ export function handleOverlayFocusTrap(ev) {
 }
 
 export function bindModalBackdropGuards() {
-  [els.scopeModal, els.caidoLoginModal, els.logsModal].forEach((modal) => {
+  [els.scopeModal, els.logsModal].forEach((modal) => {
     if (!modal) return;
     modal.addEventListener("pointerdown", (ev) => {
       backdropPointerDownModal = ev.target === modal ? modal : null;
@@ -633,83 +613,6 @@ export function renderLogsModal({ forceFull = false } = {}) {
   });
 }
 
-export function getCaidoLogItems() {
-  const caidoLogs = store.state.logs.filter((l) => {
-    const src = String(l.source || "").toLowerCase();
-    return src.includes("caido");
-  });
-  return caidoLogs.length > 0 ? caidoLogs : store.state.logs.slice(-40);
-}
-
-export function appendLogToCaidoModal(entry) {
-  if (!els.caidoLoginLogs || !els.caidoLoginModal || els.caidoLoginModal.hidden) return;
-  const wasNearBottom = isScrolledNearBottom(els.caidoLoginLogs);
-  appendSingleLogLine(els.caidoLoginLogs, entry, wasNearBottom);
-  recordAppendedLogState(caidoRenderState, entry);
-}
-
-export function renderCaidoLoginLogs({ forceFull = false } = {}) {
-  if (!els.caidoLoginLogs) return;
-  const toShow = getCaidoLogItems();
-  renderLogStreamIncremental(els.caidoLoginLogs, toShow, caidoRenderState, {
-    forceFull,
-    autoScroll: () => forceFull || isScrolledNearBottom(els.caidoLoginLogs),
-    skipIfTailUnchanged: true,
-    preserveSeqOnIncremental: true,
-  });
-}
-
-export function renderCaidoLoginModal({ forceFull = false } = {}) {
-  if (!els.caidoLoginModal) return;
-  const tokenExists = Boolean(store.state.health.caido.token_exists);
-  const cl = store.state.caido_login || { running: false, url: null, code: null };
-
-  if (els.caidoModalTokenBadge) {
-    els.caidoModalTokenBadge.className = `badge ${tokenExists ? "badge-ok" : "badge-amber"}`;
-    els.caidoModalTokenBadge.textContent = tokenExists ? "Токен: сохранён" : "Токен: не найден";
-  }
-
-  if (els.caidoModalRunningBadge) {
-    els.caidoModalRunningBadge.className = `badge ${cl.running ? "badge-cyan" : "badge-neutral"}`;
-    els.caidoModalRunningBadge.textContent = cl.running ? "Идёт авторизация..." : "Процесс остановлен";
-  }
-
-  if (els.caidoLoginStartBtn) {
-    els.caidoLoginStartBtn.hidden = Boolean(cl.running);
-    els.caidoLoginStartBtn.disabled = Boolean(cl.running || store.inFlight.caidoStart);
-  }
-  if (els.caidoLoginStopBtn) {
-    els.caidoLoginStopBtn.hidden = !cl.running;
-    els.caidoLoginStopBtn.disabled = Boolean(!cl.running || store.inFlight.caidoStop);
-  }
-
-  const hasUrl = Boolean(cl.url);
-  const hasCode = Boolean(cl.code);
-  if (els.caidoAuthBox) els.caidoAuthBox.hidden = !(hasUrl || hasCode);
-
-  if (els.caidoUrlRow) els.caidoUrlRow.hidden = !hasUrl;
-  if (hasUrl && els.caidoAuthUrl && els.caidoAuthUrlText) {
-    const trimmedUrl = String(cl.url).trim();
-    if (isSafeHttpUrl(trimmedUrl)) {
-      els.caidoAuthUrl.hidden = false;
-      els.caidoAuthUrlText.hidden = true;
-      els.caidoAuthUrl.href = trimmedUrl;
-      els.caidoAuthUrl.textContent = cl.url;
-    } else {
-      els.caidoAuthUrl.hidden = true;
-      els.caidoAuthUrlText.hidden = false;
-      els.caidoAuthUrlText.textContent = cl.url;
-    }
-  }
-
-  if (els.caidoCodeRow) els.caidoCodeRow.hidden = !hasCode;
-  if (hasCode && els.caidoAuthCode) {
-    els.caidoAuthCode.textContent = cl.code;
-  }
-
-  renderCaidoLoginLogs({ forceFull });
-}
-
 export function resetModalStateForTest() {
   modalPrevFocus.clear();
   sidebarPrevFocus = null;
@@ -721,9 +624,5 @@ export function resetModalStateForTest() {
   logsRenderState.lastSeq = 0;
   logsRenderState.lastTailKey = "";
   logsRenderState.count = 0;
-  caidoRenderState.epoch = -1;
-  caidoRenderState.lastSeq = 0;
-  caidoRenderState.lastTailKey = "";
-  caidoRenderState.count = 0;
   mobileMediaQuery = null;
 }

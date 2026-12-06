@@ -1,29 +1,21 @@
-"""Health probe coordination, single-flight coalescing, and Caido token caching."""
+"""Health probe coordination and single-flight coalescing for Docker and LLM."""
 
 from __future__ import annotations
 
 import concurrent.futures
 import copy
-import time
 from typing import TYPE_CHECKING
 
 from .constants import VALID_PROVIDERS, resolve_base_url, resolve_model
-from .docker_probe import (
-    build_caido_status,
-    check_caido_token_exists,
-    probe_caido,
-    probe_docker,
-)
+from .docker_probe import probe_docker
 from .llm_probe import probe_llm
 
 if TYPE_CHECKING:
     from .controller import AppController
 
-_CAIDO_TOKEN_CACHE_TTL = 60.0
-
 
 class HealthCoordinator:
-    """Runs Docker, LLM, and Caido health checks with coalescing and TTL caching."""
+    """Runs Docker and LLM health checks with single-flight coalescing."""
 
     def __init__(self, ctrl: AppController) -> None:
         self._ctrl = ctrl
@@ -97,52 +89,6 @@ class HealthCoordinator:
             ctrl._docker_apparmor_ok = new_cached_aa
         return docker_info
 
-    def check_caido_token_exists(self, docker_info: dict | None = None) -> bool | None:
-        client_img = None
-        if isinstance(docker_info, dict):
-            client_img = docker_info.get("client_image")
-        return check_caido_token_exists(docker_info, image_name=client_img)
-
-    def cached_caido_token_exists(
-        self, docker_info: dict | None, *, force: bool = False
-    ) -> bool | None:
-        """Return cached Caido token existence within TTL unless forced."""
-        ctrl = self._ctrl
-        if not isinstance(docker_info, dict) or not docker_info.get("ok"):
-            return None
-        client_img = docker_info.get("client_image")
-        if not force:
-            with ctrl._lock:
-                cached = ctrl._caido_token_cache
-            if cached is not None:
-                c_val, c_ts, c_img = cached
-                if (
-                    c_img == client_img
-                    and c_val is not None
-                    and (time.monotonic() - c_ts) < _CAIDO_TOKEN_CACHE_TTL
-                ):
-                    return c_val
-        val = ctrl.check_caido_token_exists(docker_info)
-        if val is not None:
-            with ctrl._lock:
-                ctrl._caido_token_cache = (val, time.monotonic(), client_img)
-        return val
-
-    def probe_caido(self, docker_info: dict) -> dict:
-        ctrl = self._ctrl
-        client_img = (
-            docker_info.get("client_image")
-            if isinstance(docker_info, dict)
-            else None
-        )
-        token_state = ctrl._cached_caido_token_exists(docker_info)
-        return probe_caido(
-            ctrl.caido_cert_path,
-            docker_info,
-            client_image=client_img,
-            token_state=token_state,
-        )
-
     def health_probe_key_unlocked(self) -> tuple:
         ctrl = self._ctrl
         cur_flags = ctrl._session["flags"]
@@ -154,7 +100,7 @@ class HealthCoordinator:
             tuple(sorted(ctrl._api_key_overrides.items())),
         )
 
-    def refresh_health(self, *, custom_caido: bool = False) -> dict:
+    def refresh_health(self) -> dict:
         """Run health probes with single-flight coalescing and monotonic commit ordering."""
         ctrl = self._ctrl
         joined_gen: int | None = None
@@ -189,31 +135,11 @@ class HealthCoordinator:
 
         committed_ok = False
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 fut_docker = pool.submit(ctrl._probe_docker)
                 fut_llm = pool.submit(ctrl._probe_llm)
-                fut_caido_http = (
-                    None
-                    if custom_caido
-                    else pool.submit(ctrl._probe_caido_http)
-                )
                 docker = fut_docker.result()
-                if custom_caido:
-                    fut_custom_caido = pool.submit(ctrl._probe_caido, docker)
-                    fut_token = None
-                else:
-                    fut_custom_caido = None
-                    fut_token = pool.submit(ctrl._cached_caido_token_exists, docker)
                 llm = fut_llm.result()
-                if custom_caido:
-                    assert fut_custom_caido is not None
-                    caido = fut_custom_caido.result()
-                else:
-                    assert fut_caido_http is not None
-                    assert fut_token is not None
-                    caido_http = fut_caido_http.result()
-                    token_state = fut_token.result()
-                    caido = build_caido_status(caido_http, token_state)
 
             with ctrl._lock:
                 if ctrl._shutdown_event.is_set():
@@ -222,7 +148,6 @@ class HealthCoordinator:
                     ctrl._health_commit_gen = my_health_gen
                     docker["building"] = bool(ctrl._health["docker"].get("building"))
                     ctrl._health["docker"] = docker
-                    ctrl._health["caido"] = caido
 
                     if ctrl._health_probe_key_unlocked() == desired_key:
                         keys_set, key_sources = ctrl._llm_key_maps_unlocked()
