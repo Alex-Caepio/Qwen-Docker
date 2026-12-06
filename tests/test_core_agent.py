@@ -2753,3 +2753,152 @@ class TestWave3Cleanup:
             assert flag in option_names
         assert set(qconfig._MODE_FLAGS) == {"caido-login", "check", "test", "rpc"}
         assert "help" not in qconfig.FLAGS
+
+    def test_async_stdin_dispatcher_assessment_result_and_cancel_eof(self):
+        """_AsyncStdinDispatcher resolves assessment_result futures and cancels pending ones on cancel/EOF."""
+        from qwen_client import rpc_protocol as qrp
+
+        class _SeqReader:
+            def __init__(self):
+                self._lines = []
+                self._eof = False
+
+            def push(self, obj: dict):
+                self._lines.append(json.dumps(obj) + "\n")
+
+            def push_eof(self):
+                self._eof = True
+
+            async def readline(self) -> str:
+                while not self._lines:
+                    if self._eof:
+                        return ""
+                    await asyncio.sleep(0.01)
+                return self._lines.pop(0)
+
+            def close(self):
+                pass
+
+        async def _run():
+            # 1) assessment_result resolves matching future immediately (even with bool status -> 500)
+            r1 = _SeqReader()
+            d1 = qrp._AsyncStdinDispatcher(r1, {"enabled": True})
+            d1.start()
+            f_ok = d1.register_assessment("r-ok")
+            f_bad = d1.register_assessment("r-bad")
+            r1.push({"cmd": "assessment_result", "request_id": "r-ok", "status": 200, "payload": {"requests": 2}})
+            r1.push({"cmd": "assessment_result", "request_id": "r-bad", "status": True, "payload": "not-a-dict"})
+            r1.push({"cmd": "assessment_result", "request_id": "r-stale", "status": 200, "payload": {}})
+            assert await asyncio.wait_for(f_ok, timeout=1.0) == (200, {"requests": 2})
+            assert await asyncio.wait_for(f_bad, timeout=1.0) == (
+                500,
+                {"error": "Сервер проверок вернул некорректный ответ"},
+            )
+            f_cancel = d1.register_assessment("r-cancel")
+            r1.push({"cmd": "cancel"})
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(f_cancel, timeout=1.0)
+            await d1.close()
+
+            # 2) EOF cancels pending assessment futures
+            r2 = _SeqReader()
+            d2 = qrp._AsyncStdinDispatcher(r2, {"enabled": True})
+            d2.start()
+            f_eof = d2.register_assessment("r-eof")
+            r2.push_eof()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(f_eof, timeout=1.0)
+            assert d2.eof_event.is_set()
+            await d2.close()
+
+        asyncio.run(_run())
+
+    def test_validate_tool_target_url_assessment_run_and_secret_extraction(self, monkeypatch):
+        """assessment_run URL/readback_url/raw_request pre-validation and credential extraction work cleanly."""
+        from qwen_client import tool_guardrails as qtg
+        import socket as _socket
+
+        monkeypatch.setattr(
+            qtg.socket,
+            "getaddrinfo",
+            lambda host, *_a, **_kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("10.1.2.3", 0))]
+            if host in ("rebind-priv.example", "internal.example.local")
+            else (
+                [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+                if host == "rebind-loop.example"
+                else (
+                    [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]
+                    if host == "rebind-meta.example"
+                    else (_ for _ in ()).throw(_socket.gaierror("offline"))
+                )
+            ),
+        )
+
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://rebind-priv.example/api"},
+            scope_text="## Разрешённые цели\n- https://rebind-priv.example/api\n",
+        ) is not None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://rebind-priv.example/api"},
+            scope_text="## Разрешённые цели\n- https://rebind-priv.example/api\n## allow private ips\n- 10.0.0.0/8\n",
+        ) is None
+        # Hostname opt-in allows internal.example.local, while # comments and metadata remain blocked
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://internal.example.local/api"},
+            scope_text="## Разрешённые цели\n- https://internal.example.local\n## Разрешённые локальные адреса\n- internal.example.local\n",
+        ) is None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://rebind-loop.example/api"},
+            scope_text=(
+                "# localhost 127.0.0.1 ::1\n"
+                "## Разрешённые цели\n"
+                "- http://127.0.0.1:3000\n"
+                "- https://rebind-loop.example/api\n"
+                "## Разрешённые локальные адреса\n"
+                "# - 127.0.0.1\n"
+            ),
+        ) is not None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "http://169.254.169.254/latest"},
+            scope_text="## Разрешённые цели\n- http://169.254.169.254/latest\n## allow private ips\n- 169.254.169.254\n",
+        ) is not None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {"url": "https://rebind-meta.example/api"},
+            scope_text="## Разрешённые цели\n- https://rebind-meta.example/api\n## allow private ips\n- rebind-meta.example\n",
+        ) is not None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                "mode": "api",
+                "url": "https://app.example/users",
+                "checks": ["mass_assignment"],
+                "readback_url": "file:///etc/passwd",
+            },
+        ) is not None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                "mode": "http",
+                "url": "https://app.example/users",
+                "raw_request": "GET /users HTTP/1.1\r\nHost: app.example\r\nX-Forwarded-Host: 169.254.169.254\r\n\r\n",
+            },
+        ) is not None
+
+        secrets = qtg._extract_assessment_secrets(
+            {
+                "authorization": "Bearer auth-secret-1",
+                "cookie": "sid=cookie-secret-2",
+                "owner": {"authorization": "Token own-3", "cookie": "c=own-ck-4"},
+                "other": {"authorization": "Basic oth-5", "request_method": "POST"},
+                "raw_request": "POST /x HTTP/1.1\r\nHost: app.example\r\nX-CSRF-Token: csrf-secret-6\r\n\r\n{}",
+            }
+        )
+        for expected in ("auth-secret-1", "cookie-secret-2", "own-3", "own-ck-4", "oth-5", "csrf-secret-6"):
+            assert expected in secrets
+        assert "POST" not in secrets

@@ -27,6 +27,29 @@
       <p>Проверяйте сохранённые материалы и запускайте выбранные HTTP-сценарии для согласованных целей.</p>
     </header>
 
+    <section id="assessment-auth-banner" class="panel assessment-panel" hidden role="alert" aria-labelledby="assessment-auth-title">
+      <div class="assessment-toolbar">
+        <div>
+          <strong id="assessment-auth-title">Требуется повторная авторизация (403)</strong>
+          <p id="assessment-auth-detail">Сессионный токен недействителен или cookie заблокированы. Откройте ссылку из терминала или введите токен:</p>
+        </div>
+        <form id="assessment-reauth-form" autocomplete="off">
+          <div class="assessment-actions">
+            <input
+              type="password"
+              id="assessment-reauth-token-input"
+              class="text-input mono"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Токен из терминала..."
+              aria-label="Токен авторизации"
+            />
+            <button type="submit" id="assessment-reauth-submit" class="btn btn-primary btn-xs">Войти</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
     <div class="assessment-toolbar">
       <p>Черновик хранится в текущей вкладке. Скачайте отчёт, чтобы продолжить позже.</p>
       <div class="assessment-actions">
@@ -39,6 +62,7 @@
       </div>
     </div>
     <p id="assessment-report-message" class="assessment-message" role="status"></p>
+    <p id="assessment-sync-message" class="assessment-message" role="status"></p>
 
     <div class="assessment-grid">
       <section class="panel assessment-panel" aria-labelledby="assessment-scope-title">

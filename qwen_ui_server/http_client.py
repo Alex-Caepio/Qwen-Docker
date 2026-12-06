@@ -1,11 +1,300 @@
-"""Shared redirect-blocking urllib opener and API-key transport guards."""
+"""Shared redirect-blocking urllib opener, SSRF/DNS-pinning transport, and API-key guards."""
 
 from __future__ import annotations
 
+import errno
+import http.client
+import ipaddress
+import socket
+import sys
 import urllib.error
 import urllib.request
+from typing import Callable
 
 from qwen_common import is_loopback_host, should_send_api_key  # noqa: F401
+
+
+class SSRFBlockedError(ValueError):
+    """Raised when a target resolves to or specifies a blocked non-public IP."""
+
+
+_METADATA_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+_UNSPECIFIED_V4 = ipaddress.ip_network("0.0.0.0/8")
+_LOOPBACK_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+)
+_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_RESERVED_NETWORKS = (
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("255.255.255.255/32"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("::ffff:0:0:0/96"),
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("2001::/32"),
+    ipaddress.ip_network("2002::/16"),
+)
+
+
+def _strip_host_brackets_and_zone(raw_host: str) -> str:
+    host = str(raw_host or "").strip().lower().rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "%" in host:
+        host = host.split("%", 1)[0]
+    return host
+
+
+def parse_ip_literal(
+    raw_host: str,
+) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, bool] | None:
+    """Parse canonical or obfuscated IP literal; returns (ip_obj, is_canonical) or None."""
+    cleaned = _strip_host_brackets_and_zone(raw_host)
+    if not cleaned:
+        return None
+    try:
+        return ipaddress.ip_address(cleaned), True
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(cleaned)
+        return ipaddress.IPv4Address(packed), False
+    except OSError:
+        return None
+
+
+def unwrap_ip_address(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Unwrap IPv4-mapped IPv6 addresses to their IPv4 address."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def classify_ip_address(
+    ip_str: str,
+) -> tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Classify an IP address into SSRF policy categories."""
+    cleaned = _strip_host_brackets_and_zone(ip_str)
+    try:
+        ip_obj = unwrap_ip_address(ipaddress.ip_address(cleaned))
+    except ValueError as exc:
+        raise SSRFBlockedError("Некорректный IP-адрес цели.") from exc
+
+    if any(ip_obj in net for net in _METADATA_NETWORKS):
+        return "link_local", ip_obj
+    if ip_obj.is_multicast:
+        return "multicast", ip_obj
+    if ip_obj.is_unspecified or (ip_obj.version == 4 and ip_obj in _UNSPECIFIED_V4):
+        return "unspecified", ip_obj
+    if any(ip_obj in net for net in _LOOPBACK_NETWORKS):
+        return "loopback", ip_obj
+    if any(ip_obj in net for net in _PRIVATE_NETWORKS):
+        return "private", ip_obj
+    if ip_obj.is_reserved or any(ip_obj in net for net in _RESERVED_NETWORKS):
+        return "reserved", ip_obj
+    return "public", ip_obj
+
+
+def default_ip_validator(host: str, ip_str: str) -> None:
+    """Fail-closed validator that allows only public globally routable IPs."""
+    category, _ = classify_ip_address(ip_str)
+    if category != "public":
+        raise SSRFBlockedError(
+            f"Запрос к непубличному адресу ({category}) заблокирован политикой SSRF."
+        )
+
+
+def resolve_and_validate_host(
+    host: str,
+    port: int,
+    *,
+    ip_validator: Callable[[str, str], None] | None = None,
+) -> list[tuple[int, int, int, str, tuple]]:
+    """Resolve host via getaddrinfo, validate all returned IPs, and return pinned addrs."""
+    cleaned_host = str(host or "").strip().lower().rstrip(".")
+    if cleaned_host.startswith("[") and cleaned_host.endswith("]"):
+        cleaned_host = cleaned_host[1:-1]
+    if not cleaned_host:
+        raise SSRFBlockedError("Пустое имя хоста цели.")
+
+    validator = ip_validator or default_ip_validator
+    infos = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
+    validated: list[tuple[int, int, int, str, tuple]] = []
+    seen: set[tuple[int, int, int, tuple]] = set()
+    for family, socktype, proto, canonname, sockaddr in infos:
+        if not isinstance(sockaddr, tuple) or not sockaddr:
+            continue
+        ip_raw = str(sockaddr[0])
+        validator(cleaned_host, ip_raw)
+        if len(sockaddr) >= 2 and not sockaddr[1]:
+            sockaddr = (sockaddr[0], port, *sockaddr[2:])
+        key = (family, socktype, proto, sockaddr)
+        if key not in seen:
+            seen.add(key)
+            validated.append((family, socktype, proto, canonname, sockaddr))
+    if not validated:
+        raise OSError(f"Не удалось разрешить IP-адрес для {cleaned_host}")
+    return validated
+
+
+def _connect_pinned(conn: http.client.HTTPConnection, ip_validator) -> None:
+    """Resolve once, validate IPs, and connect directly to the pinned IP sockaddr."""
+    sys.audit("http.client.connect", conn, conn.host, conn.port)
+    addrs = resolve_and_validate_host(conn.host, conn.port, ip_validator=ip_validator)
+    last_err: OSError | None = None
+    sock: socket.socket | None = None
+    for family, socktype, proto, _, sockaddr in addrs:
+        candidate: socket.socket | None = None
+        try:
+            candidate = socket.socket(family, socktype, proto)
+            if conn.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                candidate.settimeout(conn.timeout)
+            if conn.source_address:
+                candidate.bind(conn.source_address)
+            candidate.connect(sockaddr)
+            sock = candidate
+            last_err = None
+            break
+        except OSError as exc:
+            last_err = exc
+            if candidate is not None:
+                try:
+                    candidate.close()
+                except OSError:
+                    pass
+    if last_err is not None or sock is None:
+        raise last_err if last_err is not None else OSError("Не удалось подключиться к цели")
+    conn.sock = sock
+    try:
+        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError as exc:
+        if exc.errno != errno.ENOPROTOOPT:
+            raise
+    if conn._tunnel_host:
+        conn._tunnel()
+
+
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that resolves and pins validated non-rebinding IPs at connect time."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        timeout: float | None = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: tuple[str, int] | None = None,
+        blocksize: int = 8192,
+        *,
+        ip_validator: Callable[[str, str], None] | None = None,
+    ) -> None:
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            source_address=source_address,
+            blocksize=blocksize,
+        )
+        self._ip_validator = ip_validator
+
+    def connect(self) -> None:
+        _connect_pinned(self, self._ip_validator)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that wraps a validated pinned TCP socket with TLS SNI/hostname check."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        timeout: float | None = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: tuple[str, int] | None = None,
+        *,
+        context=None,
+        blocksize: int = 8192,
+        ip_validator: Callable[[str, str], None] | None = None,
+    ) -> None:
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            source_address=source_address,
+            context=context,
+            blocksize=blocksize,
+        )
+        self._ip_validator = ip_validator
+
+    def connect(self) -> None:
+        _connect_pinned(self, self._ip_validator)
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class PinnedHTTPHandler(urllib.request.HTTPHandler):
+    """urllib HTTPHandler using PinnedHTTPConnection."""
+
+    def __init__(
+        self,
+        *,
+        ip_validator: Callable[[str, str], None] | None = None,
+        debuglevel: int = 0,
+    ) -> None:
+        super().__init__(debuglevel=debuglevel)
+        self._ip_validator = ip_validator
+
+    def http_open(self, req):
+        return self.do_open(self._make_connection, req)
+
+    def _make_connection(self, host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
+        return PinnedHTTPConnection(
+            host,
+            timeout=timeout,
+            ip_validator=self._ip_validator,
+            **kwargs,
+        )
+
+
+class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib HTTPSHandler using PinnedHTTPSConnection."""
+
+    def __init__(
+        self,
+        *,
+        ip_validator: Callable[[str, str], None] | None = None,
+        debuglevel=None,
+        context=None,
+        check_hostname=None,
+    ) -> None:
+        super().__init__(
+            debuglevel=debuglevel, context=context, check_hostname=check_hostname
+        )
+        self._ip_validator = ip_validator
+
+    def https_open(self, req):
+        return self.do_open(self._make_connection, req, context=self._context)
+
+    def _make_connection(self, host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
+        return PinnedHTTPSConnection(
+            host,
+            timeout=timeout,
+            ip_validator=self._ip_validator,
+            **kwargs,
+        )
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -62,10 +351,20 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def build_safe_opener(
     *extra_handlers: urllib.request.BaseHandler,
     raise_on_redirect: bool = True,
+    ip_validator: Callable[[str, str], None] | None = None,
+    enforce_ssrf: bool = False,
 ) -> urllib.request.OpenerDirector:
-    """Build a urllib opener with proxy disabled and HTTP redirects blocked."""
+    """Build a urllib opener with proxy disabled, redirects blocked, and optional SSRF pinning."""
+    handlers: list[urllib.request.BaseHandler] = list(extra_handlers)
+    if enforce_ssrf or ip_validator is not None:
+        if not any(isinstance(h, urllib.request.HTTPHandler) for h in handlers):
+            handlers.append(PinnedHTTPHandler(ip_validator=ip_validator))
+        if hasattr(http.client, "HTTPSConnection") and not any(
+            isinstance(h, urllib.request.HTTPSHandler) for h in handlers
+        ):
+            handlers.append(PinnedHTTPSHandler(ip_validator=ip_validator))
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         NoRedirectHandler(raise_on_redirect=raise_on_redirect),
-        *extra_handlers,
+        *handlers,
     )

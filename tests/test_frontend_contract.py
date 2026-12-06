@@ -362,8 +362,21 @@ class TestEsModuleGraphAndJsContracts:
         assert "MAX_ARTIFACT_BYTES" in assessment_checks_js and "MAX_ARTIFACT_BYTES" in assessment_js
         assert "THEME_STORAGE_KEY" in utils_js and "initTheme" in assessment_js
         assert "export async function sendAssessment" in assessment_helpers_js
+        assert "export async function cancelAssessment" in assessment_helpers_js
         assert "beforeunload" in assessment_js
         assert 'role", error ? "alert" : "status"' in assessment_js
+
+        # 4. P0 Web UI contracts: sidebar assessment tools, approval dock transparency, cancel, SSE/BroadcastChannel sync
+        assert "/api/events?token=" not in assessment_js
+        assert "assessment_" in utils_js
+        assert "nosql_operator" in views_js and "mass_assignment" in views_js
+        for ev_name in ("assessment_started", "assessment_finished"):
+            assert f'"{ev_name}"' in state_js and f'"{ev_name}"' in transport_js
+            assert f'"{ev_name}"' in assessment_js
+        assert "BroadcastChannel" in transport_js and "requestAuthTokenFromTabs" in transport_js
+        assert "cancelAssessment" in assessment_js and "/api/assessment/cancel" in assessment_helpers_js
+        assert "inconclusive" in assessment_helpers_js and "inconclusive" in assessment_js
+        assert "assessment_run" in messages_js
 
     def test_styles_css_required_fixes(self):
         entry_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")

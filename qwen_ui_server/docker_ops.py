@@ -627,7 +627,7 @@ def build_client_container_cmd(
             cmd += ["-e", key_env]
 
     if enable_assessment_tool:
-        cmd += ["-e", "QWEN_ASSESSMENT_TOKEN", "-e", "QWEN_ASSESSMENT_PORT"]
+        cmd += ["-e", "QWEN_ASSESSMENT_RPC=1"]
 
     append_ca_cert_mount(
         cmd,
@@ -711,11 +711,17 @@ def build_child_env(
     else:
         child_env["LLM_HISTORY_LIMIT"] = str(history_limit_for_provider(provider))
 
-    # Strip provider keys from host copy (all keys unless legacy env forwarding requested).
+    # Strip provider keys and assessment capability env vars from host copy.
     active_key_var = provider_env_key_name(provider)
     for env_name in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY"):
         if not pass_api_key_via_env or env_name != active_key_var:
             child_env.pop(env_name, None)
+    for env_name in (
+        "QWEN_ASSESSMENT_TOKEN",
+        "QWEN_ASSESSMENT_PORT",
+        "QWEN_ASSESSMENT_RPC",
+    ):
+        child_env.pop(env_name, None)
 
     if pass_api_key_via_env and active_key_var:
         eff_key, _ = resolve_api_key(

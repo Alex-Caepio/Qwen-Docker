@@ -409,6 +409,7 @@ class SessionSupervisor:
             ctrl._append_log_unlocked("session", f"Ошибка: {message}")
             if gen != ctrl._session_gen:
                 return
+            ctrl._assessment_tool_token = secrets.token_urlsafe(24)
             ctrl._session["status"] = "error"
             ctrl._session["phase"] = "idle"
             ctrl._session["last_error"] = message
@@ -697,9 +698,6 @@ class SessionSupervisor:
                 warn_caido=bool(live_flags.get("caido") or live_flags.get("proxy")),
                 warnings_out=net_warnings,
             )
-            with ctrl._lock:
-                child_env["QWEN_ASSESSMENT_TOKEN"] = ctrl._assessment_tool_token
-                child_env["QWEN_ASSESSMENT_PORT"] = str(ctrl.port)
             for w in net_warnings:
                 ctrl.append_log("session", w)
 
@@ -843,6 +841,7 @@ class SessionSupervisor:
                 else:
                     with ctrl._lock:
                         if gen == ctrl._session_gen:
+                            ctrl._assessment_tool_token = secrets.token_urlsafe(24)
                             ctrl._session["status"] = "stopped"
                             ctrl._session["phase"] = "idle"
                             ctrl._session["effective_security"] = None

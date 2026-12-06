@@ -56,6 +56,11 @@ def test_assessment_html_csp_and_no_inline_handlers():
     assert '<script type="module" src="/assessment.js"></script>' in html
     for elem_id in (
         "assessment-theme-toggle",
+        "assessment-auth-banner",
+        "assessment-reauth-form",
+        "assessment-reauth-token-input",
+        "assessment-reauth-submit",
+        "assessment-sync-message",
         "assessment-reset-draft",
         "assessment-rename-asset",
         "assessment-delete-asset",
@@ -66,10 +71,11 @@ def test_assessment_html_csp_and_no_inline_handlers():
 
 
 def test_index_html_preserves_open_assessment():
-    """web/index.html preserves #open-assessment link pointing to /assessment."""
+    """web/index.html preserves #open-assessment link pointing to /assessment without token leakage."""
     html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
     assert 'id="open-assessment"' in html
     assert 'href="/assessment"' in html
+    assert 'href="/assessment?' not in html
 
 
 def test_styles_css_preserves_assessment_styles():

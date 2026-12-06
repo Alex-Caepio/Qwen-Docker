@@ -283,7 +283,7 @@ def test_post_mutates_only_selected_field_and_keeps_credentials_out_of_report(mo
         "url": "https://staging.example.org/search", "request_method": "POST",
         "parameter_location": location, "body": body, "parameter": "q",
         "scenarios": ["reflection"], "authorization": "Bearer hidden",
-    }, "## Разрешённые цели\n- https://staging.example.org/search\n")
+    }, "## Разрешённые цели\n- https://staging.example.org/search\n## Разрешённые изменения\n- https://staging.example.org/search\n")
     assert result["requests"] == len(calls) == 2
     assert all(call.get_method() == "POST" for call in calls)
     assert all(call.headers["Authorization"] == "Bearer hidden" for call in calls)
@@ -308,7 +308,7 @@ def test_caido_copy_replays_scoped_post_without_untrusted_headers(monkeypatch):
     url = "https://staging.example.org/search"
     raw = "POST /search HTTP/1.1\r\nHost: staging.example.org\r\nContent-Type: application/x-www-form-urlencoded\r\nAuthorization: Bearer copied\r\nX-CSRF-Token: csrf-secret\r\nX-Untrusted: no\r\n\r\nq=old&safe=yes"
     result = run_assessment({"url": url, "raw_request": raw, "parameter": "q", "scenarios": ["reflection"]},
-                            f"## Разрешённые цели\n- {url}\n")
+                            f"## Разрешённые цели\n- {url}\n## Разрешённые изменения\n- {url}\n")
     assert result["requests"] == 2
     assert all(call.headers["Authorization"] == "Bearer copied" for call in calls)
     assert all(call.headers["X-csrf-token"] == "csrf-secret" for call in calls)
@@ -320,7 +320,7 @@ def test_caido_copy_replays_scoped_post_without_untrusted_headers(monkeypatch):
 
 def test_invalid_post_or_copied_host_fails_before_network(fake_http):
     url = "https://staging.example.org/search"
-    scope = f"## Разрешённые цели\n- {url}\n"
+    scope = f"## Разрешённые цели\n- {url}\n## Разрешённые изменения\n- {url}\n"
     cases = [
         {"request_method": "POST", "parameter_location": "json", "body": "{}", "parameter": "q"},
         {"request_method": "POST", "parameter_location": "form", "body": "other=1", "parameter": "q"},
@@ -349,7 +349,7 @@ def test_nested_json_field_is_the_only_mutated_value(monkeypatch):
     run_assessment({"url": "https://staging.example.org/search", "request_method": "POST",
                     "parameter_location": "json", "body": '{"filter":{"q":"old"},"safe":"yes"}',
                     "parameter": "filter.q", "scenarios": ["reflection"]},
-                   "## Разрешённые цели\n- https://staging.example.org/search\n")
+                   "## Разрешённые цели\n- https://staging.example.org/search\n## Разрешённые изменения\n- https://staging.example.org/search\n")
     assert calls[0]["filter"]["q"] == "old"
     assert calls[1]["filter"]["q"].startswith("<qwen-audit-")
     assert calls[1]["safe"] == "yes"
@@ -462,7 +462,7 @@ def test_access_comparison_preserves_post_body_and_replay_headers(monkeypatch):
     )
     result = run_access_comparison(
         {"url": url, "owner": {"raw_request": raw_owner}, "other": {"raw_request": raw_other}},
-        f"## Разрешённые цели\n- {url}\n",
+        f"## Разрешённые цели\n- {url}\n## Разрешённые изменения\n- {url}\n",
     )
     assert result["requests"] == len(calls) == 2
     assert all(call.get_method() == "POST" for call in calls)
@@ -578,7 +578,10 @@ def test_wave2_path_query_origin_raw_crlf_and_host_equivalence(monkeypatch):
     assert assessment_runner._safe_path("/v1;matrix=1/items") is True
 
     # 2. Trailing dot hostname normalization in _origin & Host header equivalence on :443 / :80
-    scope = "## Разрешённые цели\n- https://staging.example.org/api/v1?tenant=acme\n"
+    scope = (
+        "## Разрешённые цели\n- https://staging.example.org/api/v1?tenant=acme\n"
+        "## Разрешённые изменения\n- https://staging.example.org/api/v1/users?tenant=acme\n"
+    )
     captured = []
 
     class RecordingClient:
@@ -696,3 +699,333 @@ def test_wave2_multi_csp_redirect_host_prefix_and_200_sql_error(monkeypatch):
     )
     assert res_sqli["results"][0]["status"] == "finding"
     assert res_sqli["findings"]
+
+
+def test_path_null_byte_and_mutation_grants_enforced(fake_http):
+    assert assessment_runner._safe_path("/app/%00") is False
+    assert assessment_runner._safe_path("/app/%2500/admin") is False
+    assert assessment_runner._safe_path("/app/file%00.txt") is False
+
+    scope = "## Разрешённые цели\n- https://staging.example.org/search\n"
+    with pytest.raises(AssessmentInputError):
+        run_assessment({"url": "https://staging.example.org/search/%00", "scenarios": ["headers"]}, scope)
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_assessment({
+            "url": "https://staging.example.org/search",
+            "request_method": "POST",
+            "parameter_location": "form",
+            "body": "q=1",
+            "parameter": "q",
+            "scenarios": ["reflection"],
+        }, scope)
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_access_comparison({
+            "url": "https://staging.example.org/search",
+            "request_method": "POST",
+            "parameter_location": "json",
+            "body": '{"id":1}',
+            "owner": {"authorization": "Bearer a"},
+            "other": {"authorization": "Bearer b"},
+        }, scope)
+    assert fake_http == []
+
+    english_scope = (
+        "## allowed targets\n- https://staging.example.org/search\n"
+        "## allowed mutations\n- https://staging.example.org/search?tenant=acme\n"
+    )
+    with pytest.raises(AssessmentInputError, match="Разрешённые изменения"):
+        run_assessment({
+            "url": "https://staging.example.org/search?tenant=other",
+            "request_method": "POST",
+            "parameter_location": "form",
+            "body": "q=1",
+            "parameter": "q",
+            "scenarios": ["reflection"],
+        }, english_scope)
+    assert fake_http == []
+
+    res = run_access_comparison({
+        "url": "https://staging.example.org/search?id=7&tenant=acme",
+        "request_method": "POST",
+        "parameter_location": "json",
+        "body": '{"id":7}',
+        "owner": {"authorization": "Bearer a"},
+        "other": {"authorization": "Bearer b"},
+    }, english_scope)
+    assert res["requests"] == 2
+    assert res["findings"][0]["rule"] == "active.access-comparison"
+
+
+def test_access_comparison_handles_204_and_volatile_json_keys(monkeypatch):
+    mode = {"kind": "empty204"}
+
+    class Client:
+        def __init__(self):
+            self.idx = 0
+
+        def open(self, request, timeout):
+            self.idx += 1
+            if mode["kind"] == "empty204":
+                return FakeResponse(204, {}, b"")
+            if mode["kind"] == "volatile_same":
+                return FakeResponse(
+                    200,
+                    {"Content-Type": "application/json"},
+                    json.dumps({
+                        "account": {"id": 7, "role": "admin"},
+                        "timestamp": f"2026-01-0{self.idx}",
+                        "request_id": f"req-{self.idx}",
+                        "trace-id": f"tr-{self.idx}",
+                        "nonce": f"n-{self.idx}",
+                    }).encode(),
+                )
+            body = {"account": {"id": 7}} if self.idx == 1 else {"error": "forbidden"}
+            return FakeResponse(
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({**body, "timestamp": f"2026-01-0{self.idx}"}).encode(),
+            )
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = "## Разрешённые цели\n- https://staging.example.org/admin/action\n"
+
+    res_204 = run_access_comparison({
+        "url": "https://staging.example.org/admin/action",
+        "access_kind": "function",
+        "owner": {"authorization": "Bearer admin"},
+        "other": {"authorization": "Bearer user"},
+    }, scope)
+    assert res_204["results"][0]["status"] == "finding"
+    assert res_204["findings"][0]["rule"] == "active.function-access"
+
+    mode["kind"] = "volatile_same"
+    res_json = run_access_comparison({
+        "url": "https://staging.example.org/admin/action",
+        "owner": {"authorization": "Bearer admin"},
+        "other": {"authorization": "Bearer user"},
+    }, scope)
+    assert res_json["results"][0]["status"] == "finding"
+    assert res_json["findings"][0]["rule"] == "active.access-comparison"
+
+    mode["kind"] = "different"
+    res_diff = run_access_comparison({
+        "url": "https://staging.example.org/admin/action",
+        "owner": {"authorization": "Bearer admin"},
+        "other": {"authorization": "Bearer user"},
+    }, scope)
+    assert res_diff["results"][0]["status"] == "clear"
+    assert res_diff["findings"] == []
+
+
+@pytest.mark.parametrize("bad_ip", [
+    "127.0.0.1",
+    "169.254.169.254",
+    "10.0.0.5",
+    "172.16.0.1",
+    "192.168.1.10",
+    "::1",
+    "fe80::1",
+    "fc00::1",
+    "0.0.0.0",
+    "224.0.0.1",
+    "240.0.0.1",
+    "::ffff:127.0.0.1",
+])
+def test_ssrf_blocks_disallowed_resolved_ips_without_socket_connect(monkeypatch, bad_ip):
+    import socket
+    from qwen_ui_server import http_client
+
+    connect_calls = []
+
+    class FailSocket:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def settimeout(self, *_args):
+            pass
+
+        def connect(self, addr):
+            connect_calls.append(addr)
+            raise AssertionError("socket.connect must not be called for blocked IP")
+
+        def close(self):
+            pass
+
+    family = socket.AF_INET6 if ":" in bad_ip else socket.AF_INET
+    sockaddr = (bad_ip, 80, 0, 0) if ":" in bad_ip else (bad_ip, 80)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(family, socket.SOCK_STREAM, 6, "", sockaddr)])
+    monkeypatch.setattr(socket, "socket", FailSocket)
+
+    opener = http_client.build_safe_opener(raise_on_redirect=False, enforce_ssrf=True)
+    with pytest.raises(http_client.SSRFBlockedError):
+        opener.open("http://app.example.com/api", timeout=1.0)
+
+    res = run_assessment(
+        {"url": "http://app.example.com/api", "scenarios": ["headers", "cors"]},
+        "## Разрешённые цели\n- http://app.example.com/\n",
+    )
+    assert [item["status"] for item in res["results"]] == ["error", "error"]
+    assert "SSRF" in res["results"][0]["detail"] or "заблокирован" in res["results"][0]["detail"] or "не разрешён" in res["results"][0]["detail"]
+    assert res["results"][0]["detail"] == res["results"][1]["detail"]
+    assert res["findings"] == []
+    assert connect_calls == []
+
+
+def test_ssrf_literal_blocking_dns_pinning_and_scope_opt_ins(monkeypatch):
+    import socket
+    from qwen_ui_server import http_client
+
+    # Disallowed metadata/obfuscated/unspecified/multicast literals fail closed before network
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://0x7f000001/admin",
+        "http://0.0.0.0/status",
+        "http://224.0.0.1/status",
+    ):
+        scope_for_bad = f"## Разрешённые цели\n- {bad_url}\n"
+        with pytest.raises(AssessmentInputError):
+            run_assessment({"url": bad_url, "scenarios": ["headers"]}, scope_for_bad)
+
+    # Explicit private IP literal in SCOPE.md target entry is permitted, while hostname -> 10.0.0.5 without opt-in is blocked
+    connected_addrs = []
+
+    class FakeSocket:
+        def __init__(self, *args, **kwargs):
+            self.buf = io.BytesIO(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/html\r\n"
+                b"Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n"
+                b"X-Content-Type-Options: nosniff\r\n"
+                b"Content-Length: 2\r\n"
+                b"Connection: close\r\n\r\nok"
+            )
+
+        def settimeout(self, *_args):
+            pass
+
+        def setsockopt(self, *_args):
+            pass
+
+        def connect(self, addr):
+            connected_addrs.append(addr)
+
+        def sendall(self, _data):
+            pass
+
+        def makefile(self, mode, *_args, **_kwargs):
+            return self.buf
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 80))])
+    monkeypatch.setattr(socket, "socket", FakeSocket)
+    res_priv_literal = run_assessment(
+        {"url": "http://10.0.0.5/internal", "scenarios": ["headers"]},
+        "## Разрешённые цели\n- http://10.0.0.5/internal\n",
+    )
+    assert res_priv_literal["results"][0]["status"] == "clear"
+    assert connected_addrs == [("10.0.0.5", 80)]
+
+    # DNS rebinding across requests: 1st request connects to pinned 93.184.216.34, 2nd rebinds to 127.0.0.1 and blocks
+    connected_addrs.clear()
+    dns_calls = []
+    dns_answers = [
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))],
+    ]
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        dns_calls.append((host, port))
+        return dns_answers.pop(0)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    res = run_assessment(
+        {"url": "http://app.example.com/search?q=1", "scenarios": ["headers", "cors"]},
+        "## Разрешённые цели\n- http://app.example.com/search\n",
+    )
+    assert connected_addrs == [("93.184.216.34", 80)]
+    assert len(dns_calls) == 2
+    assert res["results"][0]["status"] == "clear"
+    assert res["results"][1]["status"] == "error"
+
+    # Empty opt-in section still blocks private IP behind hostname, while explicit opt-in allows RFC1918/loopback
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 80))])
+    res_empty_optin = run_assessment(
+        {"url": "http://internal.example.local/api", "scenarios": ["headers"]},
+        "## Разрешённые цели\n- http://internal.example.local/api\n## Разрешённые локальные адреса\n# comment\n",
+    )
+    assert res_empty_optin["results"][0]["status"] == "error"
+
+    connected_addrs.clear()
+    res_with_optin = run_assessment(
+        {"url": "http://internal.example.local/api", "scenarios": ["headers"]},
+        "## Разрешённые цели\n- http://internal.example.local/api\n## allow private ips\n- 10.0.0.0/8\n",
+    )
+    assert connected_addrs == [("10.1.2.3", 80)]
+    assert res_with_optin["results"][0]["status"] == "clear"
+
+    # Explicit opt-in for hostname still blocks metadata link-local 169.254.169.254
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))])
+    res_meta = run_assessment(
+        {"url": "http://internal.example.local/api", "scenarios": ["headers"]},
+        "## Разрешённые цели\n- http://internal.example.local/api\n## allow private ips\n- internal.example.local\n",
+    )
+    assert res_meta["results"][0]["status"] == "error"
+    assert isinstance(http_client.SSRFBlockedError("x"), ValueError)
+
+
+def test_real_threading_http_server_loopback_and_localhost_pass():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/empty":
+                self.send_response(204)
+                self.end_headers()
+                return
+            body = b"<html>ok</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ip_url = f"http://127.0.0.1:{port}/empty"
+        res_ip = run_access_comparison(
+            {
+                "url": ip_url,
+                "access_kind": "function",
+                "owner": {"authorization": "Bearer tok-1"},
+                "other": {"authorization": "Bearer tok-2"},
+            },
+            f"## Разрешённые цели\n- {ip_url}\n",
+        )
+        assert res_ip["requests"] == 2
+        assert res_ip["findings"][0]["rule"] == "active.function-access"
+
+        local_url = f"http://localhost:{port}/"
+        res_local = run_assessment(
+            {"url": local_url, "scenarios": ["headers"]},
+            f"## Разрешённые цели\n- {local_url}\n",
+        )
+        assert res_local["requests"] == 1
+        assert res_local["results"][0]["status"] == "finding"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

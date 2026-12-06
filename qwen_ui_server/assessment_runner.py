@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import contextvars
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -15,7 +17,14 @@ from urllib.request import Request
 
 from qwen_common import is_loopback_host
 
-from .http_client import NoRedirectHandler, build_safe_opener
+from .http_client import (
+    NoRedirectHandler,
+    SSRFBlockedError,
+    build_safe_opener,
+    classify_ip_address,
+    parse_ip_literal,
+    unwrap_ip_address,
+)
 
 
 SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error", "header_injection", "template", "trace")
@@ -45,13 +54,47 @@ class AssessmentTimedOut(TimeoutError):
 
 
 _NoRedirect = NoRedirectHandler
+_CURRENT_IP_VALIDATOR: contextvars.ContextVar = contextvars.ContextVar(
+    "qwen_assessment_ip_validator", default=None
+)
+_VOLATILE_JSON_KEYS = frozenset(
+    {
+        "timestamp",
+        "ts",
+        "time",
+        "date",
+        "datetime",
+        "server_time",
+        "request_id",
+        "requestid",
+        "req_id",
+        "trace_id",
+        "traceid",
+        "span_id",
+        "spanid",
+        "correlation_id",
+        "correlationid",
+        "nonce",
+        "csrf_token",
+        "csrftoken",
+        "etag",
+        "duration_ms",
+        "latency_ms",
+        "elapsed_ms",
+    }
+)
 
 
 @contextmanager
-def _opener():
+def _opener(ip_validator=None):
     # urllib adds HTTP(S) handlers automatically while build_safe_opener disables
-    # environment proxy variables and prevents HTTP redirects from being followed.
-    yield build_safe_opener(raise_on_redirect=False)
+    # environment proxy variables, blocks HTTP redirects, and pins validated IPs.
+    validator = ip_validator if ip_validator is not None else _CURRENT_IP_VALIDATOR.get()
+    yield build_safe_opener(
+        raise_on_redirect=False,
+        ip_validator=validator,
+        enforce_ssrf=True,
+    )
 
 
 def _url(raw: str):
@@ -96,11 +139,11 @@ def _origin(parsed) -> tuple[str, str, int]:
 
 
 def _safe_path(path: str) -> bool:
-    # Reject traversal (including matrix `;` path parameters) after repeated URL decoding;
+    # Reject null bytes and traversal (including matrix `;` path parameters) after repeated URL decoding;
     # downstream proxies and frameworks may normalize or decode paths again before routing.
     decoded = path
     for _ in range(4):
-        if "\\" in decoded or any(
+        if "\x00" in decoded or "\\" in decoded or any(
             part.split(";", 1)[0] in (".", "..") for part in decoded.split("/")
         ):
             return False
@@ -110,6 +153,7 @@ def _safe_path(path: str) -> bool:
         decoded = next_path
     return (
         "%" not in decoded
+        and "\x00" not in decoded
         and "\\" not in decoded
         and not any(part.split(";", 1)[0] in (".", "..") for part in decoded.split("/"))
     )
@@ -139,7 +183,10 @@ def _in_scope(target, scope_text: str) -> bool:
     for line in scope_text.splitlines():
         stripped = line.strip()
         if stripped.startswith("## "):
-            in_targets = stripped.lower() in ("## разрешённые цели", "## allowed targets")
+            in_targets = " ".join(stripped.lower().split()) in (
+                "## разрешённые цели",
+                "## allowed targets",
+            )
             continue
         if not in_targets or not stripped.startswith("- "):
             continue
@@ -159,6 +206,166 @@ def _in_scope(target, scope_text: str) -> bool:
         ):
             allowed = True
     return allowed
+
+
+def _mutation_allowed(parsed, scope_text: str) -> bool:
+    """State-changing probes require an exact path grant in SCOPE.md."""
+    target_path = parsed.path or "/"
+    if not _safe_path(target_path):
+        return False
+    in_section = False
+    for line in scope_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_section = " ".join(stripped.lower().split()) in (
+                "## разрешённые изменения",
+                "## allowed mutations",
+            )
+            continue
+        if not in_section or not stripped.startswith("- "):
+            continue
+        try:
+            entry = _url(stripped[2:].strip())
+        except AssessmentInputError:
+            continue
+        entry_path = entry.path or "/"
+        if not _safe_path(entry_path):
+            continue
+        if (
+            _origin(entry) == _origin(parsed)
+            and entry_path == target_path
+            and _query_matches_scope(parsed.query, entry.query)
+        ):
+            return True
+    return False
+
+
+def _parse_private_ip_opt_ins(
+    scope_text: str,
+) -> tuple[set[str], list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
+    """Parse explicit host/IP/CIDR entries from ## Разрешённые локальные адреса / ## allow private ips."""
+    allowed_hosts: set[str] = set()
+    allowed_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    in_section = False
+    for line in scope_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_section = " ".join(stripped.lower().split()) in (
+                "## разрешённые локальные адреса",
+                "## allow private ips",
+            )
+            continue
+        if not in_section or not stripped.startswith("- "):
+            continue
+        item = stripped[2:].strip()
+        if not item:
+            continue
+        if "://" in item:
+            try:
+                entry = _url(item)
+            except AssessmentInputError:
+                continue
+            host = (entry.hostname or "").lower().rstrip(".")
+            if host:
+                lit = parse_ip_literal(host)
+                if lit is not None and lit[1]:
+                    ip_obj = unwrap_ip_address(lit[0])
+                    allowed_nets.append(ipaddress.ip_network(f"{ip_obj}/{ip_obj.max_prefixlen}"))
+                else:
+                    allowed_hosts.add(host)
+            continue
+        cleaned = item[1:-1] if item.startswith("[") and item.endswith("]") else item
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+        except ValueError:
+            host = cleaned.lower().rstrip(".")
+            if host and re.fullmatch(r"[a-z0-9._-]+", host) and any(ch.isalpha() for ch in host):
+                allowed_hosts.add(host)
+            continue
+        if net.prefixlen <= 0:
+            continue
+        if (
+            isinstance(net, ipaddress.IPv6Network)
+            and net.prefixlen == 128
+            and net.network_address.ipv4_mapped is not None
+        ):
+            mapped = net.network_address.ipv4_mapped
+            net = ipaddress.ip_network(f"{mapped}/{mapped.max_prefixlen}")
+        allowed_nets.append(net)
+    return allowed_hosts, allowed_nets
+
+
+def _build_scope_ip_validator(scope_text: str, *targets):
+    """Build a host/IP validator honoring SCOPE.md explicit target literals and opt-ins."""
+    optin_hosts, optin_nets = _parse_private_ip_opt_ins(scope_text)
+    explicit_localhost = False
+    explicit_target_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for target in targets:
+        if target is None:
+            continue
+        host = (target.hostname or "").lower().rstrip(".")
+        if not host:
+            continue
+        if host == "localhost":
+            explicit_localhost = True
+            continue
+        lit = parse_ip_literal(host)
+        if lit is not None and lit[1]:
+            ip_obj = unwrap_ip_address(lit[0])
+            cat, _ = classify_ip_address(str(ip_obj))
+            if cat in ("loopback", "private"):
+                explicit_target_ips.add(ip_obj)
+
+    def _validate(host: str, ip_str: str) -> None:
+        category, ip_obj = classify_ip_address(ip_str)
+        if category == "public":
+            return
+        if category in ("link_local", "multicast", "unspecified", "reserved"):
+            raise SSRFBlockedError(
+                f"Запрос к запрещённому адресу ({category}) заблокирован политикой SSRF."
+            )
+        norm_host = str(host or "").strip().lower().rstrip(".")
+        if category == "loopback" and norm_host == "localhost" and explicit_localhost:
+            return
+        lit = parse_ip_literal(norm_host)
+        if (
+            lit is not None
+            and lit[1]
+            and unwrap_ip_address(lit[0]) == ip_obj
+            and ip_obj in explicit_target_ips
+        ):
+            return
+        if norm_host in optin_hosts or any(ip_obj in net for net in optin_nets):
+            return
+        raise SSRFBlockedError(
+            f"Запрос к локальному/приватному адресу ({category}) для {norm_host} не разрешён в SCOPE.md."
+        )
+
+    return _validate
+
+
+def _validate_target_ip_literal(parsed, scope_text: str, validator=None) -> None:
+    """Reject disallowed IP literals (including obfuscated forms) before any network call."""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    lit = parse_ip_literal(host)
+    if lit is None:
+        return
+    ip_obj = unwrap_ip_address(lit[0])
+    check = validator or _build_scope_ip_validator(scope_text, parsed)
+    try:
+        check(host, str(ip_obj))
+    except SSRFBlockedError as exc:
+        raise AssessmentInputError(str(exc)) from exc
+
+
+@contextmanager
+def _scoped_ip_policy(scope_text: str, *targets):
+    validator = _build_scope_ip_validator(scope_text, *targets)
+    token = _CURRENT_IP_VALIDATOR.set(validator)
+    try:
+        yield validator
+    finally:
+        _CURRENT_IP_VALIDATOR.reset(token)
 
 
 def _mutate_query(url: str, parameter: str, value: str) -> str:
@@ -343,9 +550,96 @@ def _sleep_bounded(
 
 
 def _format_fetch_error(exc: Exception) -> str:
-    if isinstance(exc, (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut)):
+    if isinstance(
+        exc, (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError)
+    ):
         return str(exc)[:_MAX_DETAIL_CHARS]
     return f"Ошибка запроса: {type(exc).__name__}"[:_MAX_DETAIL_CHARS]
+
+
+def _strip_volatile_json(value, *, depth: int = 0):
+    """Strip volatile per-request keys (timestamps, trace/request IDs, nonces) recursively."""
+    if depth > 32:
+        return value
+    if isinstance(value, dict):
+        return {
+            key: _strip_volatile_json(child, depth=depth + 1)
+            for key, child in value.items()
+            if not isinstance(key, str)
+            or key.strip().lower().replace("-", "_") not in _VOLATILE_JSON_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile_json(item, depth=depth + 1) for item in value]
+    return value
+
+
+def _decode_json_body(headers, body: bytes, *, allow_sniff: bool = False) -> tuple[bool, object]:
+    """Decode response body as JSON when Content-Type indicates JSON (or optionally sniffed)."""
+    ct = (headers.get("content-type", "") if headers else "").lower()
+    is_json_ct = "json" in ct
+    if not is_json_ct:
+        if not (allow_sniff and not ct and body.strip().startswith((b"{", b"["))):
+            return False, None
+    try:
+        return True, json.loads(body)
+    except (UnicodeDecodeError, ValueError):
+        return False, None
+
+
+def _has_meaningful_json_value(value, *, depth: int = 0) -> bool:
+    """Return True if JSON value contains at least one non-empty scalar or true/non-zero value."""
+    if depth > 32:
+        return True
+    if isinstance(value, dict):
+        return bool(value) and any(
+            _has_meaningful_json_value(child, depth=depth + 1) for child in value.values()
+        )
+    if isinstance(value, list):
+        return bool(value) and any(
+            _has_meaningful_json_value(child, depth=depth + 1) for child in value
+        )
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, bool):
+        return value is True
+    if isinstance(value, (int, float)):
+        return value != 0
+    return False
+
+
+def _is_meaningful_response(headers, body: bytes) -> bool:
+    """Reject empty or structurally empty/zero-match baseline responses."""
+    if not body or not body.strip():
+        return False
+    is_json, decoded = _decode_json_body(headers, body, allow_sniff=True)
+    if is_json:
+        return _has_meaningful_json_value(_strip_volatile_json(decoded))
+    return True
+
+
+def _responses_equivalent(
+    status_a: int,
+    headers_a,
+    body_a: bytes,
+    status_b: int,
+    headers_b,
+    body_b: bytes,
+    *,
+    allow_empty_2xx: bool = True,
+    allow_json_sniff: bool = True,
+) -> bool:
+    """Compare HTTP status and body, using structural JSON comparison ignoring volatile keys."""
+    if status_a != status_b:
+        return False
+    if not body_a and not body_b:
+        return allow_empty_2xx and 200 <= status_a < 300
+    if body_a == body_b:
+        return True
+    is_json_a, json_a = _decode_json_body(headers_a, body_a, allow_sniff=allow_json_sniff)
+    is_json_b, json_b = _decode_json_body(headers_b, body_b, allow_sniff=allow_json_sniff)
+    if is_json_a and is_json_b:
+        return _strip_volatile_json(json_a) == _strip_volatile_json(json_b)
+    return False
 
 
 def _fetch(
@@ -441,6 +735,11 @@ def run_assessment(
 
     method, location, request_body_template, content_type, authorization, cookie, replay_headers = _request_template(data, parsed)
     delay = _delay(data)
+    if method == "POST" and not _mutation_allowed(parsed, scope_text):
+        raise AssessmentInputError(
+            "Для POST-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+        )
+    _validate_target_ip_literal(parsed, scope_text)
     if method == "POST" and any(item in ("headers", "cors", "trace") for item in scenarios):
         raise AssessmentInputError("Для POST доступны проверки параметров; заголовки, CORS и TRACE выполняются с GET.")
     if method == "POST":
@@ -453,7 +752,7 @@ def run_assessment(
     probe_id = secrets.token_hex(8)
     path = parsed.path or "/"
     aborted_detail = ""
-    with _opener() as client:
+    with _scoped_ip_policy(scope_text, parsed), _opener() as client:
         def fetch(target, request_method=None, headers=None, *, read_body=True, body=None):
             if requests > 1:
                 _sleep_bounded(
@@ -499,7 +798,7 @@ def run_assessment(
                     item in scenarios for item in ("reflection", "sql_error", "template")
                 )
                 baseline = fetch(url, read_body=needs_body)
-            except (AssessmentCancelled, AssessmentTimedOut) as exc:
+            except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
                 aborted_detail = _format_fetch_error(exc)
                 baseline_error = aborted_detail
             except (OSError, ValueError) as exc:
@@ -693,7 +992,7 @@ def run_assessment(
                     "status": "finding" if len(findings) > before else "clear",
                     "detail": f"Находок: {len(findings) - before}",
                 })
-            except (AssessmentCancelled, AssessmentTimedOut) as exc:
+            except (AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError) as exc:
                 aborted_detail = _format_fetch_error(exc)
                 results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
             except (OSError, ValueError) as exc:
@@ -749,11 +1048,17 @@ def run_access_comparison(
         templates[1]["cookie"],
     ):
         raise AssessmentInputError("Для сравнения нужны разные учётные данные.")
+    if any(tmpl["method"] == "POST" for tmpl in templates) and not _mutation_allowed(parsed, scope_text):
+        raise AssessmentInputError(
+            "Для POST-проб добавьте точный URL в раздел «Разрешённые изменения» SCOPE.md."
+        )
+    _validate_target_ip_literal(parsed, scope_text)
 
     overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
     observations = []
+    captured_responses: list[tuple[int, object, bytes]] = []
     requests_made = 0
-    with _opener() as client:
+    with _scoped_ip_policy(scope_text, parsed), _opener() as client:
         for index, tmpl in enumerate(templates):
             try:
                 if index:
@@ -787,7 +1092,7 @@ def run_access_comparison(
 
             requests_made += 1
             try:
-                status, _, resp_body = _fetch(
+                status, resp_headers, resp_body = _fetch(
                     client,
                     url,
                     method=tmpl["method"],
@@ -800,7 +1105,10 @@ def run_access_comparison(
             except (OSError, ValueError, AssessmentCancelled, AssessmentTimedOut) as exc:
                 reason = (
                     str(exc)
-                    if isinstance(exc, (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut))
+                    if isinstance(
+                        exc,
+                        (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut, SSRFBlockedError),
+                    )
                     else type(exc).__name__
                 )
                 detail = f"Ошибка запроса {index + 1}: {reason}."[:_MAX_DETAIL_CHARS]
@@ -810,6 +1118,7 @@ def run_access_comparison(
                     "requests": requests_made,
                     "comparison": observations,
                 }
+            captured_responses.append((status, resp_headers, resp_body))
             observations.append(
                 {
                     "status": status,
@@ -817,10 +1126,21 @@ def run_access_comparison(
                     "sha256": hashlib.sha256(resp_body).hexdigest(),
                 }
             )
-    same = observations[0]["sha256"] == observations[1]["sha256"]
+    same_sha256 = observations[0]["sha256"] == observations[1]["sha256"]
+    same = _responses_equivalent(
+        captured_responses[0][0],
+        captured_responses[0][1],
+        captured_responses[0][2],
+        captured_responses[1][0],
+        captured_responses[1][1],
+        captured_responses[1][2],
+        allow_empty_2xx=True,
+        allow_json_sniff=True,
+    )
     accessible = all(200 <= item["status"] < 300 for item in observations)
+    both_empty = observations[0]["bytes"] == 0 and observations[1]["bytes"] == 0
     findings = []
-    if accessible and same and observations[0]["bytes"]:
+    if accessible and same:
         method_label = (
             templates[0]["method"]
             if templates[0]["method"] == templates[1]["method"]
@@ -832,15 +1152,30 @@ def run_access_comparison(
             if access_kind == "function"
             else "Обе учётные записи получают одинаковый объект"
         )
+        if both_empty:
+            match_reason = f"одинаковый HTTP {observations[0]['status']} без тела (0 байт)"
+        elif same_sha256:
+            match_reason = "HTTP 2xx и одинаковый SHA-256 тела"
+        else:
+            match_reason = "HTTP 2xx и структурно эквивалентный JSON-ответ"
         findings.append(_finding(
             rule, "medium", title,
-            f"{method_label} {parsed.path or '/'}: обе сессии получили HTTP 2xx и одинаковый SHA-256 тела. Проверьте, ограничен ли доступ к {'функции' if access_kind == 'function' else 'объекту'}.",
+            f"{method_label} {parsed.path or '/'}: обе сессии получили {match_reason}. Проверьте, ограничен ли доступ к {'функции' if access_kind == 'function' else 'объекту'}.",
             "Проверьте авторизацию на уровне функции или объекта и подтвердите доступ с независимых учётных записей.",
         ))
+    match_label = (
+        "пустые 2xx совпали"
+        if both_empty and same
+        else (
+            "SHA-256 совпали"
+            if same_sha256
+            else ("JSON совпал структурно" if same else "ответы различаются")
+        )
+    )
     return {
         "results": [{"scenario": "access", "status": "finding" if findings else "clear",
                      "detail": f"Владелец: HTTP {observations[0]['status']}, {observations[0]['bytes']} байт; "
                                f"вторая запись: HTTP {observations[1]['status']}, {observations[1]['bytes']} байт; "
-                               f"SHA-256 {'совпали' if same else 'различаются'}"[:_MAX_DETAIL_CHARS]}],
+                               f"{match_label}"[:_MAX_DETAIL_CHARS]}],
         "findings": findings, "requests": requests_made, "comparison": observations,
     }

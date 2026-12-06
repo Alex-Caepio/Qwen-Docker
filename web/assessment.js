@@ -1,5 +1,6 @@
 import {
   ACTIVE_SCENARIOS,
+  ASSESSMENT_RESULT_STATUSES,
   CHECKS,
   GET_ONLY_SCENARIOS,
   MAX_ASSETS,
@@ -13,8 +14,12 @@ import {
   STATUSES,
   STORAGE_KEY,
   buildActivePayload,
+  cancelAssessment,
   checkedReport,
+  findMatchingAsset,
+  getAssessmentResultStatusMeta,
   getRetestScenario,
+  normalizeChatAssessmentEvent,
   parseQueueDelayMs,
   prepareRetestForm,
   readFileText,
@@ -22,7 +27,20 @@ import {
   sarifFindings,
   sendAssessment,
 } from "./modules/assessment_helpers.js";
-import { initAuthToken } from "./modules/transport.js";
+import {
+  buildApiHeaders,
+  captureCsrfToken,
+  clearAuthTokens,
+  getAuthToken,
+  initAuthToken,
+  isCookielessMode,
+  openFetchSseConnection,
+  readJsonResponse,
+  requestAuthTokenFromTabs,
+  setMemoryAuthToken,
+  subscribeTabAssessmentEvents,
+  verifyCookieRejection,
+} from "./modules/transport.js";
 import { initTheme, toggleTheme } from "./modules/utils.js";
 import {
   MAX_ARTIFACT_BYTES,
@@ -33,6 +51,7 @@ import { toHtml, toSarif } from "./assessment_exports.js";
 
 export {
   ACTIVE_SCENARIOS,
+  ASSESSMENT_RESULT_STATUSES,
   CHECKS,
   GET_ONLY_SCENARIOS,
   MAX_ASSETS,
@@ -46,15 +65,29 @@ export {
   STATUSES,
   STORAGE_KEY,
   buildActivePayload,
+  cancelAssessment,
   checkedReport,
+  findMatchingAsset,
+  getAssessmentResultStatusMeta,
   getRetestScenario,
+  normalizeChatAssessmentEvent,
   parseQueueDelayMs,
   prepareRetestForm,
   sarifFindings,
   sendAssessment,
 };
 
-export function initAssessmentPage({ initAuth = true } = {}) {
+let activeAssessmentTeardown = null;
+
+export function teardownAssessmentPageForTest() {
+  if (typeof activeAssessmentTeardown === "function") {
+    activeAssessmentTeardown();
+    activeAssessmentTeardown = null;
+  }
+}
+
+export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth } = {}) {
+  teardownAssessmentPageForTest();
   if (initAuth) {
     initAuthToken();
   }
@@ -148,7 +181,7 @@ export function initAssessmentPage({ initAuth = true } = {}) {
     el("active-results").replaceChildren();
     el("access-results").replaceChildren();
     el("api-results")?.replaceChildren();
-    for (const target of ["check", "manual", "import", "active", "access", "api"]) message(target);
+    for (const target of ["check", "manual", "import", "active", "access", "api", "sync"]) message(target);
   }
 
   function render() {
@@ -214,8 +247,9 @@ export function initAssessmentPage({ initAuth = true } = {}) {
         const details = document.createElement("ul");
         for (const result of outcomes) {
           const item = document.createElement("li");
-          const status = { finding: "находка", clear: "без срабатываний", error: "ошибка" }[result.status];
-          item.textContent = `${ACTIVE_SCENARIOS[result.scenario]}: ${status}${result.status === "error" ? ` · ${result.detail}` : ""}`;
+          const status = getAssessmentResultStatusMeta(result.status).label;
+          const showDetail = result.detail && (result.status === "error" || result.status === "inconclusive");
+          item.textContent = `${ACTIVE_SCENARIOS[result.scenario] || result.scenario}: ${status}${showDetail ? ` · ${result.detail}` : ""}`;
           details.append(item);
         }
         row.append(details);
@@ -465,9 +499,14 @@ export function initAssessmentPage({ initAuth = true } = {}) {
     });
     if (retestId) {
       const finding = report.findings.find((item) => item.id === retestId && item.assetId === targetAssetId);
-      if (finding && result.results.every((item) => item.status !== "error")) {
-        finding.status = result.findings.some((item) => item.rule === finding.rule) ? "reopened" : "verified";
-        finding.updatedAt = new Date().toISOString();
+      if (finding) {
+        if (result.findings.some((item) => item.rule === finding.rule)) {
+          finding.status = "reopened";
+          finding.updatedAt = new Date().toISOString();
+        } else if (result.results.every((item) => item.status !== "error" && item.status !== "inconclusive")) {
+          finding.status = "verified";
+          finding.updatedAt = new Date().toISOString();
+        }
       }
     }
     if (targetAssetId === assetId) {
@@ -475,8 +514,8 @@ export function initAssessmentPage({ initAuth = true } = {}) {
       const output = el(`${target}-results`);
       output.replaceChildren(...result.results.map(({ scenario, status, detail }) => {
         const row = document.createElement("li");
-        const statusText = { finding: "находка", clear: "без срабатываний", error: "ошибка" }[status] || status;
-        row.textContent = `${ACTIVE_SCENARIOS[scenario]}: ${statusText}. ${detail}`;
+        const statusText = getAssessmentResultStatusMeta(status).label;
+        row.textContent = `${ACTIVE_SCENARIOS[scenario] || scenario}: ${statusText}. ${detail}`;
         return row;
       }));
       message(target,
@@ -530,6 +569,7 @@ export function initAssessmentPage({ initAuth = true } = {}) {
       recordActive(payload, result, targetAssetId, targetReport, retestId);
     } catch (error) {
       if (targetReport === report) message("active", error.message, true);
+      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
     } finally {
       clearActiveSecrets();
       setBusyState(false, button);
@@ -654,6 +694,7 @@ export function initAssessmentPage({ initAuth = true } = {}) {
         message("active", `Серия отменена после ${completed} проверок.`, false);
       } else {
         message("active", `Серия остановлена после ${completed} проверок: ${error.message}`, true);
+        if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
       }
     } finally {
       activeQueue = null;
@@ -684,6 +725,9 @@ export function initAssessmentPage({ initAuth = true } = {}) {
     activeQueue.paused = false;
     activeQueue.resumeWaiter = null;
     activeQueue.controller.abort();
+    void cancelAssessment().catch((err) => {
+      if (err?.status === 401 || err?.status === 403) handleAuthError(err.message);
+    });
     el("active-pause-queue").disabled = true;
     el("active-resume-queue").disabled = true;
     el("active-cancel-queue").disabled = true;
@@ -717,6 +761,7 @@ export function initAssessmentPage({ initAuth = true } = {}) {
       recordActive(payload, result, targetAssetId, targetReport);
     } catch (error) {
       if (targetReport === report) message("access", error.message, true);
+      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
     } finally {
       for (const name of ["owner-auth", "owner-cookie", "other-auth", "other-cookie"]) el(`access-${name}`).value = "";
       setBusyState(false, button);
@@ -755,6 +800,7 @@ export function initAssessmentPage({ initAuth = true } = {}) {
       recordActive(payload, result, targetAssetId, targetReport, retestId);
     } catch (error) {
       if (targetReport === report) message("api", error.message, true);
+      if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
     } finally {
       el("api-authorization").value = "";
       el("api-cookie").value = "";
@@ -903,6 +949,333 @@ export function initAssessmentPage({ initAuth = true } = {}) {
     message("report", "Черновик сброшен.");
     render();
   });
+
+  const seenChatRunIds = new Set();
+  let sseHandle = null;
+  let sseRetryTimer = null;
+  let sseUnloading = false;
+  let attemptedTabRecovery = false;
+  let unsubscribeTabSync = null;
+
+  function showAuthBanner(detail = "") {
+    const banner = el("auth-banner");
+    if (banner) banner.hidden = false;
+    const detailEl = el("auth-detail");
+    if (detailEl && detail) detailEl.textContent = detail;
+  }
+
+  function hideAuthBanner() {
+    const banner = el("auth-banner");
+    if (banner) banner.hidden = true;
+  }
+
+  function closeAssessmentSse() {
+    if (sseRetryTimer !== null) {
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = null;
+    }
+    if (sseHandle) {
+      try {
+        sseHandle.close();
+      } catch (_) {
+        /* ignore */
+      }
+      sseHandle = null;
+    }
+  }
+
+  function handleAuthError(detail = "") {
+    clearAuthTokens();
+    closeAssessmentSse();
+    showAuthBanner(
+      detail ||
+        "Сессионный токен недействителен или cookie заблокированы. Откройте ссылку из терминала или введите токен:"
+    );
+  }
+
+  async function tryRecoverTabToken() {
+    if (attemptedTabRecovery) return "";
+    attemptedTabRecovery = true;
+    const tok = await requestAuthTokenFromTabs({ timeoutMs: 200 });
+    if (tok) {
+      setMemoryAuthToken(tok, { persist: false });
+      return tok;
+    }
+    return "";
+  }
+
+  function recordChatAssessment(payload) {
+    const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+    if (runId && seenChatRunIds.has(runId)) return;
+    if (runId) {
+      if (seenChatRunIds.size >= 500) seenChatRunIds.clear();
+      seenChatRunIds.add(runId);
+    }
+    const normalized = normalizeChatAssessmentEvent(payload);
+    if (!normalized) return;
+
+    if (normalized.outcomes.length === 0 && normalized.findings.length === 0) {
+      const errNote = payload.error ? `: ${payload.error}` : "";
+      message(
+        "sync",
+        `Проверка из чата завершена (${payload.status || "error"})${errNote}.`,
+        payload.status === "error"
+      );
+      return;
+    }
+
+    let targetAsset = normalized.url
+      ? findMatchingAsset(report.assets, normalized.url, assetId)
+      : report.assets.find((item) => item.id === assetId) || null;
+    let createdAsset = false;
+    if (!targetAsset) {
+      if (report.assets.length >= MAX_ASSETS) {
+        message("sync", `Результаты чата не записаны: достигнут лимит активов (${MAX_ASSETS}).`, true);
+        return;
+      }
+      targetAsset = {
+        id: crypto.randomUUID(),
+        name: (normalized.origin || "chat-target").slice(0, 160),
+        scope: "Добавлен автоматически из чата",
+      };
+      report.assets.push(targetAsset);
+      createdAsset = true;
+    }
+
+    let added = 0;
+    try {
+      added = addFindings(normalized.findings, targetAsset.id, "active");
+    } catch (error) {
+      message("sync", error.message, true);
+      return;
+    }
+
+    if (report.checks.length >= MAX_CHECKS) {
+      message("sync", `История проверок заполнена (${MAX_CHECKS}).`, true);
+      save();
+      render();
+      return;
+    }
+
+    report.checks.push({
+      assetId: targetAsset.id,
+      kind: "active",
+      at: normalized.at,
+      count: normalized.findings.length,
+      summary: normalized.summary,
+      outcomes: normalized.outcomes,
+    });
+    if (!assetId || (createdAsset && !report.assets.some((item) => item.id === assetId))) {
+      selectAsset(targetAsset.id);
+    }
+    save();
+    render();
+    message(
+      "sync",
+      `Синхронизация из чата (${targetAsset.name}): запросов ${normalized.requests}, срабатываний ${normalized.findings.length}, новых находок ${added}.`
+    );
+  }
+
+  function handleSyncEvent(eventName, payload) {
+    if (!payload || typeof payload !== "object" || payload.source !== "chat") return;
+    if (eventName === "assessment_started") {
+      const modeLabel = payload.mode ? ` (${payload.mode})` : "";
+      const urlLabel = payload.url ? `: ${payload.url}` : "";
+      message("sync", `Чат запустил проверку${modeLabel}${urlLabel}…`);
+      return;
+    }
+    if (eventName === "assessment_finished") {
+      recordChatAssessment(payload);
+    }
+  }
+
+  function scheduleSseReconnect({ forceHeaderAuth = false } = {}) {
+    if (sseUnloading || sseRetryTimer !== null) return;
+    sseRetryTimer = setTimeout(() => {
+      sseRetryTimer = null;
+      if (!sseUnloading) connectAssessmentSse({ forceHeaderAuth });
+    }, 4000);
+  }
+
+  function connectAssessmentSse({ forceHeaderAuth = false } = {}) {
+    if (sseUnloading) return;
+    closeAssessmentSse();
+    const token = getAuthToken();
+    const useFetchStream = Boolean(token && (forceHeaderAuth || isCookielessMode()));
+
+    if (useFetchStream) {
+      const abortCtrl = new AbortController();
+      const handle = {
+        close() {
+          abortCtrl.abort();
+        },
+      };
+      sseHandle = handle;
+      openFetchSseConnection({
+        path: "/api/events",
+        signal: abortCtrl.signal,
+        shouldContinue: () => sseHandle === handle && !sseUnloading && !abortCtrl.signal.aborted,
+        onOpen: () => {
+          if (sseHandle === handle) hideAuthBanner();
+        },
+        onEvent: (eventName, rawData) => {
+          if (sseHandle !== handle) return;
+          if (eventName === "snapshot" || eventName === "state") {
+            try {
+              captureCsrfToken(JSON.parse(rawData));
+            } catch (_) {
+              /* ignore */
+            }
+            return;
+          }
+          if (eventName === "assessment_started" || eventName === "assessment_finished") {
+            try {
+              handleSyncEvent(eventName, JSON.parse(rawData));
+            } catch (_) {
+              /* ignore */
+            }
+          }
+        },
+        onUnauthorized: async () => {
+          if (sseHandle !== handle || sseUnloading) return;
+          const recovered = await tryRecoverTabToken();
+          if (sseHandle !== handle || sseUnloading) return;
+          if (recovered) {
+            connectAssessmentSse({ forceHeaderAuth: true });
+          } else {
+            handleAuthError();
+          }
+        },
+        onFallback: () => {
+          if (sseHandle === handle) scheduleSseReconnect({ forceHeaderAuth: true });
+        },
+        onDisconnect: () => {
+          if (sseHandle === handle) scheduleSseReconnect({ forceHeaderAuth: true });
+        },
+      });
+      return;
+    }
+
+    if (typeof EventSource !== "function") return;
+    const source = new EventSource("/api/events");
+    const handle = {
+      close() {
+        source.onerror = null;
+        source.close();
+      },
+    };
+    sseHandle = handle;
+    source.addEventListener("open", () => {
+      if (sseHandle === handle) hideAuthBanner();
+    });
+    source.addEventListener("snapshot", (ev) => {
+      if (sseHandle !== handle) return;
+      try {
+        captureCsrfToken(JSON.parse(ev.data));
+      } catch (_) {
+        /* ignore */
+      }
+    });
+    for (const evName of ["assessment_started", "assessment_finished"]) {
+      source.addEventListener(evName, (ev) => {
+        if (sseHandle !== handle) return;
+        try {
+          handleSyncEvent(evName, JSON.parse(ev.data));
+        } catch (_) {
+          /* ignore */
+        }
+      });
+    }
+    source.onerror = async () => {
+      if (sseHandle !== handle || sseUnloading) return;
+      closeAssessmentSse();
+      const check = await verifyCookieRejection();
+      if (sseUnloading) return;
+      if (check.rejected) {
+        const recovered = getAuthToken() || (await tryRecoverTabToken());
+        if (sseUnloading) return;
+        if (recovered) {
+          setMemoryAuthToken(recovered, { persist: false });
+          connectAssessmentSse({ forceHeaderAuth: true });
+        } else {
+          handleAuthError();
+        }
+        return;
+      }
+      scheduleSseReconnect({ forceHeaderAuth: false });
+    };
+  }
+
+  el("reauth-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = el("reauth-token-input");
+    const raw = String(input?.value || "").trim();
+    if (!raw) {
+      showAuthBanner("Введите токен авторизации из терминала.");
+      input?.focus?.();
+      return;
+    }
+    const submitBtn = el("reauth-submit");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/state", {
+        method: "GET",
+        credentials: "same-origin",
+        headers: buildApiHeaders({ "X-Qwen-Token": raw }, { includeAuth: false, includeCsrf: false }),
+      });
+      const { data } = await readJsonResponse(res);
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          handleAuthError("Неверный токен авторизации (403). Проверьте токен из терминала.");
+          return;
+        }
+        showAuthBanner(`Ошибка проверки токена: HTTP ${res.status}`);
+        return;
+      }
+      setMemoryAuthToken(raw, { persist: isCookielessMode() });
+      captureCsrfToken(data);
+      if (input) input.value = "";
+      attemptedTabRecovery = false;
+      hideAuthBanner();
+      connectAssessmentSse({ forceHeaderAuth: isCookielessMode() });
+    } catch (err) {
+      showAuthBanner(`Не удалось связаться с сервером: ${err.message}`);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  const cleanup = () => {
+    sseUnloading = true;
+    closeAssessmentSse();
+    if (typeof unsubscribeTabSync === "function") {
+      unsubscribeTabSync();
+      unsubscribeTabSync = null;
+    }
+  };
+  activeAssessmentTeardown = cleanup;
+  window.addEventListener("pagehide", cleanup);
+
+  let syncReady = Promise.resolve();
+  if (enableLiveSync) {
+    unsubscribeTabSync = subscribeTabAssessmentEvents(handleSyncEvent);
+    syncReady = (async () => {
+      if (sseUnloading) return;
+      if (isCookielessMode() && !getAuthToken()) {
+        const tok = await tryRecoverTabToken();
+        if (sseUnloading) return;
+        if (!tok) {
+          showAuthBanner(
+            "Сессионный токен не найден в текущей вкладке. Введите токен из терминала или откройте рабочую область по ссылке запуска:"
+          );
+          return;
+        }
+      }
+      connectAssessmentSse({ forceHeaderAuth: Boolean(getAuthToken() && isCookielessMode()) });
+    })();
+  }
+
+  return { teardown: cleanup, syncReady };
 }
 
 if (typeof document !== "undefined") {

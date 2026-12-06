@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import urllib.parse
+import uuid
 
 import httpx
+
+from qwen_client.rpc_protocol import _rpc_emit, get_assessment_dispatcher
+
+ASSESSMENT_RPC_TIMEOUT = 90.0
 
 
 SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error", "header_injection", "template", "trace")
@@ -77,9 +83,12 @@ TOOL_DEFINITIONS = {
 
 
 def load_assessment_runtime() -> tuple[str, int] | None:
-    """Consume the capability from the environment, if this is a Web UI session."""
+    """Consume the RPC flag or capability from the environment for a Web UI session."""
+    rpc_flag = os.environ.pop("QWEN_ASSESSMENT_RPC", "").strip()
     token = os.environ.pop("QWEN_ASSESSMENT_TOKEN", "")
     port_text = os.environ.pop("QWEN_ASSESSMENT_PORT", "")
+    if rpc_flag == "1":
+        return ("rpc", 0)
     try:
         port = int(port_text)
     except ValueError:
@@ -99,6 +108,8 @@ def public_assessment_args(raw_args) -> dict:
     for key in ("mode", "scenarios", "checks", "parameter", "request_method", "parameter_location",
                 "access_kind", "field", "delay_ms"):
         value = args.get(key)
+        if isinstance(value, bool):
+            continue
         if isinstance(value, (str, int)) or (isinstance(value, list) and all(isinstance(item, str) for item in value)):
             public[key] = value
     for key in ("url", "readback_url"):
@@ -130,14 +141,50 @@ def public_assessment_tool_calls(tool_calls: list) -> list:
     return sanitized
 
 
-async def call_assessment_tool(name: str, args: dict, runtime: tuple[str, int]) -> tuple[str, bool]:
+async def call_assessment_tool(
+    name: str,
+    args: dict,
+    runtime: tuple[str, int],
+    *,
+    dispatcher=None,
+    timeout: float | None = None,
+) -> tuple[str, bool]:
+    """Execute assessment_catalog locally or dispatch assessment_run over RPC pipe / HTTP."""
     if name == "assessment_catalog":
         return json.dumps(CATALOG, ensure_ascii=False), False
     if name != "assessment_run":
         return "Неизвестный инструмент проверки", True
     token, port = runtime
+    eff_timeout = ASSESSMENT_RPC_TIMEOUT if timeout is None else timeout
+    if token == "rpc" and port == 0:
+        if not isinstance(args, dict):
+            return "Ошибка: некорректные аргументы assessment_run", True
+        active_dispatcher = (
+            dispatcher if dispatcher is not None else get_assessment_dispatcher()
+        )
+        if active_dispatcher is None or not hasattr(
+            active_dispatcher, "register_assessment"
+        ):
+            return "Сервер проверок недоступен: RPC-диспетчер не запущен", True
+        req_id = uuid.uuid4().hex
+        fut = active_dispatcher.register_assessment(req_id)
+        try:
+            if fut.cancelled():
+                raise asyncio.CancelledError()
+            _rpc_emit(
+                {"event": "assessment_request", "request_id": req_id, "args": args}
+            )
+            status, payload = await asyncio.wait_for(fut, timeout=eff_timeout)
+        except asyncio.TimeoutError:
+            return "Сервер проверок недоступен: TimeoutError", True
+        finally:
+            if hasattr(active_dispatcher, "discard_assessment"):
+                active_dispatcher.discard_assessment(req_id, fut)
+        if not isinstance(payload, dict):
+            return "Сервер проверок вернул некорректный ответ", True
+        return json.dumps(payload, ensure_ascii=False), status != 200
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=90.0) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=eff_timeout) as client:
             response = await client.post(
                 f"http://127.0.0.1:{port}/api/assessment/tool-run",
                 headers={"X-Qwen-Assessment-Token": token},
@@ -151,4 +198,12 @@ async def call_assessment_tool(name: str, args: dict, runtime: tuple[str, int]) 
         return f"Сервер проверок недоступен: {type(exc).__name__}", True
 
 
-__all__ = ["CATALOG", "TOOL_DEFINITIONS", "load_assessment_runtime", "call_assessment_tool", "public_assessment_args", "public_assessment_tool_calls"]
+__all__ = [
+    "ASSESSMENT_RPC_TIMEOUT",
+    "CATALOG",
+    "TOOL_DEFINITIONS",
+    "load_assessment_runtime",
+    "call_assessment_tool",
+    "public_assessment_args",
+    "public_assessment_tool_calls",
+]

@@ -528,19 +528,31 @@ export function renderMcpTools() {
   if (memoKey === store.lastRenderedMcpToolsKey) return;
   store.lastRenderedMcpToolsKey = memoKey;
 
-  let entries = Object.entries(servers).filter(([, list]) => Array.isArray(list) && list.length > 0);
-  if (entries.length === 0 && toolsList.length > 0) {
-    const grouped = { Shell: [], Caido: [], Playwright: [] };
-    for (const tool of toolsList) {
-      const cat = getToolCategory(tool);
-      const key = cat.label === "MCP" ? "Прочие" : cat.label;
-      if (!grouped[key]) grouped[key] = [];
-      grouped[key].push(tool);
+  const groupMap = new Map();
+  const assigned = new Set();
+  for (const [label, list] of Object.entries(servers)) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    const groupTools = [];
+    for (const tool of list) {
+      if (typeof tool !== "string" || !tool || assigned.has(tool)) continue;
+      assigned.add(tool);
+      groupTools.push(tool);
     }
-    entries = Object.entries(grouped).filter(([, list]) => list.length > 0);
+    if (groupTools.length > 0) {
+      groupMap.set(label, groupTools);
+    }
   }
+  for (const tool of toolsList) {
+    if (typeof tool !== "string" || !tool || assigned.has(tool)) continue;
+    assigned.add(tool);
+    const cat = getToolCategory(tool);
+    const key = cat.label === "MCP" ? "Прочие" : cat.label;
+    if (!groupMap.has(key)) groupMap.set(key, []);
+    groupMap.get(key).push(tool);
+  }
+  const entries = Array.from(groupMap.entries()).filter(([, list]) => list.length > 0);
 
-  const preferredOrder = ["Shell", "Caido", "Playwright"];
+  const preferredOrder = ["Shell", "Caido", "Playwright", "Аудит"];
   entries.sort(([a], [b]) => {
     const ia = preferredOrder.indexOf(a);
     const ib = preferredOrder.indexOf(b);
@@ -706,32 +718,91 @@ export function renderApprovalDock() {
 
   if (els.approvalHighlights) els.approvalHighlights.replaceChildren();
 
-  const highlightSpecs = [
+  const isAssessmentRun = pending.name === "assessment_run";
+  const reqMethod = String(argsObj.request_method || "").trim().toUpperCase();
+  const checksList = Array.isArray(argsObj.checks) ? argsObj.checks : [];
+  const mutatingReasons = [];
+  if (reqMethod === "POST") mutatingReasons.push("POST");
+  for (const chk of checksList) {
+    if (chk === "nosql_operator" || chk === "mass_assignment") {
+      mutatingReasons.push(chk);
+    }
+  }
+
+  const appendHighlightBox = ({ label, value, cls, badgeText = "" }) => {
+    const box = document.createElement("div");
+    box.className = `highlight-box ${cls}`;
+    const lbl = document.createElement("span");
+    lbl.className = "highlight-label";
+    lbl.textContent = label;
+    if (badgeText) {
+      const warnBadge = document.createElement("span");
+      warnBadge.className = "badge badge-amber";
+      warnBadge.textContent = badgeText;
+      lbl.append(" ", warnBadge);
+    }
+    const pre = document.createElement("pre");
+    pre.className = "highlight-value mono";
+    pre.textContent = value;
+    box.append(lbl, pre);
+    els.approvalHighlights?.appendChild(box);
+  };
+
+  let hasHighlight = false;
+  if (isAssessmentRun && mutatingReasons.length > 0) {
+    hasHighlight = true;
+    appendHighlightBox({
+      label: "Внимание: изменяющая проверка",
+      value: `Запрос может изменить состояние цели (${mutatingReasons.join(", ")})`,
+      cls: "is-command",
+      badgeText: "State-Changing",
+    });
+  }
+
+  const baseSpecs = [
     { key: "command", label: "Команда Bash", cls: "is-command" },
     { key: "url", label: "URL", cls: "is-url" },
     { key: "httpql", label: "Фильтр HTTPQL", cls: "is-httpql" },
     { key: "raw", label: "Сырой HTTP-запрос", cls: "is-httpql" },
     { key: "function", label: "JS-выражение", cls: "is-url" },
   ];
+  const assessmentSpecs = [
+    { key: "mode", label: "Режим проверки", cls: "is-httpql" },
+    { key: "request_method", label: "HTTP-метод", cls: "is-command" },
+    { key: "url", label: "URL", cls: "is-url" },
+    { key: "checks", label: "Проверки API", cls: "is-httpql" },
+    { key: "scenarios", label: "Сценарии", cls: "is-httpql" },
+    { key: "access_kind", label: "Тип доступа", cls: "is-httpql" },
+    { key: "parameter", label: "Параметр", cls: "is-url" },
+    { key: "field", label: "Поле JSON", cls: "is-command" },
+    { key: "readback_url", label: "URL чтения (readback_url)", cls: "is-url" },
+  ];
+  const highlightSpecs = isAssessmentRun ? assessmentSpecs : baseSpecs;
 
-  let hasHighlight = false;
   for (const spec of highlightSpecs) {
-    if (argsObj[spec.key] !== undefined && argsObj[spec.key] !== null && argsObj[spec.key] !== "") {
-      hasHighlight = true;
-      const box = document.createElement("div");
-      box.className = `highlight-box ${spec.cls}`;
-      const lbl = document.createElement("span");
-      lbl.className = "highlight-label";
-      lbl.textContent = spec.label;
-      const pre = document.createElement("pre");
-      pre.className = "highlight-value mono";
-      pre.textContent =
-        typeof argsObj[spec.key] === "string"
-          ? argsObj[spec.key]
-          : JSON.stringify(argsObj[spec.key], null, 2);
-      box.append(lbl, pre);
-      els.approvalHighlights?.appendChild(box);
+    const rawVal = argsObj[spec.key];
+    if (rawVal === undefined || rawVal === null || rawVal === "") continue;
+    if (Array.isArray(rawVal) && rawVal.length === 0) continue;
+    hasHighlight = true;
+    let formattedVal =
+      typeof rawVal === "string"
+        ? rawVal
+        : Array.isArray(rawVal) && rawVal.every((item) => typeof item === "string")
+          ? rawVal.join(", ")
+          : JSON.stringify(rawVal, null, 2);
+    if (spec.key === "request_method" && argsObj.parameter_location) {
+      formattedVal = `${formattedVal} (${argsObj.parameter_location})`;
     }
+    const warnBadge =
+      isAssessmentRun && spec.key === "request_method" && reqMethod === "POST"
+        ? "Изменяющий метод"
+        : "";
+    appendHighlightBox({
+      label: spec.label,
+      value: formattedVal,
+      cls: spec.cls,
+      badgeText: warnBadge,
+    });
   }
 
   if (els.approvalHighlights) els.approvalHighlights.hidden = !hasHighlight;

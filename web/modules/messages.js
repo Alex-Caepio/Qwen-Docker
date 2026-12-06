@@ -1,5 +1,11 @@
 import { els } from "./dom.js";
 import {
+  ACTIVE_SCENARIOS,
+  SEVERITIES,
+  SEVERITY_BADGES,
+  getAssessmentResultStatusMeta,
+} from "./assessment_helpers.js";
+import {
   cancelFrame,
   copyText,
   formatTimestamp,
@@ -402,6 +408,137 @@ function renderAssistantToolCalls(toolCallsContainer, toolCalls) {
   toolCallsContainer.replaceChildren(...pills);
 }
 
+function parseAssessmentToolPayload(toolName, outputText) {
+  if (toolName !== "assessment_run") return null;
+  const trimmed = String(outputText || "").trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!Array.isArray(parsed.results) && typeof parsed.error !== "string") return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
+  const results = Array.isArray(data.results) ? data.results : [];
+  const findings = Array.isArray(data.findings) ? data.findings : [];
+  const reqCount = Number.isFinite(Number(data.requests)) ? Number(data.requests) : 0;
+
+  if (data.error) {
+    const errBox = document.createElement("div");
+    errBox.className = "inline-alert inline-alert-red";
+    errBox.textContent = String(data.error);
+    wrap.appendChild(errBox);
+  }
+
+  if (results.length > 0 || findings.length > 0 || !data.error) {
+    const summaryStrip = document.createElement("div");
+    summaryStrip.className = "health-pills";
+    const addPill = (text, cls = "badge-neutral") => {
+      const span = document.createElement("span");
+      span.className = `badge ${cls}`;
+      span.textContent = text;
+      summaryStrip.appendChild(span);
+    };
+    addPill(`Режим: ${argsObj?.mode || "http"}`);
+    addPill(`Запросов: ${reqCount}`);
+    addPill(`Проверок: ${results.length}`);
+    addPill(`Находок: ${findings.length}`, findings.length > 0 ? "badge-amber" : "badge-ok");
+    wrap.appendChild(summaryStrip);
+  }
+
+  if (results.length > 0) {
+    const tableWrap = document.createElement("div");
+    tableWrap.className = "md-table-wrap";
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const label of ["Проверка", "Статус", "Детали"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    const tbody = document.createElement("tbody");
+    for (const item of results) {
+      if (!item || typeof item !== "object") continue;
+      const tr = document.createElement("tr");
+      const nameTd = document.createElement("td");
+      nameTd.textContent = ACTIVE_SCENARIOS[item.scenario] || String(item.scenario || "—");
+
+      const statusTd = document.createElement("td");
+      const statusMeta = getAssessmentResultStatusMeta(item.status);
+      const badge = document.createElement("span");
+      badge.className = `badge ${statusMeta.badgeCls}`;
+      badge.textContent = statusMeta.label;
+      statusTd.appendChild(badge);
+
+      const detailTd = document.createElement("td");
+      detailTd.textContent = String(item.detail || "");
+      tr.append(nameTd, statusTd, detailTd);
+      tbody.appendChild(tr);
+    }
+    table.append(thead, tbody);
+    tableWrap.appendChild(table);
+    wrap.appendChild(tableWrap);
+  }
+
+  const findingsWrap = document.createElement("div");
+  findingsWrap.className = "md-body";
+  if (findings.length > 0) {
+    const heading = document.createElement("h4");
+    heading.textContent = `Находки (${findings.length})`;
+    const list = document.createElement("ul");
+    for (const f of findings) {
+      if (!f || typeof f !== "object") continue;
+      const li = document.createElement("li");
+      const sev = String(f.severity || "info");
+      const sevBadge = document.createElement("span");
+      sevBadge.className = Object.hasOwn(SEVERITY_BADGES, sev) ? SEVERITY_BADGES[sev] : "badge badge-neutral";
+      sevBadge.textContent = Object.hasOwn(SEVERITIES, sev) ? SEVERITIES[sev] : sev;
+      li.appendChild(sevBadge);
+
+      const title = document.createElement("strong");
+      title.textContent = ` ${f.title || f.rule || "Находка"}`;
+      li.appendChild(title);
+
+      if (f.rule) {
+        const ruleCode = document.createElement("code");
+        ruleCode.textContent = String(f.rule);
+        li.append(" ", ruleCode);
+      }
+      if (f.evidence) {
+        const ev = document.createElement("p");
+        ev.textContent = String(f.evidence);
+        li.appendChild(ev);
+      }
+      if (f.recommendation) {
+        const rec = document.createElement("p");
+        rec.textContent = `Рекомендация: ${f.recommendation}`;
+        li.appendChild(rec);
+      }
+      list.appendChild(li);
+    }
+    findingsWrap.append(heading, list);
+  } else if (!data.error) {
+    const emptyNote = document.createElement("p");
+    emptyNote.className = "muted-empty";
+    emptyNote.textContent = "Находок не обнаружено.";
+    findingsWrap.appendChild(emptyNote);
+  }
+  wrap.appendChild(findingsWrap);
+
+  const rawDetails = document.createElement("details");
+  rawDetails.className = "approval-json-details";
+  const rawSummary = document.createElement("summary");
+  rawSummary.textContent = "Исходный JSON ответа";
+  rawDetails.append(rawSummary, rawBar, rawPre);
+  wrap.appendChild(rawDetails);
+}
+
 function updateAssistantCardNode(entry, msg, { bodyOnly = false } = {}) {
   const isStreaming = Boolean(msg.streaming);
   entry.card.classList.toggle("is-streaming", isStreaming);
@@ -487,6 +624,7 @@ export function createMessageEntry(msg) {
     const cat = getToolCategory(toolName);
     const argsObj = parseArguments(msg.arguments);
     const outputText = String(msg.content ?? "");
+    const assessmentData = parseAssessmentToolPayload(toolName, outputText);
 
     const head = document.createElement("div");
     head.className = "tool-card-head";
@@ -527,6 +665,26 @@ export function createMessageEntry(msg) {
       exitBadge.textContent = `exit=${exitCode}`;
       rightGroup.appendChild(exitBadge);
     }
+    if (assessmentData) {
+      if (assessmentData.error) {
+        const errBadge = document.createElement("span");
+        errBadge.className = "badge badge-red";
+        errBadge.textContent = "Ошибка";
+        rightGroup.appendChild(errBadge);
+      } else {
+        const findingsLen = Array.isArray(assessmentData.findings) ? assessmentData.findings.length : 0;
+        const reqLen = Number.isFinite(Number(assessmentData.requests))
+          ? Number(assessmentData.requests)
+          : 0;
+        const findingsBadge = document.createElement("span");
+        findingsBadge.className = `badge ${findingsLen > 0 ? "badge-amber" : "badge-ok"}`;
+        findingsBadge.textContent = `Находок: ${findingsLen}`;
+        const reqBadge = document.createElement("span");
+        reqBadge.className = "badge badge-neutral";
+        reqBadge.textContent = `Запросов: ${reqLen}`;
+        rightGroup.append(findingsBadge, reqBadge);
+      }
+    }
 
     const approvalBadge = document.createElement("span");
     if (msg.approved === false) {
@@ -554,7 +712,10 @@ export function createMessageEntry(msg) {
     const details = document.createElement("details");
     details.className = "tool-details";
     const lineCount = outputText ? outputText.split("\n").length : 0;
-    const defaultOpen = msg.approved === false || (lineCount <= 6 && outputText.length <= 360);
+    const defaultOpen =
+      Boolean(assessmentData) ||
+      msg.approved === false ||
+      (lineCount <= 6 && outputText.length <= 360);
     if (!store.toolOpenState.has(msg.id)) {
       store.toolOpenState.set(msg.id, defaultOpen);
     }
@@ -564,7 +725,20 @@ export function createMessageEntry(msg) {
     });
 
     const summary = document.createElement("summary");
-    summary.textContent = `Результат выполнения (${lineCount} строк, ${outputText.length} симв.)`;
+    if (assessmentData) {
+      if (assessmentData.error && !Array.isArray(assessmentData.results)) {
+        summary.textContent = `Ошибка проверки: ${assessmentData.error}`;
+      } else {
+        const resCount = Array.isArray(assessmentData.results) ? assessmentData.results.length : 0;
+        const fCount = Array.isArray(assessmentData.findings) ? assessmentData.findings.length : 0;
+        const reqs = Number.isFinite(Number(assessmentData.requests))
+          ? Number(assessmentData.requests)
+          : 0;
+        summary.textContent = `Сводка проверки: запросов ${reqs}, проверок ${resCount}, находок ${fCount}`;
+      }
+    } else {
+      summary.textContent = `Результат выполнения (${lineCount} строк, ${outputText.length} симв.)`;
+    }
     details.appendChild(summary);
 
     const wrap = document.createElement("div");
@@ -592,7 +766,11 @@ export function createMessageEntry(msg) {
     outPre.className = "tool-output-pre mono";
     outPre.textContent = outputText || "(пустой вывод)";
 
-    wrap.append(bar, outPre);
+    if (assessmentData) {
+      renderAssessmentToolBody(wrap, assessmentData, argsObj, bar, outPre);
+    } else {
+      wrap.append(bar, outPre);
+    }
     details.appendChild(wrap);
     card.appendChild(details);
     row.appendChild(card);

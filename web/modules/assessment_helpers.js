@@ -32,6 +32,12 @@ export const STATUSES = {
   verified: "Исправление подтверждено",
   reopened: "Открыта повторно",
 };
+export const ASSESSMENT_RESULT_STATUSES = {
+  finding: { label: "находка", badgeCls: "badge-amber" },
+  clear: { label: "без срабатываний", badgeCls: "badge-ok" },
+  inconclusive: { label: "неопределённо", badgeCls: "badge-neutral" },
+  error: { label: "ошибка", badgeCls: "badge-red" },
+};
 export const CHECKS = {
   http: ["Сохранённый HTTP-ответ", "Вставьте ответ, начиная со строки HTTP со статусом. Проверка читает блок заголовков."],
   docker: ["Конфигурация контейнера", "Вставьте JSON с информацией о контейнере из docker inspect."],
@@ -96,6 +102,17 @@ const validDate = (value) =>
  */
 export function getRetestScenario(rule) {
   return has(RETEST_SCENARIOS, rule) ? RETEST_SCENARIOS[rule] : "";
+}
+
+/**
+ * Return localized label and badge CSS class for a check outcome status.
+ * @param {string} status
+ * @returns {{label: string, badgeCls: string}}
+ */
+export function getAssessmentResultStatusMeta(status) {
+  return has(ASSESSMENT_RESULT_STATUSES, status)
+    ? ASSESSMENT_RESULT_STATUSES[status]
+    : { label: String(status || "—"), badgeCls: "badge-neutral" };
 }
 
 /**
@@ -173,7 +190,7 @@ export function checkedReport(data) {
       if (
         !object(result) ||
         !has(ACTIVE_SCENARIOS, result.scenario) ||
-        !["finding", "clear", "error"].includes(result.status) ||
+        !["finding", "clear", "inconclusive", "error"].includes(result.status) ||
         !validText(result.detail, 240)
       ) {
         invalid();
@@ -387,9 +404,11 @@ export async function sendAssessment(
   const { data: stateData, text: stateText } = await readJsonResponse(stateResponse);
   if (!stateResponse.ok) {
     if (stateResponse.status === 401 || stateResponse.status === 403) {
-      throw new Error(
+      const err = new Error(
         "Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска."
       );
+      err.status = stateResponse.status;
+      throw err;
     }
     throw buildApiError(stateResponse, stateData, stateText);
   }
@@ -425,4 +444,176 @@ export async function sendAssessment(
     throw new Error(`Ошибка HTTP ${response.status}`);
   }
   return result;
+}
+
+/**
+ * Request host-side cancellation of the active assessment run so _assessment_lock releases immediately.
+ * @param {object} [opts]
+ * @returns {Promise<object>}
+ */
+export async function cancelAssessment({
+  fetchImpl = fetch,
+  getToken = getAuthToken,
+  getCsrf = getCsrfToken,
+  headersBuilder = buildApiHeaders,
+} = {}) {
+  let csrfToken = getCsrf();
+  if (!csrfToken) {
+    const stateHeaders = buildAssessmentHeaders({}, { includeCsrf: false, getToken, headersBuilder });
+    const stateResponse = await fetchImpl("/api/state", {
+      method: "GET",
+      credentials: "same-origin",
+      headers: stateHeaders,
+    });
+    const { data: stateData, text: stateText } = await readJsonResponse(stateResponse);
+    if (!stateResponse.ok) {
+      if (stateResponse.status === 401 || stateResponse.status === 403) {
+        const err = new Error(
+          "Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска."
+        );
+        err.status = stateResponse.status;
+        throw err;
+      }
+      throw buildApiError(stateResponse, stateData, stateText);
+    }
+    if (stateData && typeof stateData.csrf_token === "string" && stateData.csrf_token) {
+      captureCsrfToken(stateData);
+      csrfToken = stateData.csrf_token;
+    }
+  }
+  const postHeaders = buildAssessmentHeaders(
+    { "Content-Type": "application/json" },
+    { includeCsrf: true, csrfToken, getToken, headersBuilder }
+  );
+  const response = await fetchImpl("/api/assessment/cancel", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: postHeaders,
+    body: "{}",
+  });
+  const { data: result, text: rawText } = await readJsonResponse(response);
+  if (!response.ok) {
+    throw buildApiError(response, result, rawText);
+  }
+  return result && typeof result === "object" ? result : { ok: true };
+}
+
+/**
+ * Locate an existing assessment asset matching a target HTTP(S) URL origin or host.
+ * @param {Array<{id: string, name: string}>} assets
+ * @param {string} rawUrl
+ * @param {string} [preferredAssetId]
+ * @returns {{id: string, name: string}|null}
+ */
+export function findMatchingAsset(assets, rawUrl, preferredAssetId = "") {
+  if (!Array.isArray(assets) || typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+
+  const targetOrigin = parsed.origin.toLowerCase();
+  const targetHost = parsed.host.toLowerCase();
+  const targetHostname = parsed.hostname.toLowerCase();
+
+  const matchesOrigin = (asset) => {
+    const name = String(asset?.name || "").trim();
+    if (!/^https?:\/\//i.test(name)) return false;
+    try {
+      return new URL(name).origin.toLowerCase() === targetOrigin;
+    } catch {
+      return false;
+    }
+  };
+  const matchesHost = (asset) => {
+    const cleaned = String(asset?.name || "").trim().toLowerCase().replace(/\/+$/, "");
+    if (!cleaned) return false;
+    if (cleaned === targetHost) return true;
+    return !parsed.port && cleaned === targetHostname;
+  };
+
+  if (preferredAssetId) {
+    const preferred = assets.find((a) => a && a.id === preferredAssetId);
+    if (preferred && (matchesOrigin(preferred) || matchesHost(preferred))) {
+      return preferred;
+    }
+  }
+  return assets.find(matchesOrigin) || assets.find(matchesHost) || null;
+}
+
+/**
+ * Normalize a sanitized `assessment_finished` SSE payload into report findings & check entry data.
+ * @param {object} payload
+ * @returns {object|null}
+ */
+export function normalizeChatAssessmentEvent(payload) {
+  if (!object(payload)) return null;
+  let parsedUrl = null;
+  if (typeof payload.url === "string" && payload.url.trim()) {
+    try {
+      const candidate = new URL(payload.url.trim());
+      if (candidate.protocol === "http:" || candidate.protocol === "https:") {
+        parsedUrl = candidate;
+      }
+    } catch {
+      parsedUrl = null;
+    }
+  }
+
+  const rawResults = Array.isArray(payload.results) ? payload.results : [];
+  const outcomes = [];
+  for (const item of rawResults) {
+    if (!object(item)) continue;
+    const scenario = typeof item.scenario === "string" && has(ACTIVE_SCENARIOS, item.scenario)
+      ? item.scenario
+      : "";
+    const status = ["finding", "clear", "inconclusive", "error"].includes(item.status)
+      ? item.status
+      : "error";
+    if (!scenario) continue;
+    outcomes.push({
+      scenario,
+      status,
+      detail: String(item.detail || "").slice(0, 240),
+    });
+    if (outcomes.length >= 8) break;
+  }
+
+  const rawFindings = Array.isArray(payload.findings) ? payload.findings : [];
+  const findings = [];
+  for (const item of rawFindings) {
+    if (!object(item)) continue;
+    const rule = String(item.rule || "active.chat").trim().slice(0, 160) || "active.chat";
+    const severity = has(SEVERITIES, item.severity) ? item.severity : "info";
+    const title = String(item.title || rule).trim().slice(0, 180) || rule;
+    const evidence = String(item.evidence || title).trim().slice(0, 1400) || title;
+    const recommendation = String(item.recommendation || "").trim().slice(0, 800);
+    findings.push({ rule, severity, title, evidence, recommendation });
+  }
+
+  const requests = Number.isInteger(payload.requests) && payload.requests >= 0 ? payload.requests : 0;
+  const mode = typeof payload.mode === "string" ? payload.mode : "http";
+  const selectedNames =
+    mode === "access"
+      ? ["Сравнение доступа"]
+      : (mode === "api" ? payload.checks : payload.scenarios);
+  const labelNames = Array.isArray(selectedNames) && selectedNames.length
+    ? selectedNames.map((item) => (has(ACTIVE_SCENARIOS, item) ? ACTIVE_SCENARIOS[item] : String(item)))
+    : outcomes.map((item) => ACTIVE_SCENARIOS[item.scenario] || item.scenario);
+  const targetLabel = parsedUrl ? `${parsedUrl.origin}${parsedUrl.pathname}` : "chat";
+  const summary = `${`Чат · ${targetLabel}`.slice(0, 170)}; ${labelNames.join(", ").slice(0, 100)}; запросов: ${requests}`.slice(0, 300);
+  const at = validDate(payload.timestamp) ? payload.timestamp : new Date().toISOString();
+
+  return {
+    origin: parsedUrl ? parsedUrl.origin : "",
+    url: parsedUrl ? parsedUrl.href : "",
+    at,
+    summary,
+    outcomes,
+    findings,
+    requests,
+  };
 }

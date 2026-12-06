@@ -38,6 +38,7 @@ from qwen_client.assessment_tools import (
     call_assessment_tool,
     load_assessment_runtime,
 )
+from qwen_client.rpc_protocol import get_assessment_dispatcher
 from qwen_client import providers as _providers
 from qwen_client.providers import (
     _post_chat,
@@ -450,7 +451,12 @@ async def main(args=None) -> int:
 
         async def call_detailed(n: str, d: dict) -> tuple[str, bool]:
             if n in ASSESSMENT_TOOL_DEFINITIONS and assessment_runtime is not None:
-                return await call_assessment_tool(n, d, assessment_runtime)
+                return await call_assessment_tool(
+                    n,
+                    d,
+                    assessment_runtime,
+                    dispatcher=get_assessment_dispatcher(),
+                )
             return await call_mcp_tool(
                 registry,
                 n,

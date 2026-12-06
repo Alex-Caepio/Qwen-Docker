@@ -169,6 +169,16 @@ def now_iso() -> str:
     return datetime.datetime.now().strftime("%H:%M:%S")
 
 
+def now_utc_iso() -> str:
+    """Return 24-character UTC ISO-8601 timestamp with millisecond precision."""
+    return (
+        datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[
+            :-3
+        ]
+        + "Z"
+    )
+
+
 def strip_ansi(text: str) -> str:
     """Strip ANSI escape sequences from subprocess output."""
     return ANSI_RE.sub("", text)
