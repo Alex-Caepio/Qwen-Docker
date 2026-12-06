@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ipaddress
 import re
 import secrets
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -10,8 +11,8 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
-SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error")
-PARAMETER_SCENARIOS = {"reflection", "redirect", "sql_error"}
+SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error", "header_injection", "template", "trace")
+PARAMETER_SCENARIOS = {"reflection", "redirect", "sql_error", "header_injection", "template"}
 MAX_RESPONSE_BYTES = 128 * 1024
 MAX_URL_LENGTH = 2048
 
@@ -60,6 +61,16 @@ def _url(raw: str):
     ):
         raise AssessmentInputError("Допустим только HTTP(S) URL без учётных данных и фрагмента.")
     return parsed
+
+
+def _private_header(value, name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) > 2048
+        or any(ord(char) < 32 or ord(char) > 126 for char in value)
+    ):
+        raise AssessmentInputError(f"Некорректное значение {name}.")
+    return value
 
 
 def _origin(parsed) -> tuple[str, str, int]:
@@ -164,7 +175,7 @@ def _finding(
 
 
 def run_assessment(data: dict, scope_text: str) -> dict:
-    """Run selected low-impact checks, with at most six requests to one scoped URL."""
+    """Run selected low-impact checks, with at most eight requests to one scoped URL."""
     url = data.get("url")
     parsed = _url(url)
     if not _in_scope(parsed, scope_text):
@@ -190,36 +201,57 @@ def run_assessment(data: dict, scope_text: str) -> dict:
     ):
         raise AssessmentInputError("Для проверок параметра укажите имя длиной до 64 символов.")
 
+    authorization = _private_header(data.get("authorization", ""), "Authorization")
+    cookie = _private_header(data.get("cookie", ""), "Cookie")
+    if authorization or cookie:
+        try:
+            loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            loopback = parsed.hostname.lower() == "localhost"
+        if parsed.scheme != "https" and not loopback:
+            raise AssessmentInputError(
+                "Учётные данные можно отправлять только по HTTPS или на loopback-адрес."
+            )
+
     results: list[dict] = []
     findings: list[dict] = []
     requests = 0
     probe_id = secrets.token_hex(8)
     path = parsed.path or "/"
     with _opener() as client:
+        def fetch(target, method="GET", headers=None, *, read_body=True):
+            request_headers = {}
+            if method not in ("OPTIONS", "TRACE"):
+                if authorization:
+                    request_headers["Authorization"] = authorization
+                if cookie:
+                    request_headers["Cookie"] = cookie
+            request_headers.update(headers or {})
+            return _fetch(
+                client, target, method, request_headers, read_body=read_body
+            )
+
         baseline = None
-        if any(item in scenarios for item in ("headers", "reflection", "sql_error")):
+        baseline_error = ""
+        baseline_scenarios = {"headers", "reflection", "sql_error", "template"}
+        if any(item in baseline_scenarios for item in scenarios):
             requests += 1
             try:
                 needs_body = any(
-                    item in scenarios for item in ("reflection", "sql_error")
+                    item in scenarios for item in ("reflection", "sql_error", "template")
                 )
-                baseline = _fetch(client, url, read_body=needs_body)
+                baseline = fetch(url, read_body=needs_body)
             except (OSError, ValueError) as exc:
-                detail = (
+                baseline_error = (
                     str(exc)
                     if isinstance(exc, ResponseTooLarge)
                     else f"Ошибка запроса: {type(exc).__name__}"
                 )
-                return {
-                    "results": [
-                        {"scenario": item, "status": "error", "detail": detail}
-                        for item in scenarios
-                    ],
-                    "findings": [],
-                    "requests": requests,
-                }
 
         for scenario in scenarios:
+            if scenario in baseline_scenarios and baseline is None:
+                results.append({"scenario": scenario, "status": "error", "detail": baseline_error})
+                continue
             try:
                 before = len(findings)
                 if scenario == "headers":
@@ -253,8 +285,8 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 elif scenario == "cors":
                     requests += 1
                     origin = f"https://audit-{probe_id}.invalid"
-                    status, headers, _ = _fetch(
-                        client, url, "OPTIONS",
+                    status, headers, _ = fetch(
+                        url, "OPTIONS",
                         {"Origin": origin, "Access-Control-Request-Method": "GET"},
                         read_body=False,
                     )
@@ -271,7 +303,7 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 elif scenario == "reflection":
                     marker = f"<qwen-audit-{probe_id}>"
                     requests += 1
-                    status, headers, body = _fetch(client, _mutate_query(url, parameter, marker))
+                    status, headers, body = fetch(_mutate_query(url, parameter, marker))
                     baseline_body = baseline[2]
                     if (
                         status < 400
@@ -287,8 +319,8 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 elif scenario == "redirect":
                     destination = f"https://audit-{probe_id}.invalid/"
                     requests += 1
-                    status, headers, _ = _fetch(
-                        client, _mutate_query(url, parameter, destination), read_body=False
+                    status, headers, _ = fetch(
+                        _mutate_query(url, parameter, destination), read_body=False
                     )
                     if status in (301, 302, 303, 307, 308) and headers.get("location", "").startswith(destination):
                         findings.append(_finding(
@@ -299,7 +331,7 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 elif scenario == "sql_error":
                     requests += 1
                     existing = dict(parse_qsl(parsed.query, keep_blank_values=True)).get(parameter, "")
-                    status, _, body = _fetch(client, _mutate_query(url, parameter, existing + "'"))
+                    status, _, body = fetch(_mutate_query(url, parameter, existing + "'"))
                     baseline_text = baseline[2].decode("utf-8", "replace")
                     probe_text = body.decode("utf-8", "replace")
                     errors = (
@@ -315,6 +347,54 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                             "active.sql-error", "medium", "После кавычки раскрыта ошибка SQL",
                             f"GET {path}?{parameter}=<значение+кавычка>: HTTP {status}; ответ содержит новую сигнатуру ошибки SQL. Требуется ручная проверка.",
                             "Используйте параметризованные запросы и не показывайте ошибки БД клиенту.",
+                        ))
+                elif scenario == "header_injection":
+                    requests += 1
+                    header_name = f"X-Qwen-Audit-{probe_id}"
+                    marker = f"audit-{probe_id}"
+                    injected = f"probe\r\n{header_name}: {marker}"
+                    status, headers, _ = fetch(
+                        _mutate_query(url, parameter, injected), read_body=False
+                    )
+                    if headers.get(header_name.lower()) == marker:
+                        findings.append(_finding(
+                            "active.header-injection", "medium", "Параметр добавляет HTTP-заголовок ответа",
+                            f"GET {path}?{parameter}=<CRLF-маркер>: HTTP {status}; ответ содержит пробный заголовок {header_name}. Требуется ручная проверка.",
+                            "Запретите CR/LF в значениях заголовков и проверьте кодирование данных перед записью в ответ.",
+                        ))
+                elif scenario == "template":
+                    requests += 1
+                    marker = f"qwen-{probe_id}-"
+                    probe = f"{marker}{{{{7*13}}}}-end"
+                    expected = f"{marker}91-end".encode()
+                    status, headers, body = fetch(
+                        _mutate_query(url, parameter, probe)
+                    )
+                    if (
+                        status < 400
+                        and expected in body
+                        and expected not in baseline[2]
+                    ):
+                        findings.append(_finding(
+                            "active.template", "medium", "Возможно вычисление шаблона на сервере",
+                            f"GET {path}?{parameter}=<арифметический маркер>: HTTP {status}; ответ содержит результат 7×13 рядом с уникальным маркером. Требуется ручная проверка.",
+                            "Не передавайте пользовательский ввод в движок шаблонов как выражение.",
+                        ))
+                elif scenario == "trace":
+                    requests += 1
+                    marker = f"audit-{probe_id}"
+                    status, _, body = fetch(
+                        url, "TRACE", {"X-Qwen-Audit": marker}
+                    )
+                    if (
+                        status == 200
+                        and b"x-qwen-audit" in body.lower()
+                        and marker.encode() in body
+                    ):
+                        findings.append(_finding(
+                            "active.trace", "low", "Метод TRACE отражает заголовки запроса",
+                            f"TRACE {path}: HTTP {status}; в ответе отражён пробный заголовок X-Qwen-Audit.",
+                            "Отключите TRACE, если он не требуется приложению.",
                         ))
                 results.append({
                     "scenario": scenario,
