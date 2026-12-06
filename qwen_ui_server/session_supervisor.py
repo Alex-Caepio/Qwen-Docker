@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+import secrets
 import subprocess
 import threading
 import time
@@ -79,6 +80,7 @@ class SessionSupervisor:
         selinux_enforcing: bool | None = None,
         client_image: str | None = None,
         pass_api_key_via_env: bool = False,
+        enable_assessment_tool: bool = False,
         require_apparmor: bool | None = None,
         client_network: str | None = None,
     ) -> list[str]:
@@ -111,6 +113,7 @@ class SessionSupervisor:
             selinux_enforcing=selinux,
             client_image=img,
             pass_api_key_via_env=pass_api_key_via_env,
+            enable_assessment_tool=enable_assessment_tool,
             require_apparmor=require_apparmor,
             client_network=client_network,
             log_fn=ctrl.append_log,
@@ -123,6 +126,7 @@ class SessionSupervisor:
         with ctrl._lock:
             prev_gen = ctrl._session_gen
             ctrl._session_gen += 1
+            ctrl._assessment_tool_token = secrets.token_urlsafe(24)
             res = ctrl._active_resources.pop(prev_gen, None)
             prev_thread = ctrl._session_threads.pop(prev_gen, None)
             client_proc = ctrl._client_proc
@@ -663,6 +667,7 @@ class SessionSupervisor:
                 selinux_enforcing=bool(docker_probe.get("selinux", False)),
                 client_image=client_image,
                 pass_api_key_via_env=False,
+                enable_assessment_tool=True,
                 client_network=client_network,
             )
 
@@ -692,6 +697,9 @@ class SessionSupervisor:
                 warn_caido=bool(live_flags.get("caido") or live_flags.get("proxy")),
                 warnings_out=net_warnings,
             )
+            with ctrl._lock:
+                child_env["QWEN_ASSESSMENT_TOKEN"] = ctrl._assessment_tool_token
+                child_env["QWEN_ASSESSMENT_PORT"] = str(ctrl.port)
             for w in net_warnings:
                 ctrl.append_log("session", w)
 

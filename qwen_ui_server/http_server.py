@@ -623,6 +623,29 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             self._send_json(404, {"error": "Not found"})
             return
+        if path == "/api/assessment/tool-run":
+            # The client container gets a short-lived capability for this endpoint only.
+            ok_tok, raw_tok = self._get_single_header("X-Qwen-Assessment-Token")
+            ok_org, origin = self._get_single_header("Origin")
+            ok_ref, referer = self._get_single_header("Referer")
+            token = (raw_tok or "").strip()
+            if (
+                not ok_tok
+                or not ok_org
+                or not ok_ref
+                or origin
+                or referer
+                or not self.controller.authorize_assessment_tool(token)
+            ):
+                self._send_json(403, {"error": "Forbidden"})
+                return
+            body, err, body_status = self._read_json_body()
+            if err is not None or body is None:
+                self._send_json(body_status, {"error": err or "Bad request"})
+                return
+            status, payload = self.controller.run_http_assessment(body)
+            self._send_json(status, payload)
+            return
         ok_auth, auth_err = self._authorize_post()
         if not ok_auth:
             self._send_json(403, {"error": auth_err})

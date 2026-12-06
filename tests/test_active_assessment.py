@@ -404,6 +404,17 @@ def test_access_comparison_does_not_flag_denied_second_account(monkeypatch):
     assert [item["status"] for item in result["comparison"]] == [200, 403]
 
 
+def test_function_access_comparison_uses_distinct_bfla_rule(fake_http):
+    result = run_access_comparison({
+        "url": "https://staging.example.org/search", "access_kind": "function",
+        "owner": {"authorization": "Bearer privileged"},
+        "other": {"authorization": "Bearer unprivileged"},
+    }, "## Разрешённые цели\n- https://staging.example.org/search\n")
+    assert result["requests"] == 2
+    assert result["findings"][0]["rule"] == "active.function-access"
+    assert "privileged" not in json.dumps(result)
+
+
 def test_delay_applies_between_requests_and_is_bounded(fake_http, monkeypatch):
     delays = []
     monkeypatch.setattr(assessment_runner.time, "sleep", delays.append)

@@ -54,6 +54,11 @@ export const ACTIVE_SCENARIOS = {
   template: "Шаблонное выражение",
   trace: "TRACE",
   access: "Сравнение доступа",
+  json_exposure: "Чувствительные поля JSON",
+  graphql_schema: "GraphQL introspection",
+  jwt_none: "JWT alg=none",
+  nosql_operator: "NoSQL-оператор",
+  mass_assignment: "Массовое назначение",
 };
 export const RETEST_SCENARIOS = {
   "active.csp": "headers",
@@ -66,6 +71,11 @@ export const RETEST_SCENARIOS = {
   "active.header-injection": "header_injection",
   "active.template": "template",
   "active.trace": "trace",
+  "api.sensitive-fields": "json_exposure",
+  "api.graphql-introspection": "graphql_schema",
+  "api.jwt-none": "jwt_none",
+  "api.nosql-operator": "nosql_operator",
+  "api.mass-assignment": "mass_assignment",
 };
 export const GET_ONLY_SCENARIOS = new Set(["headers", "cors", "trace"]);
 
@@ -261,38 +271,47 @@ export function buildActivePayload({
 }
 
 /**
- * Prepare the active check form to re-test an existing finding without leaking state on errors.
+ * Prepare the active or API check form to re-test an existing finding without leaking state on errors.
  * @param {object} opts
- * @returns {{ok: boolean, reason?: string, error?: string, scenario?: string}}
+ * @returns {{ok: boolean, reason?: string, error?: string, scenario?: string, formName?: string}}
  */
-export function prepareRetestForm({ finding, urlEl, methodEl, formEl, busy = false }) {
+export function prepareRetestForm({ finding, urlEl, methodEl = null, formEl, busy = false }) {
   if (busy) return { ok: false, reason: "busy" };
   const scenario = finding?.source === "active" ? getRetestScenario(finding.rule) : "";
   if (!scenario) return { ok: false, reason: "unsupported" };
+  const isApi = String(finding.rule || "").startsWith("api.");
+  const formName = isApi ? "api" : "active";
 
   const urlValue = String(urlEl?.value || "").trim();
   if (!urlValue) {
-    return { ok: false, reason: "missing-url", error: "Укажите URL для повторной проверки." };
+    return {
+      ok: false,
+      reason: "missing-url",
+      formName,
+      error: "Укажите URL для повторной проверки.",
+    };
   }
   if (typeof urlEl?.checkValidity === "function" && !urlEl.checkValidity()) {
     return {
       ok: false,
       reason: "invalid-url",
+      formName,
       error: "Укажите корректный HTTP(S) URL для повторной проверки.",
     };
   }
 
-  if (GET_ONLY_SCENARIOS.has(scenario) && String(methodEl?.value || "").startsWith("POST:")) {
+  if (!isApi && GET_ONLY_SCENARIOS.has(scenario) && String(methodEl?.value || "").startsWith("POST:")) {
     methodEl.value = "GET:query";
     if (typeof methodEl.dispatchEvent === "function" && typeof Event === "function") {
       methodEl.dispatchEvent(new Event("change"));
     }
   }
 
-  for (const input of formEl?.querySelectorAll('input[name="scenario"]') || []) {
+  const selector = isApi ? 'input[name="api-check"]' : 'input[name="scenario"]';
+  for (const input of formEl?.querySelectorAll(selector) || []) {
     input.checked = !input.disabled && input.value === scenario;
   }
-  return { ok: true, scenario };
+  return { ok: true, scenario, formName };
 }
 
 /**

@@ -982,6 +982,7 @@ function installAssessmentDom(env) {
     ["assessment-active-results", "ol"],
     ["assessment-access-form", "form"],
     ["assessment-access-fields", "fieldset", {}, "assessment-access-form"],
+    ["assessment-access-kind", "select", { value: "object" }, "assessment-access-fields"],
     ["assessment-access-url", "input", { type: "url" }, "assessment-access-fields"],
     ["assessment-access-owner-auth", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-owner-cookie", "input", { type: "password" }, "assessment-access-fields"],
@@ -989,6 +990,16 @@ function installAssessmentDom(env) {
     ["assessment-access-other-cookie", "input", { type: "password" }, "assessment-access-fields"],
     ["assessment-access-message", "p"],
     ["assessment-access-results", "ol"],
+    ["assessment-api-form", "form"],
+    ["assessment-api-fields", "fieldset", {}, "assessment-api-form"],
+    ["assessment-api-url", "input", { type: "url" }, "assessment-api-fields"],
+    ["assessment-api-authorization", "input", { type: "password" }, "assessment-api-fields"],
+    ["assessment-api-cookie", "input", { type: "password" }, "assessment-api-fields"],
+    ["assessment-api-json-body", "textarea", {}, "assessment-api-fields"],
+    ["assessment-api-field", "input", { type: "text" }, "assessment-api-fields"],
+    ["assessment-api-readback-url", "input", { type: "url" }, "assessment-api-fields"],
+    ["assessment-api-message", "p"],
+    ["assessment-api-results", "ol"],
     ["assessment-import", "button"],
     ["assessment-sarif-file", "input", { type: "file" }],
     ["assessment-import-message", "p"],
@@ -1039,6 +1050,25 @@ function installAssessmentDom(env) {
   const accessSubmit = env.doc.createElement("button");
   accessSubmit.type = "submit";
   env.byId.get("assessment-access-fields").appendChild(accessSubmit);
+
+  const apiFields = env.byId.get("assessment-api-fields");
+  const apiSubmit = env.doc.createElement("button");
+  apiSubmit.type = "submit";
+  apiFields.appendChild(apiSubmit);
+  for (const apiCheck of [
+    "json_exposure",
+    "graphql_schema",
+    "jwt_none",
+    "nosql_operator",
+    "mass_assignment",
+  ]) {
+    const cb = env.doc.createElement("input");
+    cb.type = "checkbox";
+    cb.name = "api-check";
+    cb.setAttribute("name", "api-check");
+    cb.value = apiCheck;
+    apiFields.appendChild(cb);
+  }
 }
 
 describe("assessment_exports.js", () => {
@@ -2060,6 +2090,7 @@ describe("assessment.js", () => {
     assert.equal(payload.delay_ms, 300);
 
     assert.equal(getRetestScenario("active.csp"), "headers");
+    assert.equal(getRetestScenario("api.jwt-none"), "jwt_none");
     assert.equal(getRetestScenario("active.access-comparison"), "");
 
     assert.equal(parseQueueDelayMs(""), 0);

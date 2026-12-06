@@ -15,6 +15,7 @@ import time
 import uuid
 
 from .assessment_runner import AssessmentInputError, run_access_comparison, run_assessment
+from .api_assessment import run_api_assessment
 from .constants import (
     BASE_DIR,
     CLIENT_IMAGE_NAME,
@@ -86,6 +87,7 @@ class AppController:
         self._scope_io_lock = threading.Lock()
         self._assessment_lock = threading.Lock()
         self._assessment_cancel_event = threading.Event()
+        self._assessment_tool_token = secrets.token_urlsafe(24)
         self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
         self._api_key_overrides: dict[str, str] = {}
@@ -372,9 +374,10 @@ class AppController:
         """Run bounded checks using the current on-disk scope, one run at a time."""
         if self._shutdown_event.is_set():
             return 503, {"error": "Сервер завершает работу"}
-        mode = body.get("mode")
-        if mode not in (None, "", "assessment", "access"):
-            return 400, {"error": "Неподдерживаемый режим проверки"}
+        raw_mode = body.get("mode")
+        mode = "http" if raw_mode in (None, "") else raw_mode
+        if mode not in ("http", "assessment", "access", "api"):
+            return 400, {"error": "Неизвестный режим проверки."}
         if not self._assessment_lock.acquire(blocking=False):
             return 409, {"error": "Другая проверка уже выполняется."}
         try:
@@ -386,7 +389,10 @@ class AppController:
             try:
                 with self._scope_io_lock:
                     scope_text = read_scope_safe(self.scope_path)
-                runner = run_access_comparison if mode == "access" else run_assessment
+                runner = {
+                    "access": run_access_comparison,
+                    "api": run_api_assessment,
+                }.get(mode, run_assessment)
                 result = runner(
                     body,
                     scope_text,
@@ -397,6 +403,12 @@ class AppController:
             return 200, result
         finally:
             self._assessment_lock.release()
+
+    def authorize_assessment_tool(self, candidate: str) -> bool:
+        """Authenticate the Qwen client's narrow assessment-only endpoint."""
+        with self._lock:
+            token = self._assessment_tool_token
+        return bool(candidate) and secrets.compare_digest(candidate, token)
 
     # ------------------------------------------------------------------
     # Scope disk caching & state snapshot / SSE pub/sub
@@ -969,6 +981,7 @@ class AppController:
         selinux_enforcing: bool | None = None,
         client_image: str | None = None,
         pass_api_key_via_env: bool = False,
+        enable_assessment_tool: bool = False,
         require_apparmor: bool | None = None,
         client_network: str | None = None,
     ) -> list[str]:
@@ -981,6 +994,7 @@ class AppController:
             selinux_enforcing=selinux_enforcing,
             client_image=client_image,
             pass_api_key_via_env=pass_api_key_via_env,
+            enable_assessment_tool=enable_assessment_tool,
             require_apparmor=require_apparmor,
             client_network=client_network,
         )

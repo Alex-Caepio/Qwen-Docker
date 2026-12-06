@@ -15,6 +15,7 @@ import threading
 import urllib.parse
 
 from qwen_common import redact_secret
+from qwen_client.assessment_tools import public_assessment_args
 from qwen_client.config import (
     HISTORY_LIMIT,
     _read_scope as _default_read_scope,
@@ -642,7 +643,12 @@ async def _handle_tool_call(
     c.setdefault("type", "function")
     secrets = _build_redaction_secrets(redact_secrets)
     if not is_rpc:
-        _show_output(json.dumps(_redact_arg_value(fn, secrets), ensure_ascii=False))
+        shown_fn = (
+            {**fn, "arguments": public_assessment_args(raw_args)}
+            if n == "assessment_run"
+            else _redact_arg_value(fn, secrets)
+        )
+        _show_output(json.dumps(shown_fn, ensure_ascii=False))
 
     approved = False
     auto_approved = False
@@ -653,7 +659,11 @@ async def _handle_tool_call(
             _emit_tool_start(
                 call_id,
                 n,
-                _tool_start_args(raw_args, precomputed_secrets=secrets),
+                (
+                    public_assessment_args(raw_args)
+                    if n == "assessment_run"
+                    else _tool_start_args(raw_args, precomputed_secrets=secrets)
+                ),
                 auto_approved=False,
             )
         out = redact_secret(
@@ -667,13 +677,25 @@ async def _handle_tool_call(
                 _emit_tool_start(
                     call_id,
                     n,
-                    _tool_start_args(raw_args, precomputed_secrets=secrets),
+                    (
+                        public_assessment_args(raw_args)
+                        if n == "assessment_run"
+                        else _tool_start_args(raw_args, precomputed_secrets=secrets)
+                    ),
                     auto_approved=False,
                 )
-            out = redact_secret(args_error, extra_secrets=secrets)
+            out = (
+                "Ошибка: некорректные аргументы assessment_run"
+                if n == "assessment_run"
+                else redact_secret(args_error, extra_secrets=secrets)
+            )
             is_error = True
         else:
-            safe_args = _redact_arg_value(args, secrets)
+            safe_args = (
+                public_assessment_args(args)
+                if n == "assessment_run"
+                else _redact_arg_value(args, secrets)
+            )
             active_scope = (
                 _get_read_scope_fn()() if scope_text is None else scope_text
             )

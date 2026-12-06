@@ -494,6 +494,7 @@ def build_client_container_cmd(
     selinux_enforcing: bool,
     client_image: str,
     pass_api_key_via_env: bool = False,
+    enable_assessment_tool: bool = False,
     require_apparmor: bool | None = None,
     client_network: str | None = None,
     log_fn: Callable[[str, str], None] | None = None,
@@ -624,6 +625,9 @@ def build_client_container_cmd(
         key_env = provider_env_key_name(provider)
         if key_env:
             cmd += ["-e", key_env]
+
+    if enable_assessment_tool:
+        cmd += ["-e", "QWEN_ASSESSMENT_TOKEN", "-e", "QWEN_ASSESSMENT_PORT"]
 
     append_ca_cert_mount(
         cmd,

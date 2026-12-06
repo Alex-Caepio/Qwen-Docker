@@ -136,15 +136,20 @@
       </section>
 
       <section class="panel assessment-panel" aria-labelledby="assessment-access-title">
-        <h2 id="assessment-access-title">Сравнение доступа к объекту</h2>
-        <p>Укажите URL объекта, который должен принадлежать первой учётной записи. Одинаковый ответ второй записи — сигнал для ручной проверки IDOR/BOLA.</p>
+        <h2 id="assessment-access-title">Сравнение доступа к объекту или функции</h2>
+        <p>Укажите URL, доступный первой учётной записи и закрытый для второй. Одинаковый ответ — сигнал для ручной проверки BOLA или BFLA.</p>
         <form id="assessment-access-form">
           <fieldset id="assessment-access-fields" disabled>
-            <label for="assessment-access-url">Точный URL объекта</label>
+            <label for="assessment-access-kind">Тип проверки</label>
+            <select id="assessment-access-kind" class="select-input">
+              <option value="object">Доступ к объекту (BOLA/IDOR)</option>
+              <option value="function">Доступ к функции (BFLA)</option>
+            </select>
+            <label for="assessment-access-url">Точный URL объекта или функции</label>
             <input id="assessment-access-url" class="text-input" type="url" required maxlength="2048" />
-            <label for="assessment-access-owner-auth">Authorization владельца</label>
+            <label for="assessment-access-owner-auth">Authorization владельца или разрешённой роли</label>
             <input id="assessment-access-owner-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" />
-            <label for="assessment-access-owner-cookie">Cookie владельца</label>
+            <label for="assessment-access-owner-cookie">Cookie владельца или разрешённой роли</label>
             <input id="assessment-access-owner-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" />
             <label for="assessment-access-other-auth">Authorization второй записи</label>
             <input id="assessment-access-other-auth" class="text-input" type="password" autocomplete="off" maxlength="2048" />
@@ -155,6 +160,39 @@
         </form>
         <p id="assessment-access-message" class="assessment-message" role="status"></p>
         <ol id="assessment-access-results" class="assessment-history"></ol>
+      </section>
+
+      <section class="panel assessment-panel" aria-labelledby="assessment-api-title">
+        <h2 id="assessment-api-title">Точечные проверки API</h2>
+        <p>Проверки по темам глав 3, 8, 11, 12 и 14 книги «Хакинг API». Выберите точный endpoint и сценарии. За запуск — не более восьми запросов.</p>
+        <form id="assessment-api-form">
+          <fieldset id="assessment-api-fields" disabled>
+            <label for="assessment-api-url">Точный URL API</label>
+            <input id="assessment-api-url" class="text-input" type="url" required maxlength="2048" placeholder="https://staging.example.org/api/items" />
+            <label for="assessment-api-authorization">Authorization (необязательно)</label>
+            <input id="assessment-api-authorization" class="text-input" type="password" autocomplete="off" maxlength="2048" />
+            <label for="assessment-api-cookie">Cookie (необязательно)</label>
+            <input id="assessment-api-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" />
+            <fieldset>
+              <legend>Сценарии</legend>
+              <label><input type="checkbox" name="api-check" value="json_exposure" /> Имена чувствительных полей в JSON</label>
+              <label><input type="checkbox" name="api-check" value="graphql_schema" /> GraphQL introspection</label>
+              <label><input type="checkbox" name="api-check" value="jwt_none" /> Подписанный JWT против alg=none на приватном GET</label>
+              <label><input type="checkbox" name="api-check" value="nosql_operator" /> Диагностика NoSQL-оператора</label>
+              <label><input type="checkbox" name="api-check" value="mass_assignment" /> Проба массового назначения</label>
+            </fieldset>
+            <label for="assessment-api-json-body">Исходное тело POST в JSON (для NoSQL и массового назначения)</label>
+            <textarea id="assessment-api-json-body" class="text-input mono" rows="4" placeholder='{"filter":{"name":"test"}}'></textarea>
+            <label for="assessment-api-field">Путь к строковому полю JSON для NoSQL-пробы</label>
+            <input id="assessment-api-field" class="text-input" maxlength="64" placeholder="filter.name" />
+            <label for="assessment-api-readback-url">URL чтения тестового объекта после POST (для массового назначения)</label>
+            <input id="assessment-api-readback-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/api/items/test-id" />
+            <p>POST-пробы требуют точного URL в разделе «Разрешённые изменения» SCOPE.md. Используйте тестовую запись: проба массового назначения добавляет поле qwen_audit_marker и затем читает объект. После проверки удалите маркер в тестовом приложении. Тело, токены и значения ответа не сохраняются в отчёте.</p>
+            <button type="submit" class="btn btn-primary">Проверить API</button>
+          </fieldset>
+        </form>
+        <p id="assessment-api-message" class="assessment-message" role="status"></p>
+        <ol id="assessment-api-results" class="assessment-history"></ol>
       </section>
 
       <section class="panel assessment-panel assessment-results" aria-labelledby="assessment-results-title">

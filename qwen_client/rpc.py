@@ -30,6 +30,7 @@ from qwen_client.config import (
     format_system_prompt,
     show,
 )
+from qwen_client.assessment_tools import public_assessment_tool_calls
 from qwen_client.history import (
     _compact_history_if_needed,
     _effective_limits,
@@ -306,12 +307,17 @@ async def _run_turn(
 
         content = m.get("content") or ""
         tool_calls = m.get("tool_calls") or []
+        for idx, call in enumerate(tool_calls):
+            if (isinstance(call, dict) and isinstance(call.get("function"), dict)
+                    and call["function"].get("name") == "assessment_run"):
+                call.setdefault("id", f"call_{step}_{idx}")
+        visible_tool_calls = public_assessment_tool_calls(tool_calls)
         hist_msg: dict = {
             "role": m.get("role") or "assistant",
             "content": content,
         }
         if tool_calls:
-            hist_msg["tool_calls"] = tool_calls
+            hist_msg["tool_calls"] = visible_tool_calls
         h.append(hist_msg)
 
         if turn_state is not None:
@@ -322,7 +328,7 @@ async def _run_turn(
                 "event": "assistant",
                 "id": stream_id,
                 "content": content,
-                "tool_calls": tool_calls,
+                "tool_calls": visible_tool_calls,
                 "history_bytes": _history_bytes(h),
                 "history_limit": history_limit,
             }

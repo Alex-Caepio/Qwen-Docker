@@ -712,6 +712,9 @@ def run_access_comparison(
     """Compare a resource as its owner and an independent account."""
     url = data.get("url")
     parsed = _url(url)
+    access_kind = data.get("access_kind", "object")
+    if access_kind not in ("object", "function"):
+        raise AssessmentInputError("Выберите проверку объекта (BOLA) или функции (BFLA).")
     if not _in_scope(parsed, scope_text):
         raise AssessmentInputError("URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md.")
     delay = _delay(data)
@@ -823,10 +826,16 @@ def run_access_comparison(
             if templates[0]["method"] == templates[1]["method"]
             else f"{templates[0]['method']}/{templates[1]['method']}"
         )
+        rule = "active.function-access" if access_kind == "function" else "active.access-comparison"
+        title = (
+            "Обе роли получают одинаковый ответ защищённой функции"
+            if access_kind == "function"
+            else "Обе учётные записи получают одинаковый объект"
+        )
         findings.append(_finding(
-            "active.access-comparison", "medium", "Обе учётные записи получают одинаковый объект",
-            f"{method_label} {parsed.path or '/'}: обе сессии получили HTTP 2xx и одинаковый SHA-256 тела. Проверьте, является ли объект приватным для владельца.",
-            "Проверьте авторизацию на уровне объекта и подтвердите доступ с независимых учётных записей.",
+            rule, "medium", title,
+            f"{method_label} {parsed.path or '/'}: обе сессии получили HTTP 2xx и одинаковый SHA-256 тела. Проверьте, ограничен ли доступ к {'функции' if access_kind == 'function' else 'объекту'}.",
+            "Проверьте авторизацию на уровне функции или объекта и подтвердите доступ с независимых учётных записей.",
         ))
     return {
         "results": [{"scenario": "access", "status": "finding" if findings else "clear",

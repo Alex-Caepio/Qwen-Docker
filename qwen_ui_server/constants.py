@@ -64,6 +64,7 @@ WATCH_FILES = (
     "package.json",
     "package-lock.json",
     "qwen_client/__init__.py",
+    "qwen_client/assessment_tools.py",
     "qwen_client/app.py",
     "qwen_client/config.py",
     "qwen_client/history.py",
