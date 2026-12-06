@@ -13,6 +13,7 @@ import sys
 import urllib.parse
 
 from qwen_common import redact_secret
+from qwen_client.assessment_tools import public_assessment_args
 from qwen_client.config import (
     HISTORY_LIMIT,
     _read_scope as _default_read_scope,
@@ -334,7 +335,8 @@ async def _handle_tool_call(
     c["id"] = call_id
     c.setdefault("type", "function")
     if not is_rpc:
-        _show_output(json.dumps(fn, ensure_ascii=False))
+        shown_fn = {**fn, "arguments": public_assessment_args(raw_args)} if n == "assessment_run" else fn
+        _show_output(json.dumps(shown_fn, ensure_ascii=False))
 
     approved = False
     auto_approved = False
@@ -346,7 +348,7 @@ async def _handle_tool_call(
             _emit_tool_start(
                 call_id,
                 n,
-                _tool_start_args(raw_args, redact_secrets=secrets),
+                public_assessment_args(raw_args) if n == "assessment_run" else _tool_start_args(raw_args, redact_secrets=secrets),
                 auto_approved=False,
             )
         out = redact_secret(
@@ -360,19 +362,21 @@ async def _handle_tool_call(
                 _emit_tool_start(
                     call_id,
                     n,
-                    _tool_start_args(raw_args, redact_secrets=secrets),
+                    public_assessment_args(raw_args) if n == "assessment_run" else _tool_start_args(raw_args, redact_secrets=secrets),
                     auto_approved=False,
                 )
-            out = redact_secret(args_error, extra_secrets=secrets)
+            out = ("Ошибка: некорректные аргументы assessment_run" if n == "assessment_run"
+                   else redact_secret(args_error, extra_secrets=secrets))
             is_error = True
         else:
+            public_args = public_assessment_args(args) if n == "assessment_run" else args
             active_scope = (
                 _get_read_scope_fn()() if scope_text is None else scope_text
             )
             url_error = _validate_tool_target_url(n, args, scope_text=active_scope)
             if url_error is not None:
                 if is_rpc:
-                    _emit_tool_start(call_id, n, args, auto_approved=False)
+                    _emit_tool_start(call_id, n, public_args, auto_approved=False)
                 out = redact_secret(url_error, extra_secrets=secrets)
                 is_error = True
             else:
@@ -381,7 +385,7 @@ async def _handle_tool_call(
                     allow = True
                     auto_approved = True
                     if is_rpc:
-                        _emit_tool_start(call_id, n, args, auto_approved=True)
+                        _emit_tool_start(call_id, n, public_args, auto_approved=True)
                     else:
                         _show_output("[Bypass] Авто-разрешение: " + n)
                 elif is_rpc:
@@ -391,7 +395,7 @@ async def _handle_tool_call(
                         history_bytes,
                         call_id,
                         n,
-                        args,
+                        public_args,
                         bypass_state=bypass_state,
                         history_limit=history_limit,
                     )

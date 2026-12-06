@@ -103,6 +103,7 @@ class AppController:
         self._lock = threading.RLock()
         self._rpc_write_lock = threading.Lock()
         self._assessment_lock = threading.Lock()
+        self._assessment_tool_token = secrets.token_urlsafe(24)
         self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
         self._api_key_overrides: dict[str, str] = {}
@@ -385,6 +386,8 @@ class AppController:
 
     def run_http_assessment(self, body: dict) -> tuple[int, dict]:
         """Run bounded checks using the current on-disk scope, one run at a time."""
+        if body.get("mode", "http") not in ("http", "access", "api"):
+            return 400, {"error": "Неизвестный режим проверки."}
         if not self._assessment_lock.acquire(blocking=False):
             return 409, {"error": "Другая проверка уже выполняется."}
         try:
@@ -398,6 +401,12 @@ class AppController:
             return 200, result
         finally:
             self._assessment_lock.release()
+
+    def authorize_assessment_tool(self, candidate: str) -> bool:
+        """Authenticate the Qwen client's narrow assessment-only endpoint."""
+        with self._lock:
+            token = self._assessment_tool_token
+        return bool(candidate) and secrets.compare_digest(candidate, token)
 
     # ------------------------------------------------------------------
     # Scope disk caching & state snapshot / SSE pub/sub
@@ -1152,6 +1161,7 @@ class AppController:
             selinux_enforcing=selinux,
             client_image=img,
             pass_api_key_via_env=pass_api_key_via_env,
+            enable_assessment_tool=True,
             require_apparmor=require_apparmor,
             log_fn=self.append_log,
         )
@@ -1162,6 +1172,7 @@ class AppController:
         with self._lock:
             prev_gen = self._session_gen
             self._session_gen += 1
+            self._assessment_tool_token = secrets.token_urlsafe(24)
             res = self._active_resources.pop(prev_gen, None)
             prev_thread = self._session_threads.pop(prev_gen, None)
             client_proc = self._client_proc
@@ -1711,6 +1722,9 @@ class AppController:
                 base_url=str(live_flags.get("base_url") or ""),
                 api_key_override=key_override,
             )
+            with self._lock:
+                child_env["QWEN_ASSESSMENT_TOKEN"] = self._assessment_tool_token
+                child_env["QWEN_ASSESSMENT_PORT"] = str(self.port)
 
             with res._lock:
                 if res.aborted:
