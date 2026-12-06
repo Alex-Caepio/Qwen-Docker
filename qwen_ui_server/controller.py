@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import collections
-import concurrent.futures
 import copy
 import json
 import os
@@ -18,8 +17,8 @@ import uuid
 from .assessment_runner import AssessmentInputError, run_access_comparison, run_assessment
 from .constants import (
     BASE_DIR,
+    CLIENT_IMAGE_NAME,
     DEFAULT_PORT,
-    IMAGE_NAME,
     MAX_LOGS,
     SHELL_IMAGE_NAME,
     VALID_PROVIDERS,
@@ -39,42 +38,24 @@ from .constants import (
 )
 from .docker_ops import (
     SessionResources,
-    build_child_env,
-    build_client_container_cmd,
-    build_shell_container_cmd,
-    cleanup_session_resources,
+    cleanup_session_resources,  # noqa: F401 - monkeypatch hook for SessionSupervisor
     docker_rm_force,
-    ensure_profiles_volume,
-    resolve_security_mode,
+    env_require_apparmor,
 )
-from .docker_probe import (
-    check_caido_token_exists,
-    probe_caido,
-    probe_caido_http,
-    probe_docker,
-    build_caido_status,
-)
+from .docker_probe import probe_caido_http  # noqa: F401 - monkeypatch hook for HealthCoordinator
 from .event_bus import EventBus, TooManySubscribersError
+from .health_coordinator import HealthCoordinator
 from .host_probe import (
-    detect_apparmor_loaded,
     detect_host_capabilities,
-    ensure_scope_file,
+    ensure_scope_file,  # noqa: F401 - monkeypatch hook for SessionSupervisor
     read_scope_safe,
-    resolve_runtime_images,
     write_scope_inplace,
 )
-from .llm_probe import (
-    build_safe_opener,
-    fallback_models_for,
-    fetch_llm_models,
-    probe_llm,
-    probe_ollama,
-)
+from .http_client import build_safe_opener
+from .llm_probe import fallback_models_for, fetch_llm_models
 from .rpc_reducer import RpcEventReducer, new_assistant_message, truncate_tool_output
 from .runners import BuildRunner, CaidoLoginRunner
-
-
-_CAIDO_TOKEN_CACHE_TTL = 60.0
+from .session_supervisor import SessionSupervisor
 
 
 class AppController:
@@ -97,11 +78,14 @@ class AppController:
         self.port: int = DEFAULT_PORT
 
         # Strict lock acquisition order: _lifecycle_lock -> _lock -> _event_bus._sub_lock.
+        # _scope_io_lock -> _lock -> _event_bus._sub_lock (never acquire _scope_io_lock under _lock).
         # _rpc_write_lock is never acquired while holding _lock.
         self._lifecycle_lock = threading.Lock()
         self._lock = threading.RLock()
         self._rpc_write_lock = threading.Lock()
+        self._scope_io_lock = threading.Lock()
         self._assessment_lock = threading.Lock()
+        self._assessment_cancel_event = threading.Event()
         self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
         self._api_key_overrides: dict[str, str] = {}
@@ -129,12 +113,7 @@ class AppController:
         else:
             raw_env_url = raw_env_url.rstrip("/")
 
-        env_req_aa = (os.getenv("QWEN_REQUIRE_APPARMOR") or "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
+        env_req_aa = env_require_apparmor()
         flags: dict = {
             "caido": False,
             "network": False,
@@ -198,7 +177,12 @@ class AppController:
         active_model = resolve_model(provider, flags["model"])
         eff_key, key_source = resolve_api_key(provider, session_override="")
         caido_url = redact_url_credentials(normalize_caido_url())
-        client_img, shell_img = resolve_runtime_images()
+        env_all_img = (os.getenv("QWEN_IMAGE") or "").strip()
+        if env_all_img:
+            client_img = shell_img = env_all_img
+        else:
+            client_img = (os.getenv("QWEN_CLIENT_IMAGE") or "").strip() or CLIENT_IMAGE_NAME
+            shell_img = (os.getenv("QWEN_SHELL_IMAGE") or "").strip() or SHELL_IMAGE_NAME
         display_img = (
             f"{client_img} + {shell_img}" if client_img != shell_img else client_img
         )
@@ -251,7 +235,7 @@ class AppController:
                 "shell_image": shell_img,
                 "image_exists": False,
                 "image_stale": False,
-                "apparmor_loaded": detect_apparmor_loaded(),
+                "apparmor_loaded": False,
                 "apparmor_enabled": self._host_caps["apparmor_enabled"],
                 "apparmor_restrict_userns": self._host_caps["apparmor_restrict_userns"],
                 "unprivileged_userns_disabled": self._host_caps[
@@ -295,6 +279,8 @@ class AppController:
         self._caido_token_cache: tuple[bool | None, float, str | None] | None = None
 
         self._rpc_reducer = RpcEventReducer(self)
+        self._health_coordinator = HealthCoordinator(self)
+        self._session_supervisor = SessionSupervisor(self)
         self._build_runner = BuildRunner(self)
         self._caido_login_runner = CaidoLoginRunner(
             self,
@@ -384,12 +370,28 @@ class AppController:
 
     def run_http_assessment(self, body: dict) -> tuple[int, dict]:
         """Run bounded checks using the current on-disk scope, one run at a time."""
+        if self._shutdown_event.is_set():
+            return 503, {"error": "Сервер завершает работу"}
+        mode = body.get("mode")
+        if mode not in (None, "", "assessment", "access"):
+            return 400, {"error": "Неподдерживаемый режим проверки"}
         if not self._assessment_lock.acquire(blocking=False):
             return 409, {"error": "Другая проверка уже выполняется."}
         try:
+            if self._shutdown_event.is_set():
+                return 503, {"error": "Сервер завершает работу"}
+            self._assessment_cancel_event.clear()
+            if self._shutdown_event.is_set():
+                self._assessment_cancel_event.set()
             try:
-                runner = run_access_comparison if body.get("mode") == "access" else run_assessment
-                result = runner(body, read_scope_safe(self.scope_path))
+                with self._scope_io_lock:
+                    scope_text = read_scope_safe(self.scope_path)
+                runner = run_access_comparison if mode == "access" else run_assessment
+                result = runner(
+                    body,
+                    scope_text,
+                    cancel_event=self._assessment_cancel_event,
+                )
             except AssessmentInputError as exc:
                 return 400, {"error": str(exc)}
             return 200, result
@@ -399,32 +401,37 @@ class AppController:
     # ------------------------------------------------------------------
     # Scope disk caching & state snapshot / SSE pub/sub
     # ------------------------------------------------------------------
-    def _stat_and_read_scope(self) -> tuple[str, int | None, int | None]:
+    def _stat_and_read_scope_unlocked(self) -> tuple[str, int | None, int | None]:
         try:
             st = self.scope_path.stat()
             return read_scope_safe(self.scope_path), st.st_mtime_ns, st.st_size
         except OSError:
             return "", None, None
 
+    def _stat_and_read_scope(self) -> tuple[str, int | None, int | None]:
+        with self._scope_io_lock:
+            return self._stat_and_read_scope_unlocked()
+
     def _sync_scope_from_disk(self) -> None:
-        try:
-            st = self.scope_path.stat()
-            sig: tuple[int | None, int | None] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            sig = (None, None)
+        with self._scope_io_lock:
+            try:
+                st = self.scope_path.stat()
+                sig: tuple[int | None, int | None] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = (None, None)
 
-        with self._lock:
-            cached_sig = (self._scope_mtime_ns, self._scope_size)
-        if sig == cached_sig:
-            return
+            with self._lock:
+                cached_sig = (self._scope_mtime_ns, self._scope_size)
+            if sig == cached_sig:
+                return
 
-        new_content = read_scope_safe(self.scope_path) if sig[0] is not None else ""
-        with self._lock:
-            self._scope_mtime_ns, self._scope_size = sig
-            if new_content != self._scope.get("content"):
-                self._scope["content"] = new_content
-                self._state_seq += 1
-                self._emit_domain_unlocked("scope")
+            new_content = read_scope_safe(self.scope_path) if sig[0] is not None else ""
+            with self._lock:
+                self._scope_mtime_ns, self._scope_size = sig
+                if new_content != self._scope.get("content"):
+                    self._scope["content"] = new_content
+                    self._state_seq += 1
+                    self._emit_domain_unlocked("scope")
 
     def _snapshot_unlocked(self) -> dict:
         return {
@@ -507,6 +514,22 @@ class AppController:
 
     def remove_subscriber(self, q: queue.Queue) -> None:
         self._event_bus.remove(q)
+
+    def snapshot_and_drain(self, q: queue.Queue) -> tuple[dict, bool]:
+        """Atomically drain stale queued SSE events and capture a fresh state snapshot."""
+        self._sync_scope_from_disk()
+        saw_eof = False
+        with self._lock:
+            with self._event_bus._sub_lock:
+                while True:
+                    try:
+                        item = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is None:
+                        saw_eof = True
+                snapshot = self._snapshot_unlocked()
+        return snapshot, saw_eof
 
     def _publish_unlocked(
         self,
@@ -852,9 +875,7 @@ class AppController:
     def _probe_ollama(
         self, url: str | None = None, model: str | None = None
     ) -> dict:
-        with self._lock:
-            cur_flags = dict(self._session["flags"])
-        return probe_ollama(self._opener, cur_flags=cur_flags, url=url, model=model)
+        return self._health_coordinator.probe_ollama(url=url, model=model)
 
     def _probe_llm(
         self,
@@ -864,200 +885,41 @@ class AppController:
         base_url: str | None = None,
         ollama_info: dict | None = None,
     ) -> dict:
-        with self._lock:
-            cur_flags = dict(self._session["flags"])
-            prov = (
-                str(provider or cur_flags.get("provider") or "ollama").strip().lower()
-            )
-            if prov not in VALID_PROVIDERS:
-                prov = "ollama"
-            eff_key, key_source = self._effective_api_key_unlocked(prov)
-            extra_secrets = self._all_known_secrets_unlocked()
-
-        explicit_url = (
-            str(base_url).strip()
-            if base_url is not None
-            else str(cur_flags.get("base_url") or "").strip()
-        )
-        explicit_model = (
-            str(model).strip()
-            if model is not None
-            else str(cur_flags.get("model") or "").strip()
-        )
-        active_url = resolve_base_url(prov, explicit_url)
-        active_model = resolve_model(prov, explicit_model)
-
-        return probe_llm(
-            self._opener,
-            provider=prov,
-            active_url=active_url,
-            active_model=active_model,
-            api_key=eff_key,
-            key_source=key_source,
-            cur_flags=cur_flags,
+        return self._health_coordinator.probe_llm(
+            provider=provider,
+            model=model,
+            base_url=base_url,
             ollama_info=ollama_info,
-            extra_secrets=extra_secrets,
         )
 
     def _probe_docker(self) -> dict:
-        with self._lock:
-            building = bool(self._health["docker"].get("building"))
-            cached_aa = self._docker_apparmor_ok
-        docker_info, host_caps, new_cached_aa = probe_docker(
-            self.base_dir,
-            building=building,
-            cached_apparmor_ok=cached_aa,
-        )
-        with self._lock:
-            self._host_caps = dict(host_caps)
-            self._docker_apparmor_ok = new_cached_aa
-        return docker_info
+        return self._health_coordinator.probe_docker()
 
     def check_caido_token_exists(self, docker_info: dict | None = None) -> bool | None:
-        client_img = None
-        if isinstance(docker_info, dict):
-            client_img = docker_info.get("client_image")
-        return check_caido_token_exists(docker_info, image_name=client_img)
+        return self._health_coordinator.check_caido_token_exists(docker_info)
 
     def _cached_caido_token_exists(
         self, docker_info: dict | None, *, force: bool = False
     ) -> bool | None:
-        """Return cached Caido token existence within TTL unless forced."""
-        if not isinstance(docker_info, dict) or not docker_info.get("ok"):
-            return None
-        client_img = docker_info.get("client_image")
-        if not force:
-            with self._lock:
-                cached = self._caido_token_cache
-            if cached is not None:
-                c_val, c_ts, c_img = cached
-                if (
-                    c_img == client_img
-                    and c_val is not None
-                    and (time.monotonic() - c_ts) < _CAIDO_TOKEN_CACHE_TTL
-                ):
-                    return c_val
-        val = self.check_caido_token_exists(docker_info)
-        if val is not None:
-            with self._lock:
-                self._caido_token_cache = (val, time.monotonic(), client_img)
-        return val
+        return self._health_coordinator.cached_caido_token_exists(
+            docker_info, force=force
+        )
+
+    def _probe_caido_http(self) -> dict:
+        return probe_caido_http(self.caido_cert_path)
 
     def _probe_caido(self, docker_info: dict) -> dict:
-        client_img = (
-            docker_info.get("client_image")
-            if isinstance(docker_info, dict)
-            else None
-        )
-        token_state = self._cached_caido_token_exists(docker_info)
-        return probe_caido(
-            self.caido_cert_path,
-            docker_info,
-            client_image=client_img,
-            token_state=token_state,
-        )
+        return self._health_coordinator.probe_caido(docker_info)
 
     def _health_probe_key_unlocked(self) -> tuple:
-        cur_flags = self._session["flags"]
-        return (
-            self._session_gen,
-            str(cur_flags.get("provider") or "ollama"),
-            str(cur_flags.get("base_url") or ""),
-            str(cur_flags.get("model") or ""),
-            tuple(sorted(self._api_key_overrides.items())),
-            self._staged_api_key,
-        )
+        return self._health_coordinator.health_probe_key_unlocked()
 
     def refresh_health(self) -> dict:
-        """Run health probes with single-flight coalescing and monotonic commit ordering."""
-        joined_gen: int | None = None
-        break_to_return = False
-        my_health_gen = 0
-        desired_key: tuple = ()
-
-        while True:
-            with self._lock:
-                desired_key = self._health_probe_key_unlocked()
-            with self._health_cv:
-                if not self._health_inflight:
-                    if (
-                        joined_gen is not None
-                        and self._health_committed_ok
-                        and self._health_committed_key == desired_key
-                    ):
-                        break_to_return = True
-                        break
-                    self._health_inflight = True
-                    self._health_inflight_key = desired_key
-                    self._health_gen += 1
-                    my_health_gen = self._health_gen
-                    break
-                if self._health_inflight_key == desired_key:
-                    joined_gen = self._health_gen
-                self._health_cv.wait()
-
-        if break_to_return:
-            with self._lock:
-                return copy.deepcopy(self._health)
-
-        snap_provider = str(desired_key[1])
         custom_caido = (
             "_probe_caido" in self.__dict__
             or type(self)._probe_caido is not AppController._probe_caido
         )
-        committed_ok = False
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                fut_ollama = pool.submit(self._probe_ollama)
-                fut_docker = pool.submit(self._probe_docker)
-                fut_llm = (
-                    pool.submit(self._probe_llm) if snap_provider != "ollama" else None
-                )
-                fut_caido_http = (
-                    None
-                    if custom_caido
-                    else pool.submit(probe_caido_http, self.caido_cert_path)
-                )
-                ollama = fut_ollama.result()
-                docker = fut_docker.result()
-                llm = (
-                    fut_llm.result()
-                    if fut_llm is not None
-                    else self._probe_llm(provider="ollama", ollama_info=ollama)
-                )
-                if custom_caido:
-                    caido = self._probe_caido(docker)
-                else:
-                    assert fut_caido_http is not None
-                    caido_http = fut_caido_http.result()
-                    token_state = self._cached_caido_token_exists(docker)
-                    caido = build_caido_status(caido_http, token_state)
-
-            with self._lock:
-                if my_health_gen >= self._health_commit_gen:
-                    self._health_commit_gen = my_health_gen
-                    docker["building"] = bool(self._health["docker"].get("building"))
-                    self._health["ollama"] = ollama
-                    self._health["docker"] = docker
-                    self._health["caido"] = caido
-
-                    if self._health_probe_key_unlocked() == desired_key:
-                        keys_set, key_sources = self._llm_key_maps_unlocked()
-                        llm["api_keys_set"] = keys_set
-                        llm["key_sources"] = key_sources
-                        self._health["llm"] = llm
-                    self._state_seq += 1
-                    self._emit_domain_unlocked("health")
-                result_health = copy.deepcopy(self._health)
-            committed_ok = True
-            return result_health
-        finally:
-            with self._health_cv:
-                self._health_inflight = False
-                self._health_inflight_key = None
-                self._health_committed_key = desired_key
-                self._health_committed_ok = committed_ok
-                self._health_cv.notify_all()
+        return self._health_coordinator.refresh_health(custom_caido=custom_caido)
 
     # ------------------------------------------------------------------
     # SCOPE.md API
@@ -1068,45 +930,33 @@ class AppController:
             return dict(self._scope)
 
     def set_scope(self, content: str) -> dict:
-        with self._lock:
-            old_content = self._scope.get("content", "")
-        write_scope_inplace(self.scope_path, content)
-        _, mtime_ns, size = self._stat_and_read_scope()
-        with self._lock:
-            self._scope_mtime_ns = mtime_ns
-            self._scope_size = size
-            has_messages = bool(self._messages) or self._session["history_bytes"] > 0
-            if content != old_content and has_messages:
-                self._scope["dirty_since_session"] = True
-            self._scope["content"] = content
-            self._state_seq += 1
-            scope_copy = dict(self._scope)
-            self._append_log_unlocked("scope", "Файл SCOPE.md обновлён на хосте.")
-            self._emit_domain_unlocked("scope")
-        return scope_copy
+        with self._scope_io_lock:
+            with self._lock:
+                old_content = self._scope.get("content", "")
+            write_scope_inplace(self.scope_path, content)
+            actual_content, mtime_ns, size = self._stat_and_read_scope_unlocked()
+            committed_content = actual_content if mtime_ns is not None else content
+            with self._lock:
+                self._scope_mtime_ns = mtime_ns
+                self._scope_size = size
+                has_messages = bool(self._messages) or self._session["history_bytes"] > 0
+                if committed_content != old_content and has_messages:
+                    self._scope["dirty_since_session"] = True
+                self._scope["content"] = committed_content
+                self._state_seq += 1
+                scope_copy = dict(self._scope)
+                self._append_log_unlocked("scope", "Файл SCOPE.md обновлён на хосте.")
+                self._emit_domain_unlocked("scope")
+            return scope_copy
 
     # ------------------------------------------------------------------
     # Container command building & supervision
     # ------------------------------------------------------------------
     def _resolve_security_mode(self, security: str, apparmor_loaded: bool) -> str:
-        return resolve_security_mode(self.base_dir, security, apparmor_loaded)
+        return self._session_supervisor.resolve_security_mode(security, apparmor_loaded)
 
     def _sandbox_recovery_hint(self, eff_sec: str | None = None) -> str:
-        with self._lock:
-            caps = dict(self._host_caps)
-        if caps.get("unprivileged_userns_disabled"):
-            return "Ядро хоста запрещает user namespaces (kernel.unprivileged_userns_clone=0)"
-        if not caps.get("apparmor_enabled", True):
-            return (
-                "AppArmor на хосте не активен — используйте режим auto или unconfined "
-                "(browser-seccomp) и проверьте поддержку user namespaces в ядре"
-            )
-        if eff_sec == "seccomp" and (self.base_dir / "browser-seccomp.json").is_file():
-            return (
-                "Переключитесь на режим изоляции auto или unconfined (browser-seccomp без sudo) "
-                "либо загрузите профиль AppArmor: sudo apparmor_parser -r -W qwen-browser.apparmor"
-            )
-        return "Загрузите профиль AppArmor: sudo apparmor_parser -r -W qwen-browser.apparmor"
+        return self._session_supervisor.sandbox_recovery_hint(eff_sec)
 
     def build_client_container_cmd(
         self,
@@ -1120,187 +970,35 @@ class AppController:
         client_image: str | None = None,
         pass_api_key_via_env: bool = False,
         require_apparmor: bool | None = None,
+        client_network: str | None = None,
     ) -> list[str]:
-        with self._lock:
-            caps = dict(self._host_caps)
-            cached_client_img = str(
-                self._health.get("docker", {}).get("client_image") or ""
-            )
-        aa_enabled = (
-            caps["apparmor_enabled"]
-            if apparmor_enabled is None
-            else bool(apparmor_enabled)
-        )
-        selinux = (
-            caps["selinux_enforcing"]
-            if selinux_enforcing is None
-            else bool(selinux_enforcing)
-        )
-        img = client_image or cached_client_img or resolve_runtime_images()[0]
-        return build_client_container_cmd(
-            base_dir=self.base_dir,
-            scope_path=self.scope_path,
-            caido_cert_path=self.caido_cert_path,
+        return self._session_supervisor.build_client_container_cmd(
             client_name=client_name,
             ipc_vol=ipc_vol,
             flags=flags,
             apparmor_loaded=apparmor_loaded,
-            apparmor_enabled=aa_enabled,
-            selinux_enforcing=selinux,
-            client_image=img,
+            apparmor_enabled=apparmor_enabled,
+            selinux_enforcing=selinux_enforcing,
+            client_image=client_image,
             pass_api_key_via_env=pass_api_key_via_env,
             require_apparmor=require_apparmor,
-            log_fn=self.append_log,
+            client_network=client_network,
         )
 
     def _stop_session_under_lifecycle_lock(
         self, *, reset_status: bool = True
     ) -> None:
-        with self._lock:
-            prev_gen = self._session_gen
-            self._session_gen += 1
-            res = self._active_resources.pop(prev_gen, None)
-            prev_thread = self._session_threads.pop(prev_gen, None)
-            client_proc = self._client_proc
-            client_name = self._client_name
-            shell_cid = self._shell_cid
-            ipc_vol = self._ipc_volume
-            self._client_proc = None
-            self._client_name = None
-            self._shell_cid = None
-            self._ipc_volume = None
-            self._pending_bypass_override = None
-            if reset_status:
-                self._session["status"] = "stopped"
-                self._session["phase"] = "idle"
-                self._session["effective_security"] = None
-                self._session["tools"] = []
-                self._session["mcp_servers"] = {}
-                self._session["history_bytes"] = 0
-                self._pending_approval = None
-                self._pending_args_by_id.clear()
-                self._streaming_msg_by_id.clear()
-                self._finalize_streaming_messages_unlocked()
-                self._state_seq += 1
-
-        if res is not None:
-            res.cleanup_once(log_fn=self.append_log)
-        else:
-            cleanup_session_resources(
-                client_proc,
-                client_name,
-                shell_cid,
-                ipc_vol,
-                log_fn=self.append_log,
-            )
-
-        if prev_thread is not None and prev_thread is not threading.current_thread():
-            prev_thread.join(timeout=6.0)
-
-        if reset_status:
-            self._broadcast_state()
+        self._session_supervisor.stop_session_under_lifecycle_lock(
+            reset_status=reset_status
+        )
 
     def stop_session(self) -> dict:
-        self.append_log("session", "Остановка сессии...")
-        with self._lifecycle_lock:
-            self._stop_session_under_lifecycle_lock(reset_status=True)
-        return self.get_state()
+        return self._session_supervisor.stop_session()
 
     def _validate_session_flags(
         self, cur_flags: dict, req_flags: dict | None
     ) -> tuple[dict | None, str | None]:
-        new_flags = dict(cur_flags)
-        if req_flags is None:
-            req_flags = {}
-        if not isinstance(req_flags, dict):
-            return None, "Параметры сессии должны быть JSON-объектом"
-
-        for key in ("caido", "network", "proxy", "login"):
-            if key in req_flags:
-                val = req_flags[key]
-                if not isinstance(val, bool):
-                    return None, f"Поле {key} должно быть булевым"
-                new_flags[key] = val
-
-        if "require_apparmor" in req_flags and req_flags["require_apparmor"] is not None:
-            val = req_flags["require_apparmor"]
-            if not isinstance(val, bool):
-                return None, "Поле require_apparmor должно быть булевым"
-            new_flags["require_apparmor"] = val
-
-        if "bypass_permissions" in req_flags and req_flags["bypass_permissions"] is not None:
-            val = req_flags["bypass_permissions"]
-            if not isinstance(val, bool):
-                return None, "Поле bypass_permissions должно быть булевым"
-            new_flags["bypass_permissions"] = val
-
-        if "security" in req_flags:
-            sec = req_flags["security"]
-            if not isinstance(sec, str) or sec.strip() not in VALID_SECURITY_MODES:
-                return None, f"Неизвестный режим изоляции: {sec}"
-            new_flags["security"] = sec.strip()
-
-        cur_prov = str(cur_flags.get("provider") or "ollama").strip().lower()
-        if "provider" in req_flags and req_flags["provider"] is not None:
-            raw_prov = req_flags["provider"]
-            if not isinstance(raw_prov, str):
-                return None, "Поле provider должно быть строкой"
-            prov = raw_prov.strip().lower()
-            if prov not in VALID_PROVIDERS:
-                return None, f"Неизвестный провайдер: {prov}"
-            new_flags["provider"] = prov
-
-        provider_changed = str(new_flags.get("provider") or "ollama") != cur_prov
-        new_prov = str(new_flags.get("provider") or "ollama")
-        if provider_changed:
-            if "model" not in req_flags:
-                cur_model = str(cur_flags.get("model") or "").strip()
-                if cur_model != resolve_model(new_prov, ""):
-                    new_flags["model"] = ""
-            if "base_url" not in req_flags:
-                cur_url = str(cur_flags.get("base_url") or "").strip()
-                if cur_url and resolve_base_url(new_prov, cur_url) != resolve_base_url(
-                    new_prov, ""
-                ):
-                    new_flags["base_url"] = ""
-
-        if "model" in req_flags:
-            raw_model = req_flags["model"]
-            if raw_model is None:
-                model_val = ""
-            elif not isinstance(raw_model, str):
-                return None, "Поле model должно быть строкой"
-            else:
-                model_val = raw_model.strip()
-            if not validate_model_name(model_val):
-                return None, "Некорректное имя модели"
-            new_flags["model"] = model_val
-
-        if "base_url" in req_flags:
-            raw_url = req_flags["base_url"]
-            if raw_url is None:
-                url_val = ""
-            elif not isinstance(raw_url, str):
-                return None, "Поле base_url должно быть строкой"
-            else:
-                url_val = raw_url.strip()
-            if url_val and not validate_base_url(url_val):
-                return (
-                    None,
-                    "Некорректный Base URL (ожидается http:// или https:// без учётных данных)",
-                )
-            new_flags["base_url"] = url_val.rstrip("/") if url_val else ""
-
-        if new_flags.get("provider") not in VALID_PROVIDERS:
-            return None, f"Неизвестный провайдер: {new_flags.get('provider')}"
-        if new_flags.get("base_url") and not validate_base_url(
-            str(new_flags["base_url"])
-        ):
-            return (
-                None,
-                "Некорректный Base URL (ожидается http:// или https:// без учётных данных)",
-            )
-        return new_flags, None
+        return self._session_supervisor.validate_session_flags(cur_flags, req_flags)
 
     def start_session_with_status(
         self,
@@ -1308,122 +1006,9 @@ class AppController:
         *,
         confirm_base_url: bool = False,
     ) -> tuple[int, str | None]:
-        """Validate session flags, reconcile lifecycle, and return HTTP status + error."""
-        with self._lifecycle_lock:
-            if self._shutdown_event.is_set():
-                return 503, "Сервер завершает работу"
-
-            with self._lock:
-                if self._health["docker"].get("building"):
-                    return 409, "Дождитесь завершения сборки образа"
-                new_flags, err = self._validate_session_flags(
-                    self._session["flags"], req_flags
-                )
-                if err is not None or new_flags is None:
-                    return 400, err
-
-                prov = str(new_flags.get("provider") or "ollama")
-                new_url_raw = str(new_flags.get("base_url") or "").strip()
-                if new_url_raw:
-                    resolved_new = resolve_base_url(prov, new_url_raw)
-                    default_url = resolve_base_url(prov, "")
-                    cur_flags = self._session["flags"]
-                    cur_configured = (
-                        resolve_base_url(
-                            prov, str(cur_flags.get("base_url") or "").strip()
-                        )
-                        if cur_flags.get("provider") == prov
-                        and str(cur_flags.get("base_url") or "").strip()
-                        else ""
-                    )
-                    confirmed = bool(confirm_base_url) or (
-                        isinstance(req_flags, dict)
-                        and req_flags.get("confirm_base_url") is True
-                    )
-                    if (
-                        resolved_new != default_url
-                        and resolved_new != cur_configured
-                        and not confirmed
-                    ):
-                        return (
-                            400,
-                            "Требуется confirm_base_url=true для пользовательского Base URL",
-                        )
-
-            self._stop_session_under_lifecycle_lock(reset_status=False)
-
-            if self._shutdown_event.is_set():
-                return 503, "Сервер завершает работу"
-
-            with self._lock:
-                self._session_gen += 1
-                gen = self._session_gen
-                res = SessionResources(gen)
-                self._active_resources[gen] = res
-                self._pending_bypass_override = None
-
-                self._session["status"] = "starting"
-                self._session["phase"] = "idle"
-                self._session["flags"] = dict(new_flags)
-                self._session["effective_security"] = None
-                self._session["history_limit"] = history_limit_for_provider(
-                    str(new_flags.get("provider") or "ollama")
-                )
-                self._session["tools"] = []
-                self._session["mcp_servers"] = {}
-                self._session["history_bytes"] = 0
-                self._session["last_error"] = None
-                self._messages = []
-                self._streaming_msg_by_id.clear()
-                self._pending_approval = None
-                self._pending_args_by_id.clear()
-                self._scope["dirty_since_session"] = False
-                self._caido_token_cache = None
-
-                prov = str(new_flags.get("provider") or "ollama")
-                if prov in ("aimlapi", "openai") and self._staged_api_key:
-                    if prov not in self._api_key_overrides:
-                        self._api_key_overrides[prov] = self._staged_api_key
-                    self._staged_api_key = None
-                eff_key, key_source = self._effective_api_key_unlocked(prov)
-                resolved_url = resolve_base_url(prov, str(new_flags.get("base_url") or ""))
-                resolved_model = resolve_model(prov, str(new_flags.get("model") or ""))
-                prev_llm = dict(self._health.get("llm") or {})
-                changed_target = (
-                    prev_llm.get("provider") != prov
-                    or prev_llm.get("url") != redact_url_credentials(resolved_url)
-                )
-                keys_set, key_sources = self._llm_key_maps_unlocked()
-                prev_llm.update(
-                    {
-                        "provider": prov,
-                        "url": redact_url_credentials(resolved_url),
-                        "model": resolved_model,
-                        "api_key_set": bool(eff_key),
-                        "key_source": key_source,
-                        "api_keys_set": keys_set,
-                        "key_sources": key_sources,
-                    }
-                )
-                if changed_target:
-                    prev_llm["ok"] = False
-                    prev_llm["detail"] = "Проверка не выполнялась"
-                if prov == "aimlapi" and not eff_key:
-                    prev_llm["ok"] = False
-                    prev_llm["detail"] = "Не задан API-ключ AIMLAPI_API_KEY"
-                self._health["llm"] = prev_llm
-                self._state_seq += 1
-
-                t = threading.Thread(
-                    target=self._run_session_thread,
-                    args=(gen, res),
-                    daemon=True,
-                )
-                self._session_threads[gen] = t
-                self._emit_domain_unlocked("state")
-
-            t.start()
-            return 200, None
+        return self._session_supervisor.start_session_with_status(
+            req_flags, confirm_base_url=confirm_base_url
+        )
 
     def start_session(
         self,
@@ -1431,450 +1016,23 @@ class AppController:
         *,
         confirm_base_url: bool = False,
     ) -> tuple[bool, str | None]:
-        status, err = self.start_session_with_status(
+        return self._session_supervisor.start_session(
             req_flags, confirm_base_url=confirm_base_url
         )
-        return status == 200, err
 
     def _fail_session(self, gen: int, message: str) -> None:
-        with self._lock:
-            self._append_log_unlocked("session", f"Ошибка: {message}")
-            if gen != self._session_gen:
-                return
-            self._session["status"] = "error"
-            self._session["phase"] = "idle"
-            self._session["last_error"] = message
-            self._pending_approval = None
-            self._pending_bypass_override = None
-            self._pending_args_by_id.clear()
-            self._streaming_msg_by_id.clear()
-            self._finalize_streaming_messages_unlocked()
-            self._state_seq += 1
-            self._emit_domain_unlocked("state")
+        self._session_supervisor.fail_session(gen, message)
 
     def _redact_session_line(
         self, text: str, eff_key: str, extra_secrets: tuple[str, ...]
     ) -> str:
-        scrubbed = redact_secret(text, eff_key, extra_secrets=extra_secrets)
-        return self.redact_text(scrubbed)
+        return self._session_supervisor.redact_session_line(text, eff_key, extra_secrets)
 
     def _is_session_aborted(self, gen: int, res: SessionResources) -> bool:
-        with res._lock:
-            if res.aborted:
-                return True
-        with self._lock:
-            return gen != self._session_gen or self._shutdown_event.is_set()
+        return self._session_supervisor.is_session_aborted(gen, res)
 
     def _run_session_thread(self, gen: int, res: SessionResources) -> None:
-        stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
-        eff_key = ""
-        extra_secrets: tuple[str, ...] = ()
-
-        try:
-            with self._lock:
-                if gen != self._session_gen or self._shutdown_event.is_set():
-                    return
-                flags = dict(self._session["flags"])
-                extra_secrets = self._all_known_secrets_unlocked()
-
-            provider = str(flags.get("provider") or "ollama").strip().lower()
-            if provider not in VALID_PROVIDERS:
-                self._fail_session(gen, f"Неизвестный провайдер: {provider}")
-                return
-
-            eff_key, key_source = self._effective_api_key(provider)
-            if provider == "aimlapi" and key_source == "none":
-                self._fail_session(
-                    gen,
-                    "Не задан API-ключ AIMLAPI_API_KEY. Укажите ключ в панели «Провайдер и модель» или через переменную окружения AIMLAPI_API_KEY.",
-                )
-                return
-
-            try:
-                created_scope = ensure_scope_file(
-                    self.scope_path, self.base_dir / "SCOPE.md.example"
-                )
-            except OSError as exc:
-                self._fail_session(gen, str(exc))
-                return
-            if created_scope:
-                content, mtime_ns, size = self._stat_and_read_scope()
-                with self._lock:
-                    self._scope_mtime_ns = mtime_ns
-                    self._scope_size = size
-                    self._scope["content"] = content
-                    self._state_seq += 1
-                    self._emit_domain_unlocked("scope")
-
-            docker_probe = self._probe_docker()
-            with self._lock:
-                self._health["docker"] = docker_probe
-                self._state_seq += 1
-                self._emit_domain_unlocked("health")
-            if not docker_probe.get("ok"):
-                self._fail_session(
-                    gen, docker_probe.get("detail") or "Docker недоступен"
-                )
-                return
-
-            env_req_aa = (os.getenv("QWEN_REQUIRE_APPARMOR") or "").strip().lower() in (
-                "1",
-                "true",
-                "yes",
-                "on",
-            )
-            if (flags.get("require_apparmor") or env_req_aa) and (
-                not docker_probe.get("apparmor_loaded")
-                or not docker_probe.get("apparmor_enabled", True)
-                or self._resolve_security_mode(
-                    str(flags.get("security", "auto")),
-                    bool(docker_probe.get("apparmor_loaded")),
-                )
-                != "apparmor"
-            ):
-                self._fail_session(
-                    gen,
-                    "Профиль AppArmor 'qwen-browser' не загружен (режим require_apparmor). "
-                    "Выполните: sudo apparmor_parser -r -W qwen-browser.apparmor",
-                )
-                return
-
-            if flags.get("caido"):
-                token_exists = self.check_caido_token_exists(docker_probe)
-                if token_exists is not None:
-                    with self._lock:
-                        self._caido_token_cache = (
-                            token_exists,
-                            time.monotonic(),
-                            docker_probe.get("client_image"),
-                        )
-                if token_exists is False:
-                    self._fail_session(
-                        gen,
-                        "Токен Caido не найден в томе qwen-state. Выполните «Авторизация Caido» перед запуском с --caido.",
-                    )
-                    return
-
-            if self._is_session_aborted(gen, res):
-                return
-
-            vol_res = subprocess.run(
-                ["docker", "volume", "create"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if vol_res.returncode != 0:
-                err = (vol_res.stderr or vol_res.stdout or "volume create failed").strip()
-                self._fail_session(gen, f"Не удалось создать IPC том: {err}")
-                return
-            ipc_vol = vol_res.stdout.strip()
-            with res._lock:
-                if res.aborted:
-                    aborted_vol = ipc_vol
-                else:
-                    aborted_vol = ""
-                    res.ipc_volume = ipc_vol
-            if aborted_vol:
-                cleanup_session_resources(
-                    None, None, None, aborted_vol, log_fn=self.append_log
-                )
-                return
-
-            with self._lock:
-                if gen != self._session_gen or self._shutdown_event.is_set():
-                    return
-                self._ipc_volume = ipc_vol
-
-            net_mode = "bridge" if flags.get("network") else "none"
-            default_client_img, default_shell_img = resolve_runtime_images()
-            probe_single_img = str(docker_probe.get("image") or "")
-            if "+" in probe_single_img:
-                probe_single_img = ""
-            shell_image = str(
-                docker_probe.get("shell_image")
-                or probe_single_img
-                or default_shell_img
-            )
-            client_image = str(
-                docker_probe.get("client_image")
-                or probe_single_img
-                or default_client_img
-            )
-            if shell_image == IMAGE_NAME and client_image != IMAGE_NAME:
-                self.append_log(
-                    "session",
-                    f"Внимание: используется устаревший fallback-образ {IMAGE_NAME} для shell вместо {SHELL_IMAGE_NAME}.",
-                )
-            shell_name = f"qwen-ui-shell-{os.getpid()}-{gen}"
-            shell_cmd = build_shell_container_cmd(
-                shell_name=shell_name,
-                ipc_vol=ipc_vol,
-                net_mode=net_mode,
-                shell_image=shell_image,
-                base_dir=self.base_dir,
-            )
-
-            # Register deterministic container name BEFORE docker run so timeouts still clean up.
-            with res._lock:
-                if res.aborted:
-                    return
-                res.shell_cid = shell_name
-            with self._lock:
-                if gen != self._session_gen or self._shutdown_event.is_set():
-                    return
-                self._shell_cid = shell_name
-
-            shell_res = subprocess.run(
-                shell_cmd,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if shell_res.returncode != 0:
-                err = (shell_res.stderr or shell_res.stdout or "serve-shell failed").strip()
-                self._fail_session(gen, f"Ошибка запуска serve-shell: {err}")
-                return
-            shell_cid = shell_res.stdout.strip() or shell_name
-            with res._lock:
-                if res.aborted:
-                    aborted_shell = shell_cid
-                else:
-                    aborted_shell = ""
-                    res.shell_cid = shell_cid
-            if aborted_shell:
-                cleanup_session_resources(
-                    None, None, aborted_shell, None, log_fn=self.append_log
-                )
-                return
-
-            with self._lock:
-                if gen != self._session_gen or self._shutdown_event.is_set():
-                    return
-                self._shell_cid = shell_cid
-                # Re-read live flags right before spawning client (captures bypass toggle while starting).
-                live_flags = dict(self._session["flags"])
-                self._pending_bypass_override = None
-                key_override = (
-                    self._api_key_overrides.get(provider, "")
-                    if provider in ("aimlapi", "openai")
-                    else ""
-                )
-                extra_secrets = self._all_known_secrets_unlocked()
-
-            apparmor_loaded = bool(docker_probe.get("apparmor_loaded"))
-            if live_flags.get("login") and not live_flags.get("caido"):
-                prof_ok, prof_err = ensure_profiles_volume(client_image)
-                if not prof_ok:
-                    self._fail_session(
-                        gen,
-                        f"Не удалось подготовить том профилей браузера qwen-profiles: {prof_err}",
-                    )
-                    return
-
-            client_name = f"qwen-ui-client-{os.getpid()}-{gen}"
-            client_cmd = self.build_client_container_cmd(
-                client_name=client_name,
-                ipc_vol=ipc_vol,
-                flags=live_flags,
-                apparmor_loaded=apparmor_loaded,
-                apparmor_enabled=bool(docker_probe.get("apparmor_enabled", True)),
-                selinux_enforcing=bool(docker_probe.get("selinux", False)),
-                client_image=client_image,
-                pass_api_key_via_env=False,
-            )
-
-            eff_sec = self._resolve_security_mode(
-                str(live_flags.get("security", "auto")), apparmor_loaded
-            )
-            with self._lock:
-                if gen != self._session_gen or self._shutdown_event.is_set():
-                    return
-                self._session["effective_security"] = eff_sec
-                self._state_seq += 1
-                self._emit_domain_unlocked("session_status")
-
-            eff_model = resolve_model(provider, str(live_flags.get("model") or ""))
-            self.append_log(
-                "session",
-                f"Запуск контейнеров (провайдер={provider}, модель={eff_model}, изоляция={eff_sec}, сеть_bash={net_mode}, caido={live_flags.get('caido')}, proxy={live_flags.get('proxy')}, login={live_flags.get('login')})",
-            )
-
-            child_env = build_child_env(
-                provider=provider,
-                model=str(live_flags.get("model") or ""),
-                base_url=str(live_flags.get("base_url") or ""),
-                api_key_override=key_override,
-            )
-
-            with res._lock:
-                if res.aborted:
-                    return
-                res.client_name = client_name
-            with self._lock:
-                if gen != self._session_gen or self._shutdown_event.is_set():
-                    return
-            client_proc = subprocess.Popen(
-                client_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=child_env,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-            )
-            with res._lock:
-                if res.aborted:
-                    aborted_proc = client_proc
-                else:
-                    aborted_proc = None
-                    res.client_proc = client_proc
-            if aborted_proc is not None:
-                cleanup_session_resources(
-                    aborted_proc, client_name, None, None, log_fn=self.append_log
-                )
-                return
-            with self._lock:
-                if gen != self._session_gen or self._shutdown_event.is_set():
-                    return
-                self._client_proc = client_proc
-                self._client_name = client_name
-
-            sandbox_hint_logged = False
-
-            def _read_stderr() -> None:
-                nonlocal sandbox_hint_logged
-                assert client_proc.stderr is not None
-                try:
-                    for raw in client_proc.stderr:
-                        line = self._redact_session_line(
-                            strip_ansi(raw).rstrip("\r\n"),
-                            eff_key,
-                            extra_secrets,
-                        )
-                        if line:
-                            stderr_tail.append(line)
-                            self.append_log("client", line)
-                            low = line.lower()
-                            if (
-                                not sandbox_hint_logged
-                                and "credentials.cc" in low
-                                and "permission denied" in low
-                                and (self.base_dir / "qwen-browser.apparmor").is_file()
-                            ):
-                                sandbox_hint_logged = True
-                                self.append_log(
-                                    "session",
-                                    f"Chromium: ошибка песочницы (credentials.cc Permission denied). {self._sandbox_recovery_hint(eff_sec)}",
-                                )
-                except (OSError, ValueError):
-                    # Pipe closed concurrently during stop_session/shutdown teardown.
-                    pass
-
-            err_thread = threading.Thread(target=_read_stderr, daemon=True)
-            err_thread.start()
-
-            assert client_proc.stdout is not None
-            try:
-                for raw_line in client_proc.stdout:
-                    with self._lock:
-                        if gen != self._session_gen or self._shutdown_event.is_set():
-                            break
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        self.append_log(
-                            "client",
-                            self._redact_session_line(line, eff_key, extra_secrets),
-                        )
-                        continue
-                    if isinstance(event, dict) and "event" in event:
-                        self._handle_rpc_event(gen, event)
-                    else:
-                        self.append_log(
-                            "client",
-                            self._redact_session_line(line, eff_key, extra_secrets),
-                        )
-            except (OSError, ValueError):
-                with self._lock:
-                    tearing_down = (
-                        gen != self._session_gen or self._shutdown_event.is_set()
-                    )
-                if not tearing_down:
-                    raise
-
-            rc = client_proc.wait()
-            err_thread.join(timeout=1.5)
-
-            with self._lock:
-                still_current = (
-                    gen == self._session_gen and not self._shutdown_event.is_set()
-                )
-                was_starting = self._session["status"] == "starting"
-            if still_current:
-                if rc != 0 or was_starting:
-                    tail_list = list(stderr_tail)
-                    tail_txt = "; ".join(tail_list[-3:])
-                    tail_lower = "\n".join(tail_list).lower()
-                    if eff_sec == "apparmor" and "apparmor" in tail_lower:
-                        with self._lock:
-                            self._docker_apparmor_ok = False
-                    msg = f"Контейнер клиента завершился (код {rc})"
-                    if tail_txt:
-                        msg = f"{msg}: {tail_txt}"
-                    if (
-                        (
-                            "apparmor" in tail_lower
-                            or (
-                                "credentials.cc" in tail_lower
-                                and "permission denied" in tail_lower
-                            )
-                        )
-                        and (self.base_dir / "qwen-browser.apparmor").is_file()
-                    ):
-                        msg = f"{msg} ({self._sandbox_recovery_hint(eff_sec)})"
-                    self._fail_session(gen, msg)
-                else:
-                    with self._lock:
-                        if gen == self._session_gen:
-                            self._session["status"] = "stopped"
-                            self._session["phase"] = "idle"
-                            self._session["effective_security"] = None
-                            self._pending_approval = None
-                            self._pending_args_by_id.clear()
-                            self._streaming_msg_by_id.clear()
-                            self._finalize_streaming_messages_unlocked()
-                            self._state_seq += 1
-                            self._append_log_unlocked(
-                                "session", "Контейнер клиента завершил работу."
-                            )
-                            self._emit_domain_unlocked("state")
-        except Exception as exc:
-            self._fail_session(
-                gen,
-                f"Сбой супервизора: {self._redact_session_line(str(exc), eff_key, extra_secrets)}",
-            )
-        finally:
-            with self._lock:
-                if self._client_proc is res.client_proc:
-                    self._client_proc = None
-                if self._client_name == res.client_name:
-                    self._client_name = None
-                if self._shell_cid == res.shell_cid:
-                    self._shell_cid = None
-                if self._ipc_volume == res.ipc_volume:
-                    self._ipc_volume = None
-            res.cleanup_once(log_fn=self.append_log)
-            with self._lock:
-                self._active_resources.pop(gen, None)
-                self._session_threads.pop(gen, None)
+        self._session_supervisor.run_session_thread(gen, res)
 
     @staticmethod
     def _new_assistant_message(
@@ -2185,6 +1343,7 @@ class AppController:
         if self._shutdown_event.is_set():
             return
         self._shutdown_event.set()
+        self._assessment_cancel_event.set()
         self._caido_login_runner.stop()
         self._build_runner.shutdown()
         with self._lifecycle_lock:

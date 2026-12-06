@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
-import ipaddress
 import json
 import re
 import secrets
+import threading
 import time
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
+
+from qwen_common import is_loopback_host
+
+from .http_client import NoRedirectHandler, build_safe_opener
 
 
 SCENARIOS = ("headers", "cors", "reflection", "redirect", "sql_error", "header_injection", "template", "trace")
@@ -19,6 +23,9 @@ PARAMETER_SCENARIOS = {"reflection", "redirect", "sql_error", "header_injection"
 MAX_RESPONSE_BYTES = 128 * 1024
 MAX_URL_LENGTH = 2048
 MAX_REQUEST_BYTES = 16 * 1024
+DEFAULT_REQUEST_DEADLINE_SECONDS = 10.0
+DEFAULT_ASSESSMENT_DEADLINE_SECONDS = 30.0
+_MAX_DETAIL_CHARS = 240
 
 
 class AssessmentInputError(ValueError):
@@ -29,16 +36,22 @@ class ResponseTooLarge(ValueError):
     pass
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, message, headers, new_url):
-        return None
+class AssessmentCancelled(RuntimeError):
+    pass
+
+
+class AssessmentTimedOut(TimeoutError):
+    pass
+
+
+_NoRedirect = NoRedirectHandler
 
 
 @contextmanager
 def _opener():
-    # urllib adds HTTP(S) handlers automatically. An empty ProxyHandler also
-    # prevents environment proxy variables from changing the destination.
-    yield build_opener(ProxyHandler({}), _NoRedirect())
+    # urllib adds HTTP(S) handlers automatically while build_safe_opener disables
+    # environment proxy variables and prevents HTTP redirects from being followed.
+    yield build_safe_opener(raise_on_redirect=False)
 
 
 def _url(raw: str):
@@ -79,23 +92,41 @@ def _private_header(value, name: str) -> str:
 
 def _origin(parsed) -> tuple[str, str, int]:
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    return parsed.scheme, parsed.hostname.lower(), port
+    return parsed.scheme, (parsed.hostname or "").lower().rstrip("."), port
 
 
 def _safe_path(path: str) -> bool:
-    # Reject traversal after repeated URL decoding; downstream proxies and
-    # frameworks may normalize or decode paths again before routing.
+    # Reject traversal (including matrix `;` path parameters) after repeated URL decoding;
+    # downstream proxies and frameworks may normalize or decode paths again before routing.
     decoded = path
     for _ in range(4):
-        if "\\" in decoded or any(part in (".", "..") for part in decoded.split("/")):
+        if "\\" in decoded or any(
+            part.split(";", 1)[0] in (".", "..") for part in decoded.split("/")
+        ):
             return False
         next_path = unquote(decoded)
         if next_path == decoded:
             return True
         decoded = next_path
-    return "%" not in decoded and "\\" not in decoded and not any(
-        part in (".", "..") for part in decoded.split("/")
+    return (
+        "%" not in decoded
+        and "\\" not in decoded
+        and not any(part.split(";", 1)[0] in (".", "..") for part in decoded.split("/"))
     )
+
+
+def _query_matches_scope(target_query: str, entry_query: str) -> bool:
+    if not entry_query:
+        return True
+    entry_pairs = parse_qsl(entry_query, keep_blank_values=True)
+    target_pairs = parse_qsl(target_query, keep_blank_values=True)
+    remaining = list(target_pairs)
+    for pair in entry_pairs:
+        try:
+            remaining.remove(pair)
+        except ValueError:
+            return False
+    return True
 
 
 def _in_scope(target, scope_text: str) -> bool:
@@ -121,8 +152,10 @@ def _in_scope(target, scope_text: str) -> bool:
         path = target.path or "/"
         if not _safe_path(base):
             continue
-        if _origin(target) == _origin(entry) and (
-            path == base or base == "/" or path.startswith(base.rstrip("/") + "/")
+        if (
+            _origin(target) == _origin(entry)
+            and (path == base or base == "/" or path.startswith(base.rstrip("/") + "/"))
+            and _query_matches_scope(target.query, entry.query)
         ):
             allowed = True
     return allowed
@@ -139,6 +172,30 @@ def _mutate_query(url: str, parameter: str, value: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(pairs), ""))
 
 
+def _normalize_host_header(raw_host: str, scheme: str) -> tuple[str, int] | None:
+    cleaned = str(raw_host or "").strip()
+    if not cleaned:
+        return None
+    try:
+        hp = urlsplit(f"//{cleaned}")
+        port = hp.port
+    except ValueError:
+        return None
+    if (
+        not hp.hostname
+        or hp.username is not None
+        or hp.password is not None
+        or hp.path
+        or hp.query
+        or hp.fragment
+    ):
+        return None
+    if port is not None and port < 1:
+        return None
+    eff_port = port or (443 if scheme == "https" else 80)
+    return hp.hostname.lower().rstrip("."), eff_port
+
+
 def _request_template(data: dict, parsed) -> tuple[str, str, str, str, str, str, dict]:
     """Validate a copied request or a typed GET/POST request template."""
     method = data.get("request_method", "GET")
@@ -152,10 +209,15 @@ def _request_template(data: dict, parsed) -> tuple[str, str, str, str, str, str,
     if raw:
         if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_REQUEST_BYTES or "\x00" in raw:
             raise AssessmentInputError("Скопированный запрос должен быть текстом до 16 КиБ.")
-        head, separator, body = raw.replace("\r\n", "\n").partition("\n\n")
+        idx_crlf = raw.find("\r\n\r\n")
+        idx_lf = raw.find("\n\n")
+        if idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf):
+            head, separator, body = raw.partition("\r\n\r\n")
+        else:
+            head, separator, body = raw.partition("\n\n")
         if not separator:
             raise AssessmentInputError("В скопированном запросе нужна пустая строка перед телом.")
-        lines = head.split("\n")
+        lines = head.replace("\r\n", "\n").split("\n")
         first = re.fullmatch(r"(GET|POST) (\S+) HTTP/1\.[01]", lines[0])
         if not first:
             raise AssessmentInputError("Поддерживаются только GET и POST в формате HTTP/1.x.")
@@ -173,7 +235,8 @@ def _request_template(data: dict, parsed) -> tuple[str, str, str, str, str, str,
             if key in fields or any(ord(char) < 32 for char in value):
                 raise AssessmentInputError("Повторяющийся или некорректный HTTP-заголовок.")
             fields[key] = value
-        if fields.get("host", "").lower() != parsed.netloc.lower():
+        target_scheme, target_host, target_port = _origin(parsed)
+        if _normalize_host_header(fields.get("host", ""), target_scheme) != (target_host, target_port):
             raise AssessmentInputError("Host скопированного запроса должен совпадать с URL цели.")
         if "transfer-encoding" in fields:
             raise AssessmentInputError("Transfer-Encoding не поддерживается.")
@@ -223,11 +286,7 @@ def _request_template(data: dict, parsed) -> tuple[str, str, str, str, str, str,
     authorization = _private_header(authorization, "Authorization")
     cookie = _private_header(cookie, "Cookie")
     if authorization or cookie or "x-csrf-token" in replay_headers:
-        try:
-            loopback = ipaddress.ip_address(parsed.hostname).is_loopback
-        except ValueError:
-            loopback = parsed.hostname.lower() == "localhost"
-        if parsed.scheme != "https" and not loopback:
+        if parsed.scheme != "https" and not is_loopback_host(parsed.hostname):
             raise AssessmentInputError("Учётные данные можно отправлять только по HTTPS или на loopback-адрес.")
     return method, location, body, content_type, authorization, cookie, replay_headers
 
@@ -260,6 +319,35 @@ def _delay(data: dict) -> int:
     return value
 
 
+def _sleep_bounded(
+    delay_ms: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    overall_deadline: float | None = None,
+) -> None:
+    wait_s = max(0.0, delay_ms / 1000)
+    if cancel_event is not None and cancel_event.is_set():
+        raise AssessmentCancelled("Проверка отменена")
+    if overall_deadline is not None:
+        remaining = overall_deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssessmentTimedOut("Превышен общий лимит времени проверки")
+        wait_s = min(wait_s, remaining)
+    if cancel_event is not None:
+        if cancel_event.wait(wait_s):
+            raise AssessmentCancelled("Проверка отменена")
+    elif delay_ms:
+        time.sleep(wait_s)
+    if overall_deadline is not None and time.monotonic() > overall_deadline:
+        raise AssessmentTimedOut("Превышен общий лимит времени проверки")
+
+
+def _format_fetch_error(exc: Exception) -> str:
+    if isinstance(exc, (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut)):
+        return str(exc)[:_MAX_DETAIL_CHARS]
+    return f"Ошибка запроса: {type(exc).__name__}"[:_MAX_DETAIL_CHARS]
+
+
 def _fetch(
     client,
     url: str,
@@ -268,10 +356,23 @@ def _fetch(
     *,
     read_body: bool = True,
     body: bytes | None = None,
+    request_deadline: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+    overall_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ):
+    if cancel_event is not None and cancel_event.is_set():
+        raise AssessmentCancelled("Проверка отменена")
+    started = time.monotonic()
+    effective_deadline = started + max(0.01, float(request_deadline))
+    if overall_deadline is not None:
+        effective_deadline = min(effective_deadline, overall_deadline)
+    remaining = effective_deadline - started
+    if remaining <= 0:
+        raise AssessmentTimedOut("Превышен лимит времени проверки")
+    sock_timeout = 5.0 if remaining >= 5.0 else max(0.05, remaining)
     request = Request(url, data=body, headers=headers or {}, method=method)
     try:
-        response = client.open(request, timeout=5.0)
+        response = client.open(request, timeout=sock_timeout)
     except HTTPError as exc:
         # A redirect or 4xx/5xx response is still evidence for a scenario.
         response = exc
@@ -279,6 +380,10 @@ def _fetch(
         chunks = bytearray()
         if read_body:
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise AssessmentCancelled("Проверка отменена")
+                if time.monotonic() > effective_deadline:
+                    raise AssessmentTimedOut("Превышен лимит времени ответа цели")
                 chunk = response.read(8192)
                 if not chunk:
                     break
@@ -300,7 +405,14 @@ def _finding(
     }
 
 
-def run_assessment(data: dict, scope_text: str) -> dict:
+def run_assessment(
+    data: dict,
+    scope_text: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline_seconds: float = DEFAULT_ASSESSMENT_DEADLINE_SECONDS,
+    request_deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+) -> dict:
     """Run selected low-impact checks, with at most eight requests to one scoped URL."""
     url = data.get("url")
     parsed = _url(url)
@@ -334,15 +446,25 @@ def run_assessment(data: dict, scope_text: str) -> dict:
     if method == "POST":
         _mutate_body(request_body_template, location, parameter, "")
 
+    overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
     results: list[dict] = []
     findings: list[dict] = []
     requests = 0
     probe_id = secrets.token_hex(8)
     path = parsed.path or "/"
+    aborted_detail = ""
     with _opener() as client:
         def fetch(target, request_method=None, headers=None, *, read_body=True, body=None):
             if requests > 1:
-                time.sleep(delay / 1000)
+                _sleep_bounded(
+                    delay,
+                    cancel_event=cancel_event,
+                    overall_deadline=overall_deadline,
+                )
+            elif cancel_event is not None and cancel_event.is_set():
+                raise AssessmentCancelled("Проверка отменена")
+            elif time.monotonic() > overall_deadline:
+                raise AssessmentTimedOut("Превышен общий лимит времени проверки")
             request_method = request_method or method
             request_headers = {}
             if request_method not in ("OPTIONS", "TRACE"):
@@ -356,7 +478,15 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 request_headers["Content-Type"] = content_type
                 body = request_body_template.encode() if body is None else body
             return _fetch(
-                client, target, request_method, request_headers, read_body=read_body, body=body
+                client,
+                target,
+                request_method,
+                request_headers,
+                read_body=read_body,
+                body=body,
+                request_deadline=request_deadline_seconds,
+                overall_deadline=overall_deadline,
+                cancel_event=cancel_event,
             )
 
         baseline = None
@@ -369,14 +499,24 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                     item in scenarios for item in ("reflection", "sql_error", "template")
                 )
                 baseline = fetch(url, read_body=needs_body)
+            except (AssessmentCancelled, AssessmentTimedOut) as exc:
+                aborted_detail = _format_fetch_error(exc)
+                baseline_error = aborted_detail
             except (OSError, ValueError) as exc:
-                baseline_error = (
-                    str(exc)
-                    if isinstance(exc, ResponseTooLarge)
-                    else f"Ошибка запроса: {type(exc).__name__}"
-                )
+                baseline_error = _format_fetch_error(exc)
 
         for scenario in scenarios:
+            if aborted_detail:
+                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
+                continue
+            if cancel_event is not None and cancel_event.is_set():
+                aborted_detail = "Проверка отменена"
+                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
+                continue
+            if time.monotonic() > overall_deadline:
+                aborted_detail = "Превышен общий лимит времени проверки"
+                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
+                continue
             if scenario in baseline_scenarios and baseline is None:
                 results.append({"scenario": scenario, "status": "error", "detail": baseline_error})
                 continue
@@ -385,7 +525,13 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                 if scenario == "headers":
                     status, headers, _ = baseline
                     if status < 400 and "text/html" in headers.get("content-type", "").lower():
-                        if not headers.get("content-security-policy"):
+                        raw_csp = (
+                            headers.get_all("content-security-policy")
+                            if hasattr(headers, "get_all")
+                            else ([headers.get("content-security-policy")] if headers.get("content-security-policy") else [])
+                        )
+                        csp_values = [str(v).lower() for v in (raw_csp or []) if str(v).strip()]
+                        if not csp_values:
                             findings.append(_finding(
                                 "active.csp", "medium", "HTML без Content Security Policy",
                                 f"GET {path}: HTTP {status}; заголовок Content-Security-Policy отсутствует.",
@@ -393,7 +539,7 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                             ))
                         if (
                             not headers.get("x-frame-options")
-                            and "frame-ancestors" not in headers.get("content-security-policy", "")
+                            and not any("frame-ancestors" in v for v in csp_values)
                         ):
                             findings.append(_finding(
                                 "active.frame", "low", "HTML можно встраивать без ограничений",
@@ -454,7 +600,17 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                     status, headers, _ = fetch(
                         target, read_body=False, body=payload
                     )
-                    if status in (301, 302, 303, 307, 308) and headers.get("location", "").startswith(destination):
+                    loc_val = headers.get("location", "").strip()
+                    try:
+                        loc_parsed = urlsplit(loc_val) if loc_val else None
+                    except ValueError:
+                        loc_parsed = None
+                    if (
+                        status in (301, 302, 303, 307, 308)
+                        and loc_parsed is not None
+                        and loc_parsed.scheme.lower() == "https"
+                        and (loc_parsed.hostname or "").lower() == f"audit-{probe_id}.invalid"
+                    ):
                         findings.append(_finding(
                             "active.redirect", "medium", "Возможен открытый редирект",
                             f"{method} {path} {location}:{parameter}=<пробный URL>: HTTP {status}; Location указывает на внешний пробный адрес. Переход не выполнялся.",
@@ -473,7 +629,7 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                         "psycopg2.errors", "postgresql error", "mysql syntax",
                         "ora-01756", "unclosed quotation mark",
                     )
-                    if status >= 400 and any(
+                    if any(
                         term in probe_text.lower() and term not in baseline_text.lower()
                         for term in errors
                     ):
@@ -537,62 +693,145 @@ def run_assessment(data: dict, scope_text: str) -> dict:
                     "status": "finding" if len(findings) > before else "clear",
                     "detail": f"Находок: {len(findings) - before}",
                 })
+            except (AssessmentCancelled, AssessmentTimedOut) as exc:
+                aborted_detail = _format_fetch_error(exc)
+                results.append({"scenario": scenario, "status": "error", "detail": aborted_detail})
             except (OSError, ValueError) as exc:
-                detail = (
-                    str(exc)
-                    if isinstance(exc, ResponseTooLarge)
-                    else f"Ошибка запроса: {type(exc).__name__}"
-                )
-                results.append({"scenario": scenario, "status": "error", "detail": detail})
+                results.append({"scenario": scenario, "status": "error", "detail": _format_fetch_error(exc)})
     return {"results": results, "findings": findings, "requests": requests}
 
 
-def run_access_comparison(data: dict, scope_text: str) -> dict:
+def run_access_comparison(
+    data: dict,
+    scope_text: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline_seconds: float = DEFAULT_ASSESSMENT_DEADLINE_SECONDS,
+    request_deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+) -> dict:
     """Compare a resource as its owner and an independent account."""
     url = data.get("url")
     parsed = _url(url)
     if not _in_scope(parsed, scope_text):
         raise AssessmentInputError("URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md.")
     delay = _delay(data)
-    credentials = []
+    templates: list[dict] = []
     for label in ("owner", "other"):
         account = data.get(label)
         if not isinstance(account, dict):
             raise AssessmentInputError("Укажите две учётные записи.")
-        _, _, _, _, authorization, cookie, _ = _request_template(account, parsed)
+        merged_account = dict(account)
+        if not merged_account.get("raw_request") and "request_method" not in merged_account:
+            for shared_key in ("request_method", "parameter_location", "body", "content_type"):
+                if shared_key in data and shared_key not in merged_account:
+                    merged_account[shared_key] = data[shared_key]
+        method, location, body_str, content_type, authorization, cookie, replay_headers = _request_template(
+            merged_account, parsed
+        )
         if not authorization and not cookie:
             raise AssessmentInputError(f"Для {label} укажите Authorization или Cookie.")
-        credentials.append((authorization, cookie))
-    if credentials[0] == credentials[1]:
+        templates.append(
+            {
+                "method": method,
+                "location": location,
+                "body": body_str,
+                "content_type": content_type,
+                "authorization": authorization,
+                "cookie": cookie,
+                "replay_headers": replay_headers,
+            }
+        )
+    if (templates[0]["authorization"], templates[0]["cookie"]) == (
+        templates[1]["authorization"],
+        templates[1]["cookie"],
+    ):
         raise AssessmentInputError("Для сравнения нужны разные учётные данные.")
+
+    overall_deadline = time.monotonic() + max(0.05, float(deadline_seconds))
     observations = []
+    requests_made = 0
     with _opener() as client:
-        for index, (authorization, cookie) in enumerate(credentials):
-            if index and delay:
-                time.sleep(delay / 1000)
-            headers = {}
-            if authorization:
-                headers["Authorization"] = authorization
-            if cookie:
-                headers["Cookie"] = cookie
+        for index, tmpl in enumerate(templates):
             try:
-                status, _, body = _fetch(client, url, headers=headers)
-            except (OSError, ValueError) as exc:
-                raise AssessmentInputError(f"Ошибка запроса {index + 1}: {type(exc).__name__}.") from exc
-            observations.append({"status": status, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+                if index:
+                    _sleep_bounded(
+                        delay,
+                        cancel_event=cancel_event,
+                        overall_deadline=overall_deadline,
+                    )
+                elif cancel_event is not None and cancel_event.is_set():
+                    raise AssessmentCancelled("Проверка отменена")
+                elif time.monotonic() > overall_deadline:
+                    raise AssessmentTimedOut("Превышен общий лимит времени проверки")
+            except (AssessmentCancelled, AssessmentTimedOut) as exc:
+                detail = f"Ошибка запроса {index + 1}: {str(exc)}"[:_MAX_DETAIL_CHARS]
+                return {
+                    "results": [{"scenario": "access", "status": "error", "detail": detail}],
+                    "findings": [],
+                    "requests": requests_made,
+                    "comparison": observations,
+                }
+
+            headers = dict(tmpl["replay_headers"])
+            if tmpl["authorization"]:
+                headers["Authorization"] = tmpl["authorization"]
+            if tmpl["cookie"]:
+                headers["Cookie"] = tmpl["cookie"]
+            req_body: bytes | None = None
+            if tmpl["method"] == "POST":
+                headers["Content-Type"] = tmpl["content_type"]
+                req_body = tmpl["body"].encode("utf-8")
+
+            requests_made += 1
+            try:
+                status, _, resp_body = _fetch(
+                    client,
+                    url,
+                    method=tmpl["method"],
+                    headers=headers,
+                    body=req_body,
+                    request_deadline=request_deadline_seconds,
+                    overall_deadline=overall_deadline,
+                    cancel_event=cancel_event,
+                )
+            except (OSError, ValueError, AssessmentCancelled, AssessmentTimedOut) as exc:
+                reason = (
+                    str(exc)
+                    if isinstance(exc, (ResponseTooLarge, AssessmentCancelled, AssessmentTimedOut))
+                    else type(exc).__name__
+                )
+                detail = f"Ошибка запроса {index + 1}: {reason}."[:_MAX_DETAIL_CHARS]
+                return {
+                    "results": [{"scenario": "access", "status": "error", "detail": detail}],
+                    "findings": [],
+                    "requests": requests_made,
+                    "comparison": observations,
+                }
+            observations.append(
+                {
+                    "status": status,
+                    "bytes": len(resp_body),
+                    "sha256": hashlib.sha256(resp_body).hexdigest(),
+                }
+            )
     same = observations[0]["sha256"] == observations[1]["sha256"]
     accessible = all(200 <= item["status"] < 300 for item in observations)
     findings = []
     if accessible and same and observations[0]["bytes"]:
+        method_label = (
+            templates[0]["method"]
+            if templates[0]["method"] == templates[1]["method"]
+            else f"{templates[0]['method']}/{templates[1]['method']}"
+        )
         findings.append(_finding(
             "active.access-comparison", "medium", "Обе учётные записи получают одинаковый объект",
-            f"GET {parsed.path or '/'}: обе сессии получили HTTP 2xx и одинаковый SHA-256 тела. Проверьте, является ли объект приватным для владельца.",
+            f"{method_label} {parsed.path or '/'}: обе сессии получили HTTP 2xx и одинаковый SHA-256 тела. Проверьте, является ли объект приватным для владельца.",
             "Проверьте авторизацию на уровне объекта и подтвердите доступ с независимых учётных записей.",
         ))
     return {
         "results": [{"scenario": "access", "status": "finding" if findings else "clear",
                      "detail": f"Владелец: HTTP {observations[0]['status']}, {observations[0]['bytes']} байт; "
                                f"вторая запись: HTTP {observations[1]['status']}, {observations[1]['bytes']} байт; "
-                               f"SHA-256 {'совпали' if same else 'различаются'}"}],
-        "findings": findings, "requests": 2, "comparison": observations,
+                               f"SHA-256 {'совпали' if same else 'различаются'}"[:_MAX_DETAIL_CHARS]}],
+        "findings": findings, "requests": requests_made, "comparison": observations,
     }
