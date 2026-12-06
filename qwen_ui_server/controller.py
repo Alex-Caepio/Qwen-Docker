@@ -67,6 +67,7 @@ from .llm_probe import (
     probe_llm,
     probe_ollama,
 )
+from .assessment_runner import AssessmentInputError, run_assessment
 
 
 class AppController:
@@ -94,6 +95,7 @@ class AppController:
         self._lock = threading.RLock()
         self._sub_lock = threading.Lock()
         self._rpc_write_lock = threading.Lock()
+        self._assessment_lock = threading.Lock()
         self._subscribers: set[queue.Queue] = set()
         self._shutdown_event = threading.Event()
         self._api_key_override: str | None = None
@@ -290,6 +292,19 @@ class AppController:
             if val:
                 secrets_list.append(val)
         return tuple(secrets_list)
+
+    def run_http_assessment(self, body: dict) -> tuple[int, dict]:
+        """Run bounded checks using the current on-disk scope, one run at a time."""
+        if not self._assessment_lock.acquire(blocking=False):
+            return 409, {"error": "Другая проверка уже выполняется."}
+        try:
+            try:
+                result = run_assessment(body, read_scope_safe(self.scope_path))
+            except AssessmentInputError as exc:
+                return 400, {"error": str(exc)}
+            return 200, result
+        finally:
+            self._assessment_lock.release()
 
     # ------------------------------------------------------------------
     # Scope disk caching & state snapshot / SSE pub/sub

@@ -25,9 +25,14 @@
     docker: ["Конфигурация контейнера", "Вставьте JSON с информацией о контейнере из docker inspect."],
     dependencies: ["Зависимости Node.js", "Вставьте package.json. Проверка оценивает настройки зависимостей без сверки с базой CVE."],
     source: ["Исходный код Python", "Вставьте содержимое .py. Совпадения по шаблонам требуют ручной проверки."],
+    active: ["Целевая HTTP-проверка", ""],
   };
   const SOURCES = { ...Object.fromEntries(Object.entries(CHECKS).map(([kind, [label]]) => [kind, label])),
     sarif: "SARIF", manual: "Ручная проверка" };
+  const ACTIVE_SCENARIOS = {
+    headers: "Заголовки защиты", cors: "CORS", reflection: "Отражение HTML",
+    redirect: "Открытый редирект", sql_error: "Ошибка SQL",
+  };
   const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 
   const el = (name) => document.getElementById(`assessment-${name}`);
@@ -82,10 +87,17 @@
     });
     const checks = data.checks.map((item) => {
       if (!object(item)) invalid();
-      const { assetId, kind, at, count } = item;
+      const { assetId, kind, at, count, summary = "", outcomes = [] } = item;
       if (!assetIds.has(assetId) || !has(CHECKS, kind) || !validDate(at) ||
-        !Number.isInteger(count) || count < 0 || count > MAX_FINDINGS) invalid();
-      return { assetId, kind, at, count };
+        !Number.isInteger(count) || count < 0 || count > MAX_FINDINGS ||
+        !validText(summary, 300) || !Array.isArray(outcomes) || outcomes.length > 5 ||
+        (kind !== "active" && outcomes.length > 0)) invalid();
+      const safeOutcomes = outcomes.map((result) => {
+        if (!object(result) || !has(ACTIVE_SCENARIOS, result.scenario) ||
+          !["finding", "clear", "error"].includes(result.status) || !validText(result.detail, 240)) invalid();
+        return { scenario: result.scenario, status: result.status, detail: result.detail };
+      });
+      return { assetId, kind, at, count, summary, outcomes: safeOutcomes };
     });
     return { version: 1, assets, findings, checks };
   }
@@ -106,9 +118,13 @@
     artifactRevision += 1;
     artifact.value = "";
     artifactFile.value = "";
+    const selected = report.assets.find(({ id }) => id === next);
+    el("active-url").value = /^https?:\/\//i.test(selected?.name || "") ? selected.name : "";
+    el("active-parameter").value = "";
     el("finding-form").reset();
     el("manual").open = false;
-    for (const target of ["check", "manual", "import"]) message(target);
+    el("active-results").replaceChildren();
+    for (const target of ["check", "manual", "import", "active"]) message(target);
   }
 
   function render() {
@@ -120,6 +136,7 @@
     el("scope-note").hidden = !asset?.scope;
     el("scope-note").textContent = asset?.scope || "";
     el("check-fields").disabled = !asset;
+    el("active-fields").disabled = !asset;
     el("manual").hidden = !asset;
     el("import").disabled = !asset;
     el("export").disabled = report.assets.length === 0;
@@ -132,9 +149,19 @@
     el("findings-empty").textContent = asset ? "Находок пока нет." : "Сначала добавьте актив.";
 
     const checks = report.checks.filter((item) => item.assetId === assetId).reverse();
-    el("history").replaceChildren(...checks.map(({ kind, count, at }) => {
+    el("history").replaceChildren(...checks.map(({ kind, count, at, summary, outcomes = [] }) => {
       const row = document.createElement("li");
-      row.textContent = `${dateFormat.format(new Date(at))} · ${CHECKS[kind][0]} · Срабатываний: ${count}`;
+      row.textContent = `${dateFormat.format(new Date(at))} · ${CHECKS[kind][0]} · Срабатываний: ${count}${summary ? ` · ${summary}` : ""}`;
+      if (outcomes.length) {
+        const details = document.createElement("ul");
+        for (const result of outcomes) {
+          const item = document.createElement("li");
+          const status = { finding: "находка", clear: "без срабатываний", error: "ошибка" }[result.status];
+          item.textContent = `${ACTIVE_SCENARIOS[result.scenario]}: ${status}${result.status === "error" ? ` · ${result.detail}` : ""}`;
+          details.append(item);
+        }
+        row.append(details);
+      }
       return row;
     }));
     el("history-empty").hidden = checks.length > 0;
@@ -248,6 +275,7 @@
   } catch {
     message("report", "Не удалось открыть сохранённый черновик. Можно открыть ранее скачанный отчёт.", true);
   }
+  selectAsset(assetId);
   render();
 
   el("asset-form").addEventListener("submit", (event) => {
@@ -271,6 +299,57 @@
     message("scope");
     save();
     render();
+  });
+  el("active-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!assetId) return;
+    const form = event.currentTarget;
+    const targetAssetId = assetId;
+    const targetReport = report;
+    const url = el("active-url").value.trim();
+    const parameter = el("active-parameter").value.trim();
+    const scenarios = [...form.querySelectorAll('input[name="scenario"]:checked')].map((node) => node.value);
+    if (!scenarios.length) return message("active", "Выберите хотя бы один сценарий.", true);
+    if (report.checks.length >= MAX_CHECKS) return message("active", `Отчёт вмещает до ${MAX_CHECKS} проверок.`, true);
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    message("active", "Проверка выполняется…");
+    try {
+      const stateResponse = await fetch("/api/state", { credentials: "same-origin" });
+      if (!stateResponse.ok) throw new Error("Не удалось получить токен сессии. Откройте рабочую область по ссылке запуска.");
+      const state = await stateResponse.json();
+      const response = await fetch("/api/assessment/run", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Qwen-CSRF": state.csrf_token },
+        body: JSON.stringify({ url, parameter, scenarios }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `Ошибка HTTP ${response.status}`);
+      if (targetReport !== report) return;
+      const added = addFindings(result.findings, targetAssetId, "active");
+      const target = new URL(url);
+      const summary = `${target.origin}${target.pathname}`.slice(0, 170) +
+        `; ${scenarios.map((item) => ACTIVE_SCENARIOS[item]).join(", ").slice(0, 100)}; запросов: ${result.requests}`;
+      report.checks.push({
+        assetId: targetAssetId, kind: "active", at: new Date().toISOString(),
+        count: result.findings.length, summary, outcomes: result.results,
+      });
+      if (targetAssetId === assetId) {
+        el("active-results").replaceChildren(...result.results.map(({ scenario, status, detail }) => {
+          const row = document.createElement("li");
+          const statusText = { finding: "находка", clear: "без срабатываний", error: "ошибка" }[status] || status;
+          row.textContent = `${ACTIVE_SCENARIOS[scenario]}: ${statusText}. ${detail}`;
+          return row;
+        }));
+        message("active", `Запросов: ${result.requests}. Срабатываний: ${result.findings.length}. Новых находок: ${added}.`);
+      }
+      save();
+      render();
+    } catch (error) {
+      if (targetReport === report) message("active", error.message, true);
+    } finally {
+      button.disabled = false;
+    }
   });
   kindSelect.addEventListener("change", () => {
     artifactRevision += 1;

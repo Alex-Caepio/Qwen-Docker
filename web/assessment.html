@@ -13,7 +13,7 @@
     <header class="assessment-header">
       <a class="btn btn-ghost btn-sm" href="/">← Рабочая область</a>
       <h1>Защитный аудит</h1>
-      <p>Проверяйте материалы по согласованным активам. Анализ выполняется в браузере без запросов к целям.</p>
+      <p>Проверяйте сохранённые материалы и запускайте выбранные HTTP-сценарии для согласованных целей.</p>
     </header>
 
     <div class="assessment-toolbar">
@@ -32,7 +32,7 @@
         <form id="assessment-asset-form">
           <label for="assessment-asset-name">Название или адрес актива</label>
           <input id="assessment-asset-name" class="text-input" required maxlength="160" placeholder="Например, staging.example.org" />
-          <label for="assessment-asset-scope">Границы проверки (необязательно)</label>
+          <label for="assessment-asset-scope">Описание границ актива в отчёте (необязательно)</label>
           <textarea id="assessment-asset-scope" class="text-input" maxlength="600" rows="2"></textarea>
           <button class="btn btn-secondary" type="submit">Добавить актив</button>
         </form>
@@ -62,6 +62,30 @@
           </fieldset>
         </form>
         <p id="assessment-check-message" class="assessment-message" role="status"></p>
+      </section>
+
+      <section class="panel assessment-panel" aria-labelledby="assessment-active-title">
+        <h2 id="assessment-active-title">Целевая HTTP-проверка</h2>
+        <p>URL должен быть указан в разделе «Разрешённые цели» файла SCOPE.md. За запуск выполняется не более шести запросов; переходы по редиректам отключены.</p>
+        <form id="assessment-active-form">
+          <fieldset id="assessment-active-fields" disabled>
+            <label for="assessment-active-url">Точный URL проверяемой страницы</label>
+            <input id="assessment-active-url" class="text-input" type="url" required maxlength="2048" placeholder="https://staging.example.org/search?q=test" />
+            <label for="assessment-active-parameter">Имя параметра для проверок отражения, редиректа и SQL-ошибки</label>
+            <input id="assessment-active-parameter" class="text-input" maxlength="64" placeholder="q" />
+            <fieldset>
+              <legend>Сценарии</legend>
+              <label><input type="checkbox" name="scenario" value="headers" checked /> Заголовки защиты</label>
+              <label><input type="checkbox" name="scenario" value="cors" /> CORS с пробным Origin</label>
+              <label><input type="checkbox" name="scenario" value="reflection" /> Отражение HTML-маркера</label>
+              <label><input type="checkbox" name="scenario" value="redirect" /> Открытый редирект</label>
+              <label><input type="checkbox" name="scenario" value="sql_error" /> Ошибка SQL после кавычки</label>
+            </fieldset>
+            <button type="submit" class="btn btn-primary">Запустить выбранные проверки</button>
+          </fieldset>
+        </form>
+        <p id="assessment-active-message" class="assessment-message" role="status"></p>
+        <ol id="assessment-active-results" class="assessment-history"></ol>
       </section>
 
       <section class="panel assessment-panel assessment-results" aria-labelledby="assessment-results-title">
