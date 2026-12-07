@@ -794,13 +794,18 @@
   color: var(--text-secondary);
 }
 
-.phase-banner-timer {
+.phase-banner-timer,
+.phase-banner-step {
   font-size: 12.5px;
   font-weight: 700;
   padding: 2px 8px;
   border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
+}
+
+.phase-banner-step {
+  color: var(--text-secondary);
 }
 
 .phase-banner-right {
@@ -1079,8 +1084,12 @@
 }
 
 .empty-error-mobile {
-  display: none;
   flex-shrink: 0;
+}
+.empty-error-mobile:not([hidden]) {
+  display: flex;
+  align-items: flex-start;
+  margin: 10px 20px 0;
 }
 
 .empty-error-text {
@@ -2202,4 +2211,138 @@ kbd {
 
 #open-assessment {
   text-decoration: none;
+}
+
+/* Advanced LLM & Network Flags */
+.advanced-flags-details {
+  border-radius: 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  padding: 7px 9px;
+}
+
+.advanced-flags-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.advanced-flags-details[open] .advanced-flags-summary {
+  margin-bottom: 8px;
+  color: var(--text-primary);
+}
+
+.advanced-flags-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.advanced-flags-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.flag-input-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+/* Collapsible Thinking Block */
+.thinking-block {
+  border-radius: 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  padding: 6px 10px;
+}
+
+.thinking-block.is-live {
+  border-color: var(--accent-border);
+}
+
+.thinking-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.thinking-summary::-webkit-details-marker {
+  display: none;
+}
+
+.thinking-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.thinking-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.thinking-block.is-live .thinking-dot {
+  background: var(--accent);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.thinking-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.thinking-body {
+  margin: 7px 0 2px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+/* Interrupted Assistant Card & Action Buttons */
+.msg-card.is-interrupted {
+  border-color: var(--warn-border);
+}
+
+.msg-card-actions,
+.error-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.error-card-actions {
+  border-top-color: var(--danger-border);
+}
+
+.msg-action-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }

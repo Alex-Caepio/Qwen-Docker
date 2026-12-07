@@ -35,6 +35,7 @@ let sseTransientRetries = 0;
 let sseWatchdogId = null;
 let sseHeartbeatTimerId = null;
 let sseRetryTimerId = null;
+let resyncFallbackTimerId = null;
 let initialFetchBackupTimerId = null;
 let pollTimerId = null;
 let pollActive = false;
@@ -45,6 +46,7 @@ let isPageUnloading = false;
 
 const transportCallbacks = {
   onAssistantDelta: () => {},
+  onReasoningDelta: () => {},
   onRenderAuthBanner: () => {},
   onRenderHealth: () => {},
   onRenderFlags: () => {},
@@ -507,6 +509,7 @@ export function handleAuthFailure(message) {
   memoryAuthToken = "";
   clearSessionStorageToken();
   clearInitialFetchBackup();
+  clearResyncFallbackTimer();
   closeSSE();
   stopPolling();
   clearSseRetryTimer();
@@ -563,7 +566,9 @@ export async function apiGet(path, { skipAuthHeader = false } = {}) {
 }
 
 export async function apiPost(path, body = {}) {
+  let didPrefetchState = false;
   if (!getAuthToken() && !memoryCsrfToken && !authInvalidated) {
+    didPrefetchState = true;
     await fetchState({ quiet: true });
     if (authInvalidated) {
       const err = new Error("Требуется авторизация (403)");
@@ -571,16 +576,28 @@ export async function apiPost(path, body = {}) {
       throw err;
     }
   }
-  const res = await fetch(path, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: buildApiHeaders(
-      { "Content-Type": "application/json" },
-      { includeAuth: true, includeCsrf: true }
-    ),
-    body: JSON.stringify(body),
-  });
-  const { data, text } = await readJsonResponse(res);
+  const sendPost = async () => {
+    const res = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildApiHeaders(
+        { "Content-Type": "application/json" },
+        { includeAuth: true, includeCsrf: true }
+      ),
+      body: JSON.stringify(body),
+    });
+    const { data, text } = await readJsonResponse(res);
+    return { res, data, text };
+  };
+
+  let { res, data, text } = await sendPost();
+  if (res.status === 403 && !didPrefetchState && !authInvalidated) {
+    const prevCsrf = memoryCsrfToken;
+    await fetchState({ quiet: true });
+    if (!authInvalidated && memoryCsrfToken && memoryCsrfToken !== prevCsrf) {
+      ({ res, data, text } = await sendPost());
+    }
+  }
   if (!res.ok) {
     const err = buildApiError(res, data, text);
     if (res.status === 401 || res.status === 403) {
@@ -618,19 +635,28 @@ export async function apiPost(path, body = {}) {
   return data;
 }
 
-export async function fetchState({ quiet = false } = {}) {
+export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
   if (authInvalidated) return false;
   if (stateFetchPromise) return stateFetchPromise;
   const prevStatus = sseStatus;
+  const reqPath =
+    useSinceSeq && store.lastStateSeq > 0
+      ? `/api/state?since_seq=${encodeURIComponent(store.lastStateSeq)}`
+      : "/api/state";
   stateFetchPromise = (async () => {
     try {
-      const data = await apiGet("/api/state");
+      const data = await apiGet(reqPath);
       lastStateOk = true;
       lastStateFetchAt = Date.now();
       clearInitialFetchBackup();
       if (data && typeof data === "object") {
         captureCsrfToken(data);
-        applyState(data);
+        if (
+          !data.unchanged &&
+          (data.session || data.health || Number.isFinite(Number(data.state_seq)))
+        ) {
+          applyState(data);
+        }
       }
       if (sseStatus === "disconnected") {
         setSseStatus("fallback");
@@ -721,8 +747,18 @@ function resetSseHeartbeatWatchdog(source) {
   sseHeartbeatTimerId = setTimeout(() => {
     sseHeartbeatTimerId = null;
     if (sseSource !== source || isPageUnloading || authInvalidated) return;
-    enterFallbackMode({ checkStateNow: true });
+    enterFallbackMode({
+      checkStateNow: true,
+      forceHeaderAuth: source?.kind === "fetch" || cookielessMode,
+    });
   }, SSE_HEARTBEAT_TIMEOUT_MS);
+}
+
+function clearResyncFallbackTimer() {
+  if (resyncFallbackTimerId !== null) {
+    clearTimeout(resyncFallbackTimerId);
+    resyncFallbackTimerId = null;
+  }
 }
 
 function clearSseRetryTimer() {
@@ -735,6 +771,7 @@ function clearSseRetryTimer() {
 export function closeSSE() {
   clearSseWatchdog();
   clearSseHeartbeatWatchdog();
+  clearResyncFallbackTimer();
   if (sseSource) {
     try {
       if (typeof sseSource.close === "function") {
@@ -770,7 +807,7 @@ export function scheduleNextPoll(delayMs = getPollIntervalMs()) {
   pollTimerId = setTimeout(async () => {
     pollTimerId = null;
     if (!pollActive || isPageUnloading || authInvalidated) return;
-    await fetchState({ quiet: true });
+    await fetchState({ quiet: true, useSinceSeq: true });
     if (pollActive && !isPageUnloading && !authInvalidated) {
       scheduleNextPoll(getPollIntervalMs());
     }
@@ -786,7 +823,7 @@ export function startPolling({ immediate = false } = {}) {
       clearTimeout(pollTimerId);
       pollTimerId = null;
     }
-    fetchState({ quiet: true }).then(() => {
+    fetchState({ quiet: true, useSinceSeq: true }).then(() => {
       if (pollActive && !isPageUnloading && !authInvalidated) {
         scheduleNextPoll(getPollIntervalMs());
       }
@@ -798,13 +835,13 @@ export function startPolling({ immediate = false } = {}) {
   }
 }
 
-function scheduleSseRetry() {
+function scheduleSseRetry({ forceHeaderAuth = false } = {}) {
   clearSseRetryTimer();
   if (isPageUnloading || authInvalidated) return;
   sseRetryTimerId = setTimeout(() => {
     sseRetryTimerId = null;
     if (isPageUnloading || authInvalidated || sseConnected) return;
-    connectSSE({ silent: true });
+    connectSSE({ silent: true, forceHeaderAuth: forceHeaderAuth || cookielessMode });
   }, SSE_RETRY_INTERVAL_MS);
 }
 
@@ -835,15 +872,15 @@ function handleSseDisconnect({ forceHeaderAuth = false, silent = false } = {}) {
     sseRetryTimerId = setTimeout(() => {
       sseRetryTimerId = null;
       if (isPageUnloading || authInvalidated || sseConnected) return;
-      connectSSE({ silent: true, forceHeaderAuth });
+      connectSSE({ silent: true, forceHeaderAuth: forceHeaderAuth || cookielessMode });
     }, delay);
     return;
   }
 
-  enterFallbackMode({ checkStateNow: true });
+  enterFallbackMode({ checkStateNow: true, forceHeaderAuth });
 }
 
-function enterFallbackMode({ checkStateNow = false } = {}) {
+function enterFallbackMode({ checkStateNow = false, forceHeaderAuth = false } = {}) {
   closeSSE();
   sseTransientRetries = SSE_TRANSIENT_BACKOFF_MS.length;
   const shouldFetchNow =
@@ -853,7 +890,7 @@ function enterFallbackMode({ checkStateNow = false } = {}) {
   const nextStatus = lastStateOk === false ? "disconnected" : "fallback";
   setSseStatus(nextStatus);
   startPolling({ immediate: shouldFetchNow });
-  scheduleSseRetry();
+  scheduleSseRetry({ forceHeaderAuth });
 }
 
 export function createSseFrameParser({ onEvent, onComment } = {}) {
@@ -944,6 +981,7 @@ const INCREMENTAL_SSE_EVENTS = new Set([
 
 function dispatchSseEvent(eventName, rawData) {
   if (eventName === "snapshot" || eventName === "state") {
+    clearResyncFallbackTimer();
     try {
       const data = JSON.parse(rawData);
       captureCsrfToken(data);
@@ -966,7 +1004,7 @@ function dispatchSseEvent(eventName, rawData) {
     }
     return;
   }
-  if (eventName === "assistant_delta") {
+  if (eventName === "assistant_delta" || eventName === "reasoning_delta") {
     try {
       const data = JSON.parse(rawData);
       const deltaSeq = Number(data?.state_seq);
@@ -974,7 +1012,11 @@ function dispatchSseEvent(eventName, rawData) {
       if (Number.isFinite(deltaSeq) && deltaSeq > 0 && knownSeq > 0 && deltaSeq <= knownSeq) {
         return;
       }
-      transportCallbacks.onAssistantDelta(data);
+      if (eventName === "reasoning_delta") {
+        transportCallbacks.onReasoningDelta(data);
+      } else {
+        transportCallbacks.onAssistantDelta(data);
+      }
     } catch (_) {
       /* ignore */
     }
@@ -1003,7 +1045,13 @@ function dispatchSseEvent(eventName, rawData) {
     return;
   }
   if (eventName === "resync") {
-    fetchState({ quiet: true });
+    clearResyncFallbackTimer();
+    resyncFallbackTimerId = setTimeout(() => {
+      resyncFallbackTimerId = null;
+      if (!isPageUnloading && !authInvalidated) {
+        fetchState({ quiet: true });
+      }
+    }, 400);
   }
 }
 
@@ -1117,7 +1165,7 @@ async function connectFetchSSE(handle, abortCtrl, onConnectedEvent) {
       dispatchSseEvent(eventName, dataStr);
     },
     onUnauthorized: () => handleAuthFailure(),
-    onFallback: () => enterFallbackMode({ checkStateNow: true }),
+    onFallback: () => enterFallbackMode({ checkStateNow: true, forceHeaderAuth: true }),
     onDisconnect: () => handleSseDisconnect({ forceHeaderAuth: true, silent: true }),
   });
 }
@@ -1165,7 +1213,7 @@ export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
     sseWatchdogId = setTimeout(() => {
       sseWatchdogId = null;
       if (sseSource !== handle || sseConnected || isPageUnloading || authInvalidated) return;
-      enterFallbackMode({ checkStateNow: true });
+      enterFallbackMode({ checkStateNow: true, forceHeaderAuth: true });
     }, SSE_CONNECT_TIMEOUT_MS);
     connectFetchSSE(handle, abortCtrl, onConnectedEvent);
     return;
@@ -1197,6 +1245,7 @@ export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
     "session_status",
     "message",
     "assistant_delta",
+    "reasoning_delta",
     "log",
     "heartbeat",
     "resync",
@@ -1311,6 +1360,7 @@ export function getTransportDebugState() {
 
 export function resetTransportStateForTest() {
   clearInitialFetchBackup();
+  clearResyncFallbackTimer();
   closeSSE();
   stopPolling();
   clearSseRetryTimer();

@@ -1,5 +1,6 @@
 import {
   LLM_PROVIDER_META,
+  normalizeNullableNumber,
   normalizeProvider,
   normalizeSecurityMode,
 } from "./constants.js";
@@ -19,7 +20,7 @@ import {
 } from "./security_hints.js";
 import { formatBytes, formatElapsed, getToolCategory, parseArguments } from "./utils.js";
 import { store } from "./state.js";
-import { renderMessages } from "./messages.js";
+import { renderMessages, syncMessageActionButtons } from "./messages.js";
 import {
   renderLogsBadge,
   renderLogsModal,
@@ -330,7 +331,7 @@ export function renderBypassControls() {
   }
 }
 
-export function renderFlags() {
+export function syncFlagsInputs() {
   const provider = normalizeProvider(store.draftFlags.provider);
   const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.aimlapi;
 
@@ -349,7 +350,6 @@ export function renderFlags() {
     els.flagModelClearBtn.hidden = !modelVal.trim();
   }
 
-  if (els.llmBaseUrlGroup) els.llmBaseUrlGroup.hidden = false;
   const baseUrlVal = String(store.draftFlags.base_url ?? "");
   if (els.flagBaseUrl) {
     if (els.flagBaseUrl.value !== baseUrlVal) {
@@ -357,6 +357,45 @@ export function renderFlags() {
     }
     els.flagBaseUrl.placeholder = meta.defaultBaseUrl;
   }
+
+  if (els.flagNetwork) els.flagNetwork.checked = Boolean(store.draftFlags.network);
+  if (els.flagLogin) els.flagLogin.checked = Boolean(store.draftFlags.login);
+  if (els.flagHostNetwork) els.flagHostNetwork.checked = Boolean(store.draftFlags.host_network);
+  if (els.flagLocalLlmUds) els.flagLocalLlmUds.checked = Boolean(store.draftFlags.local_llm_uds);
+
+  const securityMode = normalizeSecurityMode(store.draftFlags.security);
+  if (els.flagSecurity && els.flagSecurity.value !== securityMode) {
+    els.flagSecurity.value = securityMode;
+  }
+
+  const numericFlagInputs = [
+    ["max_steps", els.flagMaxSteps],
+    ["read_timeout", els.flagReadTimeout],
+    ["max_tokens", els.flagMaxTokens],
+    ["history_limit", els.flagHistoryLimit],
+    ["token_limit", els.flagTokenLimit],
+    ["temperature", els.flagTemperature],
+  ];
+  for (const [key, inputEl] of numericFlagInputs) {
+    if (!inputEl || inputEl.validity?.badInput) continue;
+    const val = normalizeNullableNumber(store.draftFlags[key]);
+    const targetStr = val === null ? "" : String(val);
+    const curRaw = String(inputEl.value ?? "").trim();
+    if (targetStr === "") {
+      if (curRaw !== "") inputEl.value = "";
+    } else if (curRaw === "" || Number(curRaw) !== Number(targetStr)) {
+      inputEl.value = targetStr;
+    }
+  }
+}
+
+export function renderFlags() {
+  const provider = normalizeProvider(store.draftFlags.provider);
+  const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.aimlapi;
+
+  syncFlagsInputs();
+
+  if (els.llmBaseUrlGroup) els.llmBaseUrlGroup.hidden = false;
 
   if (els.llmKeySection) els.llmKeySection.hidden = false;
   const keyMeta = getLlmKeyMeta(store.state.health.llm, provider);
@@ -378,12 +417,7 @@ export function renderFlags() {
   renderLlmKeyControls();
   renderModelDatalist();
 
-  if (els.flagNetwork) els.flagNetwork.checked = Boolean(store.draftFlags.network);
-  if (els.flagLogin) els.flagLogin.checked = Boolean(store.draftFlags.login);
   const securityMode = normalizeSecurityMode(store.draftFlags.security);
-  if (els.flagSecurity && els.flagSecurity.value !== securityMode) {
-    els.flagSecurity.value = securityMode;
-  }
 
   if (els.flagNetworkWarning) els.flagNetworkWarning.hidden = !store.draftFlags.network;
 
@@ -450,7 +484,12 @@ export function renderSessionAndBudget() {
   renderEmptyErrorBanner();
 
   const used = Math.max(0, Number(store.state.session.history_bytes) || 0);
-  const limit = Math.max(1, Number(store.state.session.history_limit) || 768000);
+  const limit = Math.max(
+    1,
+    Number(store.state.session.history_limit) ||
+      normalizeNullableNumber(store.state.session.flags?.history_limit) ||
+      768000
+  );
   const pct = Math.min(100, Math.round((used / limit) * 100));
 
   if (els.contextBudgetPct) els.contextBudgetPct.textContent = `${pct}%`;
@@ -472,6 +511,22 @@ export function renderSessionAndBudget() {
     } else {
       els.contextBudgetFill.classList.add("level-ok");
     }
+  }
+
+  const step = Math.max(0, Number(store.state.session.step) || 0);
+  const maxSteps =
+    Number(store.state.session.max_steps) ||
+    normalizeNullableNumber(store.state.session.flags?.max_steps) ||
+    300;
+  const stepLimitReached = Boolean(store.state.session.step_limit_reached);
+  if (els.sessionStepProgress) {
+    const showStep = isRunning && (step > 0 || stepLimitReached);
+    els.sessionStepProgress.hidden = !showStep;
+    els.sessionStepProgress.textContent = showStep
+      ? stepLimitReached
+        ? `Шаг ${step} / ${maxSteps} • лимит шагов`
+        : `Шаг ${step} / ${maxSteps}`
+      : "";
   }
 }
 
@@ -598,6 +653,10 @@ export function renderPhaseBanner() {
   }
   if (!active) {
     if (els.cancelTurnBtn) els.cancelTurnBtn.hidden = true;
+    if (els.phaseBannerStep) {
+      els.phaseBannerStep.hidden = true;
+      els.phaseBannerStep.textContent = "";
+    }
     return;
   }
 
@@ -636,6 +695,20 @@ export function renderPhaseBanner() {
         ? "OpenAI / Compatible API формирует ответ"
         : "AI/ML API формирует ответ";
   }
+
+  const step = Math.max(0, Number(store.state.session.step) || 0);
+  const maxSteps =
+    Number(store.state.session.max_steps) ||
+    normalizeNullableNumber(store.state.session.flags?.max_steps) ||
+    300;
+  const showStep = st === "running" && step > 0;
+  if (els.phaseBannerStep) {
+    els.phaseBannerStep.hidden = !showStep;
+    els.phaseBannerStep.textContent = showStep ? `Шаг ${step} / ${maxSteps}` : "";
+  } else if (showStep && els.phaseBannerSub) {
+    els.phaseBannerSub.textContent = `${els.phaseBannerSub.textContent} • Шаг ${step} / ${maxSteps}`;
+  }
+
   renderPhaseTimersOnly();
 }
 
@@ -884,6 +957,7 @@ export function renderComposer() {
     }
   }
   renderBypassControls();
+  syncMessageActionButtons();
 }
 
 export function renderAuthBanner() {

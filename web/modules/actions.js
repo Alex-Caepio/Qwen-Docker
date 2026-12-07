@@ -2,6 +2,7 @@ import {
   APPROVAL_SHORTCUT_DEBOUNCE_MS,
   LLM_PROVIDER_META,
   SCOPE_TEMPLATES,
+  normalizeNullableNumber,
   normalizeProvider,
   normalizeSecurityMode,
 } from "./constants.js";
@@ -28,7 +29,11 @@ import {
   handleSseIndicatorClick,
   submitReauthToken,
 } from "./transport.js";
-import { scrollChatToBottom, updateJumpToBottomVisibility } from "./messages.js";
+import {
+  registerMessageCallbacks,
+  scrollChatToBottom,
+  updateJumpToBottomVisibility,
+} from "./messages.js";
 import {
   bindModalBackdropGuards,
   closeMobileSidebar,
@@ -62,6 +67,14 @@ export function collectFlagsPayload(flags = store.draftFlags) {
     login: Boolean(flags.login),
     security: normalizeSecurityMode(flags.security),
     bypass_permissions: Boolean(flags.bypass_permissions),
+    host_network: Boolean(flags.host_network),
+    local_llm_uds: Boolean(flags.local_llm_uds),
+    max_steps: normalizeNullableNumber(flags.max_steps),
+    read_timeout: normalizeNullableNumber(flags.read_timeout),
+    max_tokens: normalizeNullableNumber(flags.max_tokens),
+    history_limit: normalizeNullableNumber(flags.history_limit),
+    token_limit: normalizeNullableNumber(flags.token_limit),
+    temperature: normalizeNullableNumber(flags.temperature),
   };
 }
 
@@ -229,6 +242,26 @@ export async function handleBypassToggle(nextEnabled) {
 
 export async function handleSessionStart() {
   if (store.inFlight.start) return;
+  for (const inputEl of [
+    els.flagMaxSteps,
+    els.flagReadTimeout,
+    els.flagMaxTokens,
+    els.flagHistoryLimit,
+    els.flagTokenLimit,
+    els.flagTemperature,
+  ]) {
+    if (
+      inputEl &&
+      String(inputEl.value ?? "").trim() !== "" &&
+      typeof inputEl.checkValidity === "function" &&
+      !inputEl.checkValidity()
+    ) {
+      if (els.advancedFlagsDetails) els.advancedFlagsDetails.open = true;
+      inputEl.reportValidity?.();
+      inputEl.focus?.();
+      return;
+    }
+  }
   const submitted = collectFlagsPayload();
   const requestPayload = { ...submitted };
   let isCustomUrl = false;
@@ -290,6 +323,7 @@ export async function handleNewChat() {
   try {
     await apiPost("/api/chat/new", {});
     store.toolOpenState.clear();
+    store.thinkingOpenState.clear();
     showToast("История чата очищена.", "ok");
   } catch (err) {
     showToast(`Ошибка сброса чата: ${err.message}`, "error");
@@ -393,27 +427,17 @@ export function autoResizeComposer() {
   ta.style.height = `${Math.min(180, Math.max(24, ta.scrollHeight))}px`;
 }
 
-export async function handleComposerSubmit() {
-  if (!els.composerInput) return;
-  const raw = els.composerInput.value;
-  const trimmed = raw.trim();
-  if (!trimmed) return;
-
-  if (trimmed === "/new") {
-    els.composerInput.value = "";
-    autoResizeComposer();
-    renderComposer();
-    await handleNewChat();
-    return;
-  }
+export async function sendChatPrompt(rawText, { clearComposer = false } = {}) {
+  const raw = String(rawText ?? "");
+  if (!raw.trim()) return false;
 
   if (store.state.session.status !== "running") {
     showToast("Сначала запустите сессию.", "error");
-    return;
+    return false;
   }
   if (store.state.pending_approval || store.state.session.phase !== "idle") {
     showToast("Дождитесь завершения текущего шага или подтвердите инструмент.", "error");
-    return;
+    return false;
   }
   if (!hasActiveLlmApiKey()) {
     const activeProvider = normalizeProvider(
@@ -428,23 +452,54 @@ export async function handleComposerSubmit() {
       openMobileSidebar();
     }
     els.llmApiKeyInput?.focus();
-    return;
+    return false;
   }
-  if (store.inFlight.prompt) return;
+  if (store.inFlight.prompt) return false;
 
   store.inFlight.prompt = true;
   store.lastPromptSentAt = Date.now();
   renderComposer();
   try {
     await apiPost("/api/chat/prompt", { text: raw });
-    els.composerInput.value = "";
-    autoResizeComposer();
+    if (clearComposer && els.composerInput) {
+      els.composerInput.value = "";
+      autoResizeComposer();
+    }
+    return true;
   } catch (err) {
     showToast(`Ошибка отправки сообщения: ${err.message}`, "error");
+    return false;
   } finally {
     store.inFlight.prompt = false;
     renderComposer();
   }
+}
+
+export async function handleContinueTurn() {
+  return sendChatPrompt("продолжай", { clearComposer: false });
+}
+
+export async function handleRetryPrompt(promptText) {
+  const text = String(promptText ?? "");
+  if (!text.trim()) return false;
+  return sendChatPrompt(text, { clearComposer: false });
+}
+
+export async function handleComposerSubmit() {
+  if (!els.composerInput) return;
+  const raw = els.composerInput.value;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+
+  if (trimmed === "/new") {
+    els.composerInput.value = "";
+    autoResizeComposer();
+    renderComposer();
+    await handleNewChat();
+    return;
+  }
+
+  await sendChatPrompt(raw, { clearComposer: true });
 }
 
 export async function handleScopeSave() {
@@ -607,6 +662,14 @@ export function bindEvents() {
       network: Boolean(els.flagNetwork?.checked),
       login: Boolean(els.flagLogin?.checked),
       security: normalizeSecurityMode(els.flagSecurity?.value),
+      host_network: Boolean(els.flagHostNetwork?.checked),
+      local_llm_uds: Boolean(els.flagLocalLlmUds?.checked),
+      max_steps: normalizeNullableNumber(els.flagMaxSteps?.value),
+      read_timeout: normalizeNullableNumber(els.flagReadTimeout?.value),
+      max_tokens: normalizeNullableNumber(els.flagMaxTokens?.value),
+      history_limit: normalizeNullableNumber(els.flagHistoryLimit?.value),
+      token_limit: normalizeNullableNumber(els.flagTokenLimit?.value),
+      temperature: normalizeNullableNumber(els.flagTemperature?.value),
     };
     renderFlags();
   };
@@ -637,6 +700,23 @@ export function bindEvents() {
   els.flagNetwork?.addEventListener("change", onFlagChange);
   els.flagLogin?.addEventListener("change", onFlagChange);
   els.flagSecurity?.addEventListener("change", onFlagChange);
+  els.flagHostNetwork?.addEventListener("change", onFlagChange);
+  els.flagLocalLlmUds?.addEventListener("change", onFlagChange);
+  for (const numInput of [
+    els.flagMaxSteps,
+    els.flagReadTimeout,
+    els.flagMaxTokens,
+    els.flagHistoryLimit,
+    els.flagTokenLimit,
+    els.flagTemperature,
+  ]) {
+    numInput?.addEventListener("input", onFlagChange);
+    numInput?.addEventListener("change", onFlagChange);
+  }
+  registerMessageCallbacks({
+    onContinueTurn: handleContinueTurn,
+    onRetryPrompt: handleRetryPrompt,
+  });
   els.flagBypass?.addEventListener("change", () => {
     handleBypassToggle(els.flagBypass.checked);
   });

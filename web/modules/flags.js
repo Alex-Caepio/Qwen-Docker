@@ -3,8 +3,11 @@
  */
 
 import {
+  ADVANCED_BOOL_FLAG_KEYS,
   LLM_PROVIDER_META,
+  NULLABLE_NUMERIC_FLAG_KEYS,
   normalizeBaseUrlForCompare,
+  normalizeNullableNumber,
   normalizeProvider,
   normalizeSecurityMode,
 } from "./constants.js";
@@ -26,12 +29,16 @@ export function computeFlagsDiffState(
   const isLlmDiff =
     provider !== sfProvider ||
     modelVal !== sfModelVal ||
-    draftBaseUrl !== sfBaseUrl;
+    draftBaseUrl !== sfBaseUrl ||
+    NULLABLE_NUMERIC_FLAG_KEYS.some(
+      (k) => normalizeNullableNumber(draft[k]) !== normalizeNullableNumber(serverFlags[k])
+    );
 
   const isContainerDiff =
     Boolean(draft.network) !== Boolean(serverFlags.network) ||
     Boolean(draft.login) !== Boolean(serverFlags.login) ||
-    securityMode !== sfSecurityMode;
+    securityMode !== sfSecurityMode ||
+    ADVANCED_BOOL_FLAG_KEYS.some((k) => Boolean(draft[k]) !== Boolean(serverFlags[k]));
 
   return {
     isLlmDiff,
@@ -52,7 +59,14 @@ export function canTriggerNewChat(curState = store.state) {
 
 export function syncDraftFlagsFromState(prevFlags, nextFlags) {
   if (!store.flagsInitialized) {
-    store.draftFlags = { ...nextFlags };
+    const normalized = { ...nextFlags };
+    for (const boolKey of ["network", "login", ...ADVANCED_BOOL_FLAG_KEYS]) {
+      normalized[boolKey] = Boolean(nextFlags[boolKey]);
+    }
+    for (const numKey of NULLABLE_NUMERIC_FLAG_KEYS) {
+      normalized[numKey] = normalizeNullableNumber(nextFlags[numKey]);
+    }
+    store.draftFlags = normalized;
     const p = normalizeProvider(nextFlags.provider);
     store.providerDrafts[p] = {
       model: String(nextFlags.model ?? ""),
@@ -80,9 +94,17 @@ export function syncDraftFlagsFromState(prevFlags, nextFlags) {
     store.draftFlags.base_url = String(nextFlags.base_url ?? "");
   }
 
-  for (const boolKey of ["network", "login"]) {
+  for (const boolKey of ["network", "login", ...ADVANCED_BOOL_FLAG_KEYS]) {
     if (Boolean(store.draftFlags[boolKey]) === Boolean(prevFlags[boolKey])) {
       store.draftFlags[boolKey] = Boolean(nextFlags[boolKey]);
+    }
+  }
+  for (const numKey of NULLABLE_NUMERIC_FLAG_KEYS) {
+    if (
+      normalizeNullableNumber(store.draftFlags[numKey]) ===
+      normalizeNullableNumber(prevFlags[numKey])
+    ) {
+      store.draftFlags[numKey] = normalizeNullableNumber(nextFlags[numKey]);
     }
   }
   if (normalizeSecurityMode(store.draftFlags.security) === normalizeSecurityMode(prevFlags.security)) {
@@ -121,9 +143,17 @@ export function reconcileSubmittedFlags(submittedFlags) {
     };
   }
 
-  for (const boolKey of ["network", "login"]) {
+  for (const boolKey of ["network", "login", ...ADVANCED_BOOL_FLAG_KEYS]) {
     if (Boolean(store.draftFlags[boolKey]) === Boolean(submittedFlags[boolKey])) {
       store.draftFlags[boolKey] = Boolean(sf[boolKey]);
+    }
+  }
+  for (const numKey of NULLABLE_NUMERIC_FLAG_KEYS) {
+    if (
+      normalizeNullableNumber(store.draftFlags[numKey]) ===
+      normalizeNullableNumber(submittedFlags[numKey])
+    ) {
+      store.draftFlags[numKey] = normalizeNullableNumber(sf[numKey]);
     }
   }
   if (normalizeSecurityMode(store.draftFlags.security) === normalizeSecurityMode(submittedFlags.security)) {

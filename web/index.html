@@ -287,6 +287,60 @@
                   <option value="seccomp">seccomp — Строгий seccomp.json (без sandbox)</option>
                 </select>
               </div>
+
+              <details id="advanced-flags-details" class="advanced-flags-details">
+                <summary class="advanced-flags-summary">Расширенные параметры LLM и сети</summary>
+                <div class="advanced-flags-body">
+                  <div class="advanced-flags-grid">
+                    <div class="flag-input-row">
+                      <label for="flag-max-steps" class="flag-label">Макс. шагов</label>
+                      <input type="number" id="flag-max-steps" class="text-input mono" min="1" max="2000" step="1" placeholder="300" />
+                      <span class="flag-desc">Шагов за запрос (1–2000)</span>
+                    </div>
+                    <div class="flag-input-row">
+                      <label for="flag-read-timeout" class="flag-label">Таймаут чтения (с)</label>
+                      <input type="number" id="flag-read-timeout" class="text-input mono" min="10" max="7200" step="any" placeholder="1800" />
+                      <span class="flag-desc">Ожидание потока LLM (10–7200 с)</span>
+                    </div>
+                    <div class="flag-input-row">
+                      <label for="flag-max-tokens" class="flag-label">Max tokens</label>
+                      <input type="number" id="flag-max-tokens" class="text-input mono" min="128" max="262144" step="1" placeholder="16384" />
+                      <span class="flag-desc">Лимит ответа модели (128–262144)</span>
+                    </div>
+                    <div class="flag-input-row">
+                      <label for="flag-history-limit" class="flag-label">Лимит истории (байт)</label>
+                      <input type="number" id="flag-history-limit" class="text-input mono" min="4096" max="10485760" step="1" placeholder="768000" />
+                      <span class="flag-desc">Бюджет контекста (4096–10485760)</span>
+                    </div>
+                    <div class="flag-input-row">
+                      <label for="flag-token-limit" class="flag-label">Лимит токенов</label>
+                      <input type="number" id="flag-token-limit" class="text-input mono" min="512" max="2097152" step="1" placeholder="авто" />
+                      <span class="flag-desc">Порог сжатия токенов (512–2097152)</span>
+                    </div>
+                    <div class="flag-input-row">
+                      <label for="flag-temperature" class="flag-label">Temperature</label>
+                      <input type="number" id="flag-temperature" class="text-input mono" min="0" max="2" step="any" placeholder="авто" />
+                      <span class="flag-desc">Случайность генерации (0.0–2.0)</span>
+                    </div>
+                  </div>
+
+                  <label class="flag-row" for="flag-host-network">
+                    <span class="flag-info">
+                      <span class="flag-label">Host-сеть клиента <code class="inline-flag">--network=host</code></span>
+                      <span class="flag-desc">Прямой доступ клиента к локальным сервисам на хосте (без сетевой изоляции)</span>
+                    </span>
+                    <input type="checkbox" id="flag-host-network" class="switch" />
+                  </label>
+
+                  <label class="flag-row" for="flag-local-llm-uds">
+                    <span class="flag-info">
+                      <span class="flag-label">Локальный LLM через Unix-сокет</span>
+                      <span class="flag-desc">Проброс локального OpenAI-совместимого сервера с 127.0.0.1 внутрь контейнера через Unix-сокет без открытия всей host-сети</span>
+                    </span>
+                    <input type="checkbox" id="flag-local-llm-uds" class="switch" />
+                  </label>
+                </div>
+              </details>
             </div>
           </section>
 
@@ -322,6 +376,7 @@
                 <div id="context-budget-fill" class="budget-fill level-ok"></div>
               </div>
               <div id="context-budget-text" class="budget-meta mono">0 / 768 000 байт</div>
+              <div id="session-step-progress" class="budget-meta mono" hidden></div>
             </div>
           </section>
 
@@ -392,6 +447,7 @@
             </div>
           </div>
           <div class="phase-banner-right">
+            <span id="phase-banner-step" class="mono phase-banner-step" hidden></span>
             <button type="button" id="cancel-turn-btn" class="btn btn-danger-outline btn-xs" hidden title="Остановить текущий ход">
               <span>Остановить</span>
             </button>
@@ -427,7 +483,7 @@
           </div>
         </div>
 
-        <!-- Mobile Session Error Banner (visible on <= 960px even after chat starts) -->
+        <!-- Session Error Banner (visible across desktop and mobile when session has an error) -->
         <div id="empty-error-banner" class="inline-alert inline-alert-red empty-error-mobile" hidden role="alert">
           <span id="empty-error-text" class="empty-error-text"></span>
           <button type="button" id="empty-error-dismiss" class="icon-btn empty-error-dismiss" aria-label="Скрыть сообщение об ошибке">×</button>

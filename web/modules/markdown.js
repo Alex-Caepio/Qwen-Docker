@@ -838,6 +838,130 @@ export function renderMarkdownBlock(block) {
   }
 }
 
+const THINK_OPEN_RE = /^<think(?:\s[^>]*)?>/i;
+const THINK_CLOSE_RE = /<\/think>/i;
+
+/**
+ * Extract <think>...</think> (and trailing unclosed <think>...) blocks outside
+ * fenced code blocks and inline backtick spans without HTML parsing.
+ * @param {string} rawText
+ * @returns {{reasoning: string, content: string, isThinkingOpen: boolean}}
+ */
+export function extractThinkBlocks(rawText) {
+  const raw = String(rawText ?? "");
+  if (!raw || !raw.toLowerCase().includes("<think")) {
+    return { reasoning: "", content: raw, isThinkingOpen: false };
+  }
+
+  const src = raw.replace(/\r\n?/g, "\n");
+  const thinkParts = [];
+  const contentParts = [];
+  const firstUnmatchedBacktickPos = new Map();
+  let isThinkingOpen = false;
+  let inFence = null;
+  let atLineStart = true;
+  let i = 0;
+
+  while (i < src.length) {
+    if (atLineStart) {
+      const nlPos = src.indexOf("\n", i);
+      const lineEnd = nlPos === -1 ? src.length : nlPos;
+      const line = src.slice(i, lineEnd);
+      if (inFence) {
+        contentParts.push(src.slice(i, nlPos === -1 ? src.length : lineEnd + 1));
+        if (isFenceEnd(line, inFence.char, inFence.len)) {
+          inFence = null;
+        }
+        i = nlPos === -1 ? src.length : lineEnd + 1;
+        atLineStart = true;
+        continue;
+      }
+      const fence = matchFenceStart(line);
+      if (fence) {
+        inFence = fence;
+        contentParts.push(src.slice(i, nlPos === -1 ? src.length : lineEnd + 1));
+        i = nlPos === -1 ? src.length : lineEnd + 1;
+        atLineStart = true;
+        continue;
+      }
+    }
+
+    const ch = src[i];
+    if (ch === "\n") {
+      contentParts.push("\n");
+      i += 1;
+      atLineStart = true;
+      continue;
+    }
+
+    if (isEscapedPunct(src, i, src.length)) {
+      contentParts.push(src.slice(i, i + 2));
+      i += 2;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "`") {
+      let ticks = 1;
+      while (i + ticks < src.length && src[i + ticks] === "`") ticks += 1;
+      const close = findClosingBackticks(
+        src,
+        i,
+        src.length,
+        ticks,
+        firstUnmatchedBacktickPos
+      );
+      if (close !== -1) {
+        const spanText = src.slice(i, close + ticks);
+        contentParts.push(spanText);
+        atLineStart = spanText.endsWith("\n");
+        i = close + ticks;
+        continue;
+      }
+      contentParts.push("`".repeat(ticks));
+      i += ticks;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "<") {
+      const openMatch = src.slice(i).match(THINK_OPEN_RE);
+      if (openMatch) {
+        const bodyStart = i + openMatch[0].length;
+        const rest = src.slice(bodyStart);
+        const closeMatch = rest.match(THINK_CLOSE_RE);
+        if (closeMatch && closeMatch.index !== undefined) {
+          const thinkBody = rest.slice(0, closeMatch.index).replace(/^\n+|\n+$/g, "");
+          if (thinkBody) thinkParts.push(thinkBody);
+          i = bodyStart + closeMatch.index + closeMatch[0].length;
+          if (src[i] === "\n") i += 1;
+          atLineStart = i === 0 || src[i - 1] === "\n";
+          continue;
+        }
+        const openBody = rest.replace(/^\n+/, "");
+        if (openBody) thinkParts.push(openBody);
+        isThinkingOpen = true;
+        break;
+      }
+    }
+
+    contentParts.push(ch);
+    i += 1;
+    atLineStart = false;
+  }
+
+  if (thinkParts.length === 0 && !isThinkingOpen) {
+    return { reasoning: "", content: raw, isThinkingOpen: false };
+  }
+
+  const joinedContent = contentParts.join("").replace(/\n{3,}/g, "\n\n").replace(/^\n+/, "");
+  return {
+    reasoning: thinkParts.join("\n\n"),
+    content: joinedContent.trim() ? joinedContent : "",
+    isThinkingOpen,
+  };
+}
+
 export function renderMarkdown(markdownText) {
   const container = document.createElement("div");
   container.className = "md-body";

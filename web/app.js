@@ -10,6 +10,7 @@ import {
 import {
   cancelScheduledStreamingFlush,
   handleAssistantDelta,
+  handleReasoningDelta,
   registerMessageCallbacks,
   renderMessages,
   scheduleStreamingFlush,
@@ -35,7 +36,12 @@ import {
   renderScopeCard,
   renderSessionAndBudget,
 } from "./modules/views.js";
-import { bindEvents, handleRefreshModels } from "./modules/actions.js";
+import {
+  bindEvents,
+  handleContinueTurn,
+  handleRefreshModels,
+  handleRetryPrompt,
+} from "./modules/actions.js";
 
 function init() {
   refreshEls();
@@ -76,6 +82,7 @@ function init() {
 
   registerTransportCallbacks({
     onAssistantDelta: handleAssistantDelta,
+    onReasoningDelta: handleReasoningDelta,
     onRenderAuthBanner: renderAuthBanner,
     onRenderHealth: renderHealth,
     onRenderFlags: renderFlags,
@@ -93,6 +100,8 @@ function init() {
       renderComposer();
       renderSessionAndBudget();
     },
+    onContinueTurn: handleContinueTurn,
+    onRetryPrompt: handleRetryPrompt,
   });
 
   bindEvents();

@@ -228,17 +228,25 @@ class MockElement {
   }
 
   get childElementCount() {
-    return this.children.length;
+    let count = 0;
+    for (const n of this.childNodes) {
+      if (n.nodeType === 1) count += 1;
+    }
+    return count;
   }
 
   get firstElementChild() {
-    const kids = this.children;
-    return kids.length > 0 ? kids[0] : null;
+    for (const n of this.childNodes) {
+      if (n.nodeType === 1) return n;
+    }
+    return null;
   }
 
   get lastElementChild() {
-    const kids = this.children;
-    return kids.length > 0 ? kids[kids.length - 1] : null;
+    for (let i = this.childNodes.length - 1; i >= 0; i -= 1) {
+      if (this.childNodes[i].nodeType === 1) return this.childNodes[i];
+    }
+    return null;
   }
 
   get lastChild() {
@@ -730,11 +738,13 @@ function installMockDom({
 import { refreshEls, els } from "../web/modules/dom.js";
 import {
   createCodeBlockElement,
+  extractThinkBlocks,
   renderInlineMarkdown,
   renderMarkdown,
 } from "../web/modules/markdown.js";
 import {
   applyIncrementalEvent,
+  applyReasoningDelta,
   applyState,
   registerStateCallbacks,
   resetStateCallbacksForTest,
@@ -761,14 +771,19 @@ import {
   initAuthToken,
   isCookielessMode,
   readJsonResponse,
+  registerTransportCallbacks,
   resetTransportStateForTest,
   setCookielessMode,
+  setMemoryAuthToken,
+  startPolling,
   submitReauthToken,
   verifyCookieRejection,
 } from "../web/modules/transport.js";
 import {
   flushStreamingUpdates,
   handleAssistantDelta,
+  handleReasoningDelta,
+  registerMessageCallbacks,
   renderMessages,
 } from "../web/modules/messages.js";
 import {
@@ -793,6 +808,7 @@ import {
   renderApprovalDock,
   renderAuthBanner,
   renderComposer,
+  renderEmptyErrorBanner,
   renderFlags,
   renderHeader,
   renderHealth,
@@ -800,16 +816,20 @@ import {
   renderPhaseBanner,
   renderScopeCard,
   renderSessionAndBudget,
+  syncFlagsInputs,
 } from "../web/modules/views.js";
 import {
+  bindEvents,
   collectFlagsPayload,
   handleBuildImage,
   handleCancelTurn,
   handleComposerSubmit,
+  handleContinueTurn,
   handleGlobalKeydown,
   handleLlmKeyClear,
   handleLlmKeySave,
   handleRefreshModels,
+  handleRetryPrompt,
   handleSessionStart,
   switchDraftProvider,
 } from "../web/modules/actions.js";
@@ -929,12 +949,22 @@ function installWorkbenchElements(env) {
     ["flag-bypass-warning", "div", "sidebar", { hidden: true }],
     ["flag-security", "select", "sidebar", { value: "auto" }],
     ["security-effective-hint", "span", "sidebar"],
+    ["advanced-flags-details", "details", "sidebar"],
+    ["flag-max-steps", "input", "advanced-flags-details", { type: "number" }],
+    ["flag-read-timeout", "input", "advanced-flags-details", { type: "number" }],
+    ["flag-max-tokens", "input", "advanced-flags-details", { type: "number" }],
+    ["flag-history-limit", "input", "advanced-flags-details", { type: "number" }],
+    ["flag-token-limit", "input", "advanced-flags-details", { type: "number" }],
+    ["flag-temperature", "input", "advanced-flags-details", { type: "number" }],
+    ["flag-host-network", "input", "advanced-flags-details", { type: "checkbox" }],
+    ["flag-local-llm-uds", "input", "advanced-flags-details", { type: "checkbox" }],
 
     ["session-start-btn", "button", "sidebar"],
     ["session-start-label", "span", "session-start-btn"],
     ["session-stop-btn", "button", "sidebar"],
     ["chat-new-btn", "button", "sidebar"],
     ["session-last-error", "div", "sidebar", { hidden: true }],
+    ["session-step-progress", "div", "sidebar", { hidden: true }],
     ["context-budget-pct", "span", "sidebar"],
     ["context-budget-bar", "div", "sidebar"],
     ["context-budget-fill", "div", "context-budget-bar"],
@@ -957,6 +987,7 @@ function installWorkbenchElements(env) {
     ["phase-banner", "div", "main-pane", { hidden: true }],
     ["phase-banner-title", "strong", "phase-banner"],
     ["phase-banner-sub", "span", "phase-banner"],
+    ["phase-banner-step", "span", "phase-banner", { hidden: true }],
     ["phase-banner-timer", "span", "phase-banner"],
     ["cancel-turn-btn", "button", "phase-banner", { hidden: true }],
 
@@ -1603,6 +1634,36 @@ describe("markdown.js", () => {
     renderInlineMarkdown("obj.__init__() and __name__", p);
     assert.equal(p.querySelectorAll("strong").length, 0);
   });
+
+  it("extractThinkBlocks folds closed/unclosed <think> tags while ignoring code spans and fences", () => {
+    const basic = extractThinkBlocks("<think>step 1\nstep 2</think>\n\nFinal answer");
+    assert.equal(basic.reasoning, "step 1\nstep 2");
+    assert.equal(basic.content, "Final answer");
+    assert.equal(basic.isThinkingOpen, false);
+
+    const open = extractThinkBlocks("<think>still reasoning...");
+    assert.equal(open.reasoning, "still reasoning...");
+    assert.equal(open.content, "");
+    assert.equal(open.isThinkingOpen, true);
+
+    const codeOnly = extractThinkBlocks(
+      "Use `<think>inline</think>` and:\n```xml\n<think>fenced</think>\n```\nDone"
+    );
+    assert.equal(codeOnly.reasoning, "");
+    assert.match(codeOnly.content, /<think>inline<\/think>/);
+    assert.match(codeOnly.content, /<think>fenced<\/think>/);
+    assert.equal(codeOnly.isThinkingOpen, false);
+
+    const notThink = extractThinkBlocks("<thinking>stay</thinking>");
+    assert.equal(notThink.reasoning, "");
+    assert.equal(notThink.content, "<thinking>stay</thinking>");
+
+    const xss = extractThinkBlocks("<think><script>alert(1)</script></think>\n<img src=x onerror=alert(2)>");
+    assert.equal(xss.reasoning, "<script>alert(1)</script>");
+    const rendered = renderMarkdown(xss.content);
+    assert.equal(rendered.querySelectorAll("img").length, 0);
+    assert.ok(rendered.textContent.includes("<img src=x onerror=alert(2)>"));
+  });
 });
 
 describe("state.js, flags.js & security_hints.js", () => {
@@ -1880,6 +1941,72 @@ describe("state.js, flags.js & security_hints.js", () => {
     assert.equal(banner.visible, true);
     assert.equal(banner.variant, "warn");
   });
+
+  it("supports Wave 3 advanced LLM flags, reasoning_delta state, and step progress reconciliation", () => {
+    assert.equal(MAX_LOGS, 4000);
+    assert.equal(DEFAULT_STATE.session.flags.host_network, false);
+    assert.equal(DEFAULT_STATE.session.flags.local_llm_uds, false);
+    for (const k of ["max_steps", "read_timeout", "max_tokens", "history_limit", "token_limit", "temperature"]) {
+      assert.equal(DEFAULT_STATE.session.flags[k], null);
+    }
+
+    // 0 temperature differs from null and is preserved on normalizeSession
+    const diffTemp = computeFlagsDiffState(
+      { ...DEFAULT_STATE.session.flags, temperature: 0 },
+      { ...DEFAULT_STATE.session.flags, temperature: null }
+    );
+    assert.equal(diffTemp.isLlmDiff, true);
+    assert.equal(diffTemp.isContainerDiff, false);
+
+    const diffNet = computeFlagsDiffState(
+      { ...DEFAULT_STATE.session.flags, local_llm_uds: true },
+      { ...DEFAULT_STATE.session.flags, local_llm_uds: false }
+    );
+    assert.equal(diffNet.isLlmDiff, false);
+    assert.equal(diffNet.isContainerDiff, true);
+
+    applyState({
+      state_seq: 10,
+      session: {
+        status: "running",
+        phase: "thinking",
+        step: 2,
+        max_steps: 300,
+        flags: { ...DEFAULT_STATE.session.flags, temperature: 0 },
+      },
+      messages: [],
+    });
+    assert.equal(store.draftFlags.temperature, 0);
+    assert.equal(store.state.session.step, 2);
+
+    // applyReasoningDelta appends reasoning without overwriting streaming phase
+    let recoveredCount = 0;
+    registerStateCallbacks({ onStreamRecovered: () => (recoveredCount += 1) });
+    const r1 = applyReasoningDelta({ id: "r-1", delta: "First ", state_seq: 11 });
+    assert.equal(r1.applied, true);
+    assert.equal(store.state.session.phase, "thinking");
+    assert.equal(store.state.messages[0].reasoning, "First ");
+    assert.equal(applyReasoningDelta({ id: "r-1", delta: "stale", state_seq: 10 }).applied, false);
+    applyReasoningDelta({ id: "r-1", delta: "thought", state_seq: 12 });
+    assert.equal(store.state.messages[0].reasoning, "First thought");
+    assert.equal(recoveredCount, 2);
+
+    // session_status with phase === "thinking" preserves streaming reasoning message
+    applyIncrementalEvent("session_status", {
+      state_seq: 13,
+      session: { status: "running", phase: "thinking", step: 3, max_steps: 300 },
+    });
+    assert.equal(store.state.messages[0].streaming, true);
+    assert.equal(store.state.session.step, 3);
+
+    // Stale snapshot poll preserves longer active reasoning delta even when content is empty
+    applyState({
+      state_seq: 14,
+      session: { status: "running", phase: "thinking", step: 3, max_steps: 300 },
+      messages: [{ id: "r-1", role: "assistant", content: "", reasoning: "First", streaming: true }],
+    });
+    assert.equal(store.state.messages[0].reasoning, "First thought");
+  });
 });
 
 describe("transport.js", () => {
@@ -2113,6 +2240,145 @@ describe("transport.js", () => {
     assert.equal(stateFetchCount, 2);
     assert.equal(r3, true);
     assert.equal(getCsrfToken(), "csrf-2");
+  });
+
+  it("handles since_seq unchanged polling, apiPost 403 CSRF refresh retry, forceHeaderAuth SSE retry, resync dedup, and reasoning_delta SSE", async () => {
+    // 1. apiPost 403 CSRF refresh retry succeeds when /api/state returns a rotated csrf_token
+    let csrfStep = 0;
+    const postCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        csrfStep += 1;
+        return new Response(
+          JSON.stringify({
+            state_seq: csrfStep,
+            csrf_token: csrfStep === 1 ? "csrf-old" : "csrf-fresh",
+            session: { status: "stopped", phase: "idle" },
+            health: {},
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/chat/new") {
+        postCalls.push(init.headers["X-Qwen-CSRF"]);
+        if (init.headers["X-Qwen-CSRF"] === "csrf-old") {
+          return new Response(JSON.stringify({ error: "Invalid CSRF" }), { status: 403 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    await apiGet("/api/state");
+    assert.equal(getCsrfToken(), "csrf-old");
+    const postOk = await apiPost("/api/chat/new", {});
+    assert.equal(postOk.ok, true);
+    assert.deepEqual(postCalls, ["csrf-old", "csrf-fresh"]);
+    assert.equal(store.authFailed, false);
+
+    // 2. startPolling sends ?since_seq=<N> and preserves store.state on { unchanged: true }
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    applyState({
+      state_seq: 42,
+      session: { status: "running", phase: "idle" },
+      messages: [{ id: "m-keep", role: "user", content: "preserve me" }],
+    });
+    const polledUrls = [];
+    globalThis.fetch = async (url) => {
+      polledUrls.push(url);
+      return new Response(
+        JSON.stringify({ unchanged: true, state_seq: 42, csrf_token: "csrf-poll" }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const pendingTimers = [];
+    let nextFakeId = 50000;
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay >= 100) {
+        const id = ++nextFakeId;
+        pendingTimers.push({ id, fn, delay, args });
+        return id;
+      }
+      return origSetTimeout(fn, delay, ...args);
+    };
+    globalThis.clearTimeout = (id) => {
+      if (typeof id === "number" && id >= 50000) return;
+      origClearTimeout(id);
+    };
+
+    try {
+      startPolling({ immediate: true });
+      await new Promise((r) => origSetTimeout(r, 10));
+      assert.equal(polledUrls[0], "/api/state?since_seq=42");
+      assert.equal(store.state.messages.length, 1);
+      assert.equal(store.state.messages[0].id, "m-keep");
+
+      // 3. SSE resync followed immediately by state does NOT trigger redundant fetchState
+      resetTransportStateForTest();
+      let stateGetsDuringResync = 0;
+      globalThis.fetch = async (url) => {
+        if (String(url).startsWith("/api/state")) stateGetsDuringResync += 1;
+        return new Response(JSON.stringify({ state_seq: 50, session: {}, health: {} }), { status: 200 });
+      };
+      let capturedSource = null;
+      const OrigES = globalThis.EventSource;
+      globalThis.EventSource = class extends OrigES {
+        constructor(url) {
+          super(url);
+          capturedSource = this;
+        }
+      };
+      const reasoningEvents = [];
+      registerTransportCallbacks({
+        onReasoningDelta: (d) => reasoningEvents.push(d),
+      });
+      connectSSE({ silent: true });
+      for (const fn of capturedSource.listeners.get("reasoning_delta") || []) {
+        fn({ data: JSON.stringify({ id: "r-sse", delta: "abc", state_seq: 43 }) });
+      }
+      for (const fn of capturedSource.listeners.get("reasoning_delta") || []) {
+        fn({ data: JSON.stringify({ id: "r-sse", delta: "dup", state_seq: 42 }) });
+      }
+      assert.equal(reasoningEvents.length, 1);
+      assert.equal(reasoningEvents[0].delta, "abc");
+
+      for (const fn of capturedSource.listeners.get("resync") || []) {
+        fn({ data: "{}" });
+      }
+      for (const fn of capturedSource.listeners.get("state") || []) {
+        fn({ data: JSON.stringify({ state_seq: 44, session: { status: "running", phase: "idle" }, health: {} }) });
+      }
+      assert.equal(stateGetsDuringResync, 0);
+
+      // 4. scheduleSseRetry / enterFallbackMode preserves forceHeaderAuth in cookieless header stream mode
+      resetTransportStateForTest();
+      setMemoryAuthToken("tok-header-retry");
+      const sseRequestHeaders = [];
+      let streamDisconnectCount = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        if (url === "/api/events") {
+          sseRequestHeaders.push(init.headers);
+          streamDisconnectCount += 1;
+          return new Response("down", { status: 503 });
+        }
+        return new Response(JSON.stringify({ state_seq: 45, session: {}, health: {} }), { status: 200 });
+      };
+      pendingTimers.length = 0;
+      connectSSE({ silent: true, forceHeaderAuth: true });
+      await new Promise((r) => origSetTimeout(r, 15));
+      const retryTimer = pendingTimers.find((t) => t.delay >= 10000);
+      assert.ok(retryTimer, "Expected SSE retry timer in fallback mode");
+      retryTimer.fn();
+      await new Promise((r) => origSetTimeout(r, 15));
+      assert.equal(streamDisconnectCount, 2);
+      assert.equal(sseRequestHeaders[1]["X-Qwen-Token"], "tok-header-retry");
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 });
 
@@ -2419,6 +2685,99 @@ describe("messages.js", () => {
     assert.match(card.querySelector(".tool-arg-preview").textContent, /api_key=%5BREDACTED%5D/);
     assert.match(card.textContent, /secret=%5BREDACTED%5D/);
     assert.match(card.textContent, /Другой URL: https:\/\/staging\.example\.org\/api\/orders\/2\?token=%5BREDACTED%5D&tab=items/);
+  });
+
+  it("renders live and finalized thinking blocks safely, folds <think> tags, and supports interrupted/Continue/Retry cards", () => {
+    const callbacksFired = { continueCount: 0, retryTexts: [] };
+    registerMessageCallbacks({
+      onContinueTurn: () => {
+        callbacksFired.continueCount += 1;
+      },
+      onRetryPrompt: (text) => {
+        callbacksFired.retryTexts.push(text);
+      },
+    });
+
+    // 1. Live reasoning_delta renders open <details class="thinking-block">, then auto-collapses when answer streams
+    store.state.session.status = "running";
+    store.state.session.phase = "idle";
+    handleReasoningDelta({ id: "m-think", delta: "Analyzing <script>alert(1)</script>", state_seq: 1 });
+    flushStreamingUpdates();
+
+    assert.equal(els.messagesList.children.length, 1);
+    const liveCard = els.messagesList.children[0];
+    const thinkDetails = liveCard.querySelector("details.thinking-block");
+    assert.ok(thinkDetails);
+    assert.equal(thinkDetails.hidden, false);
+    assert.equal(thinkDetails.open, true);
+    assert.equal(thinkDetails.classList.contains("is-live"), true);
+    assert.equal(liveCard.querySelectorAll("script").length, 0);
+    assert.ok(thinkDetails.textContent.includes("<script>alert(1)</script>"));
+
+    handleAssistantDelta({ id: "m-think", delta: "Safe answer", state_seq: 2 });
+    flushStreamingUpdates();
+    assert.equal(thinkDetails.open, false);
+    assert.equal(thinkDetails.classList.contains("is-live"), false);
+    assert.equal(liveCard.querySelector(".md-body").textContent, "Safe answer");
+
+    // 2. Manual user toggle on thinking-block survives subsequent updates
+    thinkDetails.open = true;
+    thinkDetails.dispatchEvent({ type: "toggle" });
+    handleAssistantDelta({ id: "m-think", delta: "!", state_seq: 3 });
+    flushStreamingUpdates();
+    assert.equal(thinkDetails.open, true);
+
+    // 3. <think> inside content, interrupted partial card, Continue on step_limit/length, and Retry on error
+    store.state.messages = [
+      { id: "u-retry", role: "user", content: "Check /api/users" },
+      {
+        id: "a-int",
+        role: "assistant",
+        content: "<think>thought <img src=x onerror=alert(9)></think>\nPartial reply",
+        interrupted: true,
+        streaming: false,
+      },
+      { id: "e-retry", role: "error", content: "ReadTimeout" },
+      {
+        id: "a-limit",
+        role: "assistant",
+        content: "Stopped at limit",
+        finish_reason: "length",
+        truncated: true,
+        step_limit: true,
+        streaming: false,
+      },
+    ];
+    store.state.session.status = "running";
+    store.state.session.phase = "idle";
+    store.state.session.step_limit_reached = true;
+    renderMessages();
+
+    const intRow = els.messagesList.children[1];
+    assert.ok(intRow.querySelector(".msg-interrupted-badge"));
+    assert.ok(intRow.querySelector("details.thinking-block"));
+    assert.equal(intRow.querySelectorAll("img").length, 0);
+    assert.equal(intRow.querySelector(".md-body").textContent, "Partial reply");
+
+    const errRow = els.messagesList.children[2];
+    const retryBtn = errRow.querySelector(".msg-retry-btn");
+    assert.ok(retryBtn);
+    assert.equal(retryBtn.disabled, false);
+    retryBtn.click();
+    assert.deepEqual(callbacksFired.retryTexts, ["Check /api/users"]);
+
+    const limitRow = els.messagesList.children[3];
+    const continueBtn = limitRow.querySelector(".msg-continue-btn");
+    assert.ok(continueBtn);
+    assert.equal(continueBtn.disabled, false);
+    continueBtn.click();
+    assert.equal(callbacksFired.continueCount, 1);
+
+    // Buttons disable cleanly when session is busy
+    store.state.session.phase = "thinking";
+    renderMessages();
+    assert.equal(els.messagesList.children[2].querySelector(".msg-retry-btn").disabled, true);
+    assert.equal(els.messagesList.children[3].querySelector(".msg-continue-btn").disabled, true);
   });
 });
 
@@ -2951,6 +3310,58 @@ describe("views.js", () => {
     );
     assert.ok(els.contextBudgetFill.classList.contains("level-ok"));
   });
+
+  it("renders Wave 3 advanced flag inputs, step progress (Шаг X / Y), and desktop/mobile empty error banner", () => {
+    store.state.session = {
+      status: "running",
+      phase: "thinking",
+      step: 4,
+      max_steps: 300,
+      step_limit_reached: false,
+      flags: {
+        ...DEFAULT_STATE.session.flags,
+        max_steps: 300,
+        read_timeout: 1800,
+        max_tokens: 16384,
+        history_limit: 500000,
+        token_limit: null,
+        temperature: 0,
+        host_network: true,
+        local_llm_uds: true,
+      },
+      tools: [],
+      mcp_servers: {},
+      history_bytes: 100000,
+      history_limit: 0,
+      last_error: "LLM connection dropped",
+    };
+    store.draftFlags = { ...store.state.session.flags };
+
+    syncFlagsInputs();
+    assert.equal(els.flagMaxSteps.value, "300");
+    assert.equal(els.flagReadTimeout.value, "1800");
+    assert.equal(els.flagMaxTokens.value, "16384");
+    assert.equal(els.flagHistoryLimit.value, "500000");
+    assert.equal(els.flagTokenLimit.value, "");
+    assert.equal(els.flagTemperature.value, "0");
+    assert.equal(els.flagHostNetwork.checked, true);
+    assert.equal(els.flagLocalLlmUds.checked, true);
+
+    renderPhaseBanner();
+    assert.equal(els.phaseBannerStep.hidden, false);
+    assert.equal(els.phaseBannerStep.textContent, "Шаг 4 / 300");
+
+    renderSessionAndBudget();
+    assert.equal(els.sessionStepProgress.hidden, false);
+    assert.equal(els.sessionStepProgress.textContent, "Шаг 4 / 300");
+    assert.equal(els.contextBudgetPct.textContent, "20%");
+    assert.equal(els.emptyErrorBanner.hidden, false);
+    assert.equal(els.emptyErrorText.textContent, "LLM connection dropped");
+
+    store.mobileErrorDismissedKey = "LLM connection dropped";
+    renderEmptyErrorBanner();
+    assert.equal(els.emptyErrorBanner.hidden, true);
+  });
 });
 
 describe("actions.js", () => {
@@ -3333,6 +3744,70 @@ describe("actions.js", () => {
     } finally {
       globalThis.setTimeout = origSetTimeout;
     }
+  });
+
+  it("collectFlagsPayload converts empty numeric inputs to null, preserves 0, and wires Continue/Retry prompt actions", async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ url, method: init.method || "GET", body });
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-act" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const emptyPayload = collectFlagsPayload({
+      provider: "openai",
+      max_steps: "",
+      read_timeout: " ",
+      max_tokens: null,
+      history_limit: undefined,
+      token_limit: "",
+      temperature: "0",
+      host_network: true,
+      local_llm_uds: true,
+    });
+    assert.equal(emptyPayload.max_steps, null);
+    assert.equal(emptyPayload.read_timeout, null);
+    assert.equal(emptyPayload.max_tokens, null);
+    assert.equal(emptyPayload.history_limit, null);
+    assert.equal(emptyPayload.token_limit, null);
+    assert.equal(emptyPayload.temperature, 0);
+    assert.equal(emptyPayload.host_network, true);
+    assert.equal(emptyPayload.local_llm_uds, true);
+
+    bindEvents();
+    els.flagMaxSteps.value = "450";
+    els.flagMaxSteps.dispatchEvent({ type: "input" });
+    assert.equal(store.draftFlags.max_steps, 450);
+    els.flagMaxSteps.value = "";
+    els.flagMaxSteps.dispatchEvent({ type: "change" });
+    assert.equal(store.draftFlags.max_steps, null);
+
+    els.flagHostNetwork.checked = true;
+    els.flagHostNetwork.dispatchEvent({ type: "change" });
+    els.flagLocalLlmUds.checked = true;
+    els.flagLocalLlmUds.dispatchEvent({ type: "change" });
+    assert.equal(store.draftFlags.host_network, true);
+    assert.equal(store.draftFlags.local_llm_uds, true);
+
+    store.state.session.status = "running";
+    store.state.session.phase = "idle";
+    store.state.health.llm = {
+      ok: true,
+      provider: "aimlapi",
+      api_key_set: true,
+      key_source: "session",
+      api_keys_set: { aimlapi: true, openai: false },
+      key_sources: { aimlapi: "session", openai: "none" },
+    };
+
+    await handleContinueTurn();
+    assert.ok(calls.some((c) => c.url === "/api/chat/prompt" && c.body?.text === "продолжай"));
+
+    await handleRetryPrompt("Повтори проверку");
+    assert.ok(calls.some((c) => c.url === "/api/chat/prompt" && c.body?.text === "Повтори проверку"));
   });
 });
 
@@ -6631,5 +7106,103 @@ describe("assessment.js", () => {
     const saved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(saved.report.checks.length, 1);
     assert.equal(saved.report.checks[0].method, "PATCH");
+  });
+
+  it("falls back to HTTP /api/state?since_seq polling in assessment_sync when SSE drops and stops polling once SSE recovers", async () => {
+    const timers = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let fakeId = 70000;
+    const clearedIds = new Set();
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay >= 500) {
+        const id = ++fakeId;
+        timers.push({ id, fn, delay, args });
+        return id;
+      }
+      return origSetTimeout(fn, delay, ...args);
+    };
+    globalThis.clearTimeout = (id) => {
+      if (typeof id === "number" && id >= 70000) {
+        clearedIds.add(id);
+        return;
+      }
+      origClearTimeout(id);
+    };
+
+    try {
+      domEnv.restore();
+      domEnv = installMockDom({ search: "?token=assess-poll-tok", cookieEnabled: false });
+      installAssessmentDom(domEnv);
+      domEnv.byId.get("assessment-scope-viewer").open = true;
+
+      const stateUrls = [];
+      let sseMode = "fallback";
+      let pollCounter = 0;
+      globalThis.fetch = async (url) => {
+        if (url === "/api/events") {
+          if (sseMode === "fallback") {
+            return new Response("busy", { status: 503 });
+          }
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(enc.encode(`event: snapshot\ndata: ${JSON.stringify({ state_seq: 10, csrf_token: "csrf-rec" })}\n\n`));
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+        }
+        if (String(url).startsWith("/api/state")) {
+          stateUrls.push(url);
+          pollCounter += 1;
+          if (pollCounter === 1) {
+            return new Response(
+              JSON.stringify({
+                state_seq: 9,
+                csrf_token: "csrf-poll-9",
+                scope: { content: "## Разрешённые цели\n- http://127.0.0.1:9999", dirty_since_session: false },
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({ unchanged: true, state_seq: 9, csrf_token: "csrf-poll-9" }),
+            { status: 200 }
+          );
+        }
+        if (url === "/api/assessment/catalog") {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      };
+
+      initAssessmentPage({ initAuth: true, enableLiveSync: true });
+      await new Promise((r) => origSetTimeout(r, 25));
+
+      // First fallback poll hit /api/state and updated open scope viewer
+      assert.equal(stateUrls[0], "/api/state");
+      assert.match(domEnv.byId.get("assessment-scope-raw").textContent, /127\.0\.0\.1:9999/);
+
+      // Second scheduled poll tick uses ?since_seq=9 and handles unchanged: true cleanly
+      const pollTimer = timers.find((t) => !clearedIds.has(t.id) && t.delay === 1500);
+      assert.ok(pollTimer, "Expected assessment HTTP poll timer");
+      clearedIds.add(pollTimer.id);
+      await pollTimer.fn();
+      assert.equal(stateUrls[1], "/api/state?since_seq=9");
+      assert.match(domEnv.byId.get("assessment-scope-raw").textContent, /127\.0\.0\.1:9999/);
+
+      // When SSE recovers, polling stops cleanly
+      sseMode = "ok";
+      const sseRetry = timers.find((t) => !clearedIds.has(t.id) && t.delay === 800);
+      assert.ok(sseRetry, "Expected SSE retry timer");
+      clearedIds.add(sseRetry.id);
+      sseRetry.fn();
+      await new Promise((r) => origSetTimeout(r, 25));
+      const activePollTimers = timers.filter((t) => !clearedIds.has(t.id) && t.delay === 1500);
+      assert.equal(activePollTimers.length, 0);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 });

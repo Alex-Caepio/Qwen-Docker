@@ -1,6 +1,9 @@
 import {
+  ADVANCED_BOOL_FLAG_KEYS,
   DEFAULT_STATE,
   MAX_LOGS,
+  NULLABLE_NUMERIC_FLAG_KEYS,
+  normalizeNullableNumber,
   normalizeProvider,
   normalizeSecurityMode,
 } from "./constants.js";
@@ -49,6 +52,7 @@ export const store = {
   lastRenderedApprovalKey: "",
 
   toolOpenState: new Map(),
+  thinkingOpenState: new Map(),
   renderedMessageCache: new Map(),
   pendingStreamMessageIds: new Set(),
   streamRafId: null,
@@ -141,6 +145,7 @@ export function resetStateStoreForTest() {
   store.confirmedBaseUrls.clear();
   store.modelsFetchSeq = 0;
   store.toolOpenState.clear();
+  store.thinkingOpenState.clear();
   store.renderedMessageCache.clear();
   store.pendingStreamMessageIds.clear();
   store.streamRafId = null;
@@ -183,10 +188,43 @@ export function normalizeSession(rawSessionInput) {
   const rawFlags = rawSession.flags || {};
   const parsedBytes = Number(rawSession.history_bytes);
   const parsedLimit = Number(rawSession.history_limit);
+  const parsedStep = Number(rawSession.step);
+  const parsedMaxSteps = Number(rawSession.max_steps);
   const prov = normalizeProvider(rawFlags.provider);
+  const normalizedFlags = {
+    ...DEFAULT_STATE.session.flags,
+    ...rawFlags,
+    provider: prov,
+    model: String(rawFlags.model ?? ""),
+    base_url: String(rawFlags.base_url ?? ""),
+    security: normalizeSecurityMode(rawFlags.security),
+    bypass_permissions:
+      rawFlags.bypass_permissions === undefined
+        ? DEFAULT_STATE.session.flags.bypass_permissions
+        : Boolean(rawFlags.bypass_permissions),
+  };
+  for (const boolKey of ADVANCED_BOOL_FLAG_KEYS) {
+    normalizedFlags[boolKey] = Boolean(rawFlags[boolKey]);
+  }
+  for (const numKey of NULLABLE_NUMERIC_FLAG_KEYS) {
+    normalizedFlags[numKey] = normalizeNullableNumber(rawFlags[numKey]);
+  }
+  const fallbackMaxSteps =
+    normalizedFlags.max_steps && normalizedFlags.max_steps > 0
+      ? Math.trunc(normalizedFlags.max_steps)
+      : DEFAULT_STATE.session.max_steps;
   return {
     ...DEFAULT_STATE.session,
     ...rawSession,
+    step:
+      Number.isFinite(parsedStep) && parsedStep >= 0
+        ? Math.trunc(parsedStep)
+        : DEFAULT_STATE.session.step,
+    max_steps:
+      Number.isFinite(parsedMaxSteps) && parsedMaxSteps > 0
+        ? Math.trunc(parsedMaxSteps)
+        : fallbackMaxSteps,
+    step_limit_reached: Boolean(rawSession.step_limit_reached),
     history_bytes:
       Number.isFinite(parsedBytes) && parsedBytes >= 0
         ? parsedBytes
@@ -194,19 +232,10 @@ export function normalizeSession(rawSessionInput) {
     history_limit:
       Number.isFinite(parsedLimit) && parsedLimit > 0
         ? parsedLimit
-        : DEFAULT_STATE.session.history_limit,
-    flags: {
-      ...DEFAULT_STATE.session.flags,
-      ...rawFlags,
-      provider: prov,
-      model: String(rawFlags.model ?? ""),
-      base_url: String(rawFlags.base_url ?? ""),
-      security: normalizeSecurityMode(rawFlags.security),
-      bypass_permissions:
-        rawFlags.bypass_permissions === undefined
-          ? DEFAULT_STATE.session.flags.bypass_permissions
-          : Boolean(rawFlags.bypass_permissions),
-    },
+        : normalizedFlags.history_limit && normalizedFlags.history_limit > 0
+          ? Math.trunc(normalizedFlags.history_limit)
+          : DEFAULT_STATE.session.history_limit,
+    flags: normalizedFlags,
     tools: Array.isArray(rawSession.tools) ? rawSession.tools : [],
     mcp_servers:
       rawSession.mcp_servers && typeof rawSession.mcp_servers === "object"
@@ -279,15 +308,18 @@ function preserveActiveStreamDeltas(prevMessages, nextState) {
   if (!activeStreams.length) return false;
 
   let preserved = false;
+  const activePhase =
+    nextState.session.phase === "streaming" || nextState.session.phase === "thinking";
   for (const prevMsg of activeStreams) {
     const prevId = String(prevMsg.id ?? "");
     const prevContent = String(prevMsg.content ?? "");
-    if (!prevContent) continue;
+    const prevReasoning = String(prevMsg.reasoning ?? "");
+    if (!prevContent && !prevReasoning) continue;
 
     let match = null;
     if (prevId && prevId !== "__stream_active__") {
       match = nextState.messages.find((m) => m && String(m.id ?? "") === prevId);
-    } else if (nextState.session.phase === "streaming") {
+    } else if (activePhase) {
       for (let i = nextState.messages.length - 1; i >= 0; i -= 1) {
         const candidate = nextState.messages[i];
         if (candidate && candidate.role === "assistant" && candidate.streaming) {
@@ -298,13 +330,23 @@ function preserveActiveStreamDeltas(prevMessages, nextState) {
     }
 
     if (match) {
-      if (match.streaming && prevContent.length > String(match.content ?? "").length) {
-        match.content = prevContent;
-        const mId = String(match.id ?? prevId);
-        if (mId) store.pendingStreamMessageIds.add(mId);
-        preserved = true;
+      if (match.streaming) {
+        let updatedMatch = false;
+        if (prevContent.length > String(match.content ?? "").length) {
+          match.content = prevContent;
+          updatedMatch = true;
+        }
+        if (prevReasoning.length > String(match.reasoning ?? "").length) {
+          match.reasoning = prevReasoning;
+          updatedMatch = true;
+        }
+        if (updatedMatch) {
+          const mId = String(match.id ?? prevId);
+          if (mId) store.pendingStreamMessageIds.add(mId);
+          preserved = true;
+        }
       }
-    } else if (nextState.session.phase === "streaming" && nextState.messages.length > 0) {
+    } else if (activePhase && nextState.messages.length > 0) {
       nextState.messages.push({ ...prevMsg });
       if (prevId) store.pendingStreamMessageIds.add(prevId);
       preserved = true;
@@ -335,6 +377,7 @@ function applySessionAndApproval(rawSession, rawPendingApproval) {
   const prevFlags = store.state.session.flags;
   const prevPhase = store.state.session.phase;
   const prevStatus = store.state.session.status;
+  const prevStepLimitReached = Boolean(store.state.session.step_limit_reached);
   const nextSession = normalizeSession(rawSession);
   store.state.session = nextSession;
   if (rawPendingApproval !== undefined) {
@@ -345,7 +388,10 @@ function applySessionAndApproval(rawSession, rawPendingApproval) {
   updatePhaseTimerTracking();
 
   let finalizedStreaming = false;
-  if (nextSession.phase !== "streaming") {
+  if (
+    nextSession.status !== "running" ||
+    (nextSession.phase !== "streaming" && nextSession.phase !== "thinking")
+  ) {
     for (const msg of store.state.messages) {
       if (msg && msg.streaming) {
         msg.streaming = false;
@@ -356,7 +402,71 @@ function applySessionAndApproval(rawSession, rawPendingApproval) {
       callbacks.onCancelStreamFlush();
     }
   }
-  return { prevPhase, prevStatus, finalizedStreaming };
+  return { prevPhase, prevStatus, prevStepLimitReached, finalizedStreaming };
+}
+
+export function applyReasoningDelta(payload) {
+  if (!payload || typeof payload !== "object") return { applied: false };
+
+  const rawSeq = Number(payload.state_seq);
+  const hasSeq = Number.isFinite(rawSeq) && rawSeq > 0;
+  const knownSeq = Math.max(store.lastStateSeq || 0, store.lastDeltaSeq || 0);
+  if (hasSeq) {
+    if (knownSeq > 0 && rawSeq <= knownSeq) {
+      return { applied: false };
+    }
+    store.lastDeltaSeq = rawSeq;
+  }
+
+  const rawId = payload.id === undefined || payload.id === null ? "" : String(payload.id).trim();
+  let msg = null;
+  let msgId = rawId;
+  if (rawId) {
+    msg = store.state.messages.find((m) => m && String(m.id ?? "") === rawId);
+  } else {
+    for (let i = store.state.messages.length - 1; i >= 0; i -= 1) {
+      const candidate = store.state.messages[i];
+      if (candidate && candidate.role === "assistant" && candidate.streaming) {
+        msg = candidate;
+        msgId = String(candidate.id || "__stream_active__");
+        break;
+      }
+    }
+    if (!msgId) msgId = "__stream_active__";
+  }
+
+  const delta = payload.delta === undefined || payload.delta === null ? "" : String(payload.delta);
+  let created = false;
+  if (!msg) {
+    msg = {
+      id: msgId,
+      role: "assistant",
+      content: "",
+      reasoning: "",
+      tool_calls: [],
+      streaming: true,
+      ts: new Date().toISOString(),
+    };
+    store.state.messages.push(msg);
+    created = true;
+  }
+
+  msg.role = msg.role || "assistant";
+  msg.reasoning = `${msg.reasoning || ""}${delta}`;
+  msg.streaming = true;
+
+  const prevPhase = store.state.session.phase;
+  if (store.state.session.phase !== "streaming") {
+    store.state.session.phase = "thinking";
+  }
+  const phaseChanged = prevPhase !== store.state.session.phase;
+
+  store.pendingStreamMessageIds.add(msgId);
+  if (created) {
+    store.pendingStreamForceScroll = true;
+  }
+  callbacks.onStreamRecovered();
+  return { applied: true, msgId, created, phaseChanged };
 }
 
 export function applyState(raw, { preventStartingRegression = false } = {}) {
@@ -386,6 +496,7 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
 
   if (prevMessages.length > 0 && nextState.messages.length === 0) {
     store.toolOpenState.clear();
+    store.thinkingOpenState.clear();
   }
 
   const preservedStreams = preserveActiveStreamDeltas(prevMessages, nextState);
@@ -501,7 +612,7 @@ export function applyIncrementalEvent(eventName, raw) {
   }
 
   if (eventName === "session_status" && raw.session && typeof raw.session === "object") {
-    const { prevPhase, prevStatus, finalizedStreaming } = applySessionAndApproval(
+    const { prevPhase, prevStatus, prevStepLimitReached, finalizedStreaming } = applySessionAndApproval(
       raw.session,
       "pending_approval" in raw ? raw.pending_approval : undefined
     );
@@ -517,7 +628,11 @@ export function applyIncrementalEvent(eventName, raw) {
       store.state.messages.length === 0 ||
       finalizedStreaming ||
       prevStatus !== store.state.session.status ||
-      (prevPhase === "streaming" && store.state.session.phase !== "streaming")
+      prevStepLimitReached !== Boolean(store.state.session.step_limit_reached) ||
+      ((prevPhase === "streaming" || prevPhase === "thinking") &&
+        store.state.session.phase !== "streaming" &&
+        store.state.session.phase !== "thinking") ||
+      (prevPhase !== store.state.session.phase && store.state.session.phase === "idle")
     ) {
       callbacks.onRenderMessages();
     }
@@ -540,6 +655,10 @@ export function applyIncrementalEvent(eventName, raw) {
         const tail = lastIdx >= 0 ? store.state.messages[lastIdx] : null;
         if (tail && tail.role === "assistant" && tail.streaming && tail.id === "__stream_active__") {
           idx = lastIdx;
+          if (mId && mId !== "__stream_active__" && store.thinkingOpenState.has("__stream_active__")) {
+            store.thinkingOpenState.set(mId, store.thinkingOpenState.get("__stream_active__"));
+            store.thinkingOpenState.delete("__stream_active__");
+          }
         }
       }
       if (idx !== -1) {

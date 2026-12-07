@@ -1,6 +1,6 @@
 export const THEME_STORAGE_KEY = "qwen-ui-theme";
 export const TOKEN_STORAGE_KEY = "qwen-ui-token";
-export const MAX_LOGS = 1000;
+export const MAX_LOGS = 4000;
 export const SSE_CONNECT_TIMEOUT_MS = 3500;
 export const SSE_HEARTBEAT_TIMEOUT_MS = 32000;
 export const POLL_INTERVAL_VISIBLE_MS = 1500;
@@ -71,6 +71,33 @@ export function normalizeSecurityMode(value) {
   return VALID_SECURITY_MODES.includes(mode) ? mode : "auto";
 }
 
+export const NULLABLE_NUMERIC_FLAG_KEYS = [
+  "max_steps",
+  "read_timeout",
+  "max_tokens",
+  "history_limit",
+  "token_limit",
+  "temperature",
+];
+
+export const ADVANCED_BOOL_FLAG_KEYS = ["host_network", "local_llm_uds"];
+
+export function normalizeNullableNumber(value) {
+  if (value === null || value === undefined || typeof value === "boolean") {
+    return null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  return null;
+}
+
 export function normalizeBaseUrlForCompare(value) {
   return String(value || "").trim().replace(/\/+$/, "");
 }
@@ -80,6 +107,9 @@ export const DEFAULT_STATE = {
   session: {
     status: "stopped",
     phase: "idle",
+    step: 0,
+    max_steps: 300,
+    step_limit_reached: false,
     flags: {
       provider: "aimlapi",
       model: "",
@@ -88,6 +118,14 @@ export const DEFAULT_STATE = {
       login: false,
       security: "auto",
       bypass_permissions: false,
+      host_network: false,
+      local_llm_uds: false,
+      max_steps: null,
+      read_timeout: null,
+      max_tokens: null,
+      history_limit: null,
+      token_limit: null,
+      temperature: null,
     },
     tools: [],
     mcp_servers: {},

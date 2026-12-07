@@ -5,6 +5,8 @@ import {
   sanitizeNonSecretUrl,
 } from "./assessment_helpers.js";
 import {
+  POLL_INTERVAL_HIDDEN_MS,
+  POLL_INTERVAL_VISIBLE_MS,
   SSE_CONNECT_TIMEOUT_MS,
   SSE_HEARTBEAT_TIMEOUT_MS,
   SSE_TRANSIENT_BACKOFF_MS,
@@ -57,6 +59,11 @@ export function createAssessmentSyncController({
   let authBannerVisible = false;
   let attemptedTabRecovery = false;
   let unsubscribeTabSync = null;
+  let pollTimer = null;
+  let pollActive = false;
+  let pollInFlight = false;
+  let lastPollStateSeq = 0;
+  let lastPollAt = 0;
 
   const showAuthBanner = (detail = "") => {
     authBannerVisible = true;
@@ -83,6 +90,14 @@ export function createAssessmentSyncController({
     }
   };
 
+  const stopAssessmentPolling = () => {
+    pollActive = false;
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+
   const closeAssessmentSse = () => {
     sseConnected = false;
     clearSseWatchdogs();
@@ -102,6 +117,7 @@ export function createAssessmentSyncController({
 
   const handleAuthError = (detail = "") => {
     clearAuthTokens();
+    stopAssessmentPolling();
     closeAssessmentSse();
     showAuthBanner(
       detail ||
@@ -268,12 +284,99 @@ export function createAssessmentSyncController({
     }
   };
 
-  const scheduleSseReconnect = ({ forceHeaderAuth = false } = {}) => {
+  const getAssessmentPollDelay = () =>
+    typeof document !== "undefined" && document.hidden
+      ? POLL_INTERVAL_HIDDEN_MS
+      : POLL_INTERVAL_VISIBLE_MS;
+
+  const pollAssessmentOnce = async () => {
+    if (sseUnloading || authBannerVisible || pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const path =
+        lastPollStateSeq > 0
+          ? `/api/state?since_seq=${encodeURIComponent(lastPollStateSeq)}`
+          : "/api/state";
+      const res = await fetch(path, {
+        method: "GET",
+        credentials: "same-origin",
+        headers: buildApiHeaders({}, { includeAuth: true, includeCsrf: false }),
+      });
+      lastPollAt = Date.now();
+      if (sseUnloading || authBannerVisible) return;
+      if (res.status === 401 || res.status === 403) {
+        const recovered = await tryRecoverTabToken();
+        if (sseUnloading) return;
+        if (recovered) {
+          connectAssessmentSse({ forceHeaderAuth: isCookielessMode() });
+        } else {
+          handleAuthError();
+        }
+        return;
+      }
+      const { data } = await readJsonResponse(res);
+      if (!res.ok || !data || typeof data !== "object") return;
+      captureCsrfToken(data);
+      const seq = Number(data.state_seq);
+      if (Number.isFinite(seq) && seq > 0) {
+        lastPollStateSeq = seq;
+      }
+      if (!data.unchanged && data.scope && typeof data.scope === "object" && el("scope-viewer")?.open) {
+        renderScopeViewer(data.scope);
+      }
+    } catch (_) {
+      lastPollAt = Date.now();
+    } finally {
+      pollInFlight = false;
+    }
+  };
+
+  const scheduleNextAssessmentPoll = (delayMs = getAssessmentPollDelay()) => {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (!pollActive || sseUnloading || authBannerVisible) return;
+    pollTimer = setTimeout(async () => {
+      pollTimer = null;
+      if (!pollActive || sseUnloading || authBannerVisible) return;
+      await pollAssessmentOnce();
+      if (pollActive && !sseUnloading && !authBannerVisible) {
+        scheduleNextAssessmentPoll(getAssessmentPollDelay());
+      }
+    }, delayMs);
+  };
+
+  const startAssessmentPolling = ({ immediate = false } = {}) => {
+    if (sseUnloading || authBannerVisible) return;
+    const wasActive = pollActive;
+    pollActive = true;
+    if (immediate) {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      void pollAssessmentOnce().then(() => {
+        if (pollActive && !sseUnloading && !authBannerVisible) {
+          scheduleNextAssessmentPoll(getAssessmentPollDelay());
+        }
+      });
+      return;
+    }
+    if (!wasActive || pollTimer === null) {
+      scheduleNextAssessmentPoll(getAssessmentPollDelay());
+    }
+  };
+
+  const scheduleSseReconnect = ({ forceHeaderAuth = false, fallbackImmediate = false } = {}) => {
     if (sseUnloading || authBannerVisible || sseRetryTimer !== null) return;
-    const delay =
-      sseTransientRetries < SSE_TRANSIENT_BACKOFF_MS.length
-        ? SSE_TRANSIENT_BACKOFF_MS[sseTransientRetries++]
-        : 4000;
+    const inBackoffExhausted = sseTransientRetries >= SSE_TRANSIENT_BACKOFF_MS.length;
+    const delay = inBackoffExhausted
+      ? 4000
+      : SSE_TRANSIENT_BACKOFF_MS[sseTransientRetries++];
+    if (inBackoffExhausted || fallbackImmediate) {
+      startAssessmentPolling({ immediate: fallbackImmediate || Date.now() - lastPollAt >= 800 });
+    }
     sseRetryTimer = setTimeout(() => {
       sseRetryTimer = null;
       if (!sseUnloading && !authBannerVisible) {
@@ -292,7 +395,10 @@ export function createAssessmentSyncController({
       sseHeartbeatTimer = null;
       if (sseHandle !== handle || sseUnloading) return;
       closeAssessmentSse();
-      scheduleSseReconnect({ forceHeaderAuth: useFetchAuth || isCookielessMode() });
+      scheduleSseReconnect({
+        forceHeaderAuth: useFetchAuth || isCookielessMode(),
+        fallbackImmediate: true,
+      });
     }, SSE_HEARTBEAT_TIMEOUT_MS);
   };
 
@@ -301,6 +407,7 @@ export function createAssessmentSyncController({
     sseConnected = true;
     sseTransientRetries = 0;
     attemptedTabRecovery = false;
+    stopAssessmentPolling();
     if (sseWatchdogTimer !== null) {
       clearTimeout(sseWatchdogTimer);
       sseWatchdogTimer = null;
@@ -327,7 +434,7 @@ export function createAssessmentSyncController({
         sseWatchdogTimer = null;
         if (sseHandle !== handle || sseConnected || sseUnloading) return;
         closeAssessmentSse();
-        scheduleSseReconnect({ forceHeaderAuth: true });
+        scheduleSseReconnect({ forceHeaderAuth: true, fallbackImmediate: true });
       }, SSE_CONNECT_TIMEOUT_MS);
       openFetchSseConnection({
         path: "/api/events",
@@ -340,7 +447,10 @@ export function createAssessmentSyncController({
           markAssessmentSseActivity(handle, true);
           if (eventName === "snapshot" || eventName === "state") {
             try {
-              captureCsrfToken(JSON.parse(rawData));
+              const parsed = JSON.parse(rawData);
+              captureCsrfToken(parsed);
+              const seq = Number(parsed?.state_seq);
+              if (Number.isFinite(seq) && seq > 0) lastPollStateSeq = seq;
             } catch (_) {
               /* ignore */
             }
@@ -372,7 +482,7 @@ export function createAssessmentSyncController({
         onFallback: () => {
           if (sseHandle === handle) {
             closeAssessmentSse();
-            scheduleSseReconnect({ forceHeaderAuth: true });
+            scheduleSseReconnect({ forceHeaderAuth: true, fallbackImmediate: true });
           }
         },
         onDisconnect: () => {
@@ -385,7 +495,10 @@ export function createAssessmentSyncController({
       return;
     }
 
-    if (typeof EventSource !== "function") return;
+    if (typeof EventSource !== "function") {
+      startAssessmentPolling({ immediate: true });
+      return;
+    }
     const source = new EventSource("/api/events");
     const handle = {
       close() {
@@ -398,7 +511,7 @@ export function createAssessmentSyncController({
       sseWatchdogTimer = null;
       if (sseHandle !== handle || sseConnected || sseUnloading) return;
       closeAssessmentSse();
-      scheduleSseReconnect({ forceHeaderAuth: false });
+      scheduleSseReconnect({ forceHeaderAuth: false, fallbackImmediate: true });
     }, SSE_CONNECT_TIMEOUT_MS);
     source.addEventListener("open", () => markAssessmentSseActivity(handle, false));
     for (const evName of ["snapshot", "state"]) {
@@ -406,7 +519,10 @@ export function createAssessmentSyncController({
         if (sseHandle !== handle) return;
         markAssessmentSseActivity(handle, false);
         try {
-          captureCsrfToken(JSON.parse(ev.data));
+          const parsed = JSON.parse(ev.data);
+          captureCsrfToken(parsed);
+          const seq = Number(parsed?.state_seq);
+          if (Number.isFinite(seq) && seq > 0) lastPollStateSeq = seq;
         } catch (_) {
           /* ignore */
         }
@@ -497,6 +613,7 @@ export function createAssessmentSyncController({
 
   const onPageHide = () => {
     sseUnloading = true;
+    stopAssessmentPolling();
     closeAssessmentSse();
   };
   const onPageShow = (ev) => {
@@ -516,7 +633,16 @@ export function createAssessmentSyncController({
     }
   };
   const onVisibilityChange = () => {
-    if (sseUnloading || authBannerVisible || typeof document === "undefined" || document.hidden) return;
+    if (sseUnloading || authBannerVisible || typeof document === "undefined") return;
+    if (document.hidden) {
+      if (pollActive) {
+        scheduleNextAssessmentPoll(POLL_INTERVAL_HIDDEN_MS);
+      }
+      return;
+    }
+    if (pollActive) {
+      startAssessmentPolling({ immediate: Date.now() - lastPollAt >= 800 });
+    }
     if (enableLiveSync && !sseHandle && !sseRetryTimer) {
       connectAssessmentSse({ forceHeaderAuth: Boolean(getAuthToken() && isCookielessMode()) });
     }

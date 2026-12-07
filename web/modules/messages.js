@@ -26,16 +26,19 @@ import {
   scheduleFrame,
 } from "./utils.js";
 import {
+  extractThinkBlocks,
   renderInlineMarkdown,
   renderMarkdown,
   renderMarkdownBlock,
   splitMarkdownBlocks,
 } from "./markdown.js";
-import { store } from "./state.js";
+import { applyReasoningDelta, store } from "./state.js";
 import { hasActiveLlmApiKey } from "./flags.js";
 
 const messageCallbacks = {
   onPhaseChange: () => {},
+  onContinueTurn: () => {},
+  onRetryPrompt: () => {},
 };
 
 export function registerMessageCallbacks(nextCallbacks) {
@@ -107,21 +110,58 @@ function fastValueKey(val, depth = 0) {
   return `{${keys.map((k) => `${k}:${fastValueKey(val[k], depth + 1)}`).join(",")}}`;
 }
 
-function buildMessageFingerprint(msg) {
+function buildMessageFingerprint(msg, { isLastAssistant = false, retryPrompt = "" } = {}) {
   return [
     msg.id ?? "",
     msg.role ?? "",
     hashTextSampled(msg.content),
+    hashTextSampled(msg.reasoning),
     msg.name || "",
     msg.approved === undefined ? "" : String(msg.approved),
     msg.auto_approved ? "1" : "0",
     msg.ts || "",
     msg.streaming ? "1" : "0",
+    msg.interrupted ? "1" : "0",
+    msg.step_limit ? "1" : "0",
+    msg.truncated ? "1" : "0",
+    msg.incomplete_stream ? "1" : "0",
+    isLastAssistant && store.state.session.step_limit_reached ? "1" : "0",
+    retryPrompt ? hashTextSampled(retryPrompt) : "",
     msg.finish_reason || "",
     fastValueKey(msg.usage),
     fastValueKey(msg.arguments),
     fastValueKey(msg.tool_calls),
   ].join("\u0000");
+}
+
+function canTriggerMessagePromptAction() {
+  return (
+    store.state.session.status === "running" &&
+    store.state.session.phase === "idle" &&
+    !store.state.pending_approval &&
+    !store.inFlight.prompt
+  );
+}
+
+function findUserPromptForError(msgIndex = -1) {
+  const msgs = store.state.messages;
+  const start = msgIndex >= 0 ? Math.min(msgIndex - 1, msgs.length - 1) : msgs.length - 1;
+  for (let i = start; i >= 0; i -= 1) {
+    const candidate = msgs[i];
+    if (candidate && candidate.role === "user" && String(candidate.content || "").trim()) {
+      return String(candidate.content);
+    }
+  }
+  return "";
+}
+
+function findLastAssistantIndex(msgs) {
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    if (msgs[i] && (msgs[i].role || "assistant") === "assistant") {
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function cancelScheduledStreamingFlush() {
@@ -133,7 +173,7 @@ export function cancelScheduledStreamingFlush() {
   store.pendingStreamForceScroll = false;
 }
 
-function createStreamingBadge() {
+function createStreamingBadge(labelText = "Печатает...") {
   const badge = document.createElement("span");
   badge.className = "streaming-badge";
 
@@ -142,9 +182,17 @@ function createStreamingBadge() {
   dot.setAttribute("aria-hidden", "true");
 
   const label = document.createElement("span");
-  label.textContent = "Печатает...";
+  label.className = "streaming-badge-label";
+  label.textContent = labelText;
 
   badge.append(dot, label);
+  return badge;
+}
+
+function createInterruptedBadge() {
+  const badge = document.createElement("span");
+  badge.className = "badge badge-amber msg-interrupted-badge";
+  badge.textContent = "Прервано (частичный ответ)";
   return badge;
 }
 
@@ -606,19 +654,205 @@ function renderAssessmentToolBody(wrap, data, argsObj, rawBar, rawPre) {
   wrap.appendChild(rawDetails);
 }
 
-function updateAssistantCardNode(entry, msg, { bodyOnly = false } = {}) {
+function ensureThinkingBlockElements(entry) {
+  if (entry.thinkingDetails) return;
+  const details = document.createElement("details");
+  details.className = "thinking-block";
+  details.hidden = true;
+
+  const summary = document.createElement("summary");
+  summary.className = "thinking-summary";
+
+  const left = document.createElement("span");
+  left.className = "thinking-summary-left";
+  const dot = document.createElement("span");
+  dot.className = "thinking-dot";
+  dot.setAttribute("aria-hidden", "true");
+  const label = document.createElement("span");
+  label.className = "thinking-label";
+  label.textContent = "Размышления модели";
+  left.append(dot, label);
+
+  const meta = document.createElement("span");
+  meta.className = "thinking-meta mono";
+  summary.append(left, meta);
+
+  const pre = document.createElement("pre");
+  pre.className = "thinking-body";
+
+  details.append(summary, pre);
+  details.addEventListener("toggle", () => {
+    if (
+      entry.programmaticThinkingOpen !== null &&
+      details.open === entry.programmaticThinkingOpen
+    ) {
+      entry.programmaticThinkingOpen = null;
+      return;
+    }
+    entry.programmaticThinkingOpen = null;
+    if (entry.msgId) {
+      store.thinkingOpenState.set(entry.msgId, Boolean(details.open));
+    }
+  });
+
+  entry.thinkingDetails = details;
+  entry.thinkingLabel = label;
+  entry.thinkingMeta = meta;
+  entry.thinkingPre = pre;
+  entry.programmaticThinkingOpen = null;
+  entry.lastThinkingText = "";
+  entry.card.insertBefore(details, entry.bodyContainer);
+}
+
+function renderAssistantThinkingBlock(entry, msg, isStreaming, extracted) {
+  const serverReasoning = typeof msg.reasoning === "string" ? msg.reasoning : "";
+  let combinedReasoning = serverReasoning;
+  if (extracted.reasoning) {
+    if (!combinedReasoning) {
+      combinedReasoning = extracted.reasoning;
+    } else if (combinedReasoning.trim() !== extracted.reasoning.trim()) {
+      combinedReasoning = `${combinedReasoning}\n\n${extracted.reasoning}`;
+    }
+  }
+
+  const hasVisibleOutput =
+    Boolean(extracted.content.trim()) ||
+    (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
+  const isLiveThinking = Boolean(
+    isStreaming && (extracted.isThinkingOpen || (!hasVisibleOutput && Boolean(combinedReasoning)))
+  );
+
+  if (!combinedReasoning && !extracted.isThinkingOpen) {
+    if (entry.thinkingDetails) {
+      entry.thinkingDetails.hidden = true;
+    }
+    return { combinedReasoning: "", isLiveThinking: false };
+  }
+
+  ensureThinkingBlockElements(entry);
+  const details = entry.thinkingDetails;
+  details.hidden = false;
+  details.classList.toggle("is-live", isLiveThinking);
+  entry.thinkingLabel.textContent = isLiveThinking
+    ? "Размышления модели (думает...)"
+    : "Размышления модели";
+  entry.thinkingMeta.textContent = combinedReasoning
+    ? `${combinedReasoning.length} симв.`
+    : "…";
+
+  if (entry.lastThinkingText !== combinedReasoning) {
+    entry.thinkingPre.textContent = combinedReasoning;
+    entry.lastThinkingText = combinedReasoning;
+  }
+
+  const msgKey = entry.msgId || (msg.id != null && msg.id !== "" ? String(msg.id) : "");
+  const targetOpen =
+    msgKey && store.thinkingOpenState.has(msgKey)
+      ? Boolean(store.thinkingOpenState.get(msgKey))
+      : isLiveThinking;
+  if (details.open !== targetOpen) {
+    entry.programmaticThinkingOpen = targetOpen;
+    details.open = targetOpen;
+  }
+
+  return { combinedReasoning, isLiveThinking };
+}
+
+function renderAssistantActions(entry, msg, isStreaming, isLastAssistant) {
+  if (!entry.actionsContainer) return;
+  const isTruncated =
+    Boolean(msg.truncated) ||
+    msg.finish_reason === "length" ||
+    msg.finish_reason === "max_tokens";
+  const isStepLimit =
+    Boolean(msg.step_limit) ||
+    (isLastAssistant && Boolean(store.state.session.step_limit_reached));
+  const showContinue = !isStreaming && (isTruncated || isStepLimit);
+
+  if (!showContinue) {
+    entry.actionsContainer.hidden = true;
+    entry.actionsContainer.replaceChildren();
+    entry.continueBtn = null;
+    entry.lastActionKey = "";
+    return;
+  }
+
+  const actionKey = `${isStepLimit ? "1" : "0"}:${isTruncated ? "1" : "0"}`;
+  const canTrigger = canTriggerMessagePromptAction();
+  if (entry.lastActionKey === actionKey && entry.continueBtn) {
+    entry.actionsContainer.hidden = false;
+    entry.continueBtn.disabled = !canTrigger;
+    return;
+  }
+
+  entry.lastActionKey = actionKey;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-secondary btn-xs msg-continue-btn";
+  btn.textContent = "Продолжить";
+  btn.disabled = !canTrigger;
+  btn.addEventListener("click", () => {
+    messageCallbacks.onContinueTurn();
+  });
+
+  const note = document.createElement("span");
+  note.className = "msg-action-note";
+  note.textContent = isStepLimit
+    ? "Достигнут лимит шагов"
+    : "Ответ обрезан по лимиту токенов";
+
+  entry.continueBtn = btn;
+  entry.actionsContainer.hidden = false;
+  entry.actionsContainer.replaceChildren(btn, note);
+}
+
+function updateAssistantCardNode(
+  entry,
+  msg,
+  { bodyOnly = false, isLastAssistant = false } = {}
+) {
   const isStreaming = Boolean(msg.streaming);
+  const isInterrupted = Boolean(msg.interrupted);
+  if (msg.id != null && msg.id !== "") {
+    entry.msgId = String(msg.id);
+  }
+  entry.wasLastAssistant = Boolean(isLastAssistant);
   entry.card.classList.toggle("is-streaming", isStreaming);
+  entry.card.classList.toggle("is-interrupted", isInterrupted);
+
+  const extracted = extractThinkBlocks(msg.content);
+  const { combinedReasoning, isLiveThinking } = renderAssistantThinkingBlock(
+    entry,
+    msg,
+    isStreaming,
+    extracted
+  );
 
   if (isStreaming) {
+    const badgeLabelText =
+      isLiveThinking && !extracted.content.trim() ? "Размышляет..." : "Печатает...";
     if (!entry.streamingBadge) {
-      entry.streamingBadge = createStreamingBadge();
+      entry.streamingBadge = createStreamingBadge(badgeLabelText);
+    } else {
+      const lbl = entry.streamingBadge.querySelector(".streaming-badge-label");
+      if (lbl) lbl.textContent = badgeLabelText;
     }
     if (entry.streamingBadge.parentNode !== entry.headLeft) {
       entry.headLeft.appendChild(entry.streamingBadge);
     }
   } else if (entry.streamingBadge && entry.streamingBadge.parentNode) {
     entry.streamingBadge.remove();
+  }
+
+  if (isInterrupted) {
+    if (!entry.interruptedBadge) {
+      entry.interruptedBadge = createInterruptedBadge();
+    }
+    if (entry.interruptedBadge.parentNode !== entry.headLeft) {
+      entry.headLeft.appendChild(entry.interruptedBadge);
+    }
+  } else if (entry.interruptedBadge && entry.interruptedBadge.parentNode) {
+    entry.interruptedBadge.remove();
   }
 
   if (!bodyOnly) {
@@ -636,14 +870,40 @@ function updateAssistantCardNode(entry, msg, { bodyOnly = false } = {}) {
     }
     if (!isStreaming && msg.finish_reason && msg.finish_reason !== "stop") {
       metaParts.push(String(msg.finish_reason));
+    } else if (!isStreaming && msg.truncated) {
+      metaParts.push("truncated");
     }
     entry.meta.textContent = metaParts.join(" • ");
     renderAssistantToolCalls(entry.toolCallsContainer, msg.tool_calls);
   }
-  renderAssistantBodyIncremental(entry, msg.content, isStreaming);
+
+  if (
+    !isStreaming &&
+    isInterrupted &&
+    !extracted.content.trim() &&
+    !combinedReasoning.trim() &&
+    !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0)
+  ) {
+    detachCaret(entry.caretEl);
+    entry.mdRoot = null;
+    entry.mdBlocks = [];
+    entry.lastRenderedText = "";
+    entry.lastRenderedStreaming = false;
+    const note = document.createElement("p");
+    note.className = "muted-empty";
+    note.textContent = "Частичный ответ был прерван до поступления текста.";
+    entry.bodyContainer.hidden = false;
+    entry.bodyContainer.replaceChildren(note);
+  } else if (isLiveThinking && !extracted.content.trim()) {
+    renderAssistantBodyIncremental(entry, "", false);
+  } else {
+    renderAssistantBodyIncremental(entry, extracted.content, isStreaming);
+  }
+
+  renderAssistantActions(entry, msg, isStreaming, isLastAssistant);
 }
 
-export function createMessageEntry(msg) {
+export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false } = {}) {
   const role = msg.role || "assistant";
   const row = document.createElement("div");
   row.className = `msg-row msg-${role}`;
@@ -679,9 +939,38 @@ export function createMessageEntry(msg) {
     const body = document.createElement("pre");
     body.className = "error-card-body mono";
     body.textContent = msg.content || "Неизвестная ошибка";
-    card.append(head, body);
+
+    const actions = document.createElement("div");
+    actions.className = "error-card-actions";
+    const retryPrompt = findUserPromptForError(msgIndex);
+    let retryBtn = null;
+    if (retryPrompt) {
+      retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-secondary btn-xs msg-retry-btn";
+      retryBtn.textContent = "Повторить";
+      retryBtn.disabled = !canTriggerMessagePromptAction();
+      actions.appendChild(retryBtn);
+    } else {
+      actions.hidden = true;
+    }
+
+    card.append(head, body, actions);
     row.appendChild(card);
-    return { node: row };
+    const entry = {
+      node: row,
+      retryBtn,
+      errorActionsEl: actions,
+      retryPrompt,
+    };
+    if (retryBtn) {
+      retryBtn.addEventListener("click", () => {
+        if (entry.retryPrompt) {
+          messageCallbacks.onRetryPrompt(entry.retryPrompt);
+        }
+      });
+    }
+    return entry;
   }
 
   if (role === "tool") {
@@ -884,7 +1173,11 @@ export function createMessageEntry(msg) {
   const toolCallsContainer = document.createElement("div");
   toolCallsContainer.className = "msg-tool-calls";
 
-  card.append(head, bodyContainer, toolCallsContainer);
+  const actionsContainer = document.createElement("div");
+  actionsContainer.className = "msg-card-actions";
+  actionsContainer.hidden = true;
+
+  card.append(head, bodyContainer, toolCallsContainer, actionsContainer);
   row.appendChild(card);
 
   const entry = {
@@ -894,13 +1187,66 @@ export function createMessageEntry(msg) {
     meta,
     bodyContainer,
     toolCallsContainer,
+    actionsContainer,
+    continueBtn: null,
+    lastActionKey: "",
+    msgId: msg.id != null && msg.id !== "" ? String(msg.id) : "",
+    wasLastAssistant: Boolean(isLastAssistant),
     streamingBadge: null,
+    interruptedBadge: null,
+    thinkingDetails: null,
+    thinkingLabel: null,
+    thinkingMeta: null,
+    thinkingPre: null,
+    programmaticThinkingOpen: null,
+    lastThinkingText: "",
     mdRoot: null,
     mdBlocks: [],
     caretEl: null,
   };
-  updateAssistantCardNode(entry, msg);
+  updateAssistantCardNode(entry, msg, { isLastAssistant });
   return entry;
+}
+
+export function syncMessageActionButtons() {
+  const canTrigger = canTriggerMessagePromptAction();
+  const msgs = store.state.messages;
+  const lastAssistantIdx = findLastAssistantIndex(msgs);
+  for (let i = 0; i < msgs.length; i += 1) {
+    const msg = msgs[i];
+    if (!msg) continue;
+    const id = msg.id != null && msg.id !== "" ? String(msg.id) : `idx_${i}`;
+    const entry = store.renderedMessageCache.get(id);
+    if (!entry) continue;
+    const role = msg.role || "assistant";
+    if (role === "assistant" && entry.card) {
+      const isLast = i === lastAssistantIdx;
+      const shouldShowForSessionLimit =
+        isLast && Boolean(store.state.session.step_limit_reached) && !msg.streaming;
+      if (
+        Boolean(entry.continueBtn) !==
+          Boolean(
+            !msg.streaming &&
+              (msg.step_limit ||
+                msg.truncated ||
+                msg.finish_reason === "length" ||
+                msg.finish_reason === "max_tokens" ||
+                shouldShowForSessionLimit)
+          ) ||
+        Boolean(entry.wasLastAssistant) !== isLast
+      ) {
+        updateAssistantCardNode(entry, { ...msg, id }, { bodyOnly: true, isLastAssistant: isLast });
+        entry.fp = buildMessageFingerprint(
+          { ...msg, id },
+          { isLastAssistant: isLast }
+        );
+      } else if (entry.continueBtn) {
+        entry.continueBtn.disabled = !canTrigger;
+      }
+    } else if (role === "error" && entry.retryBtn) {
+      entry.retryBtn.disabled = !canTrigger;
+    }
+  }
 }
 
 export function scheduleStreamingFlush() {
@@ -919,6 +1265,7 @@ export function flushStreamingUpdates() {
   store.pendingStreamForceScroll = false;
 
   const wasNearBottom = forceScroll || isScrolledNearBottom(els.chatScroll);
+  const lastAssistantIdx = findLastAssistantIndex(store.state.messages);
   let didUpdate = false;
 
   if (store.state.messages.length > 0 && els.emptyState && !els.emptyState.hidden) {
@@ -932,22 +1279,25 @@ export function flushStreamingUpdates() {
     const msg = store.state.messages[idx];
     if (!msg || (msg.role && msg.role !== "assistant")) continue;
 
+    const isLastAssistant = idx === lastAssistantIdx;
     const normalizedMsg = { ...msg, id };
-    const fp = buildMessageFingerprint(normalizedMsg);
+    const fp = buildMessageFingerprint(normalizedMsg, { isLastAssistant });
     const existing = store.renderedMessageCache.get(id);
 
     if (!existing || !existing.node.isConnected || !existing.card || !existing.bodyContainer) {
-      const entry = createMessageEntry(normalizedMsg);
+      const entry = createMessageEntry(normalizedMsg, { msgIndex: idx, isLastAssistant });
       if (existing && existing.node.isConnected) {
         existing.node.replaceWith(entry.node);
       } else {
         const anchor = els.messagesList.children[idx] || null;
         els.messagesList.insertBefore(entry.node, anchor);
       }
-      store.renderedMessageCache.set(id, { fp, msgRef: msg, ...entry });
+      entry.fp = fp;
+      entry.msgRef = msg;
+      store.renderedMessageCache.set(id, entry);
       didUpdate = true;
     } else if (existing.fp !== fp) {
-      updateAssistantCardNode(existing, normalizedMsg, { bodyOnly: true });
+      updateAssistantCardNode(existing, normalizedMsg, { bodyOnly: true, isLastAssistant });
       existing.fp = fp;
       existing.msgRef = msg;
       didUpdate = true;
@@ -959,6 +1309,24 @@ export function flushStreamingUpdates() {
   } else {
     updateJumpToBottomVisibility();
   }
+}
+
+export function handleReasoningDelta(payload) {
+  const res = applyReasoningDelta(payload);
+  if (!res || !res.applied) return;
+
+  if (els.messagesList) {
+    els.messagesList.setAttribute("aria-busy", "true");
+  }
+  if (res.phaseChanged) {
+    messageCallbacks.onPhaseChange();
+  }
+  if (els.emptyState && !els.emptyState.hidden) {
+    els.emptyState.hidden = true;
+    els.messagesList.hidden = false;
+    store.pendingStreamForceScroll = true;
+  }
+  scheduleStreamingFlush();
 }
 
 export function handleAssistantDelta(payload) {
@@ -1035,7 +1403,9 @@ export function renderMessages() {
   if (els.messagesList) {
     els.messagesList.setAttribute(
       "aria-busy",
-      store.state.session.phase === "streaming" ? "true" : "false"
+      store.state.session.phase === "streaming" || store.state.session.phase === "thinking"
+        ? "true"
+        : "false"
     );
   }
 
@@ -1082,12 +1452,14 @@ export function renderMessages() {
       store.renderedMessageCache.clear();
     }
     store.toolOpenState.clear();
+    store.thinkingOpenState.clear();
     updateJumpToBottomVisibility();
     return;
   }
 
   const wasNearBottom = isScrolledNearBottom(els.chatScroll);
   const seenIds = new Set();
+  const lastAssistantIdx = findLastAssistantIndex(msgs);
   let changedOrAdded = false;
 
   // Remove deleted entries first so positional insertion aligns cleanly by index
@@ -1105,35 +1477,53 @@ export function renderMessages() {
     const id = msg.id != null && msg.id !== "" ? String(msg.id) : `idx_${index}`;
     seenIds.add(id);
 
+    const role = msg.role || "assistant";
+    const isLastAssistant = role === "assistant" && index === lastAssistantIdx;
+    const retryPrompt = role === "error" ? findUserPromptForError(index) : "";
     const existing = store.renderedMessageCache.get(id);
     let entryNode = existing?.node;
+    const actionContextChanged =
+      existing &&
+      role === "assistant" &&
+      Boolean(existing.wasLastAssistant) !== isLastAssistant &&
+      Boolean(store.state.session.step_limit_reached);
 
-    if (existing && existing.msgRef === msg && existing.node.isConnected) {
-      // Exact object reference unchanged — skip JSON.stringify completely!
+    if (
+      existing &&
+      existing.msgRef === msg &&
+      existing.node.isConnected &&
+      !actionContextChanged &&
+      (role !== "error" || existing.retryPrompt === retryPrompt)
+    ) {
+      // Exact object reference and action context unchanged — skip fingerprint rebuild
     } else {
-      const fp = buildMessageFingerprint({ ...msg, id });
+      const fp = buildMessageFingerprint({ ...msg, id }, { isLastAssistant, retryPrompt });
       if (!existing || existing.fp !== fp || !existing.node.isConnected) {
         if (
           existing &&
           existing.node.isConnected &&
           existing.card &&
           existing.bodyContainer &&
-          (msg.role || "assistant") === "assistant"
+          role === "assistant"
         ) {
-          updateAssistantCardNode(existing, { ...msg, id });
+          updateAssistantCardNode(existing, { ...msg, id }, { isLastAssistant });
           existing.fp = fp;
           existing.msgRef = msg;
           entryNode = existing.node;
         } else {
-          const entry = createMessageEntry({ ...msg, id });
-          const cached = { fp, msgRef: msg, ...entry };
+          const entry = createMessageEntry(
+            { ...msg, id },
+            { msgIndex: index, isLastAssistant }
+          );
+          entry.fp = fp;
+          entry.msgRef = msg;
           if (existing && existing.node.isConnected) {
             existing.node.replaceWith(entry.node);
           } else {
             const anchor = els.messagesList.children[index] || null;
             els.messagesList.insertBefore(entry.node, anchor);
           }
-          store.renderedMessageCache.set(id, cached);
+          store.renderedMessageCache.set(id, entry);
           entryNode = entry.node;
         }
         changedOrAdded = true;
@@ -1159,6 +1549,8 @@ export function renderMessages() {
   while (els.messagesList && els.messagesList.children.length > msgs.length) {
     els.messagesList.lastElementChild?.remove();
   }
+
+  syncMessageActionButtons();
 
   if (changedOrAdded && wasNearBottom) {
     scrollChatToBottom();

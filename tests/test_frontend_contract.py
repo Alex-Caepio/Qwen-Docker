@@ -178,8 +178,19 @@ class TestIndexHtmlCspAndA11y:
             "flag-model-clear-btn",
             "empty-error-banner",
             "empty-error-dismiss",
+            "advanced-flags-details",
+            "flag-max-steps",
+            "flag-read-timeout",
+            "flag-max-tokens",
+            "flag-history-limit",
+            "flag-token-limit",
+            "flag-temperature",
+            "flag-host-network",
+            "flag-local-llm-uds",
+            "session-step-progress",
+            "phase-banner-step",
         ):
-            assert f'id="{elem_id}"' in html, f"Missing Stage 4 #{elem_id} in web/index.html"
+            assert f'id="{elem_id}"' in html, f"Missing #{elem_id} in web/index.html"
         assert re.search(r'id="open-logs-btn"[^>]*aria-label=', html)
         assert re.search(r'id="context-budget-bar"[^>]*aria-label=', html)
         assert re.search(r'id="logs-stream"[^>]*tabindex="0"', html)
@@ -299,9 +310,11 @@ class TestEsModuleGraphAndJsContracts:
 
     def test_constants_and_backend_alignment(self):
         import qwen_common
+        from qwen_ui_server import constants as ui_constants
 
         constants_js = (WEB_DIR / "modules" / "constants.js").read_text(encoding="utf-8")
-        assert re.search(r"\bMAX_LOGS\s*=\s*1000\b", constants_js)
+        assert ui_constants.MAX_LOGS == 4000
+        assert re.search(rf"\bMAX_LOGS\s*=\s*{ui_constants.MAX_LOGS}\b", constants_js)
         assert qwen_common.DEFAULT_OPENAI_URL in constants_js
         assert qwen_common.DEFAULT_AIMLAPI_URL in constants_js
         assert qwen_common.DEFAULT_AIMLAPI_MODEL in constants_js
@@ -494,6 +507,8 @@ class TestEsModuleGraphAndJsContracts:
         assert "prefers-reduced-motion" in combined_css
         assert ".approval-card" in combined_css
         assert ".empty-error-mobile" in combined_css
+        assert ".empty-error-mobile:not([hidden])" in combined_css
+        assert ".thinking-block" in combined_css
         assert ".assessment-severity-bar" in combined_css
         assert ".assessment-panel fieldset fieldset" in combined_css
         assert "#assessment-auth-banner" in combined_css
