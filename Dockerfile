@@ -28,6 +28,7 @@ RUN python3 -m venv /venv \
     && rm -f /tmp/requirements-shell.txt
 COPY qwen_common.py shell.py ./
 COPY --chmod=0755 start ./
+ENV HOME=/data/.home
 USER 10001:10001
 ENTRYPOINT ["/bin/bash", "/app/start"]
 

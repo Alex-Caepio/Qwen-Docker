@@ -2,12 +2,15 @@
 set -euo pipefail
 umask 077
 
-mkdir -p "$HOME"
 if [[ ${1:-} == serve-shell ]]; then
+    if ! mkdir -p "$HOME" 2>/dev/null || [[ ! -w "$HOME" ]]; then
+        export HOME="/tmp/home"
+        mkdir -p "$HOME"
+    fi
     exec socat UNIX-LISTEN:/ipc/mcp,mode=600,fork,unlink-early EXEC:"/venv/bin/python /app/shell.py"
 fi
 
-mkdir -p /tmp/snapshots /state/profiles
+mkdir -p "$HOME" /tmp/snapshots /state/profiles
 
 has_login=0
 for arg in "$@"; do
@@ -43,6 +46,37 @@ else
             fi
         ) 2>/dev/null || true
     done
+fi
+
+if [[ -n "${QWEN_LLM_UDS_SOCKET:-}" && -n "${QWEN_LLM_UDS_PORT:-}" ]]; then
+    if [[ ! "${QWEN_LLM_UDS_PORT}" =~ ^[1-9][0-9]*$ ]] || (( 10#${QWEN_LLM_UDS_PORT} > 65535 )); then
+        echo "Ошибка: некорректный порт QWEN_LLM_UDS_PORT='${QWEN_LLM_UDS_PORT}'." >&2
+        exit 1
+    fi
+    if [[ ! -S "${QWEN_LLM_UDS_SOCKET}" ]]; then
+        echo "Ошибка: UDS-сокет LLM не найден: ${QWEN_LLM_UDS_SOCKET}" >&2
+        exit 1
+    fi
+    socat "TCP-LISTEN:${QWEN_LLM_UDS_PORT},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:${QWEN_LLM_UDS_SOCKET}" &
+    _qwen_uds_pid=$!
+    _qwen_hex_port="$(printf '%04X' "${QWEN_LLM_UDS_PORT}")"
+    _qwen_uds_ready=0
+    for _ in $(seq 1 40); do
+        if ! kill -0 "$_qwen_uds_pid" 2>/dev/null; then
+            echo "Ошибка: локальный socat UDS-туннель завершился преждевременно." >&2
+            exit 1
+        fi
+        if [[ -r /proc/net/tcp ]] && grep -qE "^[[:space:]]*[0-9]+:[[:space:]]+0100007F:${_qwen_hex_port}[[:space:]]+[0-9A-Fa-f]+:[0-9A-Fa-f]+[[:space:]]+0A[[:space:]]" /proc/net/tcp 2>/dev/null; then
+            _qwen_uds_ready=1
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ $_qwen_uds_ready -eq 0 && -r /proc/net/tcp ]]; then
+        echo "Ошибка: локальный socat UDS-туннель не начал слушать 127.0.0.1:${QWEN_LLM_UDS_PORT} вовремя." >&2
+        kill "$_qwen_uds_pid" 2>/dev/null || true
+        exit 1
+    fi
 fi
 
 exec /venv/bin/python /app/client.py "$@"

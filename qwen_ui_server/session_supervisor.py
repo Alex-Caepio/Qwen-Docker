@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+from pathlib import Path
 import secrets
 import subprocess
 import threading
@@ -31,10 +32,13 @@ from .docker_ops import (
     build_child_env,
     build_client_container_cmd,
     build_shell_container_cmd,
+    env_local_llm_uds,
     env_require_apparmor,
     ensure_profiles_volume,
+    extract_loopback_target,
     resolve_client_network,
     resolve_security_mode,
+    start_loopback_uds_relay,
 )
 from .host_probe import resolve_runtime_images
 
@@ -83,6 +87,9 @@ class SessionSupervisor:
         enable_assessment_tool: bool = False,
         require_apparmor: bool | None = None,
         client_network: str | None = None,
+        uds_socket_dir: str | Path | None = None,
+        uds_target_port: int | None = None,
+        uds_listen_port: int | None = None,
     ) -> list[str]:
         ctrl = self._ctrl
         with ctrl._lock:
@@ -115,6 +122,9 @@ class SessionSupervisor:
             enable_assessment_tool=enable_assessment_tool,
             require_apparmor=require_apparmor,
             client_network=client_network,
+            uds_socket_dir=uds_socket_dir,
+            uds_target_port=uds_target_port,
+            uds_listen_port=uds_listen_port,
             log_fn=ctrl.append_log,
         )
 
@@ -358,6 +368,7 @@ class SessionSupervisor:
                 changed_target = (
                     prev_llm.get("provider") != prov
                     or prev_llm.get("url") != redact_url_credentials(resolved_url)
+                    or prev_llm.get("model") != resolved_model
                 )
                 keys_set, key_sources = ctrl._llm_key_maps_unlocked()
                 prev_llm.update(
@@ -638,19 +649,66 @@ class SessionSupervisor:
                 ctrl._fail_session(gen, str(exc))
                 return
 
+            uds_relay = None
+            if client_network == "bridge" and env_local_llm_uds():
+                eff_base_url = resolve_base_url(
+                    provider, str(live_flags.get("base_url") or "")
+                )
+                uds_target = extract_loopback_target(eff_base_url)
+                if uds_target is not None:
+                    socat_target, uds_tport, uds_lport = uds_target
+                    try:
+                        uds_relay = start_loopback_uds_relay(
+                            socat_target,
+                            target_port=uds_tport,
+                            listen_port=uds_lport,
+                            rootless=bool(docker_probe.get("rootless", False)),
+                        )
+                    except Exception as exc:
+                        ctrl._fail_session(
+                            gen, f"Ошибка запуска локального UDS-туннеля (socat): {exc}"
+                        )
+                        return
+                    with res._lock:
+                        if res.aborted:
+                            uds_relay.close()
+                            return
+                        res.uds_relay = uds_relay
+                    ctrl.append_log(
+                        "session",
+                        f"Включён локальный UDS-туннель (socat) для loopback-адреса LLM (127.0.0.1:{uds_lport}).",
+                    )
+
             client_name = f"qwen-ui-client-{os.getpid()}-{gen}"
-            client_cmd = ctrl.build_client_container_cmd(
-                client_name=client_name,
-                ipc_vol=ipc_vol,
-                flags=live_flags,
-                apparmor_loaded=apparmor_loaded,
-                apparmor_enabled=bool(docker_probe.get("apparmor_enabled", True)),
-                selinux_enforcing=bool(docker_probe.get("selinux", False)),
-                client_image=client_image,
-                pass_api_key_via_env=False,
-                enable_assessment_tool=True,
-                client_network=client_network,
-            )
+            if uds_relay is not None:
+                client_cmd = self.build_client_container_cmd(
+                    client_name=client_name,
+                    ipc_vol=ipc_vol,
+                    flags=live_flags,
+                    apparmor_loaded=apparmor_loaded,
+                    apparmor_enabled=bool(docker_probe.get("apparmor_enabled", True)),
+                    selinux_enforcing=bool(docker_probe.get("selinux", False)),
+                    client_image=client_image,
+                    pass_api_key_via_env=False,
+                    enable_assessment_tool=True,
+                    client_network=client_network,
+                    uds_socket_dir=uds_relay.socket_dir,
+                    uds_target_port=uds_relay.target_port,
+                    uds_listen_port=uds_relay.listen_port,
+                )
+            else:
+                client_cmd = ctrl.build_client_container_cmd(
+                    client_name=client_name,
+                    ipc_vol=ipc_vol,
+                    flags=live_flags,
+                    apparmor_loaded=apparmor_loaded,
+                    apparmor_enabled=bool(docker_probe.get("apparmor_enabled", True)),
+                    selinux_enforcing=bool(docker_probe.get("selinux", False)),
+                    client_image=client_image,
+                    pass_api_key_via_env=False,
+                    enable_assessment_tool=True,
+                    client_network=client_network,
+                )
 
             eff_sec = ctrl._resolve_security_mode(
                 str(live_flags.get("security", "auto")), apparmor_loaded
@@ -675,6 +733,8 @@ class SessionSupervisor:
                 base_url=str(live_flags.get("base_url") or ""),
                 api_key_override=key_override,
                 client_network=client_network,
+                uds_target_port=uds_relay.target_port if uds_relay is not None else None,
+                uds_listen_port=uds_relay.listen_port if uds_relay is not None else None,
                 warnings_out=net_warnings,
             )
             for w in net_warnings:

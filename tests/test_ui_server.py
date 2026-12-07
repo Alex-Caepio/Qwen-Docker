@@ -668,8 +668,8 @@ class TestConcurrencyLifecycleAndSse:
         assert health["llm"].get("detail") != "stale"
 
     def test_max_logs_matches_frontend_and_ui_server_facade_reexports(self):
-        assert MAX_LOGS == 1000
-        assert ui_server.MAX_LOGS == 1000
+        assert MAX_LOGS == 4000
+        assert ui_server.MAX_LOGS == 4000
         assert ui_server.AppController is AppController
         assert SHELL_IMAGE_NAME == "qwen-caido-shell:1"
 
@@ -5980,3 +5980,369 @@ def test_session_supervisor_preserves_client_errors_and_ignores_slow_probe(
     assert "timed out" in health["llm"]["detail"]
     assert isolated_controller.get_state()["session"]["status"] == "running"
 
+
+def test_retention_deadline_watch_files_and_per_stage_staleness(tmp_path, monkeypatch):
+    """Verify raised retention/deadline constants, host-only removal from WATCH_FILES, and per-stage staleness."""
+    from qwen_ui_server.constants import DEFAULT_ASSESSMENT_DEADLINE_SECONDS
+
+    assert MAX_MESSAGES == 2000
+    assert MAX_LOGS == 4000
+    assert DEFAULT_ASSESSMENT_DEADLINE_SECONDS == 60.0
+    assert not any(p.startswith("qwen_ui_server/") for p in ui_server.WATCH_FILES)
+
+    for rel in ("Dockerfile", "requirements-shell.txt", "requirements.txt", "qwen_common.py", "client.py", "shell.py", "start", "package.json", "package-lock.json"):
+        p = tmp_path / rel
+        p.write_text("# base\n", encoding="utf-8")
+        os.utime(p, (1700000000, 1700000000))
+    qc_dir = tmp_path / "qwen_client"
+    qc_dir.mkdir()
+    qc_cfg = qc_dir / "config.py"
+    qc_cfg.write_text("# client newer than shell\n", encoding="utf-8")
+    os.utime(qc_cfg, (1750000000, 1750000000))
+
+    monkeypatch.setattr(
+        docker_probe.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(returncode=0, stdout="[]\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        docker_probe,
+        "resolve_apparmor_status",
+        lambda *_a, **_kw: (False, False),
+    )
+    # Shell built before qwen_client edit (1720M), client built after qwen_client edit (1780M) -> NOT stale!
+    monkeypatch.setattr(
+        docker_probe,
+        "docker_image_created",
+        lambda img: "2025-05-01T00:00:00Z" if "shell" in img else "2026-06-01T00:00:00Z",
+    )
+    # Use deterministic numeric timestamps via parse_iso_ts monkeypatch
+    monkeypatch.setattr(
+        docker_probe,
+        "parse_iso_ts",
+        lambda raw: 1720000000 if raw.startswith("2025") else 1780000000,
+    )
+    info_ok, _, _ = docker_probe.probe_docker(
+        tmp_path, building=False, cached_apparmor_ok=False
+    )
+    assert info_ok["image_stale"] is False
+
+    # Editing shell.py after shell build timestamp triggers staleness
+    os.utime(tmp_path / "shell.py", (1730000000, 1730000000))
+    info_stale, _, _ = docker_probe.probe_docker(
+        tmp_path, building=False, cached_apparmor_ok=False
+    )
+    assert info_stale["image_stale"] is True
+    assert "shell.py" in info_stale["detail"]
+
+
+def test_shell_and_client_resource_limits_rm_and_tool_env_forwarding(
+    tmp_path, monkeypatch
+):
+    """Verify --rm on shell, QWEN_*_MEMORY/SWAP/CPUS wiring, tool/shell env forwarding, and SSL_CERT_FILE mount."""
+    for var in (
+        "QWEN_SHELL_MEMORY",
+        "QWEN_SHELL_MEMORY_SWAP",
+        "QWEN_SHELL_CPUS",
+        "QWEN_CLIENT_MEMORY",
+        "QWEN_CLIENT_MEMORY_SWAP",
+        "QWEN_CLIENT_CPUS",
+        "SSL_CERT_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    shell_def = build_shell_container_cmd(
+        shell_name="s-def",
+        ipc_vol="v-def",
+        net_mode="none",
+        shell_image=SHELL_IMAGE_NAME,
+    )
+    assert "--rm" in shell_def
+    assert shell_def[shell_def.index("--memory") + 1] == "2g"
+    assert shell_def[shell_def.index("--memory-swap") + 1] == "2g"
+    assert shell_def[shell_def.index("--cpus") + 1] == "2"
+    for shell_var in (
+        "QWEN_SHELL_TIMEOUT",
+        "QWEN_SHELL_MAX_OUTPUT_BYTES",
+        "QWEN_SHELL_RLIMIT_AS",
+        "QWEN_SHELL_RLIMIT_FSIZE",
+        "QWEN_SHELL_RLIMIT_NOFILE",
+        "QWEN_SHELL_RLIMIT_NPROC",
+    ):
+        idx = shell_def.index(shell_var)
+        assert idx > 0 and shell_def[idx - 1] == "-e"
+
+    monkeypatch.setenv("QWEN_SHELL_MEMORY", "3g")
+    monkeypatch.setenv("QWEN_SHELL_CPUS", "4")
+    monkeypatch.setenv("QWEN_CLIENT_MEMORY", "6g")
+    monkeypatch.setenv("QWEN_CLIENT_MEMORY_SWAP", "8g")
+    monkeypatch.setenv("QWEN_CLIENT_CPUS", "3")
+    ca_file = tmp_path / "custom-ca.pem"
+    ca_file.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    os.chmod(ca_file, 0o644)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+
+    shell_ovr = build_shell_container_cmd(
+        shell_name="s-ovr",
+        ipc_vol="v-ovr",
+        net_mode="none",
+        shell_image=SHELL_IMAGE_NAME,
+    )
+    assert shell_ovr[shell_ovr.index("--memory") + 1] == "3g"
+    assert shell_ovr[shell_ovr.index("--memory-swap") + 1] == "3g"
+    assert shell_ovr[shell_ovr.index("--cpus") + 1] == "4"
+
+    client_ovr = build_client_container_cmd(
+        base_dir=REPO_ROOT,
+        scope_path=tmp_path / "SCOPE.md",
+        client_name="c-ovr",
+        ipc_vol="v-ovr",
+        flags={"provider": "aimlapi", "security": "seccomp"},
+        apparmor_loaded=False,
+        apparmor_enabled=False,
+        selinux_enforcing=False,
+        client_image=CLIENT_IMAGE_NAME,
+        enable_assessment_tool=True,
+    )
+    assert client_ovr[client_ovr.index("--memory") + 1] == "6g"
+    assert client_ovr[client_ovr.index("--memory-swap") + 1] == "8g"
+    assert client_ovr[client_ovr.index("--cpus") + 1] == "3"
+    for cli_var in (
+        "QWEN_TOOL_CALL_TIMEOUT",
+        "QWEN_TOOL_OUTPUT_MAX_CHARS",
+        "QWEN_MAX_ASSESSMENT_RUNS",
+        "QWEN_ASSESSMENT_RPC_TIMEOUT",
+    ):
+        idx = client_ovr.index(cli_var)
+        assert idx > 0 and client_ovr[idx - 1] == "-e"
+    assert f"{ca_file.resolve()}:/etc/ssl/certs/qwen-custom-ca.pem:ro" in client_ovr
+    assert "SSL_CERT_FILE=/etc/ssl/certs/qwen-custom-ca.pem" in client_ovr
+
+    # Unreadable 0600 SSL_CERT_FILE is rejected with warning (unless running as root/ACL)
+    ca_priv = tmp_path / "priv-ca.pem"
+    ca_priv.write_text("SECRET\n", encoding="utf-8")
+    os.chmod(ca_priv, 0o600)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_priv))
+    if os.geteuid() != 0:
+        ssl_logs = []
+        client_priv = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            client_name="c-priv",
+            ipc_vol="v-priv",
+            flags={"provider": "aimlapi", "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+            log_fn=lambda _s, m: ssl_logs.append(m),
+        )
+        assert not any("qwen-custom-ca.pem" in part for part in client_priv)
+        assert any("SSL_CERT_FILE" in msg for msg in ssl_logs)
+
+
+def test_probe_llm_timeout_and_active_phase_busy_handling(isolated_controller):
+    """probe_llm/fetch_llm_models use 10s timeout and treat active-phase 503/timeout as ok=True busy."""
+    import io
+    import urllib.error
+
+    seen_timeouts: list[float] = []
+
+    class _RecordingOpener:
+        def __init__(self, exc_factory):
+            self._exc_factory = exc_factory
+
+        def open(self, _req, timeout=None):
+            seen_timeouts.append(timeout)
+            raise self._exc_factory()
+
+    # 1. fetch_llm_models passes timeout=10.0
+    st, _ = fetch_llm_models(
+        _RecordingOpener(lambda: TimeoutError("timed out")),  # type: ignore[arg-type]
+        provider="openai",
+        resolved_url="http://127.0.0.1:8080/v1",
+        api_key="sk-local",
+    )
+    assert st == 200
+    assert seen_timeouts == [10.0]
+
+    # 2. Direct probe_llm: active phase tolerates 503 and TimeoutError / URLError(TimeoutError), rejects 401
+    for exc_factory in (
+        lambda: urllib.error.HTTPError(
+            "http://127.0.0.1:8080/v1/models", 503, "Loading", None, io.BytesIO(b"busy")
+        ),
+        lambda: TimeoutError("timed out"),
+        lambda: urllib.error.URLError(TimeoutError("read timed out")),
+    ):
+        for active_phase in ("thinking", "streaming", "running_tool"):
+            res_busy = probe_llm(
+                _RecordingOpener(exc_factory),  # type: ignore[arg-type]
+                provider="openai",
+                active_url="http://127.0.0.1:8080/v1",
+                active_model="local-gguf",
+                api_key="sk-local",
+                key_source="session",
+                session_phase=active_phase,
+            )
+            assert res_busy["ok"] is True
+        res_idle = probe_llm(
+            _RecordingOpener(exc_factory),  # type: ignore[arg-type]
+            provider="openai",
+            active_url="http://127.0.0.1:8080/v1",
+            active_model="local-gguf",
+            api_key="sk-local",
+            key_source="session",
+            session_phase="idle",
+        )
+        assert res_idle["ok"] is False
+
+    res_auth = probe_llm(
+        _RecordingOpener(
+            lambda: urllib.error.HTTPError(
+                "http://127.0.0.1:8080/v1/models", 401, "Unauthorized", None, io.BytesIO(b"")
+            )
+        ),  # type: ignore[arg-type]
+        provider="openai",
+        active_url="http://127.0.0.1:8080/v1",
+        active_model="local-gguf",
+        api_key="sk-bad",
+        key_source="session",
+        session_phase="thinking",
+    )
+    assert res_auth["ok"] is False
+
+    # 3. HealthCoordinator passes active phase only when session status is running
+    isolated_controller.set_api_key("sk-local", provider="openai")
+    with isolated_controller._lock:
+        isolated_controller._session["status"] = "running"
+        isolated_controller._session["phase"] = "thinking"
+        isolated_controller._session["flags"]["provider"] = "openai"
+        isolated_controller._session["flags"]["base_url"] = "http://127.0.0.1:8080/v1"
+        isolated_controller._opener = _RecordingOpener(lambda: TimeoutError("busy"))  # type: ignore[assignment]
+    res_coord = isolated_controller._probe_llm()
+    assert res_coord["ok"] is True
+
+
+def test_start_session_invalidates_health_llm_on_model_change(
+    isolated_controller, monkeypatch
+):
+    """start_session_with_status resets health.llm.ok when model changes."""
+    monkeypatch.setattr(isolated_controller, "_stop_session_under_lifecycle_lock", lambda **_kw: None)
+    monkeypatch.setattr(isolated_controller, "_run_session_thread", lambda *_a, **_kw: None)
+    isolated_controller.set_api_key("sk-model-change", provider="openai")
+
+    with isolated_controller._lock:
+        isolated_controller._health["llm"].update(
+            {
+                "ok": True,
+                "provider": "openai",
+                "url": "https://api.openai.com/v1",
+                "model": "gpt-4o-mini",
+                "detail": "Доступен",
+            }
+        )
+
+    st_same, _ = isolated_controller.start_session_with_status(
+        {"provider": "openai", "model": "gpt-4o-mini"}
+    )
+    assert st_same == 200
+    assert isolated_controller.get_state()["health"]["llm"]["ok"] is True
+
+    st_changed, _ = isolated_controller.start_session_with_status(
+        {"provider": "openai", "model": "gpt-4o"}
+    )
+    assert st_changed == 200
+    llm_after = isolated_controller.get_state()["health"]["llm"]
+    assert llm_after["ok"] is False
+    assert llm_after["model"] == "gpt-4o"
+    assert llm_after["detail"] == "Проверка не выполнялась"
+
+
+def test_opt_in_bridge_uds_relay_helpers_and_cleanup(tmp_path):
+    """Verify opt-in UDS helpers keep default host.docker.internal intact and rewrite only matching UDS ports."""
+    from qwen_common import should_send_api_key
+    from qwen_ui_server.docker_ops import (
+        extract_loopback_target,
+        rewrite_loopback_url_for_uds,
+    )
+
+    assert extract_loopback_target("https://api.openai.com/v1") is None
+    assert extract_loopback_target("http://127.0.0.1:11434/v1") == (
+        "TCP4:127.0.0.1:11434",
+        11434,
+        11434,
+    )
+    assert extract_loopback_target("http://localhost:8080/v1") == (
+        "TCP:localhost:8080",
+        8080,
+        8080,
+    )
+    assert extract_loopback_target("http://[::1]:11434/v1") == (
+        "TCP6:[::1]:11434",
+        11434,
+        11434,
+    )
+    assert extract_loopback_target("http://[::ffff:127.0.0.1]:8080/v1") == (
+        "TCP4:127.0.0.1:8080",
+        8080,
+        8080,
+    )
+    assert extract_loopback_target("http://127.0.0.1/v1") == (
+        "TCP4:127.0.0.1:80",
+        80,
+        18080,
+    )
+
+    assert rewrite_loopback_url_for_uds(
+        "http://localhost:11434/v1", target_port=11434, listen_port=11434
+    ) == ("http://127.0.0.1:11434/v1", True)
+    assert rewrite_loopback_url_for_uds(
+        "http://[::1]:80/v1", target_port=80, listen_port=18080
+    ) == ("http://127.0.0.1:18080/v1", True)
+    assert should_send_api_key("http://127.0.0.1:11434/v1") is True
+    assert should_send_api_key("http://host.docker.internal:11434/v1") is False
+
+    uds_dir = tmp_path / "uds"
+    uds_dir.mkdir()
+    cmd_uds = build_client_container_cmd(
+        base_dir=REPO_ROOT,
+        scope_path=tmp_path / "SCOPE.md",
+        client_name="c-uds",
+        ipc_vol="v-uds",
+        flags={
+            "provider": "openai",
+            "base_url": "http://localhost:11434/v1",
+            "security": "seccomp",
+        },
+        apparmor_loaded=False,
+        apparmor_enabled=False,
+        selinux_enforcing=False,
+        client_image=CLIENT_IMAGE_NAME,
+        uds_socket_dir=uds_dir,
+        uds_target_port=11434,
+        uds_listen_port=11434,
+    )
+    assert f"{uds_dir}:/llm-uds:ro" in cmd_uds
+    assert "QWEN_LLM_UDS_SOCKET=/llm-uds/llm.sock" in cmd_uds
+    assert "QWEN_LLM_UDS_PORT=11434" in cmd_uds
+    assert cmd_uds[cmd_uds.index("--base-url") + 1] == "http://127.0.0.1:11434/v1"
+
+    warnings: list[str] = []
+    env_uds = build_child_env(
+        provider="openai",
+        model="local",
+        base_url="http://localhost:11434/v1",
+        api_key_override=None,
+        uds_target_port=11434,
+        uds_listen_port=11434,
+        warnings_out=warnings,
+    )
+    assert env_uds["LLM_BASE_URL"] == "http://127.0.0.1:11434/v1"
+    assert warnings == []
+
+    # SessionResources cleans up registered uds_relay
+    closed = {"done": False}
+    res = SessionResources(99)
+    res.uds_relay = types.SimpleNamespace(close=lambda: closed.__setitem__("done", True))  # type: ignore[assignment]
+    res.cleanup_once()
+    assert closed["done"] is True

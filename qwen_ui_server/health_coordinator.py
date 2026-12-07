@@ -30,6 +30,9 @@ class HealthCoordinator:
         ctrl = self._ctrl
         with ctrl._lock:
             cur_flags = dict(ctrl._session["flags"])
+            session_status = str(ctrl._session.get("status") or "").strip().lower()
+            raw_phase = str(ctrl._session.get("phase") or "").strip().lower()
+            active_phase = raw_phase if session_status == "running" else "idle"
             if provider is not None:
                 prov = str(provider).strip().lower()
             else:
@@ -71,6 +74,7 @@ class HealthCoordinator:
             api_key=eff_key,
             key_source=key_source,
             cur_flags=cur_flags,
+            session_phase=active_phase,
             extra_secrets=extra_secrets,
         )
 

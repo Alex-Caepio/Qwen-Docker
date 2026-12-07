@@ -2020,3 +2020,252 @@ class TestStage4DevExAndTooling:
             th.join(timeout=2)
             ctrl.shutdown()
 
+
+class TestWave1InfraLifecycleAndBridgeHelpers:
+    """Tests for Dockerfile shell HOME, start UDS/fallback, and run resource/env/UDS forwarding."""
+
+    def test_dockerfile_shell_home_and_start_fallback_and_uds(self, tmp_path):
+        df_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        shell_stage = df_text.split("FROM base AS shell", 1)[1].split("FROM base AS client", 1)[0]
+        assert "ENV HOME=/data/.home" in shell_stage
+        assert "rm -rf /tmp/home/.npm" in df_text
+
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        socat_log = tmp_path / "socat.log"
+        mock_socat = bin_dir / "socat"
+        mock_socat.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf 'HOME=%s ARGS=%s\\n' \"$HOME\" \"$*\" > \"$SOCAT_LOG\"\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_socat, 0o755)
+
+        # Unwritable HOME path in serve-shell triggers safe /tmp/home fallback (remapped via start copy)
+        ro_parent = tmp_path / "ro_parent"
+        ro_parent.mkdir()
+        os.chmod(ro_parent, 0o555)
+        fallback_home = tmp_path / "fallback_tmp_home"
+        start_remapped = tmp_path / "start_fallback"
+        start_src = (REPO_ROOT / "start").read_text(encoding="utf-8").replace(
+            'export HOME="/tmp/home"', f'export HOME="{fallback_home}"'
+        )
+        start_remapped.write_text(start_src, encoding="utf-8")
+        os.chmod(start_remapped, 0o755)
+        try:
+            res_fb = subprocess.run(
+                ["bash", str(start_remapped), "serve-shell"],
+                env={
+                    **os.environ,
+                    "PATH": f"{bin_dir}:/bin:/usr/bin",
+                    "HOME": str(ro_parent / ".home"),
+                    "SOCAT_LOG": str(socat_log),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_fb.returncode == 0, res_fb.stderr
+            assert f"HOME={fallback_home}" in socat_log.read_text(encoding="utf-8")
+            assert fallback_home.is_dir()
+        finally:
+            os.chmod(ro_parent, 0o755)
+
+        sandbox_root = tmp_path / "sb"
+        sandbox_root.mkdir()
+        (sandbox_root / "client.py").write_text("# stub\n", encoding="utf-8")
+        mock_py = bin_dir / "mock_py"
+        mock_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(mock_py, 0o755)
+        start_uds = tmp_path / "start_uds"
+        start_uds.write_text(
+            (REPO_ROOT / "start")
+            .read_text(encoding="utf-8")
+            .replace("/state", str(sandbox_root / "state"))
+            .replace("/tmp/snapshots", str(sandbox_root / "snaps"))
+            .replace("/venv/bin/python", str(mock_py))
+            .replace("/app/client.py", str(sandbox_root / "client.py")),
+            encoding="utf-8",
+        )
+        os.chmod(start_uds, 0o755)
+
+        # start validates invalid QWEN_LLM_UDS_PORT cleanly
+        res_bad_uds = subprocess.run(
+            ["bash", str(start_uds), "--check"],
+            env={
+                **os.environ,
+                "HOME": str(tmp_path / "h"),
+                "QWEN_LLM_UDS_SOCKET": str(tmp_path / "missing.sock"),
+                "QWEN_LLM_UDS_PORT": "99999",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad_uds.returncode == 1
+        assert "QWEN_LLM_UDS_PORT" in res_bad_uds.stderr
+
+        # start starts real socat listener when valid Unix socket and port are provided
+        if shutil.which("socat"):
+            import signal as _signal
+            import socket as _socket
+
+            uds_sock_path = tmp_path / "host.sock"
+            uds_srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            uds_srv.bind(str(uds_sock_path))
+            uds_srv.listen(1)
+            # Pick an ephemeral free TCP port
+            probe_s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            probe_s.bind(("127.0.0.1", 0))
+            free_port = probe_s.getsockname()[1]
+            probe_s.close()
+
+            proc = subprocess.Popen(
+                ["bash", str(start_uds), "--check"],
+                env={
+                    **os.environ,
+                    "PATH": f"{Path(shutil.which('socat')).parent}:/bin:/usr/bin",
+                    "HOME": str(tmp_path / "uds_home"),
+                    "QWEN_LLM_UDS_SOCKET": str(uds_sock_path),
+                    "QWEN_LLM_UDS_PORT": str(free_port),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                rc = proc.wait(timeout=5)
+                try:
+                    os.killpg(proc.pid, _signal.SIGTERM)
+                except OSError:
+                    pass
+                out_txt, stderr_txt = proc.communicate(timeout=2)
+                _ = out_txt
+                assert rc == 0, stderr_txt
+            finally:
+                try:
+                    os.killpg(proc.pid, _signal.SIGTERM)
+                except OSError:
+                    pass
+                uds_srv.close()
+
+    def test_run_forwards_memory_swap_shell_client_vars_ssl_cert_and_opt_in_uds(
+        self, tmp_path
+    ):
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=seccomp,profile=builtin\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"create\" ]]; then echo 'mock-ipc'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"-d\" ]]; then echo 'mock-cid'; exit 0; fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        docker_log = tmp_path / "docker.log"
+        ca_file = tmp_path / "ca.pem"
+        ca_file.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+        os.chmod(ca_file, 0o644)
+
+        base_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:/bin:/usr/bin",
+            "DOCKER_LOG": str(docker_log),
+        }
+        res = subprocess.run(
+            ["bash", str(app_dir / "run"), "--check"],
+            env={
+                **base_env,
+                "QWEN_SHELL_MEMORY": "3g",
+                "QWEN_CLIENT_MEMORY": "6g",
+                "QWEN_CLIENT_MEMORY_SWAP": "8g",
+                "SSL_CERT_FILE": str(ca_file),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        logged = docker_log.read_text(encoding="utf-8").splitlines()
+        shell_cmd = [l for l in logged if " serve-shell" in l][-1]
+        client_cmd = [l for l in logged if "qwen-caido-client:1" in l][-1]
+
+        assert "--rm" in shell_cmd
+        assert "--memory 3g --memory-swap 3g --cpus 2" in shell_cmd
+        for svar in (
+            "QWEN_SHELL_TIMEOUT",
+            "QWEN_SHELL_MAX_OUTPUT_BYTES",
+            "QWEN_SHELL_RLIMIT_AS",
+            "QWEN_SHELL_RLIMIT_FSIZE",
+            "QWEN_SHELL_RLIMIT_NOFILE",
+            "QWEN_SHELL_RLIMIT_NPROC",
+        ):
+            assert f"-e {svar}" in shell_cmd
+
+        assert "--memory 6g --memory-swap 8g --cpus 2" in client_cmd
+        for cvar in (
+            "QWEN_TOOL_CALL_TIMEOUT",
+            "QWEN_TOOL_OUTPUT_MAX_CHARS",
+            "QWEN_MAX_ASSESSMENT_RUNS",
+            "QWEN_ASSESSMENT_RPC_TIMEOUT",
+        ):
+            assert f"-e {cvar}" in client_cmd
+        assert f"{ca_file.resolve()}:/etc/ssl/certs/qwen-custom-ca.pem:ro" in client_cmd
+        assert "SSL_CERT_FILE=/etc/ssl/certs/qwen-custom-ca.pem" in client_cmd
+
+        # Opt-in QWEN_LOCAL_LLM_UDS=1 keeps 127.0.0.1 instead of host.docker.internal and cleans up UDS dir
+        if shutil.which("socat"):
+            docker_log.unlink()
+            uds_tmp = tmp_path / "uds_tmp"
+            uds_tmp.mkdir()
+            res_uds = subprocess.run(
+                [
+                    "bash",
+                    str(app_dir / "run"),
+                    "--provider",
+                    "openai",
+                    "--base-url",
+                    "http://localhost:11434/v1",
+                    "--check",
+                ],
+                env={
+                    **base_env,
+                    "PATH": f"{bin_dir}:{Path(shutil.which('socat')).parent}:/bin:/usr/bin",
+                    "TMPDIR": str(uds_tmp),
+                    "QWEN_LOCAL_LLM_UDS": "1",
+                    "LLM_BASE_URL": "http://127.0.0.1:11434/v1",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_uds.returncode == 0, res_uds.stderr
+            uds_client = [
+                l
+                for l in docker_log.read_text(encoding="utf-8").splitlines()
+                if "qwen-caido-client:1" in l
+            ][-1]
+            assert "LLM_BASE_URL=http://127.0.0.1:11434/v1" in uds_client
+            assert "--base-url http://127.0.0.1:11434/v1" in uds_client
+            assert "host.docker.internal:11434" not in uds_client
+            assert "QWEN_LLM_UDS_SOCKET=/llm-uds/llm.sock" in uds_client
+            assert "QWEN_LLM_UDS_PORT=11434" in uds_client
+            assert list(uds_tmp.iterdir()) == []
+
+        # Unreadable 0600 SSL_CERT_FILE is rejected before container start
+        if os.geteuid() != 0:
+            ca_priv = tmp_path / "ca-priv.pem"
+            ca_priv.write_text("SECRET\n", encoding="utf-8")
+            os.chmod(ca_priv, 0o600)
+            res_priv_ssl = subprocess.run(
+                ["bash", str(app_dir / "run"), "--check"],
+                env={**base_env, "SSL_CERT_FILE": str(ca_priv)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_priv_ssl.returncode == 1
+            assert "SSL_CERT_FILE" in res_priv_ssl.stderr

@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 
 from .constants import (
+    CLIENT_WATCH_FILES,
+    SHELL_WATCH_FILES,
     WATCH_FILES,
     parse_iso_ts,
 )
@@ -20,24 +22,46 @@ from .host_probe import (
 )
 
 
-def _iter_watch_paths(base_dir: Path) -> list[tuple[str, Path]]:
+def _iter_watch_entries(
+    base_dir: Path,
+    watch_files: tuple[str, ...],
+    *,
+    include_qwen_client: bool,
+) -> list[tuple[str, Path]]:
     seen: set[str] = set()
     items: list[tuple[str, Path]] = []
-    for rel in WATCH_FILES:
+    for rel in watch_files:
         p = base_dir / rel
         if p.is_file():
             seen.add(rel)
             items.append((rel, p))
-    qwen_client_dir = base_dir / "qwen_client"
-    if qwen_client_dir.is_dir():
-        for p in sorted(qwen_client_dir.rglob("*")):
-            if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo") or not p.is_file():
-                continue
-            rel = p.relative_to(base_dir).as_posix()
-            if rel not in seen:
-                seen.add(rel)
-                items.append((rel, p))
+    if include_qwen_client:
+        qwen_client_dir = base_dir / "qwen_client"
+        if qwen_client_dir.is_dir():
+            for p in sorted(qwen_client_dir.rglob("*")):
+                if (
+                    "__pycache__" in p.parts
+                    or p.suffix in (".pyc", ".pyo")
+                    or not p.is_file()
+                ):
+                    continue
+                rel = p.relative_to(base_dir).as_posix()
+                if rel not in seen:
+                    seen.add(rel)
+                    items.append((rel, p))
     return items
+
+
+def _iter_client_watch_paths(base_dir: Path) -> list[tuple[str, Path]]:
+    return _iter_watch_entries(base_dir, CLIENT_WATCH_FILES, include_qwen_client=True)
+
+
+def _iter_shell_watch_paths(base_dir: Path) -> list[tuple[str, Path]]:
+    return _iter_watch_entries(base_dir, SHELL_WATCH_FILES, include_qwen_client=False)
+
+
+def _iter_watch_paths(base_dir: Path) -> list[tuple[str, Path]]:
+    return _iter_watch_entries(base_dir, WATCH_FILES, include_qwen_client=True)
 
 
 def probe_docker(
@@ -112,7 +136,7 @@ def probe_docker(
         sec_opts = None
     host_caps = detect_host_capabilities(sec_opts)
 
-    created_timestamps: list[int] = []
+    created_ts_by_img: dict[str, int] = {}
     missing_images: list[str] = []
     for img in dict.fromkeys((client_img, shell_img)):
         created_raw = docker_image_created(img)
@@ -120,7 +144,7 @@ def probe_docker(
             missing_images.append(img)
         else:
             try:
-                created_timestamps.append(parse_iso_ts(created_raw))
+                created_ts_by_img[img] = parse_iso_ts(created_raw)
             except ValueError:
                 pass
 
@@ -146,15 +170,32 @@ def probe_docker(
 
     image_stale = False
     newer_files: list[str] = []
-    if created_timestamps:
-        img_ts = min(created_timestamps)
-        for rel, fpath in _iter_watch_paths(base_dir):
+    seen_newer: set[str] = set()
+
+    def _collect_newer(watch_items: list[tuple[str, Path]], img_ts: int) -> None:
+        nonlocal image_stale
+        for rel, fpath in watch_items:
             try:
                 if int(fpath.stat().st_mtime) > img_ts:
                     image_stale = True
-                    newer_files.append(rel)
+                    if rel not in seen_newer:
+                        seen_newer.add(rel)
+                        newer_files.append(rel)
             except OSError:
                 pass
+
+    if client_img == shell_img:
+        if client_img in created_ts_by_img:
+            _collect_newer(_iter_watch_paths(base_dir), created_ts_by_img[client_img])
+    else:
+        if shell_img in created_ts_by_img:
+            _collect_newer(
+                _iter_shell_watch_paths(base_dir), created_ts_by_img[shell_img]
+            )
+        if client_img in created_ts_by_img:
+            _collect_newer(
+                _iter_client_watch_paths(base_dir), created_ts_by_img[client_img]
+            )
 
     apparmor_loaded, new_cached_aa = resolve_apparmor_status(
         client_img,

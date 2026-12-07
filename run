@@ -51,6 +51,17 @@ usage() {
   LLM_HISTORY_LIMIT, LLM_TOKEN_LIMIT, LLM_MAX_TOKENS, LLM_MAX_STEPS,
   LLM_TIMEOUT, LLM_READ_TIMEOUT, LLM_TEMPERATURE
                         Параметры контекста, лимита шагов, таймаутов и температуры LLM
+  QWEN_TOOL_CALL_TIMEOUT, QWEN_TOOL_OUTPUT_MAX_CHARS,
+  QWEN_MAX_ASSESSMENT_RUNS, QWEN_ASSESSMENT_RPC_TIMEOUT, SSL_CERT_FILE
+                        Лимиты инструментов/оценки клиента и путь к CA-сертификату
+  QWEN_SHELL_TIMEOUT, QWEN_SHELL_MAX_OUTPUT_BYTES,
+  QWEN_SHELL_RLIMIT_AS, QWEN_SHELL_RLIMIT_FSIZE,
+  QWEN_SHELL_RLIMIT_NOFILE, QWEN_SHELL_RLIMIT_NPROC
+                        Таймаут, буфер вывода и rlimit-лимиты контейнера serve-shell
+  QWEN_SHELL_MEMORY, QWEN_SHELL_MEMORY_SWAP, QWEN_SHELL_CPUS,
+  QWEN_CLIENT_MEMORY, QWEN_CLIENT_MEMORY_SWAP, QWEN_CLIENT_CPUS
+                        Ресурсные лимиты Docker-контейнеров shell и client
+  QWEN_LOCAL_LLM_UDS    1/true — opt-in UDS-туннель (socat) для 127.0.0.1 LLM в bridge-сети
   AIMLAPI_API_KEY       API-ключ для провайдера aimlapi (обязателен для CLI и --test)
   OPENAI_API_KEY        API-ключ для провайдера openai (обязателен для CLI и --test)
   QWEN_SECURITY         Режим изоляции: auto (по умолч.), apparmor, unconfined, seccomp
@@ -120,14 +131,23 @@ is_container_readable() {
     is_world_readable "$p" || is_uid_mode_readable "$p" 10001 || has_posix_acl_read_uid "$p" 10001
 }
 
-rewrite_loopback_url_for_bridge() {
+rewrite_loopback_url_for_target() {
     local url="$1"
+    local target_host="${2:-host.docker.internal}"
+    local target_port_override="${3:-}"
+    local match_eff_port="${4:-}"
     url="${url#"${url%%[![:space:]]*}"}"
     url="${url%"${url##*[![:space:]]}"}"
     if [[ "$url" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#]+)(.*)$ ]]; then
         local scheme_sep="${BASH_REMATCH[1]}"
         local authority="${BASH_REMATCH[2]}"
         local rest="${BASH_REMATCH[3]}"
+        local scheme_lc=""
+        scheme_lc="$(printf '%s' "${scheme_sep%://}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$scheme_lc" != "http" && "$scheme_lc" != "https" ]]; then
+            printf '%s\n' "$url"
+            return 1
+        fi
         local userinfo=""
         local hostport="$authority"
         if [[ "$authority" == *@* ]]; then
@@ -146,12 +166,95 @@ rewrite_loopback_url_for_bridge() {
         local host_lc=""
         host_lc="$(printf '%s' "${host%.}" | tr '[:upper:]' '[:lower:]')"
         if [[ "$host_lc" == "localhost" || "$host_lc" == "[::1]" || "$host_lc" == "[0:0:0:0:0:0:0:1]" || "$host_lc" =~ ^127\.[0-9]+\.[0-9]+\.[0-9]+$ || "$host_lc" =~ ^\[::ffff:127\.[0-9]+\.[0-9]+\.[0-9]+\]$ || "$host_lc" =~ ^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$ ]]; then
-            printf '%s%shost.docker.internal%s%s\n' "$scheme_sep" "$userinfo" "$port_part" "$rest"
+            local eff_port=""
+            if [[ -n "$port_part" ]]; then
+                eff_port="${port_part#:}"
+            elif [[ "$scheme_lc" == "https" ]]; then
+                eff_port="443"
+            else
+                eff_port="80"
+            fi
+            if [[ -n "$match_eff_port" && "$eff_port" != "$match_eff_port" ]]; then
+                printf '%s\n' "$url"
+                return 1
+            fi
+            local out_port_part="$port_part"
+            if [[ -n "$target_port_override" ]]; then
+                out_port_part=":$target_port_override"
+            fi
+            printf '%s%s%s%s%s\n' "$scheme_sep" "$userinfo" "$target_host" "$out_port_part" "$rest"
             return 0
         fi
     fi
     printf '%s\n' "$url"
     return 1
+}
+
+rewrite_loopback_url_for_bridge() {
+    rewrite_loopback_url_for_target "$1" "host.docker.internal"
+}
+
+extract_loopback_uds_target() {
+    local url="$1"
+    url="${url#"${url%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    if [[ ! "$url" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#]+) ]]; then
+        return 1
+    fi
+    local scheme_lc=""
+    scheme_lc="$(printf '%s' "${BASH_REMATCH[1]%://}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$scheme_lc" != "http" && "$scheme_lc" != "https" ]]; then
+        return 1
+    fi
+    local authority="${BASH_REMATCH[2]}"
+    local hostport="$authority"
+    if [[ "$authority" == *@* ]]; then
+        hostport="${authority##*@}"
+    fi
+    local host="$hostport"
+    local port_part=""
+    if [[ "$hostport" =~ ^(\[[^]]+\])(:[0-9]+)?$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port_part="${BASH_REMATCH[2]}"
+    elif [[ "$hostport" =~ ^([^:]+)(:[0-9]+)?$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port_part="${BASH_REMATCH[2]}"
+    fi
+    local target_port=""
+    if [[ -n "$port_part" ]]; then
+        target_port="${port_part#:}"
+    elif [[ "$scheme_lc" == "https" ]]; then
+        target_port="443"
+    else
+        target_port="80"
+    fi
+    if [[ ! "$target_port" =~ ^[1-9][0-9]*$ ]] || (( 10#$target_port > 65535 )); then
+        return 1
+    fi
+    local listen_port="$target_port"
+    if (( 10#$target_port < 1024 )); then
+        listen_port=$((18000 + 10#$target_port))
+    fi
+    local host_lc=""
+    host_lc="$(printf '%s' "${host%.}" | tr '[:upper:]' '[:lower:]')"
+    local socat_target=""
+    if [[ "$host_lc" == "localhost" ]]; then
+        socat_target="TCP:localhost:${target_port}"
+    elif [[ "$host_lc" == "[::1]" || "$host_lc" == "[0:0:0:0:0:0:0:1]" ]]; then
+        socat_target="TCP6:[::1]:${target_port}"
+    elif [[ "$host_lc" =~ ^127\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        socat_target="TCP4:${host_lc}:${target_port}"
+    elif [[ "$host_lc" =~ ^\[::ffff:(127\.[0-9]+\.[0-9]+\.[0-9]+)\]$ ]]; then
+        socat_target="TCP4:${BASH_REMATCH[1]}:${target_port}"
+    elif [[ "$host_lc" =~ ^\[::ffff:7f([0-9a-f]{2}):([0-9a-f]{1,4})\]$ ]]; then
+        local b2=$((16#${BASH_REMATCH[1]}))
+        local w2=$((16#${BASH_REMATCH[2]}))
+        socat_target="TCP4:127.${b2}.$(((w2 >> 8) & 255)).$((w2 & 255)):${target_port}"
+    else
+        return 1
+    fi
+    printf '%s %s %s\n' "$socat_target" "$target_port" "$listen_port"
+    return 0
 }
 
 net=none
@@ -482,17 +585,94 @@ if [[ -n "${QWEN_XAUTH:-}" ]]; then
     fi
 fi
 
+if [[ -n "${SSL_CERT_FILE:-}" ]]; then
+    if [[ "$SSL_CERT_FILE" != /* ]]; then
+        echo "Ошибка: SSL_CERT_FILE должен быть абсолютным путём: $SSL_CERT_FILE" >&2
+        exit 1
+    fi
+    if [[ -d "$SSL_CERT_FILE" ]]; then
+        echo "Ошибка: SSL_CERT_FILE указывает на директорию, а не файл: $SSL_CERT_FILE" >&2
+        exit 1
+    fi
+    if [[ -f "$SSL_CERT_FILE" ]]; then
+        resolved_ssl_cert="$(resolve_realpath "$SSL_CERT_FILE" 2>/dev/null || printf '%s' "$SSL_CERT_FILE")"
+        if [[ ! -f "$resolved_ssl_cert" ]] || ! is_container_readable "$resolved_ssl_cert"; then
+            echo "Ошибка: файл SSL_CERT_FILE должен быть читаем для UID 10001 (setfacl -m u:10001:r или chmod a+r): $SSL_CERT_FILE" >&2
+            exit 1
+        fi
+        extra+=(-v "$resolved_ssl_cert:/etc/ssl/certs/qwen-custom-ca.pem:$ro_opt" -e "SSL_CERT_FILE=/etc/ssl/certs/qwen-custom-ca.pem")
+    else
+        extra+=(-e SSL_CERT_FILE)
+    fi
+fi
+
+shell_memory="${QWEN_SHELL_MEMORY:-2g}"
+shell_memory_swap="${QWEN_SHELL_MEMORY_SWAP:-$shell_memory}"
+shell_cpus="${QWEN_SHELL_CPUS:-2}"
+client_memory="${QWEN_CLIENT_MEMORY:-4g}"
+client_memory_swap="${QWEN_CLIENT_MEMORY_SWAP:-$client_memory}"
+client_cpus="${QWEN_CLIENT_CPUS:-2}"
+
 common=(--init --cap-drop ALL --security-opt no-new-privileges --read-only --pids-limit 512)
-shell_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=512m" --memory "${QWEN_SHELL_MEMORY:-2g}" --cpus "${QWEN_SHELL_CPUS:-2}")
-client_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=1g" --memory "${QWEN_CLIENT_MEMORY:-4g}" --cpus "${QWEN_CLIENT_CPUS:-2}" --shm-size 1g)
+shell_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=512m" --memory "$shell_memory" --memory-swap "$shell_memory_swap" --cpus "$shell_cpus")
+client_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=1g" --memory "$client_memory" --memory-swap "$client_memory_swap" --cpus "$client_cpus" --shm-size 1g)
 
 rewrote_loopback_base_url=0
 http_api_key_note=0
+uds_pid=""
+uds_dir=""
+uds_target_port=""
+uds_listen_port=""
 client_net_args=()
 common_llm_env_args=(
     -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
     -e LLM_TIMEOUT -e LLM_READ_TIMEOUT -e LLM_TEMPERATURE -e LLM_TOKEN_LIMIT
+    -e QWEN_TOOL_CALL_TIMEOUT -e QWEN_TOOL_OUTPUT_MAX_CHARS
+    -e QWEN_MAX_ASSESSMENT_RUNS -e QWEN_ASSESSMENT_RPC_TIMEOUT
 )
+shell_env_args=(
+    -e QWEN_SHELL_TIMEOUT -e QWEN_SHELL_MAX_OUTPUT_BYTES
+    -e QWEN_SHELL_RLIMIT_AS -e QWEN_SHELL_RLIMIT_FSIZE
+    -e QWEN_SHELL_RLIMIT_NOFILE -e QWEN_SHELL_RLIMIT_NPROC
+)
+
+ipc=""
+cid=""
+active_client=""
+client_name="qwen-client-$$-$(date +%s)"
+shell_name="qwen-shell-$$-$(date +%s)"
+
+cleanup() {
+    local cur_client="$active_client"
+    local cur_cid="$cid"
+    local cur_ipc="$ipc"
+    local cur_uds_pid="$uds_pid"
+    local cur_uds_dir="$uds_dir"
+    local attempt
+    active_client=""
+    cid=""
+    ipc=""
+    uds_pid=""
+    uds_dir=""
+    if [[ -n $cur_client ]]; then docker rm -f "$cur_client" >/dev/null 2>&1 || true; fi
+    if [[ -n $cur_cid ]]; then docker rm -f "$cur_cid" >/dev/null 2>&1 || true; fi
+    if [[ -n $cur_uds_pid ]]; then
+        kill "$cur_uds_pid" >/dev/null 2>&1 || true
+        wait "$cur_uds_pid" >/dev/null 2>&1 || true
+    fi
+    if [[ -n $cur_uds_dir ]]; then rm -rf "$cur_uds_dir" >/dev/null 2>&1 || true; fi
+    if [[ -n $cur_ipc ]]; then
+        for attempt in 1 2 3; do
+            if docker volume rm "$cur_ipc" >/dev/null 2>&1; then
+                break
+            fi
+            if [[ $attempt -lt 3 ]]; then
+                sleep 0.25
+            fi
+        done
+    fi
+}
+trap cleanup EXIT INT TERM
 
 if [[ "$client_net" == "host" ]]; then
     client_net_args=(--network host)
@@ -505,6 +685,93 @@ if [[ "$client_net" == "host" ]]; then
 else
     client_net_args=(--network bridge --add-host=host.docker.internal:host-gateway)
 
+    if qwen_is_truthy "${QWEN_LOCAL_LLM_UDS:-}"; then
+        uds_candidate_url=""
+        if [[ ${#forward_args[@]} -gt 0 ]]; then
+            fi_idx=0
+            while [[ $fi_idx -lt ${#forward_args[@]} ]]; do
+                f_arg="${forward_args[$fi_idx]}"
+                if [[ "$f_arg" == "--base-url" && $((fi_idx + 1)) -lt ${#forward_args[@]} ]]; then
+                    fi_idx=$((fi_idx + 1))
+                    uds_candidate_url="${forward_args[$fi_idx]}"
+                elif [[ "$f_arg" == --base-url=* ]]; then
+                    uds_candidate_url="${f_arg#--base-url=}"
+                fi
+                fi_idx=$((fi_idx + 1))
+            done
+        fi
+        if [[ -z "$uds_candidate_url" ]]; then
+            uds_candidate_url="${LLM_BASE_URL:-}"
+        fi
+        if [[ -z "$uds_candidate_url" ]]; then
+            case "$active_provider" in
+                openai)  uds_candidate_url="${OPENAI_BASE_URL:-}" ;;
+                aimlapi) uds_candidate_url="${AIMLAPI_BASE_URL:-}" ;;
+            esac
+        fi
+        if [[ -n "$uds_candidate_url" ]] && uds_info="$(extract_loopback_uds_target "$uds_candidate_url")"; then
+            read -r uds_socat_target uds_target_port uds_listen_port <<<"$uds_info"
+            if ! command -v socat >/dev/null 2>&1; then
+                echo "Ошибка: для QWEN_LOCAL_LLM_UDS=1 требуется команда 'socat' на хосте." >&2
+                exit 1
+            fi
+            uds_dir="$(mktemp -d "${TMPDIR:-/tmp}/qwen-llm-uds.XXXXXX")"
+            chmod 0700 "$uds_dir"
+            uds_sock="$uds_dir/llm.sock"
+            socat "UNIX-LISTEN:${uds_sock},fork,reuseaddr,unlink-early,mode=0600" "$uds_socat_target" >/dev/null 2>&1 &
+            uds_pid=$!
+            uds_sock_ready=0
+            for _ in $(seq 1 40); do
+                if ! kill -0 "$uds_pid" 2>/dev/null; then
+                    echo "Ошибка: локальный socat UDS-туннель завершился преждевременно." >&2
+                    exit 1
+                fi
+                if [[ -S "$uds_sock" ]]; then
+                    uds_sock_ready=1
+                    break
+                fi
+                sleep 0.05
+            done
+            if [[ $uds_sock_ready -eq 0 ]]; then
+                echo "Ошибка: локальный socat не создал UDS-сокет вовремя." >&2
+                exit 1
+            fi
+            is_rootless=0
+            if [[ "$docker_sec_opts" == *"name=rootless"* ]]; then
+                is_rootless=1
+            fi
+            acl_applied=0
+            if [[ $is_rootless -eq 0 ]] && command -v setfacl >/dev/null 2>&1; then
+                if setfacl -m u:10001:rx "$uds_dir" 2>/dev/null && setfacl -m u:10001:rw "$uds_sock" 2>/dev/null; then
+                    acl_applied=1
+                fi
+            fi
+            if [[ $acl_applied -eq 0 ]]; then
+                chmod 0711 "$uds_dir"
+                chmod 0666 "$uds_sock"
+            fi
+            extra+=(-v "$uds_dir:/llm-uds:$ro_opt" -e "QWEN_LLM_UDS_SOCKET=/llm-uds/llm.sock" -e "QWEN_LLM_UDS_PORT=$uds_listen_port")
+            echo "Примечание: включён локальный UDS-туннель (socat) для 127.0.0.1:${uds_listen_port} в режиме --network bridge." >&2
+        fi
+    fi
+
+    _bridge_out=""
+    rewrite_bridge_url_value() {
+        local val="$1"
+        if [[ -n "$uds_listen_port" ]] && _bridge_out="$(rewrite_loopback_url_for_target "$val" "127.0.0.1" "$uds_listen_port" "$uds_target_port")"; then
+            return 0
+        fi
+        if _bridge_out="$(rewrite_loopback_url_for_bridge "$val")"; then
+            rewrote_loopback_base_url=1
+            if [[ "$_bridge_out" == http://* ]]; then
+                http_api_key_note=1
+            fi
+            return 0
+        fi
+        _bridge_out="$val"
+        return 1
+    }
+
     env_args=(
         -e LLM_PROVIDER -e LLM_MODEL
     )
@@ -512,12 +779,8 @@ else
     for base_env_name in LLM_BASE_URL AIMLAPI_BASE_URL OPENAI_BASE_URL; do
         base_env_val="${!base_env_name:-}"
         if [[ -n "$base_env_val" ]]; then
-            if rewritten_url="$(rewrite_loopback_url_for_bridge "$base_env_val")"; then
-                env_args+=(-e "${base_env_name}=$rewritten_url")
-                rewrote_loopback_base_url=1
-                if [[ "$rewritten_url" == http://* ]]; then
-                    http_api_key_note=1
-                fi
+            if rewrite_bridge_url_value "$base_env_val"; then
+                env_args+=(-e "${base_env_name}=$_bridge_out")
             else
                 env_args+=(-e "$base_env_name")
             fi
@@ -537,23 +800,12 @@ else
                 rewritten_forward+=("$f_arg")
                 fi_idx=$((fi_idx + 1))
                 b_val="${forward_args[$fi_idx]}"
-                if rewritten_url="$(rewrite_loopback_url_for_bridge "$b_val")"; then
-                    rewritten_forward+=("$rewritten_url")
-                    rewrote_loopback_base_url=1
-                    if [[ "$rewritten_url" == http://* ]]; then
-                        http_api_key_note=1
-                    fi
-                else
-                    rewritten_forward+=("$b_val")
-                fi
+                rewrite_bridge_url_value "$b_val" || true
+                rewritten_forward+=("$_bridge_out")
             elif [[ "$f_arg" == --base-url=* ]]; then
                 b_val="${f_arg#--base-url=}"
-                if rewritten_url="$(rewrite_loopback_url_for_bridge "$b_val")"; then
-                    rewritten_forward+=("--base-url=$rewritten_url")
-                    rewrote_loopback_base_url=1
-                    if [[ "$rewritten_url" == http://* ]]; then
-                        http_api_key_note=1
-                    fi
+                if rewrite_bridge_url_value "$b_val"; then
+                    rewritten_forward+=("--base-url=$_bridge_out")
                 else
                     rewritten_forward+=("$f_arg")
                 fi
@@ -566,10 +818,10 @@ else
     fi
 
     if [[ $rewrote_loopback_base_url -eq 1 ]]; then
-        echo "Примечание: client запущен в --network bridge с host.docker.internal (loopback-адреса перенаправлены на хост-шлюз). На Linux сервисы, слушающие только 127.0.0.1, требуют прослушивания на шлюзе/интерфейсе или --host-network (QWEN_CLIENT_NETWORK=host)." >&2
+        echo "Примечание: client запущен в --network bridge с host.docker.internal (loopback-адреса перенаправлены на хост-шлюз). На Linux сервисы, слушающие только 127.0.0.1, требуют прослушивания на шлюзе/интерфейсе, --host-network (QWEN_CLIENT_NETWORK=host) или QWEN_LOCAL_LLM_UDS=1." >&2
     fi
     if [[ $http_api_key_note -eq 1 ]]; then
-        echo "Внимание: HTTP API-ключ не отправляется на не-loopback host.docker.internal; используйте HTTPS или --host-network (QWEN_CLIENT_NETWORK=host)." >&2
+        echo "Внимание: HTTP API-ключ не отправляется на не-loopback host.docker.internal; используйте HTTPS, --host-network (QWEN_CLIENT_NETWORK=host) или QWEN_LOCAL_LLM_UDS=1." >&2
     fi
 fi
 
@@ -590,42 +842,13 @@ else
     state_mounts=(--tmpfs "/state:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=64m")
 fi
 
-ipc=""
-cid=""
-active_client=""
-client_name="qwen-client-$$-$(date +%s)"
-shell_name="qwen-shell-$$-$(date +%s)"
-
-cleanup() {
-    local cur_client="$active_client"
-    local cur_cid="$cid"
-    local cur_ipc="$ipc"
-    local attempt
-    active_client=""
-    cid=""
-    ipc=""
-    if [[ -n $cur_client ]]; then docker rm -f "$cur_client" >/dev/null 2>&1 || true; fi
-    if [[ -n $cur_cid ]]; then docker rm -f "$cur_cid" >/dev/null 2>&1 || true; fi
-    if [[ -n $cur_ipc ]]; then
-        for attempt in 1 2 3; do
-            if docker volume rm "$cur_ipc" >/dev/null 2>&1; then
-                break
-            fi
-            if [[ $attempt -lt 3 ]]; then
-                sleep 0.25
-            fi
-        done
-    fi
-}
-trap cleanup EXIT INT TERM
-
 tty_flag=(-i)
 if [[ -t 0 && -t 1 ]]; then tty_flag=(-it); fi
 
 ipc_name="qwen-ipc-$$-$(date +%s)"
 ipc=$(docker volume create --label qwen.ephemeral=1 "$ipc_name")
 cid="$shell_name"
-new_cid=$(docker run -d --rm --name "$shell_name" "${common[@]}" "${shell_caps[@]}" --network "$net" --security-opt "seccomp=$SCRIPT_DIR/seccomp.json" -v "$ipc:/ipc" -v qwen-data:/data "$shell_image" serve-shell)
+new_cid=$(docker run -d --rm --name "$shell_name" "${common[@]}" "${shell_caps[@]}" --network "$net" --security-opt "seccomp=$SCRIPT_DIR/seccomp.json" "${shell_env_args[@]}" -v "$ipc:/ipc" -v qwen-data:/data "$shell_image" serve-shell)
 if [[ -n "$new_cid" ]]; then
     cid="$new_cid"
 fi

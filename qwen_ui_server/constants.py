@@ -38,8 +38,8 @@ CLIENT_IMAGE_NAME = "qwen-caido-client:1"
 SHELL_IMAGE_NAME = "qwen-caido-shell:1"
 
 DEFAULT_PORT = 8765
-MAX_LOGS = 1000
-MAX_MESSAGES = 500
+MAX_LOGS = 4000
+MAX_MESSAGES = 2000
 MAX_TOOL_OUTPUT_CHARS = 65536
 MAX_SSE_SUBSCRIBERS = 32
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -48,13 +48,20 @@ MAX_OPENAPI_SPEC_BYTES = 512 * 1024
 DEFAULT_CHAT_ASSESSMENT_RPM = 12
 CHAT_ASSESSMENT_WINDOW_SECONDS = 60.0
 
-WATCH_FILES = (
+SHELL_WATCH_FILES = (
     "Dockerfile",
-    "requirements.txt",
     "requirements-shell.txt",
     "qwen_common.py",
-    "client.py",
     "shell.py",
+    "start",
+)
+
+CLIENT_WATCH_FILES = (
+    "Dockerfile",
+    "requirements-shell.txt",
+    "requirements.txt",
+    "qwen_common.py",
+    "client.py",
     "start",
     "package.json",
     "package-lock.json",
@@ -76,12 +83,9 @@ WATCH_FILES = (
     "qwen_client/scope_policy.py",
     "qwen_client/ssrf_guard.py",
     "qwen_client/tool_guardrails.py",
-    "qwen_ui_server/api_probes.py",
-    "qwen_ui_server/assessment_coordinator.py",
-    "qwen_ui_server/probe_diagnostics.py",
-    "qwen_ui_server/scope_policy.py",
-    "qwen_ui_server/setup_vars.py",
 )
+
+WATCH_FILES = tuple(dict.fromkeys((*SHELL_WATCH_FILES, *CLIENT_WATCH_FILES)))
 
 COMMON_DOCKER_FLAGS = (
     "--init",
@@ -98,6 +102,8 @@ CLIENT_RESOURCE_FLAGS = (
     "/tmp:rw,nosuid,nodev,mode=1777,size=1g",
     "--memory",
     "4g",
+    "--memory-swap",
+    "4g",
     "--cpus",
     "2",
     "--shm-size",
@@ -107,6 +113,8 @@ SHELL_RESOURCE_FLAGS = (
     "--tmpfs",
     "/tmp:rw,nosuid,nodev,mode=1777,size=512m",
     "--memory",
+    "2g",
+    "--memory-swap",
     "2g",
     "--cpus",
     "2",
@@ -239,7 +247,7 @@ MAX_RESPONSE_BYTES = 128 * 1024
 MAX_URL_LENGTH = 2048
 MAX_REQUEST_BYTES = 16 * 1024
 DEFAULT_REQUEST_DEADLINE_SECONDS = 10.0
-DEFAULT_ASSESSMENT_DEADLINE_SECONDS = 30.0
+DEFAULT_ASSESSMENT_DEADLINE_SECONDS = 60.0
 
 API_CHECKS = (
     "json_exposure",

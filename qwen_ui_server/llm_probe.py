@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import urllib.error
 import urllib.parse
@@ -25,13 +26,31 @@ from .http_client import (  # noqa: F401
     should_send_api_key,
 )
 
+DEFAULT_LLM_PROBE_TIMEOUT = 10.0
+ACTIVE_SESSION_PHASES = frozenset({"thinking", "streaming", "running_tool"})
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Return True when exc represents a socket/urllib/OS timeout."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, TimeoutError):
+            return True
+        if isinstance(reason, OSError) and getattr(reason, "errno", None) == errno.ETIMEDOUT:
+            return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ETIMEDOUT:
+        return True
+    return False
+
 
 def http_get_json(
     opener: urllib.request.OpenerDirector,
     url: str,
     *,
     headers: dict[str, str] | None = None,
-    timeout: float = 5.0,
+    timeout: float = DEFAULT_LLM_PROBE_TIMEOUT,
     max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
 ) -> object:
     """Perform a size-capped HTTP GET returning parsed JSON, rejecting redirects/non-HTTP."""
@@ -113,7 +132,9 @@ def fetch_llm_models(
     }
 
     try:
-        raw_data = http_get_json(opener, models_url, headers=headers, timeout=5.0)
+        raw_data = http_get_json(
+            opener, models_url, headers=headers, timeout=DEFAULT_LLM_PROBE_TIMEOUT
+        )
     except urllib.error.HTTPError as exc:
         try:
             exc.close()
@@ -197,10 +218,12 @@ def probe_llm(
     api_key: str,
     key_source: str,
     cur_flags: dict | None = None,
+    session_phase: str | None = None,
     extra_secrets: tuple[str, ...] = (),
 ) -> dict:
     """Check health/auth status for the configured LLM provider."""
     _ = cur_flags
+    phase_active = str(session_phase or "").strip().lower() in ACTIVE_SESSION_PHASES
     cleaned_key = str(api_key or "").strip()
     safe_active_url = redact_url_credentials(active_url)
 
@@ -248,7 +271,7 @@ def probe_llm(
 
     try:
         req = urllib.request.Request(models_url, headers=headers, method="GET")
-        with opener.open(req, timeout=5.0) as resp:
+        with opener.open(req, timeout=DEFAULT_LLM_PROBE_TIMEOUT) as resp:
             _ = resp.read(2048)
     except urllib.error.HTTPError as exc:
         try:
@@ -265,6 +288,11 @@ def probe_llm(
                 ok=True,
                 detail="API доступен, превышен лимит запросов (HTTP 429)",
             )
+        if exc.code == 503 and phase_active:
+            return _cloud_result(
+                ok=True,
+                detail="Сервер LLM занят или загружает модель (HTTP 503)",
+            )
         if 300 <= exc.code < 400:
             return _cloud_result(
                 ok=False,
@@ -276,6 +304,11 @@ def probe_llm(
             detail = f"HTTP {exc.code} при проверке {models_url}"
         return _cloud_result(ok=False, detail=detail)
     except Exception as exc:
+        if phase_active and _is_timeout_error(exc):
+            return _cloud_result(
+                ok=True,
+                detail="Сервер LLM занят активным запросом (таймаут /models)",
+            )
         safe_err = redact_secret(str(exc), cleaned_key, extra_secrets=extra_secrets)
         return _cloud_result(ok=False, detail=f"Недоступен ({safe_err})")
 
