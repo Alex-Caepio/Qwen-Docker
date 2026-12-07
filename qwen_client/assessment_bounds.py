@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 
+from qwen_client import config as _config
 from qwen_client.config import TOOL_OUTPUT_MAX_CHARS
 from qwen_client.redaction import redact_payload_strings
+
+_INITIAL_TOOL_OUTPUT_MAX_CHARS = TOOL_OUTPUT_MAX_CHARS
 
 _SEVERITY_RANK = {
     "info": 0,
@@ -266,7 +269,7 @@ _COMPACT_TIERS = (
 def bounded_assessment_json(
     payload: dict,
     *,
-    max_chars: int = TOOL_OUTPUT_MAX_CHARS,
+    max_chars: int | None = None,
     extra_secrets=(),
 ) -> str:
     """Redact secrets and serialize payload cleanly at JSON boundaries within max_chars."""
@@ -274,7 +277,14 @@ def bounded_assessment_json(
         dict.fromkeys(s for s in (extra_secrets or ()) if isinstance(s, str) and s)
     )
     payload = redact_payload_strings(payload, extra_secrets=secret_tuple)
-    limit = max(64, int(max_chars))
+    limit = max(
+        64,
+        _config.resolve_tool_output_max_chars(
+            max_chars,
+            local_value=TOOL_OUTPUT_MAX_CHARS,
+            local_initial=_INITIAL_TOOL_OUTPUT_MAX_CHARS,
+        ),
+    )
     default_json = json.dumps(payload, ensure_ascii=False)
     if len(default_json) <= limit:
         return default_json

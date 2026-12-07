@@ -9,7 +9,13 @@ import sys
 
 from qwen_common import redact_secret
 from qwen_client.assessment_tools import public_assessment_args
-from qwen_client.config import HISTORY_LIMIT, _sanitize_text, show as _default_show
+from qwen_client.config import (
+    DEFAULT_MAX_ASSESSMENT_RUNS_PER_TURN,
+    HISTORY_LIMIT,
+    _sanitize_text,
+    resolve_positive_int_env,
+    show as _default_show,
+)
 from qwen_client.raw_http_guard import validate_tool_target_url
 from qwen_client.redaction import (
     build_redaction_secrets,
@@ -28,7 +34,25 @@ from qwen_client.rpc_protocol import (
 )
 from qwen_client.scope_policy import get_read_scope_fn
 
-MAX_ASSESSMENT_RUNS_PER_TURN = 6
+MAX_ASSESSMENT_RUNS_PER_TURN = resolve_positive_int_env(
+    "QWEN_MAX_ASSESSMENT_RUNS", DEFAULT_MAX_ASSESSMENT_RUNS_PER_TURN
+)
+_INITIAL_MAX_ASSESSMENT_RUNS = MAX_ASSESSMENT_RUNS_PER_TURN
+
+
+def _resolve_max_assessment_runs_per_turn() -> int:
+    if MAX_ASSESSMENT_RUNS_PER_TURN != _INITIAL_MAX_ASSESSMENT_RUNS:
+        return max(1, int(MAX_ASSESSMENT_RUNS_PER_TURN))
+    tg_mod = sys.modules.get("qwen_client.tool_guardrails")
+    if tg_mod is not None:
+        tg_val = getattr(
+            tg_mod, "MAX_ASSESSMENT_RUNS_PER_TURN", _INITIAL_MAX_ASSESSMENT_RUNS
+        )
+        if tg_val != _INITIAL_MAX_ASSESSMENT_RUNS:
+            return max(1, int(tg_val))
+    return resolve_positive_int_env(
+        "QWEN_MAX_ASSESSMENT_RUNS", MAX_ASSESSMENT_RUNS_PER_TURN
+    )
 
 
 def _emit_rpc(payload: dict) -> None:
@@ -355,6 +379,11 @@ async def handle_tool_call(
             safe_args = _safe_public_args(n, args, secrets)
             active_scope = get_read_scope_fn()() if scope_text is None else scope_text
             url_error = validate_tool_target_url(n, args, scope_text=active_scope)
+            max_assessment_runs = (
+                _resolve_max_assessment_runs_per_turn()
+                if (n == "assessment_run" and turn_state is not None)
+                else 0
+            )
             if url_error is not None:
                 if is_rpc:
                     _emit_tool_start(call_id, n, safe_args, auto_approved=False)
@@ -364,13 +393,13 @@ async def handle_tool_call(
                 n == "assessment_run"
                 and turn_state is not None
                 and int(turn_state.get("assessment_runs") or 0)
-                >= MAX_ASSESSMENT_RUNS_PER_TURN
+                >= max_assessment_runs
             ):
                 if is_rpc:
                     _emit_tool_start(call_id, n, safe_args, auto_approved=False)
                 out = (
                     f"Ошибка безопасности: превышен лимит вызовов {n} за один ход "
-                    f"(максимум {MAX_ASSESSMENT_RUNS_PER_TURN})."
+                    f"(максимум {max_assessment_runs})."
                 )
                 is_error = True
             else:

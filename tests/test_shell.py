@@ -50,7 +50,7 @@ class TestShellBashTool:
         """Noisy command output is capped at MAX_OUTPUT_BYTES and marked [truncated]."""
         monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
         monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
-        res = shell.bash("python3 -c 'print(\"Я\" * 3000)'")
+        res = shell.bash("python3 -c 'print(\"Я\" * 10000)'")
         assert res.startswith("exit=0\n")
         assert "[truncated:" in res
         assert "\ufffd" not in res
@@ -162,7 +162,7 @@ class TestShellBashTool:
         monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
         monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
         res = shell.bash(
-            "python3 -c 'print(\"HEAD_MARKER\"); print(\"Я\" * 3000); print(\"TAIL_MARKER\")'"
+            "python3 -c 'print(\"HEAD_MARKER\"); print(\"Я\" * 10000); print(\"TAIL_MARKER\")'"
         )
         assert res.startswith("exit=0\n")
         assert "HEAD_MARKER" in res
@@ -211,7 +211,7 @@ class TestShellBashTool:
         import io
 
         monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
-        payload = ("HEAD_FALLBACK\n" + ("A" * 5000) + "\nTAIL_FALLBACK").encode("utf-8")
+        payload = ("HEAD_FALLBACK\n" + ("A" * 15000) + "\nTAIL_FALLBACK").encode("utf-8")
 
         class _MockProc:
             pid = 888888
@@ -231,3 +231,69 @@ class TestShellBashTool:
         assert "HEAD_FALLBACK" in res
         assert "TAIL_FALLBACK" in res
         assert "[truncated:" in res
+
+    def test_shell_limit_defaults_and_env_overrides(self, tmp_path, monkeypatch):
+        """Verify raised defaults (300s, 12000B, no default RLIMIT_AS, 4096 NOFILE) and env overrides."""
+        import resource
+
+        monkeypatch.delenv("QWEN_SHELL_TIMEOUT", raising=False)
+        monkeypatch.delenv("QWEN_SHELL_MAX_OUTPUT_BYTES", raising=False)
+        monkeypatch.delenv("QWEN_SHELL_RLIMIT_AS", raising=False)
+        monkeypatch.delenv("QWEN_SHELL_RLIMIT_FSIZE", raising=False)
+        monkeypatch.delenv("QWEN_SHELL_RLIMIT_NOFILE", raising=False)
+        monkeypatch.delenv("QWEN_SHELL_RLIMIT_NPROC", raising=False)
+
+        assert shell.DEFAULT_SHELL_TIMEOUT == 300.0
+        assert shell.SHELL_TIMEOUT == 300.0
+        assert shell.DEFAULT_MAX_OUTPUT_BYTES == 12000
+        assert shell.MAX_OUTPUT_BYTES == 12000
+        assert shell.DEFAULT_RLIMIT_AS is None
+        assert shell.DEFAULT_RLIMIT_NOFILE == 4096
+
+        # RLIMIT_AS is not applied by default (safe for Go/Node/Rust virtual address space)
+        default_rlimits = dict(shell._build_shell_rlimits())
+        rlimit_as = getattr(resource, "RLIMIT_AS", None)
+        rlimit_nofile = getattr(resource, "RLIMIT_NOFILE", None)
+        rlimit_nproc = getattr(resource, "RLIMIT_NPROC", None)
+        if rlimit_as is not None:
+            assert rlimit_as not in default_rlimits
+        if rlimit_nofile is not None:
+            _cur_soft, cur_hard = resource.getrlimit(rlimit_nofile)
+            expected_nofile = 4096 if cur_hard == resource.RLIM_INFINITY else min(4096, cur_hard)
+            assert default_rlimits[rlimit_nofile] == (expected_nofile, expected_nofile)
+
+        # Verify _clamp_rlimit raises soft up to bound when raise_soft=True (e.g. Docker 1024:1048576)
+        monkeypatch.setattr(shell.resource, "getrlimit", lambda _res: (1024, 1048576))
+        assert shell._clamp_rlimit(rlimit_nofile or 7, 4096, raise_soft=True) == (4096, 4096)
+        assert shell._clamp_rlimit(rlimit_nofile or 7, 4096, raise_soft=False) == (1024, 4096)
+        monkeypatch.undo()
+
+        # Explicit QWEN_SHELL_RLIMIT_AS and QWEN_SHELL_RLIMIT_NPROC overrides work
+        monkeypatch.setenv("QWEN_SHELL_RLIMIT_AS", "1073741824")
+        monkeypatch.setenv("QWEN_SHELL_RLIMIT_NPROC", "64")
+        custom_rlimits = dict(shell._build_shell_rlimits())
+        if rlimit_as is not None:
+            assert rlimit_as in custom_rlimits
+            assert custom_rlimits[rlimit_as][1] <= 1073741824
+        if rlimit_nproc is not None:
+            assert rlimit_nproc in custom_rlimits
+            assert custom_rlimits[rlimit_nproc][1] <= 64
+
+        # Output larger than old 3500B limit passes untruncated under new 12000B default
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
+        medium_res = shell.bash("python3 -c 'print(\"M\" * 5000)'")
+        assert medium_res.startswith("exit=0\n")
+        assert "[truncated:" not in medium_res
+        assert ("M" * 5000) in medium_res
+
+        # QWEN_SHELL_MAX_OUTPUT_BYTES overrides truncation cap; invalid values fall back cleanly
+        monkeypatch.setenv("QWEN_SHELL_MAX_OUTPUT_BYTES", "400")
+        capped_res = shell.bash("python3 -c 'print(\"X\" * 1000)'")
+        assert capped_res.startswith("exit=0\n")
+        assert "[truncated:" in capped_res
+        assert len(capped_res.encode("utf-8")) < 600
+
+        for bad_bytes in ("0", "-10", "not-an-int"):
+            monkeypatch.setenv("QWEN_SHELL_MAX_OUTPUT_BYTES", bad_bytes)
+            assert shell._resolve_max_output_bytes() == shell.MAX_OUTPUT_BYTES

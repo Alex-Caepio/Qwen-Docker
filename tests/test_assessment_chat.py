@@ -1383,6 +1383,10 @@ def test_per_turn_assessment_run_rate_cap(monkeypatch):
     monkeypatch.setattr(rpc, "_emit", events.append)
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
     monkeypatch.setattr(rpc, "_read_scope", lambda: "## Разрешённые цели\n- https://example.org\n")
+    monkeypatch.delenv("QWEN_MAX_ASSESSMENT_RUNS", raising=False)
+
+    default_cap = tool_guardrails.MAX_ASSESSMENT_RUNS_PER_TURN
+    assert default_cap == 24
 
     executed = []
     step_idx = {"n": 0}
@@ -1403,7 +1407,7 @@ def test_per_turn_assessment_run_rate_cap(monkeypatch):
                                 "arguments": {"mode": "http", "url": "https://example.org/a", "scenarios": ["headers"]},
                             },
                         }
-                        for i in range(8)
+                        for i in range(default_cap + 2)
                     ],
                 ],
             }
@@ -1433,10 +1437,10 @@ def test_per_turn_assessment_run_rate_cap(monkeypatch):
         )
     )
     assert executed.count("assessment_catalog") == 1
-    assert executed.count("assessment_run") == tool_guardrails.MAX_ASSESSMENT_RUNS_PER_TURN
+    assert executed.count("assessment_run") == default_cap
     tool_msgs = [m for m in history1 if m.get("role") == "tool"]
-    assert len(tool_msgs) == 9
-    for blocked_id in ("run_6", "run_7"):
+    assert len(tool_msgs) == default_cap + 3
+    for blocked_id in (f"run_{default_cap}", f"run_{default_cap + 1}"):
         blocked_res = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == blocked_id)
         assert blocked_res["is_error"] is True
         assert "лимит" in blocked_res["output"].lower()
@@ -1457,7 +1461,29 @@ def test_per_turn_assessment_run_rate_cap(monkeypatch):
             max_steps=4,
         )
     )
-    assert executed.count("assessment_run") == tool_guardrails.MAX_ASSESSMENT_RUNS_PER_TURN
+    assert executed.count("assessment_run") == default_cap
+
+    # Explicit QWEN_MAX_ASSESSMENT_RUNS env override caps cleanly
+    monkeypatch.setenv("QWEN_MAX_ASSESSMENT_RUNS", "3")
+    step_idx["n"] = 0
+    executed.clear()
+    events.clear()
+    asyncio.run(
+        rpc._run_turn(
+            [],
+            "env override turn",
+            registry,
+            chat_fn,
+            call_fn,
+            is_rpc=True,
+            bypass_state={"enabled": True},
+            max_steps=4,
+        )
+    )
+    assert executed.count("assessment_run") == 3
+    blocked_env = next(e for e in events if e.get("event") == "tool_result" and e.get("id") == "run_3")
+    assert blocked_env["is_error"] is True
+    assert "максимум 3" in blocked_env["output"].lower()
 
 
 def test_bounded_assessment_output_and_non_json_http_error(monkeypatch):
@@ -2548,9 +2574,12 @@ def test_p1_timeout_emits_assessment_cancel_schema_sync_and_cred_helpers(monkeyp
     assert "secret-o" not in json.dumps(pub, ensure_ascii=False)
 
 
-def test_bounded_assessment_json_preserves_higher_severity_findings():
+def test_bounded_assessment_json_preserves_higher_severity_findings(monkeypatch):
     """When size-trimming findings, drop low/info entries before medium/high/critical ones."""
     from qwen_client import config as client_config
+
+    monkeypatch.delenv("QWEN_TOOL_OUTPUT_MAX_CHARS", raising=False)
+    assert client_config.TOOL_OUTPUT_MAX_CHARS == 16000
 
     def make_finding(idx: int, severity: str, owasp: str, cwe: str) -> dict:
         return {
@@ -2563,8 +2592,8 @@ def test_bounded_assessment_json_preserves_higher_severity_findings():
             "recommendation": "R" * 160,
         }
 
-    findings = [make_finding(i, "low", "API9:2023", "CWE-200") for i in range(22)]
-    findings.extend(make_finding(i, "info", "API9:2023", "CWE-200") for i in range(22))
+    findings = [make_finding(i, "low", "API9:2023", "CWE-200") for i in range(100)]
+    findings.extend(make_finding(i, "info", "API9:2023", "CWE-200") for i in range(20))
     findings.append(make_finding(99, "critical", "API1:2023", "CWE-639"))
     findings.append(make_finding(98, "high", "API3:2023", "CWE-915"))
     payload = {
@@ -2587,6 +2616,17 @@ def test_bounded_assessment_json_preserves_higher_severity_findings():
     assert "info" not in severities
     crit = next(f for f in parsed["findings"] if f.get("severity") == "critical")
     assert crit["owasp"] == "API1:2023" and crit["cwe"] == "CWE-639"
+
+    # Explicit QWEN_TOOL_OUTPUT_MAX_CHARS env override tightens the cap cleanly
+    monkeypatch.setenv("QWEN_TOOL_OUTPUT_MAX_CHARS", "4000")
+    tight_text = assessment_tools._bounded_assessment_json(payload)
+    assert len(tight_text) <= 4000
+    tight_parsed = json.loads(tight_text)
+    tight_sevs = [f.get("severity") for f in tight_parsed["findings"]]
+    assert tight_parsed["truncated"] is True
+    assert "critical" in tight_sevs
+    assert "high" in tight_sevs
+    assert "info" not in tight_sevs
 
 
 

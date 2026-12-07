@@ -17,15 +17,17 @@ from qwen_common import decode_utf8_bounded
 
 app = FastMCP("shell")
 
-MAX_OUTPUT_BYTES = 3500
-SHELL_TIMEOUT = 120.0
+DEFAULT_MAX_OUTPUT_BYTES = 12000
+DEFAULT_SHELL_TIMEOUT = 300.0
 KILL_GRACE_SECONDS = 5.0
 SHELL_CWD = "/data"
 
-DEFAULT_RLIMIT_AS = 4 * 1024 * 1024 * 1024
+# Virtual address space limits (RLIMIT_AS) break Go, Node/V8, and Rust
+# virtual memory reservations; rely on Docker memory cgroups unless explicitly set.
+DEFAULT_RLIMIT_AS: int | None = None
 DEFAULT_RLIMIT_NPROC = 512
 DEFAULT_RLIMIT_FSIZE = 256 * 1024 * 1024
-DEFAULT_RLIMIT_NOFILE = 1024
+DEFAULT_RLIMIT_NOFILE = 4096
 
 _ACTIVE_PGIDS_LOCK = threading.Lock()
 _ACTIVE_PGIDS: set[int] = set()
@@ -67,6 +69,41 @@ def _parse_positive_int_env_or_none(name: str) -> int | None:
     return val if val > 0 else None
 
 
+def _parse_positive_float_env_or_none(name: str) -> float | None:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if (math.isfinite(val) and val > 0) else None
+
+
+MAX_OUTPUT_BYTES = (
+    _parse_positive_int_env_or_none("QWEN_SHELL_MAX_OUTPUT_BYTES")
+    or DEFAULT_MAX_OUTPUT_BYTES
+)
+SHELL_TIMEOUT = (
+    _parse_positive_float_env_or_none("QWEN_SHELL_TIMEOUT")
+    or DEFAULT_SHELL_TIMEOUT
+)
+
+
+def _resolve_max_output_bytes() -> int:
+    return (
+        _parse_positive_int_env_or_none("QWEN_SHELL_MAX_OUTPUT_BYTES")
+        or MAX_OUTPUT_BYTES
+    )
+
+
+def _resolve_shell_timeout() -> float:
+    return (
+        _parse_positive_float_env_or_none("QWEN_SHELL_TIMEOUT")
+        or SHELL_TIMEOUT
+    )
+
+
 def _count_uid_tasks() -> int:
     """Best-effort count of live tasks owned by current UID on Linux /proc."""
     if not hasattr(os, "getuid"):
@@ -90,7 +127,9 @@ def _count_uid_tasks() -> int:
     return total
 
 
-def _clamp_rlimit(res: int, desired: int) -> tuple[int, int] | None:
+def _clamp_rlimit(
+    res: int, desired: int, *, raise_soft: bool = False
+) -> tuple[int, int] | None:
     try:
         cur_soft, cur_hard = resource.getrlimit(res)
     except (OSError, ValueError):
@@ -99,32 +138,41 @@ def _clamp_rlimit(res: int, desired: int) -> tuple[int, int] | None:
         bound = desired
     else:
         bound = min(desired, cur_hard)
-    soft = bound if cur_soft == resource.RLIM_INFINITY else min(bound, cur_soft) if cur_soft < bound else bound
-    # Lower both soft and hard bounds to prevent unprivileged ulimit raising.
+    if raise_soft or cur_soft == resource.RLIM_INFINITY or cur_soft >= bound:
+        soft = bound
+    else:
+        soft = min(bound, cur_soft)
+    # Lower hard bound (and clamp soft <= hard) to prevent unprivileged ulimit raising.
     return (soft, bound)
 
 
 def _build_shell_rlimits() -> tuple[tuple[int, tuple[int, int]], ...]:
     """Build clamped (resource_const, (soft, hard)) limits for child bash processes."""
-    as_limit = _parse_positive_int_env_or_none("QWEN_SHELL_RLIMIT_AS") or DEFAULT_RLIMIT_AS
-    fsize_limit = _parse_positive_int_env_or_none("QWEN_SHELL_RLIMIT_FSIZE") or DEFAULT_RLIMIT_FSIZE
-    nofile_limit = _parse_positive_int_env_or_none("QWEN_SHELL_RLIMIT_NOFILE") or DEFAULT_RLIMIT_NOFILE
+    as_limit = _parse_positive_int_env_or_none("QWEN_SHELL_RLIMIT_AS")
+    if as_limit is None:
+        as_limit = DEFAULT_RLIMIT_AS
+    fsize_limit = _parse_positive_int_env_or_none("QWEN_SHELL_RLIMIT_FSIZE")
+    if fsize_limit is None:
+        fsize_limit = DEFAULT_RLIMIT_FSIZE
+    nofile_limit = _parse_positive_int_env_or_none("QWEN_SHELL_RLIMIT_NOFILE")
+    if nofile_limit is None:
+        nofile_limit = DEFAULT_RLIMIT_NOFILE
     nproc_limit = _parse_positive_int_env_or_none("QWEN_SHELL_RLIMIT_NPROC")
-    if nproc_limit is None:
+    if nproc_limit is None and DEFAULT_RLIMIT_NPROC is not None:
         # On shared host UIDs (e.g. test runners), keep headroom above existing UID tasks.
         nproc_limit = max(DEFAULT_RLIMIT_NPROC, _count_uid_tasks() + 512)
 
     specs = (
-        (getattr(resource, "RLIMIT_AS", None), as_limit),
-        (getattr(resource, "RLIMIT_NPROC", None), nproc_limit),
-        (getattr(resource, "RLIMIT_FSIZE", None), fsize_limit),
-        (getattr(resource, "RLIMIT_NOFILE", None), nofile_limit),
+        (getattr(resource, "RLIMIT_AS", None), as_limit, False),
+        (getattr(resource, "RLIMIT_NPROC", None), nproc_limit, False),
+        (getattr(resource, "RLIMIT_FSIZE", None), fsize_limit, False),
+        (getattr(resource, "RLIMIT_NOFILE", None), nofile_limit, True),
     )
     out: list[tuple[int, tuple[int, int]]] = []
-    for res, desired in specs:
-        if res is None:
+    for res, desired, raise_soft in specs:
+        if res is None or desired is None or desired <= 0:
             continue
-        pair = _clamp_rlimit(res, desired)
+        pair = _clamp_rlimit(res, desired, raise_soft=raise_soft)
         if pair is not None:
             out.append((res, pair))
     return tuple(out)
@@ -225,8 +273,9 @@ def _terminate_process_group(
 class _BoundedOutputBuffer:
     """Lock-safe bounded capture keeping head and tail slices when output exceeds max_bytes."""
 
-    def __init__(self, max_bytes: int = MAX_OUTPUT_BYTES) -> None:
-        self._max_bytes = max(1, int(max_bytes))
+    def __init__(self, max_bytes: int | None = None) -> None:
+        resolved = _resolve_max_output_bytes() if max_bytes is None else max_bytes
+        self._max_bytes = max(1, int(resolved))
         self._head_limit = self._max_bytes // 2
         self._tail_limit = self._max_bytes - self._head_limit
         self._lock = threading.Lock()
@@ -388,7 +437,7 @@ def _start_pipe_reader(
 
 @app.tool()
 def bash(command: str) -> str:
-    """Run Bash in /data, timeout 120 seconds. Save large output to files."""
+    """Run Bash in /data (default timeout 300s, configurable via QWEN_SHELL_TIMEOUT). Save large output to files."""
     if not isinstance(command, str):
         return "exit=2\nОшибка: команда должна быть строкой."
     if "\x00" in command:
@@ -398,15 +447,7 @@ def bash(command: str) -> str:
     if not os.path.isdir(cwd):
         return f"exit=127\nОшибка: рабочий каталог не найден: {cwd}"
 
-    timeout = SHELL_TIMEOUT
-    raw_timeout = (os.getenv("QWEN_SHELL_TIMEOUT") or "").strip()
-    if raw_timeout:
-        try:
-            parsed_timeout = float(raw_timeout)
-            if math.isfinite(parsed_timeout) and parsed_timeout > 0:
-                timeout = parsed_timeout
-        except ValueError:
-            pass
+    timeout = _resolve_shell_timeout()
 
     rlimits = _build_shell_rlimits()
 
@@ -438,7 +479,7 @@ def bash(command: str) -> str:
         pgid = None
     _register_pgid(pgid)
 
-    out_buf = _BoundedOutputBuffer(MAX_OUTPUT_BYTES)
+    out_buf = _BoundedOutputBuffer(_resolve_max_output_bytes())
     reader_thread, stop_reader = _start_pipe_reader(proc.stdout, out_buf)
 
     timed_out = False

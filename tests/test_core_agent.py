@@ -4110,3 +4110,153 @@ class TestGgufAndReasoningRobustness:
                 api_key="sk-test",
             )
 
+
+class TestToolAndAssessmentLimitConfig:
+    """Tests for configurable tool/assessment timeouts, output limits, and per-turn caps."""
+
+    def test_defaults_and_env_overrides_for_tool_and_assessment_limits(
+        self, monkeypatch
+    ):
+        """Defaults match raised Wave 1 limits and honor QWEN_* env overrides with safe fallback."""
+        from qwen_client import (
+            approval,
+            assessment_bounds,
+            assessment_tools,
+            tool_guardrails as qtg,
+        )
+
+        for env_key in (
+            "QWEN_TOOL_CALL_TIMEOUT",
+            "QWEN_TOOL_OUTPUT_MAX_CHARS",
+            "QWEN_MAX_ASSESSMENT_RUNS",
+            "QWEN_ASSESSMENT_RPC_TIMEOUT",
+        ):
+            monkeypatch.delenv(env_key, raising=False)
+
+        assert qconfig.DEFAULT_TOOL_CALL_TIMEOUT == 360.0
+        assert qconfig.TOOL_CALL_TIMEOUT == 360.0
+        assert qconfig.DEFAULT_TOOL_OUTPUT_MAX_CHARS == 16000
+        assert qconfig.TOOL_OUTPUT_MAX_CHARS == 16000
+        assert qconfig.DEFAULT_MAX_ASSESSMENT_RUNS_PER_TURN == 24
+        assert approval.MAX_ASSESSMENT_RUNS_PER_TURN == 24
+        assert qtg.MAX_ASSESSMENT_RUNS_PER_TURN == 24
+        assert qconfig.DEFAULT_ASSESSMENT_RPC_TIMEOUT == 120.0
+        assert assessment_tools.ASSESSMENT_RPC_TIMEOUT == 120.0
+        assert assessment_tools.CATALOG["limits"]["assessment_deadline_seconds"] == 60.0
+
+        # Invalid/non-finite/non-positive values fall back safely to defaults
+        for bad_val in ("0", "-5", "abc", "nan", "inf"):
+            monkeypatch.setenv("QWEN_TOOL_CALL_TIMEOUT", bad_val)
+            monkeypatch.setenv("QWEN_ASSESSMENT_RPC_TIMEOUT", bad_val)
+            assert qconfig.resolve_tool_call_timeout() == 360.0
+            assert assessment_tools._resolve_assessment_rpc_timeout() == 120.0
+        for bad_int in ("0", "-2", "xyz", "12.5"):
+            monkeypatch.setenv("QWEN_TOOL_OUTPUT_MAX_CHARS", bad_int)
+            monkeypatch.setenv("QWEN_MAX_ASSESSMENT_RUNS", bad_int)
+            assert qconfig.resolve_tool_output_max_chars() == 16000
+            assert approval._resolve_max_assessment_runs_per_turn() == 24
+
+        # 1) QWEN_TOOL_CALL_TIMEOUT and QWEN_TOOL_OUTPUT_MAX_CHARS affect mcp_tools & assessment_bounds
+        monkeypatch.setenv("QWEN_TOOL_CALL_TIMEOUT", "0.05")
+        monkeypatch.setenv("QWEN_TOOL_OUTPUT_MAX_CHARS", "120")
+
+        class _SlowMcpSession:
+            async def call_tool(self, _name, _args):
+                await asyncio.sleep(0.5)
+
+        out_to, is_err_to = asyncio.run(
+            qmcp.call_mcp_tool({"slow": (_SlowMcpSession(), {})}, "slow", {})
+        )
+        assert is_err_to is True
+        assert "таймаут" in out_to.lower()
+
+        long_mcp = types.SimpleNamespace(
+            isError=False, content=[types.SimpleNamespace(text="A" * 500)]
+        )
+        formatted, is_err_fmt = qmcp.format_mcp_result(long_mcp)
+        assert is_err_fmt is False
+        assert len(formatted) <= 120
+        assert "[truncated:" in formatted
+
+        bounded = assessment_bounds.bounded_assessment_json(
+            {"ok": True, "error": "E" * 500, "results": [], "findings": []}
+        )
+        assert len(bounded) <= 120
+        assert json.loads(bounded)["truncated"] is True
+
+        # 2) QWEN_MAX_ASSESSMENT_RUNS overrides per-turn assessment_run cap
+        monkeypatch.setenv("QWEN_MAX_ASSESSMENT_RUNS", "2")
+        monkeypatch.setattr(qtg, "_rpc_emit", lambda _ev: None)
+        turn_state = {"assessment_runs": 0}
+        registry = {"assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"])}
+
+        async def _ok_call(_name, _args):
+            return '{"results":[],"findings":[]}', False
+
+        async def _check_cap():
+            results = []
+            for idx in range(3):
+                msg, quit_flag = await qtg._handle_tool_call(
+                    {
+                        "id": f"env_cap_{idx}",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {
+                                "mode": "http",
+                                "url": "https://app.example/items",
+                                "scenarios": ["headers"],
+                            },
+                        },
+                    },
+                    0,
+                    idx,
+                    registry,
+                    _ok_call,
+                    is_rpc=True,
+                    reader=None,
+                    history_bytes=10,
+                    bypass_state={"enabled": True},
+                    scope_text="## Разрешённые цели\n- https://app.example\n",
+                    turn_state=turn_state,
+                )
+                assert not quit_flag
+                results.append(msg["content"])
+            return results
+
+        cap_outputs = asyncio.run(_check_cap())
+        assert '"results"' in cap_outputs[0]
+        assert '"results"' in cap_outputs[1]
+        assert "максимум 2" in cap_outputs[2]
+
+        # 3) QWEN_ASSESSMENT_RPC_TIMEOUT is honored by call_assessment_tool (both HTTP & RPC)
+        monkeypatch.setenv("QWEN_ASSESSMENT_RPC_TIMEOUT", "42.5")
+        seen_timeouts: list[float] = []
+
+        class _FakeAsyncClient:
+            def __init__(self, *a, **kw):
+                seen_timeouts.append(kw.get("timeout"))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, *a, **kw):
+                return types.SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {"requests": 1, "results": [], "findings": []},
+                )
+
+        monkeypatch.setattr(assessment_tools.httpx, "AsyncClient", _FakeAsyncClient)
+        out_rpc, err_rpc = asyncio.run(
+            assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "http", "url": "https://app.example", "scenarios": ["headers"]},
+                ("tok", 9999),
+            )
+        )
+        assert err_rpc is False
+        assert json.loads(out_rpc)["requests"] == 1
+        assert seen_timeouts == [42.5]
+

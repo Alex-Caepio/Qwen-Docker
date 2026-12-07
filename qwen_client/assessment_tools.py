@@ -18,6 +18,10 @@ from qwen_client.assessment_public import (
     public_assessment_args,
     public_assessment_tool_calls,
 )
+from qwen_client.config import (
+    DEFAULT_ASSESSMENT_RPC_TIMEOUT,
+    resolve_positive_float_env,
+)
 from qwen_client.redaction import extract_assessment_secrets, is_secret_query_param
 from qwen_client.rpc_protocol import (
     _rpc_emit,
@@ -25,8 +29,19 @@ from qwen_client.rpc_protocol import (
     get_assessment_secrets,
 )
 
-ASSESSMENT_RPC_TIMEOUT = 90.0
+ASSESSMENT_RPC_TIMEOUT = resolve_positive_float_env(
+    "QWEN_ASSESSMENT_RPC_TIMEOUT", DEFAULT_ASSESSMENT_RPC_TIMEOUT
+)
+_INITIAL_ASSESSMENT_RPC_TIMEOUT = ASSESSMENT_RPC_TIMEOUT
 ASSESSMENT_CATALOG_RPC_TIMEOUT = 5.0
+
+
+def _resolve_assessment_rpc_timeout() -> float:
+    if ASSESSMENT_RPC_TIMEOUT != _INITIAL_ASSESSMENT_RPC_TIMEOUT:
+        return float(ASSESSMENT_RPC_TIMEOUT)
+    return resolve_positive_float_env(
+        "QWEN_ASSESSMENT_RPC_TIMEOUT", ASSESSMENT_RPC_TIMEOUT
+    )
 
 SCENARIOS = (
     "headers",
@@ -123,7 +138,7 @@ CATALOG = {
         "max_custom_headers": 16,
         "max_openapi_bytes": 524288,
         "request_deadline_seconds": 10.0,
-        "assessment_deadline_seconds": 30.0,
+        "assessment_deadline_seconds": 60.0,
         "summary": "HTTP до 8 запросов, доступ до 7 запросов, API до 16 запросов; проверка SCOPE.md на сервере.",
     },
 }
@@ -412,7 +427,9 @@ async def call_assessment_tool(
     if name != "assessment_run":
         return "Неизвестный инструмент проверки", True
 
-    eff_timeout = ASSESSMENT_RPC_TIMEOUT if timeout is None else timeout
+    eff_timeout = (
+        _resolve_assessment_rpc_timeout() if timeout is None else float(timeout)
+    )
     if token == "rpc" and port == 0:
         return await _call_rpc_run(args, dispatcher, eff_timeout, all_secrets)
     return await _call_http_run(args, token, port, eff_timeout, all_secrets)

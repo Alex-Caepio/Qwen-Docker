@@ -7,6 +7,7 @@ import json
 import os
 from mcp import ClientSession
 
+from qwen_client import config as _config
 from qwen_client.config import (
     MCP_STARTUP_TIMEOUT,
     PLAYWRIGHT_CLI_PATH,
@@ -17,6 +18,9 @@ from qwen_client.config import (
     get_client_override,
     show,
 )
+
+_INITIAL_TOOL_CALL_TIMEOUT = TOOL_CALL_TIMEOUT
+_INITIAL_TOOL_OUTPUT_MAX_CHARS = TOOL_OUTPUT_MAX_CHARS
 
 
 def normalize_schema(schema) -> dict:
@@ -52,9 +56,14 @@ def build_playwright_args(cur) -> list[str]:
 
 
 def format_mcp_result(
-    result, *, max_chars: int = TOOL_OUTPUT_MAX_CHARS
+    result, *, max_chars: int | None = None
 ) -> tuple[str, bool]:
     """Extract text/non-text MCP tool result content with isError and truncation marker."""
+    resolved_max_chars = _config.resolve_tool_output_max_chars(
+        max_chars,
+        local_value=TOOL_OUTPUT_MAX_CHARS,
+        local_initial=_INITIAL_TOOL_OUTPUT_MAX_CHARS,
+    )
     is_error = bool(getattr(result, "isError", False))
     items = getattr(result, "content", None) or []
     parts: list[str] = []
@@ -89,9 +98,9 @@ def format_mcp_result(
         elif not output.startswith(("[MCP error]", "Ошибка")):
             output = f"[MCP error] {output}"
 
-    if len(output) > max_chars:
-        marker = f"\n[truncated: total {len(output)} chars, limit {max_chars}]"
-        keep = max(0, max_chars - len(marker))
+    if len(output) > resolved_max_chars:
+        marker = f"\n[truncated: total {len(output)} chars, limit {resolved_max_chars}]"
+        keep = max(0, resolved_max_chars - len(marker))
         output = output[:keep] + marker
 
     return output, is_error
@@ -158,10 +167,15 @@ async def call_mcp_tool(
     args: dict,
     *,
     check_or_test: bool = False,
-    timeout: float = TOOL_CALL_TIMEOUT,
+    timeout: float | None = None,
     reconnect_cb=None,
 ) -> tuple[str, bool]:
     """Invoke an MCP tool with timeout, isError surfacing, and optional session recovery."""
+    resolved_timeout = _config.resolve_tool_call_timeout(
+        timeout,
+        local_value=TOOL_CALL_TIMEOUT,
+        local_initial=_INITIAL_TOOL_CALL_TIMEOUT,
+    )
     if name not in registry:
         return f"Ошибка: неизвестный инструмент {name!r}", True
 
@@ -183,7 +197,9 @@ async def call_mcp_tool(
             return f"Ошибка: инструмент {name!r} недоступен после переподключения", True
 
     try:
-        result = await asyncio.wait_for(session.call_tool(name, args), timeout=timeout)
+        result = await asyncio.wait_for(
+            session.call_tool(name, args), timeout=resolved_timeout
+        )
     except asyncio.TimeoutError:
         if check_or_test:
             raise
@@ -194,7 +210,7 @@ async def call_mcp_tool(
             except Exception as rec_exc:
                 reconnect_note = f" (переподключение не удалось: {rec_exc})"
         return (
-            f"Ошибка: превышен таймаут выполнения инструмента {name} ({int(timeout)}s){reconnect_note}",
+            f"Ошибка: превышен таймаут выполнения инструмента {name} ({int(resolved_timeout)}s){reconnect_note}",
             True,
         )
     except Exception as exc:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import math
 import os
 import stat
 import sys
@@ -48,9 +49,85 @@ _MODE_FLAGS = [
 _STORE_TRUE_FLAGS = _FEATURE_FLAGS + _MODE_FLAGS
 FLAGS = _STORE_TRUE_FLAGS + ["bypass-permissions", "no-bypass"]
 
-TOOL_CALL_TIMEOUT = 150.0
+DEFAULT_TOOL_CALL_TIMEOUT = 360.0
 MCP_STARTUP_TIMEOUT = 30.0
-TOOL_OUTPUT_MAX_CHARS = 4000
+DEFAULT_TOOL_OUTPUT_MAX_CHARS = 16000
+DEFAULT_MAX_ASSESSMENT_RUNS_PER_TURN = 24
+DEFAULT_ASSESSMENT_RPC_TIMEOUT = 120.0
+
+
+def resolve_positive_int_env(name: str, default: int) -> int:
+    """Parse an optional positive integer env var, falling back to default if invalid."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if val > 0 else default
+
+
+def resolve_positive_float_env(name: str, default: float) -> float:
+    """Parse an optional positive finite float env var, falling back to default if invalid."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if (math.isfinite(val) and val > 0) else default
+
+
+TOOL_CALL_TIMEOUT = resolve_positive_float_env(
+    "QWEN_TOOL_CALL_TIMEOUT", DEFAULT_TOOL_CALL_TIMEOUT
+)
+TOOL_OUTPUT_MAX_CHARS = resolve_positive_int_env(
+    "QWEN_TOOL_OUTPUT_MAX_CHARS", DEFAULT_TOOL_OUTPUT_MAX_CHARS
+)
+_INITIAL_TOOL_CALL_TIMEOUT = TOOL_CALL_TIMEOUT
+_INITIAL_TOOL_OUTPUT_MAX_CHARS = TOOL_OUTPUT_MAX_CHARS
+
+
+def resolve_tool_call_timeout(
+    override: float | None = None,
+    *,
+    local_value: float | None = None,
+    local_initial: float | None = None,
+) -> float:
+    """Resolve effective MCP tool call timeout honoring overrides and QWEN_TOOL_CALL_TIMEOUT."""
+    if override is not None:
+        return float(override)
+    if (
+        local_value is not None
+        and local_initial is not None
+        and local_value != local_initial
+    ):
+        return float(local_value)
+    if TOOL_CALL_TIMEOUT != _INITIAL_TOOL_CALL_TIMEOUT:
+        return float(TOOL_CALL_TIMEOUT)
+    return resolve_positive_float_env("QWEN_TOOL_CALL_TIMEOUT", TOOL_CALL_TIMEOUT)
+
+
+def resolve_tool_output_max_chars(
+    override: int | None = None,
+    *,
+    local_value: int | None = None,
+    local_initial: int | None = None,
+) -> int:
+    """Resolve effective tool output char limit honoring overrides and QWEN_TOOL_OUTPUT_MAX_CHARS."""
+    if override is not None:
+        return int(override)
+    if (
+        local_value is not None
+        and local_initial is not None
+        and local_value != local_initial
+    ):
+        return int(local_value)
+    if TOOL_OUTPUT_MAX_CHARS != _INITIAL_TOOL_OUTPUT_MAX_CHARS:
+        return int(TOOL_OUTPUT_MAX_CHARS)
+    return resolve_positive_int_env("QWEN_TOOL_OUTPUT_MAX_CHARS", TOOL_OUTPUT_MAX_CHARS)
 OPENAI_TIMEOUT = httpx.Timeout(connect=20.0, read=1800.0, write=30.0, pool=20.0)
 RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 HISTORY_COMPACT_PREFIX = "[сокращено из-за лимита истории]\n"
@@ -414,11 +491,15 @@ __all__ = [
     "APP_DIR",
     "DEFAULT_AIMLAPI_MODEL",
     "DEFAULT_AIMLAPI_URL",
+    "DEFAULT_ASSESSMENT_RPC_TIMEOUT",
     "DEFAULT_CLOUD_HISTORY_LIMIT",
     "DEFAULT_CLOUD_MAX_TOKENS",
     "DEFAULT_CLOUD_MAX_TOOL_STEPS",
+    "DEFAULT_MAX_ASSESSMENT_RUNS_PER_TURN",
     "DEFAULT_OPENAI_MODEL",
     "DEFAULT_OPENAI_URL",
+    "DEFAULT_TOOL_CALL_TIMEOUT",
+    "DEFAULT_TOOL_OUTPUT_MAX_CHARS",
     "FLAGS",
     "HISTORY_COMPACT_PREFIX",
     "HISTORY_LIMIT",
@@ -454,6 +535,10 @@ __all__ = [
     "decode_utf8_bounded",
     "format_system_prompt",
     "get_client_override",
+    "resolve_positive_float_env",
+    "resolve_positive_int_env",
+    "resolve_tool_call_timeout",
+    "resolve_tool_output_max_chars",
     "set_client_parsed_args",
     "show",
 ]
