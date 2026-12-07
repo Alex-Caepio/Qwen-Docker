@@ -15,6 +15,7 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#composer-input">Перейти к вводу сообщения</a>
   <div id="app-shell" class="app-shell">
     <!-- Top Header -->
     <header id="topbar" class="topbar">
@@ -31,7 +32,7 @@
           </span>
           <div class="brand-text">
             <h1 class="brand-title">Qwen</h1>
-            <span class="brand-badge">Docker MCP</span>
+            <span class="brand-badge">AppSec • Docker MCP</span>
           </div>
         </div>
       </div>
@@ -58,7 +59,7 @@
           <span class="btn-label-hide-xs">Аудит</span>
         </a>
 
-        <button type="button" id="open-logs-btn" class="btn btn-ghost btn-sm" aria-label="Открыть журнал событий и сборки" title="Открыть журнал контейнеров и сборки">
+        <button type="button" id="open-logs-btn" class="btn btn-secondary btn-sm" aria-label="Открыть журнал событий и сборки" title="Открыть журнал контейнеров и сборки">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9l3 3-3 3M13 15h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span class="btn-label-hide-xs">Логи</span>
           <span id="logs-badge" class="count-badge" hidden>0</span>
@@ -84,7 +85,61 @@
           </button>
         </div>
 
+        <!-- Pinned Operational Controls & Context Budget -->
+        <section id="session-panel" class="panel sidebar-pinned-session" aria-labelledby="sec-session-title">
+          <div class="panel-head">
+            <h2 id="sec-session-title" class="panel-title">Сессия и контекст</h2>
+            <span id="session-step-progress" class="budget-meta mono" hidden></span>
+          </div>
+
+          <div class="session-actions">
+            <button type="button" id="session-start-btn" class="btn btn-primary btn-sm">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
+              <span id="session-start-label">Запустить</span>
+            </button>
+            <button type="button" id="session-stop-btn" class="btn btn-danger-outline btn-sm" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/></svg>
+              <span>Остановить</span>
+            </button>
+            <button type="button" id="chat-new-btn" class="btn btn-secondary btn-sm btn-full" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+              <span>Новый чат (/new)</span>
+            </button>
+          </div>
+
+          <div id="session-last-error" class="inline-alert inline-alert-red" hidden></div>
+
+          <div class="budget-box">
+            <div class="budget-head">
+              <span class="budget-label">Бюджет контекста</span>
+              <span id="context-budget-pct" class="mono budget-pct">0%</span>
+            </div>
+            <div id="context-budget-bar" class="budget-track" role="progressbar" aria-label="Использование бюджета контекста" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="context-budget-fill" class="budget-fill level-ok"></div>
+            </div>
+            <div id="context-budget-text" class="budget-meta mono">0 / 768 000 байт</div>
+          </div>
+        </section>
+
         <div class="sidebar-scroll">
+          <!-- SCOPE.md Preview -->
+          <section class="panel" aria-labelledby="sec-scope-title">
+            <div class="panel-head">
+              <h2 id="sec-scope-title" class="panel-title">SCOPE.md</h2>
+              <span id="scope-dirty-badge" class="badge badge-amber" hidden>Обновлён</span>
+            </div>
+            <pre id="scope-preview" class="scope-preview mono" tabindex="0" aria-label="Предпросмотр SCOPE.md">Загрузка...</pre>
+            <div class="scope-actions">
+              <button type="button" id="edit-scope-btn" class="btn btn-secondary btn-sm btn-full" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4L16.5 3.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Редактировать SCOPE.md</span>
+              </button>
+              <button type="button" id="scope-apply-new-btn" class="btn btn-amber btn-sm btn-full" hidden title="Очистить историю чата, чтобы не смешивать старые ответы со свежим SCOPE.md">
+                <span>Сбросить чат (/new)</span>
+              </button>
+            </div>
+          </section>
+
           <!-- Health Section -->
           <section class="panel" aria-labelledby="sec-health-title">
             <div class="panel-head">
@@ -106,10 +161,13 @@
                   <span id="health-llm-badge" class="badge badge-neutral">Проверка...</span>
                 </div>
                 <div id="health-llm-model" class="health-meta mono">—</div>
-                <div id="health-llm-pills" class="health-pills">
+                <div id="health-llm-pills" class="health-pills" hidden>
                   <span id="health-llm-key" class="mini-pill is-warn">Ключ: не задан</span>
                 </div>
-                <div id="health-llm-detail" class="health-detail">Ожидание данных</div>
+                <div class="health-detail-row">
+                  <div id="health-llm-detail" class="health-detail">Ожидание данных</div>
+                  <button type="button" id="health-llm-focus-btn" class="link-btn health-action-link" hidden>Указать ключ</button>
+                </div>
               </article>
 
               <!-- Docker -->
@@ -141,12 +199,18 @@
           </section>
 
           <!-- LLM Provider & Model Section -->
-          <section class="panel" aria-labelledby="sec-llm-title">
-            <div class="panel-head">
-              <h2 id="sec-llm-title" class="panel-title">Провайдер и модель (LLM)</h2>
-            </div>
+          <details id="llm-setup-details" class="panel panel-collapsible" open aria-labelledby="sec-llm-title">
+            <summary class="panel-head panel-summary">
+              <span class="panel-summary-title-row">
+                <span class="panel-chevron" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <h2 id="sec-llm-title" class="panel-title">Провайдер и модель (LLM)</h2>
+              </span>
+              <span id="llm-setup-summary" class="panel-summary-meta">AI/ML API • Ключ: не задан</span>
+            </summary>
 
-            <div class="flags-list">
+            <div class="flags-list panel-collapsible-body">
               <div class="flag-select-row">
                 <div class="flag-select-head">
                   <label for="flag-provider" class="flag-label">Провайдер</label>
@@ -182,7 +246,7 @@
                     aria-label="Очистить поле модели"
                     title="Очистить поле модели (показать все варианты)"
                     hidden
-                  >×</button>
+                  ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
                 </div>
                 <datalist id="llm-model-list"></datalist>
                 <span id="llm-model-hint" class="flag-desc">Оставьте пустым для модели по умолчанию</span>
@@ -223,9 +287,7 @@
                     <button type="button" id="llm-key-clear-btn" class="btn btn-secondary btn-xs">Сбросить</button>
                   </div>
                 </form>
-                <div id="llm-key-required-hint" class="inline-alert inline-alert-amber">
-                  Для работы с AI/ML API требуется API-ключ (AIMLAPI_API_KEY). Введите ключ выше и нажмите «Применить».
-                </div>
+                <div id="llm-key-required-hint" class="inline-alert inline-alert-amber" hidden></div>
                 <p class="llm-privacy-hint">
                   Ключ хранится только в памяти сервера (не пишется на диск и в образ). В API провайдера отправляются промпты, SCOPE.md и выводы инструментов.
                 </p>
@@ -235,16 +297,21 @@
                 <span>Перезапустите сессию, чтобы применить изменения LLM.</span>
               </div>
             </div>
-          </section>
+          </details>
 
           <!-- Launch Flags Section -->
-          <section class="panel" aria-labelledby="sec-flags-title">
-            <div class="panel-head">
-              <h2 id="sec-flags-title" class="panel-title">Параметры запуска</h2>
+          <details id="launch-flags-details" class="panel panel-collapsible" open aria-labelledby="sec-flags-title">
+            <summary class="panel-head panel-summary">
+              <span class="panel-summary-title-row">
+                <span class="panel-chevron" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <h2 id="sec-flags-title" class="panel-title">Параметры запуска</h2>
+              </span>
               <span id="flags-dirty-badge" class="badge badge-amber" title="Перезапустите сессию, чтобы применить" hidden>Перезапустите сессию</span>
-            </div>
+            </summary>
 
-            <div class="flags-list">
+            <div class="flags-list panel-collapsible-body">
               <label class="flag-row" for="flag-network">
                 <span class="flag-info">
                   <span class="flag-label">
@@ -281,10 +348,10 @@
                   <span id="security-effective-hint" class="flag-desc">auto</span>
                 </div>
                 <select id="flag-security" class="select-input">
-                  <option value="auto">auto — Автовыбор (AppArmor / browser-seccomp)</option>
-                  <option value="unconfined">unconfined — Без sudo (browser-seccomp + sandbox)</option>
-                  <option value="apparmor">apparmor — Профиль AppArmor qwen-browser</option>
-                  <option value="seccomp">seccomp — Строгий seccomp.json (без sandbox)</option>
+                  <option value="auto">auto: Автовыбор (AppArmor / browser-seccomp)</option>
+                  <option value="unconfined">unconfined: Без sudo (browser-seccomp + sandbox)</option>
+                  <option value="apparmor">apparmor: Профиль AppArmor qwen-browser</option>
+                  <option value="seccomp">seccomp: Строгий seccomp.json (без sandbox)</option>
                 </select>
               </div>
 
@@ -303,7 +370,7 @@
                       <span class="flag-desc">Ожидание потока LLM (10–7200 с)</span>
                     </div>
                     <div class="flag-input-row">
-                      <label for="flag-max-tokens" class="flag-label">Max tokens</label>
+                      <label for="flag-max-tokens" class="flag-label">Макс. токенов</label>
                       <input type="number" id="flag-max-tokens" class="text-input mono" min="128" max="262144" step="1" placeholder="16384" />
                       <span class="flag-desc">Лимит ответа модели (128–262144)</span>
                     </div>
@@ -318,7 +385,7 @@
                       <span class="flag-desc">Порог сжатия токенов (512–2097152)</span>
                     </div>
                     <div class="flag-input-row">
-                      <label for="flag-temperature" class="flag-label">Temperature</label>
+                      <label for="flag-temperature" class="flag-label">Температура</label>
                       <input type="number" id="flag-temperature" class="text-input mono" min="0" max="2" step="any" placeholder="авто" />
                       <span class="flag-desc">Случайность генерации (0.0–2.0)</span>
                     </div>
@@ -342,72 +409,23 @@
                 </div>
               </details>
             </div>
-          </section>
-
-          <!-- Session Controls & Context Budget -->
-          <section class="panel" aria-labelledby="sec-session-title">
-            <div class="panel-head">
-              <h2 id="sec-session-title" class="panel-title">Сессия и контекст</h2>
-            </div>
-
-            <div class="session-actions">
-              <button type="button" id="session-start-btn" class="btn btn-primary btn-sm">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
-                <span id="session-start-label">Запустить</span>
-              </button>
-              <button type="button" id="session-stop-btn" class="btn btn-danger-outline btn-sm" disabled>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/></svg>
-                <span>Остановить</span>
-              </button>
-              <button type="button" id="chat-new-btn" class="btn btn-secondary btn-sm btn-full" disabled>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
-                <span>Новый чат (/new)</span>
-              </button>
-            </div>
-
-            <div id="session-last-error" class="inline-alert inline-alert-red" hidden></div>
-
-            <div class="budget-box">
-              <div class="budget-head">
-                <span class="budget-label">Бюджет контекста</span>
-                <span id="context-budget-pct" class="mono budget-pct">0%</span>
-              </div>
-              <div id="context-budget-bar" class="budget-track" role="progressbar" aria-label="Использование бюджета контекста" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                <div id="context-budget-fill" class="budget-fill level-ok"></div>
-              </div>
-              <div id="context-budget-text" class="budget-meta mono">0 / 768 000 байт</div>
-              <div id="session-step-progress" class="budget-meta mono" hidden></div>
-            </div>
-          </section>
+          </details>
 
           <!-- Active MCP Tools -->
-          <section class="panel" aria-labelledby="sec-tools-title">
-            <div class="panel-head">
-              <h2 id="sec-tools-title" class="panel-title">Инструменты MCP</h2>
+          <details id="mcp-tools-details" class="panel panel-collapsible" aria-labelledby="sec-tools-title">
+            <summary class="panel-head panel-summary">
+              <span class="panel-summary-title-row">
+                <span class="panel-chevron" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <h2 id="sec-tools-title" class="panel-title">Инструменты MCP</h2>
+              </span>
               <span id="tools-total-badge" class="count-badge">0</span>
-            </div>
-            <div id="mcp-tools-container" class="mcp-tools-groups">
+            </summary>
+            <div id="mcp-tools-container" class="mcp-tools-groups panel-collapsible-body">
               <p class="muted-empty">Инструменты станут доступны после запуска сессии.</p>
             </div>
-          </section>
-
-          <!-- SCOPE.md Preview -->
-          <section class="panel" aria-labelledby="sec-scope-title">
-            <div class="panel-head">
-              <h2 id="sec-scope-title" class="panel-title">SCOPE.md</h2>
-              <span id="scope-dirty-badge" class="badge badge-amber" hidden>Обновлён</span>
-            </div>
-            <pre id="scope-preview" class="scope-preview mono" tabindex="0" aria-label="Предпросмотр SCOPE.md">Загрузка...</pre>
-            <div class="scope-actions">
-              <button type="button" id="edit-scope-btn" class="btn btn-secondary btn-sm btn-full" disabled>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4L16.5 3.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                <span>Редактировать SCOPE.md</span>
-              </button>
-              <button type="button" id="scope-apply-new-btn" class="btn btn-amber btn-sm btn-full" hidden title="Очистить историю чата, чтобы не смешивать старые ответы со свежим SCOPE.md">
-                <span>Сбросить чат (/new)</span>
-              </button>
-            </div>
-          </section>
+          </details>
         </div>
       </aside>
 
@@ -479,14 +497,21 @@
           <div class="apparmor-banner-actions">
             <button type="button" id="switch-unconfined-btn" class="btn btn-primary btn-xs" hidden>Выбрать unconfined</button>
             <button type="button" id="recheck-apparmor-btn" class="btn btn-secondary btn-xs">Проверить снова</button>
-            <button type="button" id="dismiss-apparmor-btn" class="btn btn-ghost btn-xs apparmor-dismiss-btn" title="Скрыть уведомление" aria-label="Скрыть уведомление">×</button>
+            <button type="button" id="dismiss-apparmor-btn" class="icon-btn apparmor-dismiss-btn" title="Скрыть уведомление" aria-label="Скрыть уведомление">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
           </div>
         </div>
 
         <!-- Session Error Banner (visible across desktop and mobile when session has an error) -->
         <div id="empty-error-banner" class="inline-alert inline-alert-red empty-error-mobile" hidden role="alert">
           <span id="empty-error-text" class="empty-error-text"></span>
-          <button type="button" id="empty-error-dismiss" class="icon-btn empty-error-dismiss" aria-label="Скрыть сообщение об ошибке">×</button>
+          <div class="empty-error-actions">
+            <button type="button" id="empty-error-logs-btn" class="btn btn-secondary btn-xs">Открыть логи</button>
+            <button type="button" id="empty-error-dismiss" class="icon-btn empty-error-dismiss" aria-label="Скрыть сообщение об ошибке">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
         </div>
 
         <!-- Scrollable Message Area -->
@@ -495,42 +520,36 @@
             <!-- Empty State -->
             <section id="empty-state" class="empty-state">
               <div class="empty-hero">
-                <div class="empty-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24">
-                    <path d="M12 2.5L4 6v5.8c0 5.1 3.4 9.5 8 10.7 4.6-1.2 8-5.6 8-10.7V6l-8-3.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-                    <path d="M9 12l2 2 4-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
+                <div class="empty-hero-head">
+                  <span class="empty-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24">
+                      <path d="M12 2.5L4 6v5.8c0 5.1 3.4 9.5 8 10.7 4.6-1.2 8-5.6 8-10.7V6l-8-3.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                      <path d="M9 12l2 2 4-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                  <h2 class="empty-hero-title">Рабочее пространство Qwen</h2>
                 </div>
-                <h2 class="empty-hero-title">Рабочее пространство Qwen</h2>
                 <p>Автономный AppSec-ассистент в изолированных Docker-контейнерах с поддержкой ручного подтверждения инструментов или режима Bypass.</p>
               </div>
 
-              <div class="cap-grid">
-                <article class="cap-card">
-                  <div class="cap-head">
-                    <span class="cat-badge cat-shell">Shell</span>
-                    <strong>Изолированный Bash</strong>
-                  </div>
-                  <p>Отдельный контейнер без доступа к сети по умолчанию: <code>nmap</code>, <code>ffuf</code>, <code>nuclei</code>, <code>sqlmap</code>, <code>httpx</code>, <code>curl</code>.</p>
-                </article>
-                <article class="cap-card">
-                  <div class="cap-head">
-                    <span class="cat-badge cat-mcp">Аудит</span>
-                    <strong>Защитный аудит API и HTTP</strong>
-                  </div>
-                  <p>Пассивные и активные HTTP-пробы, разбор OpenAPI и проверки OWASP API Top 10.</p>
-                </article>
-                <article class="cap-card">
-                  <div class="cap-head">
-                    <span class="cat-badge cat-playwright">Playwright</span>
-                    <strong>Браузер Chromium</strong>
-                  </div>
-                  <p>Навигация, снимки DOM, клики и JS-проверки под профилем browser-seccomp/AppArmor.</p>
-                </article>
-              </div>
-
               <div id="empty-quick-start" class="empty-cta-box">
-                <p id="empty-status-hint">Сессия остановлена. Проверьте параметры слева и запустите контейнерную среду.</p>
+                <div class="empty-cta-main">
+                  <p id="empty-status-hint">Сессия остановлена. Проверьте готовность ниже и запустите контейнерную среду.</p>
+                  <div id="empty-readiness" class="readiness-row" aria-label="Готовность к запуску">
+                    <button type="button" id="readiness-key" class="readiness-item is-warn" title="Перейти к вводу API-ключа">
+                      <span class="readiness-dot" aria-hidden="true"></span>
+                      <span id="readiness-key-text">API-ключ: не задан</span>
+                    </button>
+                    <span id="readiness-docker" class="readiness-item" title="Статус Docker-образа">
+                      <span class="readiness-dot" aria-hidden="true"></span>
+                      <span id="readiness-docker-text">Docker: проверка...</span>
+                    </span>
+                    <button type="button" id="readiness-scope" class="readiness-item" title="Открыть SCOPE.md" disabled>
+                      <span class="readiness-dot" aria-hidden="true"></span>
+                      <span id="readiness-scope-text">SCOPE.md: загрузка...</span>
+                    </button>
+                  </div>
+                </div>
                 <div class="empty-cta-actions">
                   <button type="button" id="empty-start-btn" class="btn btn-primary">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
@@ -545,14 +564,29 @@
                 </div>
               </div>
 
-              <div id="empty-prompts" class="prompt-suggestions" hidden>
-                <span class="suggestions-label">Примеры задач (вставить в поле ввода):</span>
+              <div id="empty-prompts" class="prompt-suggestions">
+                <span id="empty-prompts-label" class="suggestions-label">Подготовить первый запрос (вставить в поле ввода):</span>
                 <div class="suggestions-row">
                   <button type="button" class="chip-btn prompt-chip" data-prompt="Проверь доступные инструменты и текущие ограничения SCOPE.md.">Проверить SCOPE и инструменты</button>
                   <button type="button" class="chip-btn prompt-chip" data-prompt="Выполни пассивный защитный аудит локального сервиса и опиши найденные проблемы.">Пассивный аудит сервиса</button>
                   <button type="button" class="chip-btn prompt-chip" data-prompt="Выполни pwd и проверь содержимое рабочего каталога /data через bash.">Проверить каталог /data</button>
                 </div>
               </div>
+
+              <ul class="cap-strip" aria-label="Доступные среды выполнения">
+                <li class="cap-strip-item">
+                  <span class="cat-badge cat-shell">Shell</span>
+                  <span>Изолированный Bash (<code>nmap</code>, <code>ffuf</code>, <code>nuclei</code>, <code>sqlmap</code>, <code>httpx</code>)</span>
+                </li>
+                <li class="cap-strip-item">
+                  <span class="cat-badge cat-mcp">Аудит</span>
+                  <span>HTTP/API-проверки, OpenAPI и OWASP API Top 10</span>
+                </li>
+                <li class="cap-strip-item">
+                  <span class="cat-badge cat-playwright">Playwright</span>
+                  <span>Chromium под <code>browser-seccomp</code> / AppArmor</span>
+                </li>
+              </ul>
             </section>
 
             <!-- Message Stream -->
@@ -565,7 +599,7 @@
         </div>
 
         <!-- Prominent Tool Approval Card -->
-        <section id="approval-dock" class="approval-dock" hidden aria-label="Подтверждение запуска инструмента">
+        <section id="approval-dock" class="approval-dock" hidden role="alertdialog" aria-modal="false" aria-live="assertive" aria-labelledby="approval-tool-name" aria-describedby="approval-subtitle">
           <div class="approval-card">
             <div class="approval-header">
               <div class="approval-title-group">
@@ -574,7 +608,7 @@
                 <code id="approval-tool-name" class="approval-tool-name mono">bash</code>
                 <span id="approval-network-warn" class="badge badge-amber" hidden>Сеть Bash активна</span>
               </div>
-              <span class="approval-subtitle">Требуется разрешение</span>
+              <span id="approval-subtitle" class="approval-subtitle">Требуется разрешение</span>
             </div>
 
             <div id="approval-highlights" class="approval-highlights"></div>
@@ -603,15 +637,19 @@
         <!-- Composer -->
         <footer class="composer-bar">
           <div id="composer-key-warning" class="inline-alert inline-alert-amber composer-key-warning" hidden role="status">
-            <span id="composer-key-warning-text">Для отправки запроса укажите API-ключ провайдера в панели LLM слева.</span>
+            <span id="composer-key-warning-text">Для отправки запроса укажите API-ключ провайдера в панели управления.</span>
             <button type="button" id="composer-key-focus-btn" class="link-btn">Указать ключ</button>
+          </div>
+          <div id="composer-bypass-banner" class="inline-alert inline-alert-amber composer-bypass-banner" hidden role="status">
+            <span>Режим Bypass активен: инструменты запускаются автоматически без подтверждения [y/N].</span>
+            <button type="button" id="composer-bypass-disable-btn" class="link-btn">Выключить</button>
           </div>
           <form id="composer-form" class="composer-form">
             <textarea
               id="composer-input"
               class="composer-textarea"
               rows="1"
-              placeholder="Введите задачу для Qwen... (Enter — отправить, Shift+Enter — новая строка, /new — новый чат)"
+              placeholder="Введите задачу для Qwen..."
               aria-label="Сообщение для Qwen"
             ></textarea>
             <div class="composer-actions">
@@ -626,7 +664,7 @@
                 <span class="bypass-dot" aria-hidden="true"></span>
                 <span id="composer-bypass-text">Bypass: ВЫКЛ</span>
               </button>
-              <button type="button" id="composer-new-btn" class="btn btn-ghost btn-sm" title="Очистить историю чата (/new)">/new</button>
+              <button type="button" id="composer-new-btn" class="btn btn-secondary btn-sm" title="Очистить историю чата (/new)">/new</button>
               <button type="submit" id="composer-send-btn" class="btn btn-primary btn-sm" disabled>
                 <span>Отправить</span>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
