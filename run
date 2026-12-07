@@ -48,6 +48,9 @@ usage() {
 
 Переменные окружения:
   LLM_PROVIDER          Провайдер LLM по умолчанию: aimlapi (по умолч.) или openai
+  LLM_HISTORY_LIMIT, LLM_TOKEN_LIMIT, LLM_MAX_TOKENS, LLM_MAX_STEPS,
+  LLM_TIMEOUT, LLM_READ_TIMEOUT, LLM_TEMPERATURE
+                        Параметры контекста, лимита шагов, таймаутов и температуры LLM
   AIMLAPI_API_KEY       API-ключ для провайдера aimlapi (обязателен для CLI и --test)
   OPENAI_API_KEY        API-ключ для провайдера openai (обязателен для CLI и --test)
   QWEN_SECURITY         Режим изоляции: auto (по умолч.), apparmor, unconfined, seccomp
@@ -486,13 +489,17 @@ client_caps=(--tmpfs "/tmp:rw,nosuid,nodev,mode=1777,size=1g" --memory "${QWEN_C
 rewrote_loopback_base_url=0
 http_api_key_note=0
 client_net_args=()
+common_llm_env_args=(
+    -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
+    -e LLM_TIMEOUT -e LLM_READ_TIMEOUT -e LLM_TEMPERATURE -e LLM_TOKEN_LIMIT
+)
 
 if [[ "$client_net" == "host" ]]; then
     client_net_args=(--network host)
     env_args=(
         -e LLM_PROVIDER -e LLM_MODEL -e LLM_BASE_URL
         -e AIMLAPI_BASE_URL -e OPENAI_BASE_URL
-        -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
+        "${common_llm_env_args[@]}"
     )
     echo "Внимание: клиентский контейнер запускается в --network host (QWEN_CLIENT_NETWORK=host / --host-network); изолированный сетевой namespace отключён." >&2
 else
@@ -519,9 +526,7 @@ else
         fi
     done
 
-    env_args+=(
-        -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
-    )
+    env_args+=("${common_llm_env_args[@]}")
 
     if [[ ${#forward_args[@]} -gt 0 ]]; then
         rewritten_forward=()

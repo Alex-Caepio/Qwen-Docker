@@ -426,6 +426,22 @@ def apply_bridge_network_urls(
     return warnings
 
 
+_FORWARDED_LLM_ENV_VARS = (
+    "LLM_PROVIDER",
+    "LLM_MODEL",
+    "LLM_BASE_URL",
+    "AIMLAPI_BASE_URL",
+    "OPENAI_BASE_URL",
+    "LLM_HISTORY_LIMIT",
+    "LLM_MAX_STEPS",
+    "LLM_MAX_TOKENS",
+    "LLM_TIMEOUT",
+    "LLM_READ_TIMEOUT",
+    "LLM_TEMPERATURE",
+    "LLM_TOKEN_LIMIT",
+)
+
+
 def build_client_container_cmd(
     *,
     base_dir: Path,
@@ -535,22 +551,7 @@ def build_client_container_cmd(
         *state_mounts,
         "-v",
         f"{scope_path}:/app/SCOPE.md:{ro_opt}",
-        "-e",
-        "LLM_PROVIDER",
-        "-e",
-        "LLM_MODEL",
-        "-e",
-        "LLM_BASE_URL",
-        "-e",
-        "AIMLAPI_BASE_URL",
-        "-e",
-        "OPENAI_BASE_URL",
-        "-e",
-        "LLM_HISTORY_LIMIT",
-        "-e",
-        "LLM_MAX_STEPS",
-        "-e",
-        "LLM_MAX_TOKENS",
+        *[arg for var in _FORWARDED_LLM_ENV_VARS for arg in ("-e", var)],
         "-e",
         "PYTHONUNBUFFERED=1",
     ]

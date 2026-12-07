@@ -306,6 +306,10 @@ class TestRepoMetadataAndDockerfile:
             "LLM_HISTORY_LIMIT",
             "LLM_MAX_STEPS",
             "LLM_MAX_TOKENS",
+            "LLM_TIMEOUT",
+            "LLM_READ_TIMEOUT",
+            "LLM_TEMPERATURE",
+            "LLM_TOKEN_LIMIT",
         ):
             assert var in run_text, f"run missing env forwarding for {var}"
         for removed_var in (
@@ -676,6 +680,8 @@ class TestStage2SecurityHardening:
         help_run = subprocess.run(["bash", str(REPO_ROOT / "run"), "--help"], capture_output=True, text=True, check=False)
         assert help_run.returncode == 0
         assert "по умолчанию выключено" in help_run.stdout
+        for var in ("LLM_TIMEOUT", "LLM_READ_TIMEOUT", "LLM_TEMPERATURE", "LLM_TOKEN_LIMIT"):
+            assert var in help_run.stdout
 
         help_ui = subprocess.run(["bash", str(REPO_ROOT / "qwen-ui"), "--help"], capture_output=True, text=True, check=False)
         assert help_ui.returncode == 0
@@ -1538,6 +1544,10 @@ class TestStage4DevExAndTooling:
                 "CAIDO_URL": "http://[::1]:8081",
                 "OPENAI_BASE_URL": "https://api.openai.com/v1",
                 "LLM_BASE_URL": "http://127.0.0.1:5000",
+                "LLM_TIMEOUT": "600",
+                "LLM_READ_TIMEOUT": "900",
+                "LLM_TEMPERATURE": "0.6",
+                "LLM_TOKEN_LIMIT": "16384",
             },
             capture_output=True,
             text=True,
@@ -1557,13 +1567,29 @@ class TestStage4DevExAndTooling:
         assert "LLM_BASE_URL=http://host.docker.internal:5000" in client_cmd
         assert "--base-url http://host.docker.internal:4000/v1" in client_cmd
         assert "OPENAI_BASE_URL=http://host.docker.internal" not in client_cmd
+        for tuning_var in (
+            "LLM_HISTORY_LIMIT",
+            "LLM_MAX_STEPS",
+            "LLM_MAX_TOKENS",
+            "LLM_TIMEOUT",
+            "LLM_READ_TIMEOUT",
+            "LLM_TEMPERATURE",
+            "LLM_TOKEN_LIMIT",
+        ):
+            assert f"-e {tuning_var}" in client_cmd
         assert "host.docker.internal" in res_bridge.stderr
 
         # Explicit opt-in --host-network keeps --network host and strips flag from container/ui argv
         docker_log.unlink()
         res_host = subprocess.run(
             ["bash", str(app_dir / "run"), "--host-network", "--base-url=http://127.0.0.1:4000/v1", "--check"],
-            env=base_env,
+            env={
+                **base_env,
+                "LLM_TIMEOUT": "600",
+                "LLM_READ_TIMEOUT": "900",
+                "LLM_TEMPERATURE": "0.6",
+                "LLM_TOKEN_LIMIT": "16384",
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -1579,6 +1605,16 @@ class TestStage4DevExAndTooling:
         assert "LLM_NUM_CTX" not in host_cmd
         assert "LLM_NUM_PREDICT" not in host_cmd
         assert "--base-url=http://127.0.0.1:4000/v1" in host_cmd
+        for tuning_var in (
+            "LLM_HISTORY_LIMIT",
+            "LLM_MAX_STEPS",
+            "LLM_MAX_TOKENS",
+            "LLM_TIMEOUT",
+            "LLM_READ_TIMEOUT",
+            "LLM_TEMPERATURE",
+            "LLM_TOKEN_LIMIT",
+        ):
+            assert f"-e {tuning_var}" in host_cmd
         assert "--network host" in res_host.stderr
 
         # qwen-ui --host-network exports QWEN_CLIENT_NETWORK=host without forwarding flag to ui_server.py

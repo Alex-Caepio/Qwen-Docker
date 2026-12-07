@@ -5758,5 +5758,225 @@ def test_optional_scope_policy_and_local_private_ip_ssrf_defaults():
     assert scope_policy.mutation_allowed(urlsplit("https://other.example.com/api"), restricted) is False
 
 
+def test_llm_tuning_env_forwarding_and_stripping(tmp_path, monkeypatch):
+    """build_client_container_cmd and build_child_env forward LLM tuning vars while stripping forbidden env."""
+    tuning_vars = {
+        "LLM_HISTORY_LIMIT": "65536",
+        "LLM_MAX_STEPS": "120",
+        "LLM_MAX_TOKENS": "4096",
+        "LLM_TIMEOUT": "600",
+        "LLM_READ_TIMEOUT": "900",
+        "LLM_TEMPERATURE": "0.6",
+        "LLM_TOKEN_LIMIT": "16384",
+    }
+    for key, val in tuning_vars.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setenv("OLLAMA_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("LLM_NUM_CTX", "8192")
+    monkeypatch.setenv("LLM_NUM_PREDICT", "1024")
+    monkeypatch.setenv("CAIDO_URL", "http://127.0.0.1:8081")
+    monkeypatch.setenv("QWEN_ASSESSMENT_TOKEN", "secret-assess-tok")
+    monkeypatch.setenv("AIMLAPI_API_KEY", "sk-aiml-unused")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-unused")
 
+    for host_net in (False, True):
+        cmd = build_client_container_cmd(
+            base_dir=REPO_ROOT,
+            scope_path=tmp_path / "SCOPE.md",
+            client_name=f"c-tune-{int(host_net)}",
+            ipc_vol="v-tune",
+            flags={"provider": "openai", "host_network": host_net, "security": "seccomp"},
+            apparmor_loaded=False,
+            apparmor_enabled=False,
+            selinux_enforcing=False,
+            client_image=CLIENT_IMAGE_NAME,
+        )
+        for key in tuning_vars:
+            idx = cmd.index(key)
+            assert idx > 0 and cmd[idx - 1] == "-e"
+        for stripped in (
+            "OLLAMA_URL",
+            "LLM_NUM_CTX",
+            "LLM_NUM_PREDICT",
+            "CAIDO_URL",
+            "QWEN_ASSESSMENT_TOKEN",
+            "AIMLAPI_API_KEY",
+            "OPENAI_API_KEY",
+        ):
+            assert stripped not in cmd
+
+    child_env = build_child_env(
+        provider="openai",
+        model="AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        base_url="http://127.0.0.1:8080/v1",
+        api_key_override="sk-session-only",
+        pass_api_key_via_env=False,
+        client_network="bridge",
+    )
+    for key, val in tuning_vars.items():
+        assert child_env[key] == val
+    for stripped in (
+        "OLLAMA_URL",
+        "LLM_NUM_CTX",
+        "LLM_NUM_PREDICT",
+        "CAIDO_URL",
+        "QWEN_ASSESSMENT_TOKEN",
+        "AIMLAPI_API_KEY",
+        "OPENAI_API_KEY",
+        "LLM_API_KEY",
+    ):
+        assert stripped not in child_env
+
+    # Unset tuning vars are not injected synthetically into child_env.
+    for key in ("LLM_TIMEOUT", "LLM_READ_TIMEOUT", "LLM_TEMPERATURE", "LLM_TOKEN_LIMIT"):
+        monkeypatch.delenv(key, raising=False)
+    child_env_unset = build_child_env(
+        provider="openai",
+        model="",
+        base_url="",
+        api_key_override=None,
+    )
+    for key in ("LLM_TIMEOUT", "LLM_READ_TIMEOUT", "LLM_TEMPERATURE", "LLM_TOKEN_LIMIT"):
+        assert key not in child_env_unset
+
+
+def test_session_supervisor_preserves_client_errors_and_ignores_slow_probe(
+    isolated_controller, monkeypatch
+):
+    """Supervisor preserves RPC/handoff/OOM exit reasons and slow probe_llm does not stop active session."""
+    monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        isolated_controller,
+        "_probe_docker",
+        lambda: {
+            "ok": True,
+            "client_image": CLIENT_IMAGE_NAME,
+            "shell_image": SHELL_IMAGE_NAME,
+            "apparmor_loaded": False,
+            "apparmor_enabled": False,
+            "selinux": False,
+        },
+    )
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.ensure_scope_file", lambda *_a, **_kw: False
+    )
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.cleanup_session_resources",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.subprocess.run",
+        lambda cmd, **_kw: types.SimpleNamespace(
+            returncode=0,
+            stdout="ipc-vol\n" if cmd[:3] == ["docker", "volume", "create"] else "shell-cid\n",
+            stderr="",
+        ),
+    )
+
+    # 1. Startup RPC error with empty stderr (rc=2 or rc=0 while starting) keeps exact error in last_error.
+    for rc_val, gen in ((2, 101), (0, 102)):
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.Popen",
+            lambda *_a, _rc=rc_val, **_kw: _FakeProc(
+                stdout_lines=['{"event":"error","message":"LLM_TIMEOUT must be positive"}\n'],
+                stderr_lines=[],
+                rc=_rc,
+            ),
+        )
+        res = SessionResources(gen)
+        with isolated_controller._lock:
+            isolated_controller._session_gen = gen
+            isolated_controller._session["status"] = "starting"
+            isolated_controller._session["last_error"] = None
+        isolated_controller._run_session_thread(gen, res)
+        st = isolated_controller.get_state()["session"]
+        assert st["status"] == "error"
+        assert "LLM_TIMEOUT must be positive" in (st["last_error"] or "")
+
+    # 1b. Running-session RPC error followed by non-zero exit with empty stderr preserves RPC error.
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.subprocess.Popen",
+        lambda *_a, **_kw: _FakeProc(
+            stdout_lines=[
+                '{"event":"ready","tools":["bash"]}\n',
+                '{"event":"error","message":"Runtime context overflow"}\n',
+            ],
+            stderr_lines=[],
+            rc=1,
+        ),
+    )
+    res_run_err = SessionResources(106)
+    with isolated_controller._lock:
+        isolated_controller._session_gen = 106
+        isolated_controller._session["status"] = "starting"
+        isolated_controller._session["flags"]["provider"] = "aimlapi"
+        isolated_controller._session["last_error"] = None
+    isolated_controller._run_session_thread(106, res_run_err)
+    st_run_err = isolated_controller.get_state()["session"]
+    assert st_run_err["status"] == "error"
+    assert "Runtime context overflow" in (st_run_err["last_error"] or "")
+
+    # 2. Handoff error (status="error") + clean rc=0 must NOT flip session to "stopped".
+    def _fail_handoff_popen(*_a, **_kw):
+        proc = _FakeProc(
+            stdout_lines=['{"event":"ready","tools":["bash"]}\n'],
+            stderr_lines=[],
+            rc=0,
+        )
+        proc.stdin.close()
+        return proc
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-handoff-fail")
+    monkeypatch.setattr("qwen_ui_server.controller.subprocess.Popen", _fail_handoff_popen)
+    tok_before = isolated_controller._assessment_tool_token
+    res_handoff = SessionResources(103)
+    with isolated_controller._lock:
+        isolated_controller._session_gen = 103
+        isolated_controller._session["status"] = "starting"
+        isolated_controller._session["flags"]["provider"] = "openai"
+        isolated_controller._session["last_error"] = None
+    isolated_controller._run_session_thread(103, res_handoff)
+    st_handoff = isolated_controller.get_state()["session"]
+    assert st_handoff["status"] == "error"
+    assert st_handoff["last_error"]
+    assert not isolated_controller.authorize_assessment_tool(tok_before)
+
+    # 3. Exit code 137 with empty stderr explains SIGKILL / possible memory limit.
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.subprocess.Popen",
+        lambda *_a, **_kw: _FakeProc(
+            stdout_lines=['{"event":"ready","tools":["bash"]}\n'],
+            stderr_lines=[],
+            rc=137,
+        ),
+    )
+    res_oom = SessionResources(104)
+    with isolated_controller._lock:
+        isolated_controller._session_gen = 104
+        isolated_controller._session["status"] = "starting"
+        isolated_controller._session["flags"]["provider"] = "aimlapi"
+        isolated_controller._session["last_error"] = None
+    isolated_controller._run_session_thread(104, res_oom)
+    st_oom = isolated_controller.get_state()["session"]
+    assert st_oom["status"] == "error"
+    assert "137" in (st_oom["last_error"] or "")
+    assert "SIGKILL" in (st_oom["last_error"] or "")
+
+    # 4. Timeout in probe_llm during an active session never tears down the running session.
+    class _TimeoutOpener:
+        def open(self, *_args, **_kwargs):
+            raise TimeoutError("timed out")
+
+    isolated_controller.set_api_key("sk-aiml-probe-test", provider="aimlapi")
+    with isolated_controller._lock:
+        isolated_controller._session_gen = 105
+        isolated_controller._session["status"] = "running"
+        isolated_controller._session["last_error"] = None
+        isolated_controller._opener = _TimeoutOpener()  # type: ignore[assignment]
+    monkeypatch.setattr(isolated_controller, "_probe_docker", lambda: {"ok": True, "detail": "ok"})
+    health = isolated_controller.refresh_health()
+    assert health["llm"]["ok"] is False
+    assert "timed out" in health["llm"]["detail"]
+    assert isolated_controller.get_state()["session"]["status"] == "running"
 

@@ -755,6 +755,7 @@ class SessionSupervisor:
             res.set_reader_threads(err_thread)
 
             assert client_proc.stdout is not None
+            saw_rpc_error = False
             try:
                 for raw_line in client_proc.stdout:
                     with ctrl._lock:
@@ -774,6 +775,8 @@ class SessionSupervisor:
                     if isinstance(event, dict) and (
                         "event" in event or event.get("type") == "assessment_cancel"
                     ):
+                        if event.get("event") == "error":
+                            saw_rpc_error = True
                         ctrl._handle_rpc_event(gen, event)
                     else:
                         ctrl.append_log(
@@ -795,18 +798,37 @@ class SessionSupervisor:
                 still_current = (
                     gen == ctrl._session_gen and not ctrl._shutdown_event.is_set()
                 )
-                was_starting = ctrl._session["status"] == "starting"
+                cur_status = ctrl._session["status"]
+                cur_last_error = str(ctrl._session.get("last_error") or "").strip()
+            was_starting = cur_status == "starting"
+            was_error = cur_status == "error"
             if still_current:
-                if rc != 0 or was_starting:
+                if rc != 0 or was_starting or was_error:
                     tail_list = list(stderr_tail)
                     tail_txt = "; ".join(tail_list[-3:])
                     tail_lower = "\n".join(tail_list).lower()
                     if eff_sec == "apparmor" and "apparmor" in tail_lower:
                         with ctrl._lock:
                             ctrl._docker_apparmor_ok = False
-                    msg = f"Контейнер клиента завершился (код {rc})"
-                    if tail_txt:
-                        msg = f"{msg}: {tail_txt}"
+                    if was_error and rc == 0 and cur_last_error and not tail_txt:
+                        msg = cur_last_error
+                    else:
+                        msg = f"Контейнер клиента завершился (код {rc})"
+                        details: list[str] = []
+                        if (
+                            (was_error or (saw_rpc_error and cur_last_error))
+                            and cur_last_error
+                            and cur_last_error not in tail_txt
+                        ):
+                            details.append(cur_last_error)
+                        if tail_txt:
+                            details.append(tail_txt)
+                        elif rc == 137:
+                            details.append(
+                                "процесс прерван (SIGKILL — возможно, превышен лимит памяти)"
+                            )
+                        if details:
+                            msg = f"{msg}: {'; '.join(details)}"
                     if (
                         (
                             "apparmor" in tail_lower
