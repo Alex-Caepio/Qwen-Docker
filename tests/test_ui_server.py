@@ -1401,6 +1401,7 @@ class TestStage2SecurityHardening:
         prev_sigint = signal.getsignal(signal.SIGINT)
         prev_sigterm = signal.getsignal(signal.SIGTERM)
         opened_urls = []
+        monkeypatch.setenv("QWEN_UI_STATE_FILE", "")
         monkeypatch.setattr("qwen_ui_server.cli._open_browser_async", lambda u: opened_urls.append(u))
         monkeypatch.setattr("qwen_ui_server.cli.create_http_server", lambda c, p: types.SimpleNamespace(
             serve_forever=lambda: None,
@@ -3118,6 +3119,7 @@ class TestWave3Fixes:
         import qwen_ui_server.cli as cli
         from qwen_ui_server.constants import DEFAULT_PORT
 
+        monkeypatch.setenv("QWEN_UI_STATE_FILE", "")
         assert cli.main(["--base-url", "   "]) == 2
         assert "Base URL" in capsys.readouterr().err
 
@@ -6346,3 +6348,723 @@ def test_opt_in_bridge_uds_relay_helpers_and_cleanup(tmp_path):
     res.uds_relay = types.SimpleNamespace(close=lambda: closed.__setitem__("done", True))  # type: ignore[assignment]
     res.cleanup_once()
     assert closed["done"] is True
+
+
+def test_wave3_llm_tuning_flags_validation_child_env_and_session_sync(
+    isolated_controller, tmp_path, monkeypatch
+):
+    """Verify nullable LLM tuning flags validation, child_env mapping, UDS flag, and CLI args."""
+    from qwen_common import DEFAULT_CLOUD_MAX_TOOL_STEPS, history_limit_for_provider
+    from qwen_ui_server import cli, session_supervisor
+
+    init_flags = isolated_controller.get_state()["session"]["flags"]
+    for nullable_key in (
+        "max_steps",
+        "read_timeout",
+        "max_tokens",
+        "history_limit",
+        "token_limit",
+        "temperature",
+    ):
+        assert init_flags[nullable_key] is None
+    assert init_flags["local_llm_uds"] is False
+    assert init_flags["host_network"] is False
+
+    valid_req = {
+        "max_steps": 500,
+        "read_timeout": 1800,
+        "max_tokens": 32768,
+        "history_limit": 262144,
+        "token_limit": 65536,
+        "temperature": 0.6,
+        "local_llm_uds": True,
+        "host_network": False,
+    }
+    validated, err = isolated_controller._validate_session_flags(init_flags, valid_req)
+    assert err is None and validated is not None
+    assert validated["max_steps"] == 500
+    assert validated["read_timeout"] == 1800.0 and isinstance(validated["read_timeout"], float)
+    assert validated["max_tokens"] == 32768
+    assert validated["history_limit"] == 262144
+    assert validated["token_limit"] == 65536
+    assert validated["temperature"] == 0.6
+    assert validated["local_llm_uds"] is True
+
+    # Clearing via None or "" resets nullable fields back to None
+    cleared, err_clr = isolated_controller._validate_session_flags(
+        validated,
+        {
+            "max_steps": None,
+            "read_timeout": "",
+            "max_tokens": "  ",
+            "history_limit": None,
+            "token_limit": "",
+            "temperature": None,
+            "local_llm_uds": False,
+        },
+    )
+    assert err_clr is None and cleared is not None
+    for nullable_key in (
+        "max_steps",
+        "read_timeout",
+        "max_tokens",
+        "history_limit",
+        "token_limit",
+        "temperature",
+    ):
+        assert cleared[nullable_key] is None
+    assert cleared["local_llm_uds"] is False
+
+    # Boundary & type rejections
+    invalid_cases = [
+        {"max_steps": 0},
+        {"max_steps": 2001},
+        {"max_steps": True},
+        {"max_steps": 12.5},
+        {"max_steps": "300"},
+        {"read_timeout": 9.9},
+        {"read_timeout": 7200.1},
+        {"read_timeout": False},
+        {"read_timeout": float("nan")},
+        {"read_timeout": float("inf")},
+        {"max_tokens": 127},
+        {"max_tokens": 262145},
+        {"history_limit": 4095},
+        {"history_limit": 10485761},
+        {"token_limit": 511},
+        {"token_limit": 2097153},
+        {"temperature": -0.1},
+        {"temperature": 2.1},
+        {"temperature": "0.5"},
+        {"local_llm_uds": "true"},
+    ]
+    for bad in invalid_cases:
+        out, bad_err = isolated_controller._validate_session_flags(init_flags, bad)
+        assert out is None and bad_err, f"Expected error for {bad!r}"
+
+    # build_child_env mapping + host env fallback
+    for var in (
+        "LLM_MAX_STEPS",
+        "LLM_READ_TIMEOUT",
+        "LLM_MAX_TOKENS",
+        "LLM_HISTORY_LIMIT",
+        "LLM_TOKEN_LIMIT",
+        "LLM_TEMPERATURE",
+        "QWEN_LOCAL_LLM_UDS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env_set = build_child_env(
+        provider="openai",
+        model="gpt-4o-mini",
+        base_url="",
+        api_key_override=None,
+        flags=validated,
+    )
+    assert env_set["LLM_MAX_STEPS"] == "500"
+    assert env_set["LLM_READ_TIMEOUT"] == "1800.0"
+    assert env_set["LLM_MAX_TOKENS"] == "32768"
+    assert env_set["LLM_HISTORY_LIMIT"] == "262144"
+    assert env_set["LLM_TOKEN_LIMIT"] == "65536"
+    assert env_set["LLM_TEMPERATURE"] == "0.6"
+    assert env_set["QWEN_LOCAL_LLM_UDS"] == "1"
+
+    monkeypatch.setenv("LLM_MAX_STEPS", "222")
+    monkeypatch.setenv("LLM_TEMPERATURE", "0.2")
+    env_fallback = build_child_env(
+        provider="openai",
+        model="gpt-4o-mini",
+        base_url="",
+        api_key_override=None,
+        flags=cleared,
+    )
+    assert env_fallback["LLM_MAX_STEPS"] == "222"
+    assert env_fallback["LLM_TEMPERATURE"] == "0.2"
+    assert env_fallback["LLM_HISTORY_LIMIT"] == str(history_limit_for_provider("openai"))
+    assert "LLM_READ_TIMEOUT" not in env_fallback
+    assert "LLM_TOKEN_LIMIT" not in env_fallback
+    assert "QWEN_LOCAL_LLM_UDS" not in env_fallback
+
+    # start_session_with_status syncs history_limit & max_steps
+    monkeypatch.setattr(
+        isolated_controller, "_stop_session_under_lifecycle_lock", lambda **_kw: None
+    )
+    monkeypatch.setattr(
+        isolated_controller, "_run_session_thread", lambda *_a, **_kw: None
+    )
+    st, err_s = isolated_controller.start_session_with_status(
+        {"provider": "openai", "history_limit": 65536, "max_steps": 450}
+    )
+    assert st == 200 and err_s is None
+    sess_set = isolated_controller.get_state()["session"]
+    assert sess_set["history_limit"] == 65536
+    assert sess_set["max_steps"] == 450
+
+    monkeypatch.delenv("LLM_MAX_STEPS", raising=False)
+    st2, err_s2 = isolated_controller.start_session_with_status(
+        {"history_limit": "", "max_steps": None}
+    )
+    assert st2 == 200 and err_s2 is None
+    sess_clr = isolated_controller.get_state()["session"]
+    assert sess_clr["history_limit"] == history_limit_for_provider("openai")
+    assert sess_clr["max_steps"] == DEFAULT_CLOUD_MAX_TOOL_STEPS
+
+    # local_llm_uds=True flag triggers start_loopback_uds_relay in run_session_thread
+    ctrl_uds = AppController(base_dir=tmp_path, token="tok-uds")
+    try:
+        monkeypatch.delenv("QWEN_LOCAL_LLM_UDS", raising=False)
+        monkeypatch.setattr(
+            ctrl_uds,
+            "_probe_docker",
+            lambda: {
+                "ok": True,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+                "apparmor_loaded": False,
+                "apparmor_enabled": False,
+                "selinux": False,
+                "rootless": False,
+            },
+        )
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.ensure_scope_file", lambda *_a, **_kw: False
+        )
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.cleanup_session_resources", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.run",
+            lambda cmd, **_kw: types.SimpleNamespace(
+                returncode=0,
+                stdout="ipc-uds\n" if cmd[:3] == ["docker", "volume", "create"] else "sh-uds\n",
+                stderr="",
+            ),
+        )
+        uds_calls: list[tuple[str, int, int]] = []
+        seen_child_envs: list[dict] = []
+
+        class _FakeRelay:
+            socket_dir = str(tmp_path / "uds-dir")
+            target_port = 8080
+            listen_port = 8080
+
+            def close(self):
+                pass
+
+        def fake_uds_relay(target, *, target_port, listen_port, rootless=False):
+            uds_calls.append((target, target_port, listen_port))
+            return _FakeRelay()
+
+        monkeypatch.setattr(session_supervisor, "start_loopback_uds_relay", fake_uds_relay)
+        monkeypatch.setattr(
+            "qwen_ui_server.controller.subprocess.Popen",
+            lambda cmd, **kw: (
+                seen_child_envs.append(dict(kw.get("env") or {}))
+                or _FakeProc(stdout_lines=['{"event":"ready","tools":["bash"]}\n'], rc=0)
+            ),
+        )
+        res_uds = SessionResources(201)
+        with ctrl_uds._lock:
+            ctrl_uds._session_gen = 201
+            ctrl_uds._session["status"] = "starting"
+            ctrl_uds._session["flags"].update(
+                {
+                    "provider": "openai",
+                    "base_url": "http://127.0.0.1:8080/v1",
+                    "local_llm_uds": True,
+                    "host_network": False,
+                    "max_steps": 120,
+                }
+            )
+        ctrl_uds._run_session_thread(201, res_uds)
+        assert uds_calls == [("TCP4:127.0.0.1:8080", 8080, 8080)]
+        assert seen_child_envs[0]["QWEN_LOCAL_LLM_UDS"] == "1"
+        assert seen_child_envs[0]["LLM_MAX_STEPS"] == "120"
+    finally:
+        ctrl_uds.shutdown()
+
+    # CLI parser & validation
+    assert cli.main(["--max-steps", "9999"]) == 2
+    assert cli.main(["--temperature", "3.5"]) == 2
+    parsed = cli.build_arg_parser().parse_args(
+        ["--local-llm-uds", "--max-steps", "400", "--temperature", "0.5"]
+    )
+    assert parsed.local_llm_uds is True
+    assert parsed.max_steps == 400
+    assert parsed.temperature == 0.5
+
+
+def test_wave3_rpc_events_reasoning_step_limit_retry_and_partial_error_preservation(
+    isolated_controller, monkeypatch
+):
+    """Verify Wave 2 RPC events (reasoning_delta, step_progress, step_limit, retry, partial error)."""
+    isolated_controller.set_api_key("sk-wave3-rpc", provider="aimlapi")
+    monkeypatch.setattr(
+        isolated_controller, "_send_rpc_cmd", lambda *_a, **_kw: (True, None)
+    )
+    init_sess = isolated_controller.get_state()["session"]
+    assert init_sess["step"] == 0
+    assert init_sess["step_limit_reached"] is False
+    assert init_sess["max_steps"] >= 1
+
+    with isolated_controller._lock:
+        isolated_controller._session_gen = 1
+        isolated_controller._session["status"] = "starting"
+
+    q, _ = isolated_controller.subscribe_with_snapshot()
+    try:
+        # 1. ready syncs max_steps and resets step / step_limit_reached
+        isolated_controller._handle_rpc_event(
+            1, {"event": "ready", "max_steps": 150, "tools": ["bash"]}
+        )
+        while not q.empty():
+            q.get_nowait()
+        st_ready = isolated_controller.get_state()["session"]
+        assert st_ready["status"] == "running"
+        assert st_ready["max_steps"] == 150
+        assert st_ready["step"] == 0
+        assert st_ready["step_limit_reached"] is False
+
+        # 2. step_progress updates step/max_steps and emits session_status
+        isolated_controller._handle_rpc_event(
+            1, {"event": "step_progress", "step": 3, "max_steps": 150}
+        )
+        ev_name, ev_json = q.get(timeout=1.0)
+        assert ev_name == "session_status"
+        ev_sess = json.loads(ev_json)["session"]
+        assert ev_sess["step"] == 3 and ev_sess["max_steps"] == 150
+
+        # 3. reasoning_delta without assistant_start creates msg, keeps phase="thinking"
+        isolated_controller._handle_rpc_event(1, {"event": "status", "state": "thinking"})
+        while not q.empty():
+            q.get_nowait()
+        isolated_controller._handle_rpc_event(
+            1, {"event": "reasoning_delta", "id": "m-think", "delta": "First "}
+        )
+        ev_r1, pl_r1 = q.get(timeout=1.0)
+        assert ev_r1 == "message"
+        p1 = json.loads(pl_r1)
+        assert p1["session"]["phase"] == "thinking"
+        assert p1["message"]["reasoning"] == "First "
+        assert p1["message"]["streaming"] is True
+
+        # Subsequent reasoning_delta publishes SSE reasoning_delta
+        isolated_controller._handle_rpc_event(
+            1, {"event": "reasoning_delta", "id": "m-think", "delta": "thought"}
+        )
+        ev_r2, pl_r2 = q.get(timeout=1.0)
+        assert ev_r2 == "reasoning_delta"
+        p2 = json.loads(pl_r2)
+        assert p2 == {"id": "m-think", "delta": "thought", "state_seq": p2["state_seq"]}
+        assert isolated_controller.get_state()["session"]["phase"] == "thinking"
+
+        # 4. retry before content streamed resets msg["reasoning"] and logs warning
+        isolated_controller._handle_rpc_event(
+            1, {"event": "retry", "attempt": 1, "max_retries": 3, "reason": "503"}
+        )
+        retry_events = []
+        while not q.empty():
+            retry_events.append(q.get_nowait())
+        assert [e[0] for e in retry_events] == ["message", "log"]
+        assert json.loads(retry_events[0][1])["message"]["reasoning"] == ""
+        assert isolated_controller.get_state()["messages"][0]["reasoning"] == ""
+
+        # 5. assistant saves reasoning, truncated, incomplete_stream
+        isolated_controller._handle_rpc_event(
+            1, {"event": "reasoning_delta", "id": "m-think", "delta": "Fresh thought"}
+        )
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_delta", "id": "m-think", "delta": "Answer"}
+        )
+        assert isolated_controller.get_state()["session"]["phase"] == "streaming"
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "assistant",
+                "id": "m-think",
+                "content": "Answer",
+                "reasoning": "Fresh thought",
+                "truncated": True,
+                "incomplete_stream": True,
+                "finish_reason": "length",
+            },
+        )
+        m_done = isolated_controller.get_state()["messages"][0]
+        assert m_done["reasoning"] == "Fresh thought"
+        assert m_done["truncated"] is True
+        assert m_done["incomplete_stream"] is True
+        assert m_done["streaming"] is False
+
+        # 6. step_limit after assistant notice (rpc.py order) attaches step_limit=True
+        notice_text = "Достигнут лимит шагов за один запрос (150)."
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_start", "id": "step_limit_abc"}
+        )
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "assistant",
+                "id": "step_limit_abc",
+                "content": notice_text,
+                "tool_calls": [],
+            },
+        )
+        isolated_controller._handle_rpc_event(
+            1, {"event": "step_limit", "steps": 150, "message": notice_text}
+        )
+        st_sl = isolated_controller.get_state()
+        assert st_sl["session"]["step_limit_reached"] is True
+        assert st_sl["messages"][-1]["id"] == "step_limit_abc"
+        assert st_sl["messages"][-1]["step_limit"] is True
+
+        # step_limit before assistant notice (reverse order) does not duplicate notice
+        rev_notice = "Достигнут лимит шагов (150)."
+        before_cnt = len(isolated_controller.get_state()["messages"])
+        isolated_controller._handle_rpc_event(
+            1, {"event": "step_limit", "steps": 150, "message": rev_notice}
+        )
+        isolated_controller._handle_rpc_event(
+            1,
+            {
+                "event": "assistant",
+                "id": "step_limit_rev",
+                "content": rev_notice,
+                "tool_calls": [],
+            },
+        )
+        msgs_rev = isolated_controller.get_state()["messages"]
+        assert len(msgs_rev) == before_cnt + 1
+        assert msgs_rev[-1]["id"] == "step_limit_rev"
+        assert msgs_rev[-1]["step_limit"] is True
+
+        # send_prompt clears step_limit_reached and resets step
+        isolated_controller._handle_rpc_event(1, {"event": "status", "state": "idle"})
+        code, _ = isolated_controller.send_prompt("продолжай")
+        assert code == 200
+        st_after_prompt = isolated_controller.get_state()["session"]
+        assert st_after_prompt["step_limit_reached"] is False
+        assert st_after_prompt["step"] == 0
+
+        # 7. _on_error: drops ONLY when content & reasoning empty & not partial; preserves partial!
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_start", "id": "m-empty-err"}
+        )
+        isolated_controller._handle_rpc_event(
+            1, {"event": "error", "id": "m-empty-err", "message": "boom", "partial": False}
+        )
+        ids_after_empty = [m.get("id") for m in isolated_controller.get_state()["messages"]]
+        assert "m-empty-err" not in ids_after_empty
+
+        # Preserved when reasoning is non-empty even if content is empty and partial=False
+        isolated_controller._handle_rpc_event(1, {"event": "status", "state": "thinking"})
+        isolated_controller._handle_rpc_event(
+            1, {"event": "reasoning_delta", "id": "m-r-err", "delta": "Partial thinking"}
+        )
+        isolated_controller._handle_rpc_event(
+            1, {"event": "error", "id": "m-r-err", "message": "drop", "partial": False}
+        )
+        msgs_r_err = isolated_controller.get_state()["messages"]
+        preserved_r = next(m for m in msgs_r_err if m.get("id") == "m-r-err")
+        assert preserved_r["streaming"] is False
+        assert preserved_r["interrupted"] is True
+        assert preserved_r["reasoning"] == "Partial thinking"
+
+        # Preserved when partial=True or content non-empty
+        isolated_controller._handle_rpc_event(1, {"event": "status", "state": "thinking"})
+        isolated_controller._handle_rpc_event(
+            1, {"event": "assistant_delta", "id": "m-c-err", "delta": "Partial answer"}
+        )
+        isolated_controller._handle_rpc_event(
+            1, {"event": "error", "id": "m-c-err", "message": "eof", "partial": True}
+        )
+        msgs_c_err = isolated_controller.get_state()["messages"]
+        preserved_c = next(m for m in msgs_c_err if m.get("id") == "m-c-err")
+        assert preserved_c["streaming"] is False
+        assert preserved_c["interrupted"] is True
+        assert preserved_c["content"] == "Partial answer"
+    finally:
+        isolated_controller.remove_subscriber(q)
+
+
+def test_wave3_persistence_isolation_secrets_preserve_messages_and_export(
+    tmp_path, monkeypatch
+):
+    """Verify state_file atomic 0600 save/restore without secrets, preserve_messages, and chat export."""
+    from qwen_ui_server import cli
+
+    state_path = tmp_path / "persist" / "ui_state.json"
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-must-not-persist")
+
+    ctrl1 = AppController(
+        base_dir=tmp_path,
+        token="boot-secret-tok",
+        state_file=state_path,
+    )
+    ctrl1.web_dir = REPO_ROOT / "web"
+    try:
+        ctrl1.set_api_key("sk-session-must-not-persist", provider="openai")
+        monkeypatch.setattr(
+            ctrl1, "_stop_session_under_lifecycle_lock", lambda **_kw: None
+        )
+        monkeypatch.setattr(ctrl1, "_run_session_thread", lambda *_a, **_kw: None)
+        st_start, _ = ctrl1.start_session_with_status(
+            {
+                "provider": "openai",
+                "model": "gpt-4o",
+                "max_steps": 420,
+                "temperature": 0.4,
+                "local_llm_uds": True,
+            }
+        )
+        assert st_start == 200
+        with ctrl1._lock:
+            ctrl1._session_gen = 1
+            ctrl1._session["status"] = "running"
+            ctrl1._session["phase"] = "thinking"
+        ctrl1._handle_rpc_event(
+            1,
+            {
+                "event": "assistant_delta",
+                "id": "m-stream-unfin",
+                "delta": "partial secret sk-session-must-not-persist",
+            },
+        )
+        ctrl1._handle_rpc_event(
+            1,
+            {
+                "event": "assistant",
+                "id": "m-done",
+                "content": "hello",
+                "reasoning": "thought",
+            },
+        )
+        ctrl1.append_log("session", "log with token=boot-secret-tok and sk-env-must-not-persist")
+    finally:
+        ctrl1.shutdown()
+
+    assert state_path.is_file()
+    assert (state_path.stat().st_mode & 0o777) == 0o600
+    raw_saved = state_path.read_text(encoding="utf-8")
+    assert "sk-session-must-not-persist" not in raw_saved
+    assert "sk-env-must-not-persist" not in raw_saved
+    assert "boot-secret-tok" not in raw_saved
+    assert ctrl1.cookie_token not in raw_saved
+    assert ctrl1.csrf_token not in raw_saved
+
+    # Fresh controller restores flags, messages (streaming cleared), and logs
+    ctrl2 = AppController(base_dir=tmp_path, token="tok2", state_file=state_path)
+    try:
+        st2 = ctrl2.get_state()
+        assert st2["session"]["flags"]["provider"] == "openai"
+        assert st2["session"]["flags"]["model"] == "gpt-4o"
+        assert st2["session"]["flags"]["max_steps"] == 420
+        assert st2["session"]["flags"]["temperature"] == 0.4
+        assert st2["session"]["flags"]["local_llm_uds"] is True
+        assert any(m.get("id") == "m-done" for m in st2["messages"])
+        assert all(m.get("streaming") is False for m in st2["messages"])
+        assert len(st2["logs"]) >= 1
+
+        # HTTP POST /api/session/start with preserve_messages=True keeps messages without leaking flag
+        srv = create_http_server(ctrl2, 0)
+        th = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{ctrl2.port}"
+            monkeypatch.setattr(
+                ctrl2, "_stop_session_under_lifecycle_lock", lambda **_kw: None
+            )
+            monkeypatch.setattr(ctrl2, "_run_session_thread", lambda *_a, **_kw: None)
+            with httpx.Client(trust_env=False) as client:
+                r_bad_pm = client.post(
+                    f"{base}/api/session/start",
+                    json={"preserve_messages": "yes"},
+                    headers={"X-Qwen-Token": ctrl2.token},
+                )
+                assert r_bad_pm.status_code == 400
+
+                r_pres = client.post(
+                    f"{base}/api/session/start",
+                    json={"preserve_messages": True, "max_steps": 450},
+                    headers={"X-Qwen-Token": ctrl2.token},
+                )
+                assert r_pres.status_code == 200
+                pres_state = r_pres.json()["state"]
+                assert "preserve_messages" not in pres_state["session"]["flags"]
+                assert any(m.get("id") == "m-done" for m in pres_state["messages"])
+
+                # POST /api/chat/export returns redacted JSON + markdown
+                r_exp = client.post(
+                    f"{base}/api/chat/export",
+                    json={},
+                    headers={"X-Qwen-Token": ctrl2.token},
+                )
+                assert r_exp.status_code == 200
+                exp = r_exp.json()
+                assert exp["ok"] is True
+                assert "hello" in exp["markdown"]
+                assert "sk-session-must-not-persist" not in json.dumps(exp)
+                assert ctrl2.token not in json.dumps(exp)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+    finally:
+        ctrl2.shutdown()
+
+    # cli.main preserves saved UI flags when CLI omits them, overrides explicit CLI flags,
+    # and passes preserve_messages=True on auto-start so restored messages survive restart.
+    import signal
+
+    monkeypatch.setenv("QWEN_UI_STATE_FILE", str(state_path))
+    captured_controllers: list[AppController] = []
+    start_calls: list[dict] = []
+    orig_start_session = AppController.start_session
+
+    def spy_start_session(self, req_flags=None, *, confirm_base_url=False, preserve_messages=False):
+        captured_controllers.append(self)
+        start_calls.append(
+            {
+                "flags": dict(req_flags or {}),
+                "preserve_messages": preserve_messages,
+            }
+        )
+        return True, None
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(AppController, "start_session", spy_start_session)
+    monkeypatch.setattr(
+        cli,
+        "create_http_server",
+        lambda _c, _p: types.SimpleNamespace(
+            serve_forever=lambda: None,
+            server_close=lambda: None,
+            shutdown=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(AppController, "refresh_health", lambda self: {})
+    try:
+        rc_cli = cli.main(["--no-open", "--port", "0", "--max-steps", "600"])
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        monkeypatch.setattr(AppController, "start_session", orig_start_session)
+    assert rc_cli == 0
+    assert len(start_calls) == 1
+    assert start_calls[0]["preserve_messages"] is True
+    assert start_calls[0]["flags"]["provider"] == "openai"
+    assert start_calls[0]["flags"]["model"] == "gpt-4o"
+    assert start_calls[0]["flags"]["max_steps"] == 600
+    assert start_calls[0]["flags"]["local_llm_uds"] is True
+    assert any(m.get("id") == "m-done" for m in captured_controllers[0].get_state()["messages"])
+
+    # Default start_session without preserve_messages still clears messages
+    ctrl3 = AppController(base_dir=tmp_path, token="tok-clr", state_file=state_path)
+    try:
+        assert any(m.get("id") == "m-done" for m in ctrl3.get_state()["messages"])
+        monkeypatch.setattr(
+            ctrl3, "_stop_session_under_lifecycle_lock", lambda **_kw: None
+        )
+        monkeypatch.setattr(ctrl3, "_run_session_thread", lambda *_a, **_kw: None)
+        ok_clr, _ = ctrl3.start_session({})
+        assert ok_clr is True
+        assert ctrl3.get_state()["messages"] == []
+    finally:
+        ctrl3.shutdown()
+
+    # Corrupted state_file never crashes startup
+    bad_path = tmp_path / "bad_state.json"
+    bad_path.write_text("{broken json", encoding="utf-8")
+    ctrl_bad = AppController(base_dir=tmp_path, token="tok3", state_file=bad_path)
+    try:
+        assert ctrl_bad.get_state()["messages"] == []
+    finally:
+        ctrl_bad.shutdown()
+
+    # cli.resolve_ui_state_file respects QWEN_UI_STATE_FILE
+    monkeypatch.setenv("QWEN_UI_STATE_FILE", "")
+    assert cli.resolve_ui_state_file() is None
+    monkeypatch.setenv("QWEN_UI_STATE_FILE", str(state_path))
+    assert cli.resolve_ui_state_file() == state_path
+
+
+def test_wave3_state_since_seq_and_sse_fast_disconnect_cleanup(running_server):
+    """Verify GET /api/state?since_seq= delta short-circuit and fast SSE disconnect cleanup."""
+    srv, ctrl, base = running_server
+    with httpx.Client(trust_env=False) as client:
+        r_full = client.get(
+            f"{base}/api/state", headers={"X-Qwen-Token": ctrl.token}
+        )
+        assert r_full.status_code == 200
+        seq = r_full.json()["state_seq"]
+
+        r_same = client.get(
+            f"{base}/api/state?since_seq={seq}",
+            headers={"X-Qwen-Token": ctrl.token},
+        )
+        assert r_same.status_code == 200
+        assert r_same.json() == {"unchanged": True, "state_seq": seq}
+
+        r_old = client.get(
+            f"{base}/api/state?since_seq={seq - 1}",
+            headers={"X-Qwen-Token": ctrl.token},
+        )
+        assert r_old.status_code == 200
+        assert "unchanged" not in r_old.json()
+        assert "messages" in r_old.json()
+
+        r_bad = client.get(
+            f"{base}/api/state?since_seq=not-an-int",
+            headers={"X-Qwen-Token": ctrl.token},
+        )
+        assert r_bad.status_code == 200
+        assert "messages" in r_bad.json()
+
+        # Mutating SCOPE.md on disk increments state_seq so since_seq returns full state
+        ctrl.scope_path.write_text("## Updated\n", encoding="utf-8")
+        r_scope_changed = client.get(
+            f"{base}/api/state?since_seq={seq}",
+            headers={"X-Qwen-Token": ctrl.token},
+        )
+        assert r_scope_changed.status_code == 200
+        assert "unchanged" not in r_scope_changed.json()
+        assert r_scope_changed.json()["scope"]["content"] == "## Updated\n"
+
+    # Abruptly closed raw TCP SSE client releases subscriber slot within ~2-3s (not 10s)
+    srv.max_sse_subscribers = 1
+    sock = socket.create_connection(("127.0.0.1", ctrl.port), timeout=3.0)
+    sock.sendall(
+        (
+            f"GET /api/events HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{ctrl.port}\r\n"
+            f"X-Qwen-Token: {ctrl.token}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+    )
+    buf = b""
+    deadline = time.monotonic() + 2.0
+    while b"event: snapshot" not in buf and time.monotonic() < deadline:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    assert b"event: snapshot" in buf
+    assert len(ctrl._subscribers) == 1
+
+    sock.close()
+    release_deadline = time.monotonic() + 3.5
+    while len(ctrl._subscribers) > 0 and time.monotonic() < release_deadline:
+        time.sleep(0.05)
+    assert len(ctrl._subscribers) == 0
+
+    # Slot is immediately reusable for a new subscriber
+    with httpx.Client(trust_env=False) as client:
+        with client.stream(
+            "GET",
+            f"{base}/api/events",
+            headers={"X-Qwen-Token": ctrl.token},
+            timeout=2.0,
+        ) as resp:
+            assert resp.status_code == 200

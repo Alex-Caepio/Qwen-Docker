@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -11,6 +12,8 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING
 import uuid
+
+from qwen_common import DEFAULT_CLOUD_MAX_TOOL_STEPS
 
 from .constants import (
     IMAGE_NAME,
@@ -44,6 +47,67 @@ from .host_probe import resolve_runtime_images
 
 if TYPE_CHECKING:
     from .controller import AppController
+
+
+INT_TUNING_BOUNDS: dict[str, tuple[int, int]] = {
+    "max_steps": (1, 2000),
+    "max_tokens": (128, 262144),
+    "history_limit": (4096, 10485760),
+    "token_limit": (512, 2097152),
+}
+
+FLOAT_TUNING_BOUNDS: dict[str, tuple[float, float]] = {
+    "read_timeout": (10.0, 7200.0),
+    "temperature": (0.0, 2.0),
+}
+
+SAFE_PERSISTED_FLAG_KEYS: tuple[str, ...] = (
+    "network",
+    "login",
+    "security",
+    "bypass_permissions",
+    "require_apparmor",
+    "host_network",
+    "local_llm_uds",
+    "provider",
+    "model",
+    "base_url",
+    "max_steps",
+    "read_timeout",
+    "max_tokens",
+    "history_limit",
+    "token_limit",
+    "temperature",
+)
+
+
+def validate_nullable_int_flag(
+    key: str, raw: object, lo: int, hi: int
+) -> tuple[int | None, str | None]:
+    """Validate an optional bounded integer flag where None or '' clears."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None, f"Поле {key} должно быть целым числом"
+    if raw < lo or raw > hi:
+        return None, f"Поле {key} должно быть в диапазоне {lo}..{hi}"
+    return raw, None
+
+
+def validate_nullable_float_flag(
+    key: str, raw: object, lo: float, hi: float
+) -> tuple[float | None, str | None]:
+    """Validate an optional bounded finite float flag where None or '' clears."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, f"Поле {key} должно быть числом"
+    val = float(raw)
+    if not math.isfinite(val):
+        return None, f"Поле {key} должно быть конечным числом"
+    if val < lo or val > hi:
+        return None, f"Поле {key} должно быть в диапазоне {lo:g}..{hi:g}"
+    return val, None
 
 
 class SessionSupervisor:
@@ -157,11 +221,14 @@ class SessionSupervisor:
                 ctrl._session["tools"] = []
                 ctrl._session["mcp_servers"] = {}
                 ctrl._session["history_bytes"] = 0
+                ctrl._session["step"] = 0
+                ctrl._session["step_limit_reached"] = False
                 ctrl._pending_approval = None
                 ctrl._pending_args_by_id.clear()
                 ctrl._streaming_msg_by_id.clear()
                 ctrl._finalize_streaming_messages_unlocked()
                 ctrl._state_seq += 1
+                ctrl._dirty = True
 
         if res is not None:
             res.cleanup_once(log_fn=ctrl.append_log)
@@ -178,6 +245,7 @@ class SessionSupervisor:
             prev_thread.join(timeout=6.0)
 
         if reset_status:
+            ctrl.persist_state()
             ctrl._broadcast_state()
 
     def stop_session(self) -> dict:
@@ -203,12 +271,35 @@ class SessionSupervisor:
                     return None, f"Поле {key} должно быть булевым"
                 new_flags[key] = val
 
-        for opt_bkey in ("require_apparmor", "host_network", "bypass_permissions"):
+        for opt_bkey in (
+            "require_apparmor",
+            "host_network",
+            "local_llm_uds",
+            "bypass_permissions",
+        ):
             if opt_bkey in req_flags and req_flags[opt_bkey] is not None:
                 val = req_flags[opt_bkey]
                 if not isinstance(val, bool):
                     return None, f"Поле {opt_bkey} должно быть булевым"
                 new_flags[opt_bkey] = val
+
+        for ikey, (ilo, ihi) in INT_TUNING_BOUNDS.items():
+            if ikey in req_flags:
+                parsed_i, i_err = validate_nullable_int_flag(
+                    ikey, req_flags[ikey], ilo, ihi
+                )
+                if i_err is not None:
+                    return None, i_err
+                new_flags[ikey] = parsed_i
+
+        for fkey, (flo, fhi) in FLOAT_TUNING_BOUNDS.items():
+            if fkey in req_flags:
+                parsed_f, f_err = validate_nullable_float_flag(
+                    fkey, req_flags[fkey], flo, fhi
+                )
+                if f_err is not None:
+                    return None, f_err
+                new_flags[fkey] = parsed_f
 
         if "security" in req_flags:
             sec = req_flags["security"]
@@ -278,6 +369,8 @@ class SessionSupervisor:
                 None,
                 "Некорректный Base URL (ожидается http:// или https:// без учётных данных)",
             )
+        new_flags.pop("confirm_base_url", None)
+        new_flags.pop("preserve_messages", None)
         return new_flags, None
 
     def start_session_with_status(
@@ -285,6 +378,7 @@ class SessionSupervisor:
         req_flags: dict | None = None,
         *,
         confirm_base_url: bool = False,
+        preserve_messages: bool = False,
     ) -> tuple[int, str | None]:
         """Validate session flags, reconcile lifecycle, and return HTTP status + error."""
         ctrl = self._ctrl
@@ -295,6 +389,10 @@ class SessionSupervisor:
             with ctrl._lock:
                 if ctrl._health["docker"].get("building"):
                     return 409, "Дождитесь завершения сборки образа"
+                if isinstance(req_flags, dict) and "preserve_messages" in req_flags:
+                    raw_pm = req_flags.get("preserve_messages")
+                    if raw_pm is not None and not isinstance(raw_pm, bool):
+                        return 400, "Поле preserve_messages должно быть булевым"
                 new_flags, err = ctrl._validate_session_flags(
                     ctrl._session["flags"], req_flags
                 )
@@ -329,6 +427,11 @@ class SessionSupervisor:
                             "Требуется confirm_base_url=true для пользовательского Base URL",
                         )
 
+            effective_preserve_messages = bool(preserve_messages) or (
+                isinstance(req_flags, dict)
+                and req_flags.get("preserve_messages") is True
+            )
+
             ctrl._stop_session_under_lifecycle_lock(reset_status=False)
 
             if ctrl._shutdown_event.is_set():
@@ -347,15 +450,29 @@ class SessionSupervisor:
                 ctrl._session["phase"] = "idle"
                 ctrl._session["flags"] = dict(new_flags)
                 ctrl._session["effective_security"] = None
-                ctrl._session["history_limit"] = history_limit_for_provider(
-                    str(new_flags.get("provider") or "aimlapi")
+                ctrl._session["history_limit"] = (
+                    new_flags["history_limit"]
+                    if new_flags.get("history_limit") is not None
+                    else history_limit_for_provider(
+                        str(new_flags.get("provider") or "aimlapi")
+                    )
                 )
+                ctrl._session["step"] = 0
+                ctrl._session["max_steps"] = (
+                    new_flags["max_steps"]
+                    if new_flags.get("max_steps") is not None
+                    else ctrl._resolve_host_max_steps()
+                )
+                ctrl._session["step_limit_reached"] = False
                 ctrl._session["tools"] = []
                 ctrl._session["mcp_servers"] = {}
                 ctrl._session["history_bytes"] = 0
                 ctrl._session["last_error"] = None
-                ctrl._messages = []
-                ctrl._streaming_msg_by_id.clear()
+                if effective_preserve_messages:
+                    ctrl._finalize_streaming_messages_unlocked()
+                else:
+                    ctrl._messages = []
+                    ctrl._streaming_msg_by_id.clear()
                 ctrl._pending_approval = None
                 ctrl._pending_args_by_id.clear()
                 ctrl._scope["dirty_since_session"] = False
@@ -390,6 +507,7 @@ class SessionSupervisor:
                     prev_llm["detail"] = f"Не задан API-ключ {provider_env_key_name(prov)}"
                 ctrl._health["llm"] = prev_llm
                 ctrl._state_seq += 1
+                ctrl._dirty = True
 
                 t = threading.Thread(
                     target=ctrl._run_session_thread,
@@ -399,6 +517,7 @@ class SessionSupervisor:
                 ctrl._session_threads[gen] = t
                 ctrl._emit_domain_unlocked("state")
 
+            ctrl.persist_state()
             t.start()
             return 200, None
 
@@ -407,9 +526,12 @@ class SessionSupervisor:
         req_flags: dict | None = None,
         *,
         confirm_base_url: bool = False,
+        preserve_messages: bool = False,
     ) -> tuple[bool, str | None]:
         status, err = self.start_session_with_status(
-            req_flags, confirm_base_url=confirm_base_url
+            req_flags,
+            confirm_base_url=confirm_base_url,
+            preserve_messages=preserve_messages,
         )
         return status == 200, err
 
@@ -417,22 +539,24 @@ class SessionSupervisor:
         ctrl = self._ctrl
         with ctrl._lock:
             ctrl._append_log_unlocked("session", f"Ошибка: {message}")
-            if gen != ctrl._session_gen:
-                return
-            ctrl._assessment_tool_token = secrets.token_urlsafe(24)
-            cancel_chat = getattr(ctrl, "_cancel_active_assessment_unlocked", None)
-            if callable(cancel_chat):
-                cancel_chat(source="chat", session_gen=gen)
-            ctrl._session["status"] = "error"
-            ctrl._session["phase"] = "idle"
-            ctrl._session["last_error"] = message
-            ctrl._pending_approval = None
-            ctrl._pending_bypass_override = None
-            ctrl._pending_args_by_id.clear()
-            ctrl._streaming_msg_by_id.clear()
-            ctrl._finalize_streaming_messages_unlocked()
-            ctrl._state_seq += 1
-            ctrl._emit_domain_unlocked("state")
+            if gen == ctrl._session_gen:
+                ctrl._assessment_tool_token = secrets.token_urlsafe(24)
+                cancel_chat = getattr(ctrl, "_cancel_active_assessment_unlocked", None)
+                if callable(cancel_chat):
+                    cancel_chat(source="chat", session_gen=gen)
+                ctrl._session["status"] = "error"
+                ctrl._session["phase"] = "idle"
+                ctrl._session["step"] = 0
+                ctrl._session["last_error"] = message
+                ctrl._pending_approval = None
+                ctrl._pending_bypass_override = None
+                ctrl._pending_args_by_id.clear()
+                ctrl._streaming_msg_by_id.clear()
+                ctrl._finalize_streaming_messages_unlocked()
+                ctrl._state_seq += 1
+                ctrl._dirty = True
+                ctrl._emit_domain_unlocked("state")
+        ctrl.persist_state()
 
     def redact_session_line(
         self, text: str, eff_key: str, extra_secrets: tuple[str, ...]
@@ -650,7 +774,9 @@ class SessionSupervisor:
                 return
 
             uds_relay = None
-            if client_network == "bridge" and env_local_llm_uds():
+            if client_network == "bridge" and (
+                live_flags.get("local_llm_uds") is True or env_local_llm_uds()
+            ):
                 eff_base_url = resolve_base_url(
                     provider, str(live_flags.get("base_url") or "")
                 )
@@ -736,6 +862,7 @@ class SessionSupervisor:
                 uds_target_port=uds_relay.target_port if uds_relay is not None else None,
                 uds_listen_port=uds_relay.listen_port if uds_relay is not None else None,
                 warnings_out=net_warnings,
+                flags=live_flags,
             )
             for w in net_warnings:
                 ctrl.append_log("session", w)
@@ -912,16 +1039,19 @@ class SessionSupervisor:
                                 cancel_chat(source="chat", session_gen=gen)
                             ctrl._session["status"] = "stopped"
                             ctrl._session["phase"] = "idle"
+                            ctrl._session["step"] = 0
                             ctrl._session["effective_security"] = None
                             ctrl._pending_approval = None
                             ctrl._pending_args_by_id.clear()
                             ctrl._streaming_msg_by_id.clear()
                             ctrl._finalize_streaming_messages_unlocked()
                             ctrl._state_seq += 1
+                            ctrl._dirty = True
                             ctrl._append_log_unlocked(
                                 "session", "Контейнер клиента завершил работу."
                             )
                             ctrl._emit_domain_unlocked("state")
+                    ctrl.persist_state()
         except Exception as exc:
             ctrl._fail_session(
                 gen,

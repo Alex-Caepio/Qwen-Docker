@@ -11,9 +11,12 @@ import queue
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+
+from qwen_common import DEFAULT_CLOUD_MAX_TOOL_STEPS
 
 from .assessment_coordinator import (
     AssessmentCoordinator,
@@ -36,6 +39,7 @@ from .constants import (
     CLIENT_IMAGE_NAME,
     DEFAULT_PORT,
     MAX_LOGS,
+    MAX_MESSAGES,
     SHELL_IMAGE_NAME,
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
@@ -80,7 +84,14 @@ from .scope_policy import (  # noqa: F401 - exception re-exports preserved for e
 )
 from .rpc_reducer import RpcEventReducer, new_assistant_message, truncate_tool_output
 from .runners import BuildRunner
-from .session_supervisor import SessionSupervisor
+from .session_supervisor import (
+    FLOAT_TUNING_BOUNDS,
+    INT_TUNING_BOUNDS,
+    SAFE_PERSISTED_FLAG_KEYS,
+    SessionSupervisor,
+    validate_nullable_float_flag,
+    validate_nullable_int_flag,
+)
 
 
 class AppController:
@@ -93,6 +104,7 @@ class AppController:
         initial_flags: dict | None = None,
         token: str | None = None,
         chat_assessment_rpm: int | None = None,
+        state_file: Path | str | None = None,
     ) -> None:
         self.base_dir = base_dir
         self.web_dir = base_dir / "web"
@@ -101,14 +113,21 @@ class AppController:
         self._cookie_token = secrets.token_urlsafe(24)
         self._csrf_token = secrets.token_urlsafe(24)
         self.port: int = DEFAULT_PORT
+        self._state_file: Path | None = (
+            Path(state_file).expanduser() if state_file else None
+        )
 
         # Strict lock acquisition order: _lifecycle_lock -> _lock -> _event_bus._sub_lock.
         # _scope_io_lock -> _lock -> _event_bus._sub_lock (never acquire _scope_io_lock under _lock).
-        # _rpc_write_lock is never acquired while holding _lock.
+        # _rpc_write_lock and _persist_lock are never acquired while holding _lock.
         self._lifecycle_lock = threading.Lock()
         self._lock = threading.RLock()
         self._rpc_write_lock = threading.Lock()
         self._scope_io_lock = threading.Lock()
+        self._persist_lock = threading.Lock()
+        self._persist_seq = 0
+        self._persisted_seq = 0
+        self._dirty = False
         self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
         self._api_key_overrides: dict[str, str] = {}
@@ -151,24 +170,67 @@ class AppController:
             "security": "auto",
             "bypass_permissions": False,
             "require_apparmor": env_req_aa,
+            "host_network": False,
+            "local_llm_uds": False,
             "provider": env_provider,
             "model": raw_env_model,
             "base_url": raw_env_url,
+            "max_steps": None,
+            "read_timeout": None,
+            "max_tokens": None,
+            "history_limit": None,
+            "token_limit": None,
+            "temperature": None,
         }
+
+        restored_messages: list[dict] = []
+        restored_logs: list[dict] = []
+        restored_log_seq = 0
+        if self._state_file is not None:
+            saved_flags, saved_msgs, saved_logs, load_warn = self._load_persisted_state()
+            if load_warn:
+                env_warnings.append(load_warn)
+            for k, v in saved_flags.items():
+                flags[k] = v
+            restored_messages = saved_msgs
+            restored_logs = saved_logs
+            restored_log_seq = max(
+                (
+                    int(entry["seq"])
+                    for entry in restored_logs
+                    if isinstance(entry.get("seq"), int)
+                    and not isinstance(entry.get("seq"), bool)
+                    and entry["seq"] > 0
+                ),
+                default=0,
+            )
+
         if initial_flags:
             for k, v in initial_flags.items():
                 if (
-                    k in ("provider", "model", "base_url", "bypass_permissions", "require_apparmor")
+                    k
+                    in (
+                        "provider",
+                        "model",
+                        "base_url",
+                        "bypass_permissions",
+                        "require_apparmor",
+                        "host_network",
+                        "local_llm_uds",
+                    )
                     and v is None
                 ):
                     continue
-                flags[k] = v
+                if k in SAFE_PERSISTED_FLAG_KEYS:
+                    flags[k] = v
 
         for bkey in (
             "network",
             "login",
             "bypass_permissions",
             "require_apparmor",
+            "host_network",
+            "local_llm_uds",
         ):
             default_val = env_req_aa if bkey == "require_apparmor" else False
             val = flags.get(bkey, default_val)
@@ -199,6 +261,24 @@ class AppController:
             init_url = ""
         flags["base_url"] = init_url
 
+        for ikey, (ilo, ihi) in INT_TUNING_BOUNDS.items():
+            parsed_i, i_err = validate_nullable_int_flag(ikey, flags.get(ikey), ilo, ihi)
+            if i_err is not None:
+                env_warnings.append(f"Некорректный {ikey} проигнорирован ({i_err})")
+                flags[ikey] = None
+            else:
+                flags[ikey] = parsed_i
+
+        for fkey, (flo, fhi) in FLOAT_TUNING_BOUNDS.items():
+            parsed_f, f_err = validate_nullable_float_flag(
+                fkey, flags.get(fkey), flo, fhi
+            )
+            if f_err is not None:
+                env_warnings.append(f"Некорректный {fkey} проигнорирован ({f_err})")
+                flags[fkey] = None
+            else:
+                flags[fkey] = parsed_f
+
         active_url = resolve_base_url(provider, flags["base_url"])
         active_model = resolve_model(provider, flags["model"])
         eff_key, key_source = resolve_api_key(provider, session_override="")
@@ -213,7 +293,17 @@ class AppController:
         )
 
         self._state_seq = 1
-        self._log_seq = 0
+        self._log_seq = restored_log_seq
+        eff_hist_limit = (
+            flags["history_limit"]
+            if flags.get("history_limit") is not None
+            else history_limit_for_provider(provider)
+        )
+        eff_max_steps = (
+            flags["max_steps"]
+            if flags.get("max_steps") is not None
+            else self._resolve_host_max_steps()
+        )
         self._session = {
             "status": "stopped",
             "phase": "idle",
@@ -222,7 +312,10 @@ class AppController:
             "tools": [],
             "mcp_servers": {},
             "history_bytes": 0,
-            "history_limit": history_limit_for_provider(provider),
+            "history_limit": eff_hist_limit,
+            "step": 0,
+            "max_steps": eff_max_steps,
+            "step_limit_reached": False,
             "last_error": env_warnings[0] if env_warnings else None,
         }
         self._host_caps = detect_host_capabilities()
@@ -273,11 +366,13 @@ class AppController:
             "content": scope_content,
             "dirty_since_session": False,
         }
-        self._messages: list[dict] = []
+        self._messages: list[dict] = list(restored_messages)
         self._streaming_msg_by_id: dict[str, dict] = {}
         self._pending_approval: dict | None = None
         self._pending_args_by_id: dict[str, dict] = {}
-        self._logs: collections.deque[dict] = collections.deque(maxlen=MAX_LOGS)
+        self._logs: collections.deque[dict] = collections.deque(
+            restored_logs, maxlen=MAX_LOGS
+        )
 
         self._session_gen = 0
         self._pending_bypass_override: bool | None = None
@@ -542,9 +637,265 @@ class AppController:
         with self._lock:
             return self._snapshot_unlocked()
 
+    def get_state_since(self, since_seq: int | None = None) -> dict:
+        """Return unchanged marker if since_seq matches current state_seq, else full snapshot."""
+        self._sync_scope_from_disk()
+        with self._lock:
+            if since_seq is not None and since_seq == self._state_seq:
+                return {"unchanged": True, "state_seq": self._state_seq}
+            return self._snapshot_unlocked()
+
     def get_state_seq(self) -> int:
         with self._lock:
             return self._state_seq
+
+    @staticmethod
+    def _resolve_host_max_steps() -> int:
+        raw = (os.getenv("LLM_MAX_STEPS") or "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        return DEFAULT_CLOUD_MAX_TOOL_STEPS
+
+    def _redact_value_unlocked(self, value, extra_secrets: tuple[str, ...]):
+        if isinstance(value, str):
+            return redact_secret(value, extra_secrets=extra_secrets)
+        if isinstance(value, list):
+            return [self._redact_value_unlocked(item, extra_secrets) for item in value]
+        if isinstance(value, dict):
+            return {
+                k: self._redact_value_unlocked(v, extra_secrets)
+                for k, v in value.items()
+            }
+        return value
+
+    def _all_persisted_redact_secrets_unlocked(self) -> tuple[str, ...]:
+        secrets_list = list(self._all_known_secrets_unlocked())
+        for tok in (
+            self.token,
+            self._cookie_token,
+            self._csrf_token,
+            self._assessment_tool_token,
+        ):
+            if tok:
+                secrets_list.append(tok)
+        return tuple(secrets_list)
+
+    def _safe_flags_snapshot_unlocked(self) -> dict:
+        cur = self._session.get("flags") or {}
+        safe: dict = {}
+        for key in SAFE_PERSISTED_FLAG_KEYS:
+            if key in cur:
+                val = cur[key]
+                if key == "base_url" and isinstance(val, str) and val:
+                    val = redact_url_credentials(val)
+                safe[key] = val
+        return safe
+
+    def _load_persisted_state(
+        self,
+    ) -> tuple[dict, list[dict], list[dict], str | None]:
+        sf = self._state_file
+        if sf is None:
+            return {}, [], [], None
+        try:
+            if sf.is_symlink():
+                return {}, [], [], "Файл состояния UI является символической ссылкой и проигнорирован"
+            if not sf.exists():
+                return {}, [], [], None
+            if not sf.is_file():
+                return {}, [], [], "Путь файла состояния UI не является обычным файлом"
+            raw_text = sf.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+        except (OSError, ValueError, TypeError) as exc:
+            return {}, [], [], f"Не удалось прочитать сохранённое состояние UI ({exc})"
+
+        if not isinstance(data, dict):
+            return {}, [], [], "Некорректный формат файла состояния UI"
+
+        safe_flags: dict = {}
+        raw_flags = data.get("flags")
+        if isinstance(raw_flags, dict):
+            for key in SAFE_PERSISTED_FLAG_KEYS:
+                if key in raw_flags:
+                    safe_flags[key] = raw_flags[key]
+
+        restored_msgs: list[dict] = []
+        raw_msgs = data.get("messages")
+        if isinstance(raw_msgs, list):
+            for entry in raw_msgs[-MAX_MESSAGES:]:
+                if not isinstance(entry, dict):
+                    continue
+                msg = copy.deepcopy(entry)
+                if msg.get("streaming") is True:
+                    msg["streaming"] = False
+                    if msg.get("content") or msg.get("reasoning"):
+                        msg["interrupted"] = True
+                restored_msgs.append(msg)
+
+        restored_logs: list[dict] = []
+        raw_logs = data.get("logs")
+        if isinstance(raw_logs, list):
+            for entry in raw_logs[-MAX_LOGS:]:
+                if not isinstance(entry, dict):
+                    continue
+                text = entry.get("text")
+                source = entry.get("source")
+                if not isinstance(text, str) or not text:
+                    continue
+                seq_val = entry.get("seq")
+                log_item: dict = {
+                    "ts": str(entry.get("ts") or now_iso()),
+                    "source": str(source or "session"),
+                    "text": text,
+                }
+                if isinstance(seq_val, int) and not isinstance(seq_val, bool) and seq_val > 0:
+                    log_item["seq"] = seq_val
+                restored_logs.append(log_item)
+
+        return safe_flags, restored_msgs, restored_logs, None
+
+    def persist_state(self, *, force: bool = False) -> None:
+        """Atomically persist non-secret UI state (flags, messages, logs) with 0600 mode."""
+        sf = self._state_file
+        if sf is None:
+            return
+        with self._lock:
+            if not self._dirty and not force:
+                return
+            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
+            safe_flags = self._safe_flags_snapshot_unlocked()
+            safe_messages = [
+                self._redact_value_unlocked(copy.deepcopy(m), secrets_tuple)
+                for m in self._messages[-MAX_MESSAGES:]
+            ]
+            safe_logs = [
+                self._redact_value_unlocked(dict(entry), secrets_tuple)
+                for entry in list(self._logs)[-MAX_LOGS:]
+            ]
+            self._persist_seq += 1
+            seq = self._persist_seq
+            self._dirty = False
+
+        payload = json.dumps(
+            {
+                "version": 1,
+                "saved_at": now_utc_iso(),
+                "flags": safe_flags,
+                "messages": safe_messages,
+                "logs": safe_logs,
+            },
+            ensure_ascii=False,
+        )
+
+        with self._persist_lock:
+            if seq <= self._persisted_seq:
+                return
+            tmp_path: str | None = None
+            try:
+                if sf.is_symlink():
+                    return
+                parent = sf.parent
+                parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".ui_state.", suffix=".tmp", dir=str(parent)
+                )
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, sf)
+                tmp_path = None
+                try:
+                    os.chmod(sf, 0o600)
+                except OSError:
+                    pass
+                self._persisted_seq = seq
+            except OSError:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+    def export_chat(self) -> dict:
+        """Export redacted chat messages, logs, safe session metadata, and markdown."""
+        with self._lock:
+            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
+            safe_flags = self._safe_flags_snapshot_unlocked()
+            safe_session = {
+                "status": self._session.get("status"),
+                "phase": self._session.get("phase"),
+                "flags": safe_flags,
+                "history_bytes": self._session.get("history_bytes", 0),
+                "history_limit": self._session.get("history_limit", 0),
+                "step": self._session.get("step", 0),
+                "max_steps": self._session.get("max_steps", DEFAULT_CLOUD_MAX_TOOL_STEPS),
+                "step_limit_reached": bool(self._session.get("step_limit_reached")),
+            }
+            safe_messages = [
+                self._redact_value_unlocked(copy.deepcopy(m), secrets_tuple)
+                for m in self._messages
+            ]
+            safe_logs = [
+                self._redact_value_unlocked(dict(entry), secrets_tuple)
+                for entry in self._logs
+            ]
+
+        lines: list[str] = [
+            "# Экспорт сессии Qwen Docker",
+            "",
+            f"- Экспортировано: {now_utc_iso()}",
+            f"- Провайдер: {safe_flags.get('provider', 'aimlapi')}",
+            f"- Модель: {resolve_model(str(safe_flags.get('provider') or 'aimlapi'), str(safe_flags.get('model') or ''))}",
+            "",
+            "## Диалог",
+            "",
+        ]
+        for msg in safe_messages:
+            role = str(msg.get("role") or "assistant")
+            ts = str(msg.get("ts") or "")
+            header = f"### {role}" + (f" ({ts})" if ts else "")
+            if msg.get("name"):
+                header += f" — {msg['name']}"
+            lines.append(header)
+            lines.append("")
+            if msg.get("reasoning"):
+                lines.append("<details><summary>Размышления модели</summary>")
+                lines.append("")
+                lines.append(str(msg["reasoning"]))
+                lines.append("")
+                lines.append("</details>")
+                lines.append("")
+            if msg.get("content"):
+                lines.append(str(msg["content"]))
+                lines.append("")
+            if msg.get("tool_calls"):
+                lines.append("```json")
+                lines.append(json.dumps(msg["tool_calls"], ensure_ascii=False, indent=2))
+                lines.append("```")
+                lines.append("")
+
+        return {
+            "ok": True,
+            "exported_at": now_utc_iso(),
+            "session": safe_session,
+            "messages": safe_messages,
+            "logs": safe_logs,
+            "markdown": "\n".join(lines),
+        }
 
     def subscribe_with_snapshot(
         self, max_subscribers: int | None = None
@@ -657,6 +1008,7 @@ class AppController:
             "text": clean,
         }
         self._logs.append(entry)
+        self._dirty = True
         if not self._shutdown_event.is_set() and self._event_bus.has_subscribers():
             payload = json.dumps(entry, ensure_ascii=False)
             self._event_bus.publish("log", payload, state_seq=self._state_seq)
@@ -667,6 +1019,7 @@ class AppController:
             return
         with self._lock:
             self._append_log_unlocked(source, clean)
+        self.persist_state()
 
     def _append_message_unlocked(self, msg: dict) -> bool:
         return self._rpc_reducer.append_message_unlocked(msg)
@@ -1011,9 +1364,12 @@ class AppController:
         req_flags: dict | None = None,
         *,
         confirm_base_url: bool = False,
+        preserve_messages: bool = False,
     ) -> tuple[int, str | None]:
         return self._session_supervisor.start_session_with_status(
-            req_flags, confirm_base_url=confirm_base_url
+            req_flags,
+            confirm_base_url=confirm_base_url,
+            preserve_messages=preserve_messages,
         )
 
     def start_session(
@@ -1021,9 +1377,12 @@ class AppController:
         req_flags: dict | None = None,
         *,
         confirm_base_url: bool = False,
+        preserve_messages: bool = False,
     ) -> tuple[bool, str | None]:
         return self._session_supervisor.start_session(
-            req_flags, confirm_base_url=confirm_base_url
+            req_flags,
+            confirm_base_url=confirm_base_url,
+            preserve_messages=preserve_messages,
         )
 
     def _fail_session(self, gen: int, message: str) -> None:
@@ -1049,6 +1408,11 @@ class AppController:
         streaming: bool = False,
         usage: dict | None = None,
         finish_reason: str | None = None,
+        reasoning: str | None = None,
+        truncated: bool = False,
+        incomplete_stream: bool = False,
+        step_limit: bool = False,
+        interrupted: bool = False,
     ) -> dict:
         return new_assistant_message(
             msg_id,
@@ -1057,6 +1421,11 @@ class AppController:
             streaming=streaming,
             usage=usage,
             finish_reason=finish_reason,
+            reasoning=reasoning,
+            truncated=truncated,
+            incomplete_stream=incomplete_stream,
+            step_limit=step_limit,
+            interrupted=interrupted,
         )
 
     def _find_message_unlocked(
@@ -1066,8 +1435,16 @@ class AppController:
             msg_id, streaming_only_if_empty=streaming_only_if_empty
         )
 
-    def _finalize_streaming_messages_unlocked(self) -> None:
-        self._rpc_reducer.finalize_streaming_messages_unlocked()
+    def _finalize_streaming_messages_unlocked(
+        self,
+        *,
+        mark_interrupted_if_nonempty: bool = False,
+        force_interrupted: bool = False,
+    ) -> None:
+        self._rpc_reducer.finalize_streaming_messages_unlocked(
+            mark_interrupted_if_nonempty=mark_interrupted_if_nonempty,
+            force_interrupted=force_interrupted,
+        )
 
     def _handle_rpc_event(self, gen: int, ev: dict) -> None:
         if isinstance(ev, dict):
@@ -1159,7 +1536,10 @@ class AppController:
             }
             trimmed = self._append_message_unlocked(user_msg)
             self._session["phase"] = "thinking"
+            self._session["step"] = 0
+            self._session["step_limit_reached"] = False
             self._session["last_error"] = None
+            self._dirty = True
             self._state_seq += 1
             self._emit_domain_unlocked(
                 "state" if trimmed else "message", msg=user_msg
@@ -1178,10 +1558,14 @@ class AppController:
                     m for m in self._messages if m.get("id") != user_msg["id"]
                 ]
                 self._session["phase"] = "idle"
+                self._session["step"] = 0
                 self._session["last_error"] = err
+                self._dirty = True
                 self._state_seq += 1
                 self._emit_domain_unlocked("state")
+            self.persist_state()
             return 500, {"error": err or "Ошибка отправки команды"}
+        self.persist_state()
         return 200, {"ok": True}
 
     def cancel_turn(self) -> tuple[int, dict]:
@@ -1276,6 +1660,7 @@ class AppController:
             if status == "starting":
                 self._pending_bypass_override = enabled
                 self._session["flags"]["bypass_permissions"] = enabled
+                self._dirty = True
                 self._state_seq += 1
                 self._append_log_unlocked("session", log_msg)
                 self._emit_domain_unlocked("session_status")
@@ -1315,10 +1700,12 @@ class AppController:
                         self._pending_args_by_id[str(call_id)] = pa.get("arguments") or {}
                     self._pending_approval = None
                     self._session["phase"] = "running_tool"
+                self._dirty = True
                 self._state_seq += 1
                 self._append_log_unlocked("session", log_msg)
                 self._emit_domain_unlocked("session_status")
 
+        self.persist_state()
         return 200, self.get_state()
 
     def new_chat(self) -> tuple[int, dict]:
@@ -1338,8 +1725,11 @@ class AppController:
                 self._pending_approval = None
                 self._pending_args_by_id.clear()
                 self._session["history_bytes"] = 0
+                self._session["step"] = 0
+                self._session["step_limit_reached"] = False
                 self._session["last_error"] = None
                 self._scope["dirty_since_session"] = False
+                self._dirty = True
                 self._state_seq += 1
                 self._emit_domain_unlocked("state")
 
@@ -1354,6 +1744,8 @@ class AppController:
                     if self._session_gen != snap_gen:
                         return 409, {"error": "Сессия перезапущена или остановлена"}
                 return 500, {"error": err or "Ошибка отправки /new"}
+        else:
+            self.persist_state()
         return 200, {"ok": True}
 
     # ------------------------------------------------------------------
@@ -1384,4 +1776,11 @@ class AppController:
         self._build_runner.shutdown()
         with self._lifecycle_lock:
             self._stop_session_under_lifecycle_lock(reset_status=False)
+        with self._lock:
+            if any(m.get("streaming") for m in self._messages):
+                self._finalize_streaming_messages_unlocked(
+                    mark_interrupted_if_nonempty=True
+                )
+                self._dirty = True
+        self.persist_state()
         self._event_bus.shutdown()

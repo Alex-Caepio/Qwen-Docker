@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import os
+from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -25,6 +26,12 @@ from .controller import AppController
 from .docker_ops import resolve_client_network
 from .host_probe import validate_xauth_env
 from .http_server import create_http_server
+from .session_supervisor import (
+    FLOAT_TUNING_BOUNDS,
+    INT_TUNING_BOUNDS,
+    validate_nullable_float_flag,
+    validate_nullable_int_flag,
+)
 
 
 def _open_browser_async(url: str) -> None:
@@ -51,79 +58,156 @@ def _open_browser_async(url: str) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def resolve_ui_state_file() -> Path | None:
+    """Resolve UI state persistence path from QWEN_UI_STATE_FILE (empty disables)."""
+    raw = os.environ.get("QWEN_UI_STATE_FILE")
+    if raw is None:
+        return Path.home() / ".local" / "state" / "qwen-docker" / "ui_state.json"
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    return Path(cleaned).expanduser()
+
+
+def build_arg_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser:
+    def _d(val):
+        return argparse.SUPPRESS if suppress_defaults else val
+
     parser = argparse.ArgumentParser(
         description="Локальный Web UI сервер для Qwen Docker"
     )
-    parser.add_argument("--network", action="store_true", help="Включить сеть Bash")
-    parser.add_argument("--login", action="store_true", help="Постоянный профиль браузера")
+    parser.add_argument(
+        "--network", action="store_true", default=_d(False), help="Включить сеть Bash"
+    )
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        default=_d(False),
+        help="Постоянный профиль браузера",
+    )
     parser.add_argument(
         "--bypass-permissions",
         dest="bypass_permissions",
         action="store_true",
-        default=False,
+        default=_d(False),
         help="Авто-подтверждение вызовов инструментов (отключено по умолчанию)",
     )
     parser.add_argument(
         "--no-bypass",
         dest="bypass_permissions",
         action="store_false",
+        default=_d(False),
         help="Отключить Bypass Permissions и запрашивать подтверждение инструментов",
     )
     parser.add_argument(
         "--security",
         choices=VALID_SECURITY_MODES,
-        default="auto",
+        default=_d("auto"),
         help="Режим изоляции (auto, apparmor, unconfined, seccomp)",
     )
     parser.add_argument(
         "--require-apparmor",
         action="store_true",
-        default=False,
+        default=_d(False),
         help="Требовать загруженный профиль AppArmor qwen-browser (fail-closed)",
     )
     parser.add_argument(
         "--host-network",
         action="store_true",
-        default=False,
+        default=_d(False),
         help="Запускать клиентский контейнер с --network host вместо bridge",
+    )
+    parser.add_argument(
+        "--local-llm-uds",
+        action="store_true",
+        default=_d(False),
+        help="Пробросить локальный loopback-порт LLM через Unix-сокет в bridge-режиме",
     )
     parser.add_argument(
         "--provider",
         choices=VALID_PROVIDERS,
-        default=None,
+        default=_d(None),
         help="Провайдер LLM (aimlapi, openai)",
     )
     parser.add_argument(
         "--model",
-        default=None,
+        default=_d(None),
         help="ID модели LLM (по умолчанию зависит от провайдера)",
     )
     parser.add_argument(
         "--base-url",
-        default=None,
+        default=_d(None),
         help="Base URL OpenAI-compatible API",
     )
-    parser.add_argument("--no-open", action="store_true", help="Не открывать браузер")
     parser.add_argument(
-        "--no-start", action="store_true", help="Не запускать контейнеры автоматически"
+        "--max-steps",
+        type=int,
+        default=_d(None),
+        help="Максимум шагов на один запрос (1..2000)",
     )
     parser.add_argument(
-        "--rebuild", action="store_true", help="Флаг совместимости с лаунчером qwen-ui"
+        "--read-timeout",
+        type=float,
+        default=_d(None),
+        help="Тайм-аут чтения ответа LLM в секундах (10..7200)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=_d(None),
+        help="Максимум токенов генерации за шаг (128..262144)",
+    )
+    parser.add_argument(
+        "--history-limit",
+        type=int,
+        default=_d(None),
+        help="Лимит байт истории контекста (4096..10485760)",
+    )
+    parser.add_argument(
+        "--token-limit",
+        type=int,
+        default=_d(None),
+        help="Лимит токенов контекста (512..2097152)",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=_d(None),
+        help="Температура генерации LLM (0.0..2.0)",
+    )
+    parser.add_argument(
+        "--no-open", action="store_true", default=_d(False), help="Не открывать браузер"
+    )
+    parser.add_argument(
+        "--no-start",
+        action="store_true",
+        default=_d(False),
+        help="Не запускать контейнеры автоматически",
+    )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        default=_d(False),
+        help="Флаг совместимости с лаунчером qwen-ui",
     )
     parser.add_argument(
         "--no-build",
         action="store_true",
+        default=_d(False),
         help="Флаг совместимости с лаунчером qwen-ui",
     )
     parser.add_argument(
-        "--port", type=int, default=None, help="Порт локального сервера (по умолч. 8765)"
+        "--port",
+        type=int,
+        default=_d(None),
+        help="Порт локального сервера (по умолч. 8765)",
     )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    explicit_ns = vars(build_arg_parser(suppress_defaults=True).parse_args(argv))
     if args.port is not None and not (0 <= args.port <= 65535):
         print(f"Ошибка: некорректный порт: {args.port}", file=sys.stderr)
         return 2
@@ -138,6 +222,20 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+    for ikey, (ilo, ihi) in INT_TUNING_BOUNDS.items():
+        val = getattr(args, ikey, None)
+        if val is not None:
+            _, i_err = validate_nullable_int_flag(ikey, val, ilo, ihi)
+            if i_err is not None:
+                print(f"Ошибка: {i_err}", file=sys.stderr)
+                return 2
+    for fkey, (flo, fhi) in FLOAT_TUNING_BOUNDS.items():
+        val = getattr(args, fkey, None)
+        if val is not None:
+            _, f_err = validate_nullable_float_flag(fkey, val, flo, fhi)
+            if f_err is not None:
+                print(f"Ошибка: {f_err}", file=sys.stderr)
+                return 2
     try:
         resolve_client_network("host" if args.host_network else None)
     except ValueError as exc:
@@ -157,26 +255,33 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
+    flag_keys = (
+        "network",
+        "login",
+        "security",
+        "bypass_permissions",
+        "require_apparmor",
+        "host_network",
+        "local_llm_uds",
+        "provider",
+        "model",
+        "base_url",
+        "max_steps",
+        "read_timeout",
+        "max_tokens",
+        "history_limit",
+        "token_limit",
+        "temperature",
+    )
     initial_flags: dict = {
-        "network": args.network,
-        "login": args.login,
-        "security": args.security,
-        "bypass_permissions": bool(args.bypass_permissions),
+        k: explicit_ns[k] for k in flag_keys if k in explicit_ns and explicit_ns[k] is not None
     }
-    if args.require_apparmor:
-        initial_flags["require_apparmor"] = True
-    if args.host_network:
-        initial_flags["host_network"] = True
-    if args.provider is not None:
-        initial_flags["provider"] = args.provider
-    if args.model is not None:
-        initial_flags["model"] = args.model
-    if args.base_url is not None:
-        initial_flags["base_url"] = args.base_url
 
+    state_file = resolve_ui_state_file()
     controller = AppController(
         base_dir=BASE_DIR,
         initial_flags=initial_flags,
+        state_file=state_file,
     )
 
     try:
@@ -205,7 +310,10 @@ def main(argv: list[str] | None = None) -> int:
 
     threading.Thread(target=controller.refresh_health, daemon=True).start()
     if not args.no_start:
-        ok, err = controller.start_session(controller.get_state()["session"]["flags"])
+        ok, err = controller.start_session(
+            controller.get_state()["session"]["flags"],
+            preserve_messages=True,
+        )
         if not ok and err:
             print(f"Предупреждение: автозапуск сессии не выполнен: {err}", file=sys.stderr)
     if not args.no_open:

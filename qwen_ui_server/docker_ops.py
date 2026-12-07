@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable, Mapping
 import urllib.parse
 
 from .constants import (
@@ -1032,6 +1032,14 @@ def build_child_env(
     uds_target_port: int | None = None,
     uds_listen_port: int | None = None,
     warnings_out: list[str] | None = None,
+    flags: Mapping[str, Any] | None = None,
+    max_steps: int | None = None,
+    read_timeout: float | None = None,
+    max_tokens: int | None = None,
+    history_limit: int | None = None,
+    token_limit: int | None = None,
+    temperature: float | None = None,
+    local_llm_uds: bool | None = None,
 ) -> dict[str, str]:
     """Prepare child environment forwarding LLM config (and key only when explicitly enabled)."""
     norm_provider = str(provider or "").strip().lower()
@@ -1046,11 +1054,51 @@ def build_child_env(
         sanitize_cli_base_url(cleaned_url) if cleaned_url else ""
     )
 
-    explicit_hist = (os.getenv("LLM_HISTORY_LIMIT") or "").strip()
-    if explicit_hist:
-        child_env["LLM_HISTORY_LIMIT"] = explicit_hist
+    flag_map = flags if isinstance(flags, Mapping) else {}
+    eff_max_steps = max_steps if max_steps is not None else flag_map.get("max_steps")
+    eff_read_timeout = (
+        read_timeout if read_timeout is not None else flag_map.get("read_timeout")
+    )
+    eff_max_tokens = (
+        max_tokens if max_tokens is not None else flag_map.get("max_tokens")
+    )
+    eff_history_limit = (
+        history_limit if history_limit is not None else flag_map.get("history_limit")
+    )
+    eff_token_limit = (
+        token_limit if token_limit is not None else flag_map.get("token_limit")
+    )
+    eff_temperature = (
+        temperature if temperature is not None else flag_map.get("temperature")
+    )
+    eff_local_llm_uds = (
+        bool(local_llm_uds)
+        if local_llm_uds is not None
+        else bool(flag_map.get("local_llm_uds"))
+    )
+
+    if eff_max_steps is not None and not isinstance(eff_max_steps, bool):
+        child_env["LLM_MAX_STEPS"] = str(int(eff_max_steps))
+    if eff_read_timeout is not None and not isinstance(eff_read_timeout, bool):
+        child_env["LLM_READ_TIMEOUT"] = str(float(eff_read_timeout))
+    if eff_max_tokens is not None and not isinstance(eff_max_tokens, bool):
+        child_env["LLM_MAX_TOKENS"] = str(int(eff_max_tokens))
+    if eff_history_limit is not None and not isinstance(eff_history_limit, bool):
+        child_env["LLM_HISTORY_LIMIT"] = str(int(eff_history_limit))
     else:
-        child_env["LLM_HISTORY_LIMIT"] = str(history_limit_for_provider(norm_provider))
+        explicit_hist = (os.getenv("LLM_HISTORY_LIMIT") or "").strip()
+        if explicit_hist:
+            child_env["LLM_HISTORY_LIMIT"] = explicit_hist
+        else:
+            child_env["LLM_HISTORY_LIMIT"] = str(
+                history_limit_for_provider(norm_provider)
+            )
+    if eff_token_limit is not None and not isinstance(eff_token_limit, bool):
+        child_env["LLM_TOKEN_LIMIT"] = str(int(eff_token_limit))
+    if eff_temperature is not None and not isinstance(eff_temperature, bool):
+        child_env["LLM_TEMPERATURE"] = str(float(eff_temperature))
+    if eff_local_llm_uds:
+        child_env["QWEN_LOCAL_LLM_UDS"] = "1"
 
     # Strip provider keys, removed Ollama/Caido vars, and assessment/UDS internal env vars from host copy.
     active_key_var = provider_env_key_name(norm_provider)

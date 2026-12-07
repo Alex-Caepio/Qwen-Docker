@@ -7,8 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import queue
 import secrets
+import select
 import socket
 import sys
+import time
 import traceback
 import urllib.parse
 
@@ -500,7 +502,13 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "Cross-origin GET rejected"})
                 return
             if path == "/api/state":
-                self._send_json(200, self.controller.get_state())
+                raw_since = (params.get("since_seq") or [""])[0].strip()
+                if raw_since and raw_since.isascii() and raw_since.isdigit():
+                    self._send_json(
+                        200, self.controller.get_state_since(int(raw_since))
+                    )
+                else:
+                    self._send_json(200, self.controller.get_state())
                 return
             if path == "/api/scope":
                 self._send_json(200, self.controller.get_scope())
@@ -525,6 +533,43 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {"error": "Not found"})
+
+    def _is_sse_client_disconnected(self, *, probe_half_closed: bool) -> tuple[bool, bool]:
+        """Probe client socket for disconnect/FIN without consuming incoming data."""
+        conn = getattr(self, "connection", None)
+        if conn is None:
+            return False, probe_half_closed
+        try:
+            fd = conn.fileno()
+            if fd < 0:
+                return True, probe_half_closed
+            if conn.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                return True, probe_half_closed
+            readable, _, errored = select.select([conn], [], [conn], 0)
+            if errored:
+                return True, probe_half_closed
+            if readable:
+                peek = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                if peek == b"":
+                    if not probe_half_closed:
+                        self.wfile.write(b":\n\n")
+                        self.wfile.flush()
+                        time.sleep(0.01)
+                        if conn.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                            return True, True
+                        return False, True
+        except BlockingIOError:
+            return False, probe_half_closed
+        except (
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            OSError,
+        ):
+            return True, probe_half_closed
+        except (ValueError, TypeError, AttributeError):
+            return False, probe_half_closed
+        return False, probe_half_closed
 
     def _handle_sse(self) -> None:
         self.close_connection = True
@@ -573,19 +618,30 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             _write_sse("snapshot", snapshot_json)
             self.wfile.flush()
 
+            last_heartbeat = time.monotonic()
+            half_closed_probed = False
             while not self.controller._shutdown_event.is_set():
                 try:
-                    item = q.get(timeout=10.0)
+                    item = q.get(timeout=2.0)
                 except queue.Empty:
-                    hb = json.dumps(
-                        {
-                            "ts": now_iso(),
-                            "state_seq": self.controller.get_state_seq(),
-                        },
-                        ensure_ascii=False,
+                    disconnected, half_closed_probed = self._is_sse_client_disconnected(
+                        probe_half_closed=half_closed_probed
                     )
-                    _write_sse("heartbeat", hb)
-                    self.wfile.flush()
+                    if disconnected:
+                        break
+                    now = time.monotonic()
+                    if now - last_heartbeat >= 10.0:
+                        hb = json.dumps(
+                            {
+                                "ts": now_iso(),
+                                "state_seq": self.controller.get_state_seq(),
+                            },
+                            ensure_ascii=False,
+                        )
+                        _write_sse("heartbeat", hb)
+                        self.wfile.flush()
+                        last_heartbeat = now
+                        half_closed_probed = False
                     continue
                 if item is None:
                     break
@@ -600,11 +656,13 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                     fresh = json.dumps(fresh_state, ensure_ascii=False)
                     _write_sse("state", fresh)
                     self.wfile.flush()
+                    last_heartbeat = time.monotonic()
                     if saw_eof:
                         break
                     continue
                 _write_sse(ev_name, payload_json)
                 self.wfile.flush()
+                last_heartbeat = time.monotonic()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
@@ -660,21 +718,36 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/session/start":
+            raw_preserve = body.get("preserve_messages")
+            if raw_preserve is not None and not isinstance(raw_preserve, bool):
+                self._send_json(
+                    400, {"error": "Поле preserve_messages должно быть булевым"}
+                )
+                return
+            preserve = raw_preserve is True
             ctrl = self.controller
             custom_start = (
                 "start_session" in ctrl.__dict__
                 or type(ctrl).start_session is not AppController.start_session
             )
             if custom_start:
-                ok, msg = ctrl.start_session(
-                    body,
-                    confirm_base_url=body.get("confirm_base_url") is True,
-                )
+                if preserve:
+                    ok, msg = ctrl.start_session(
+                        body,
+                        confirm_base_url=body.get("confirm_base_url") is True,
+                        preserve_messages=True,
+                    )
+                else:
+                    ok, msg = ctrl.start_session(
+                        body,
+                        confirm_base_url=body.get("confirm_base_url") is True,
+                    )
                 status_code = 200 if ok else 400
             else:
                 status_code, msg = ctrl.start_session_with_status(
                     body,
                     confirm_base_url=body.get("confirm_base_url") is True,
+                    preserve_messages=preserve,
                 )
             if status_code != 200:
                 self._send_json(status_code, {"error": msg})
@@ -732,6 +805,10 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         if path == "/api/chat/cancel":
             status, payload = self.controller.cancel_turn()
             self._send_json(status, payload)
+            return
+
+        if path == "/api/chat/export":
+            self._send_json(200, self.controller.export_chat())
             return
 
         if path == "/api/scope":
