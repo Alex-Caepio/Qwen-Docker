@@ -450,7 +450,7 @@ export function renderSessionAndBudget() {
   renderEmptyErrorBanner();
 
   const used = Math.max(0, Number(store.state.session.history_bytes) || 0);
-  const limit = Math.max(1, Number(store.state.session.history_limit) || 240000);
+  const limit = Math.max(1, Number(store.state.session.history_limit) || 768000);
   const pct = Math.min(100, Math.round((used / limit) * 100));
 
   if (els.contextBudgetPct) els.contextBudgetPct.textContent = `${pct}%`;

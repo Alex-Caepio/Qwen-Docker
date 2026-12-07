@@ -782,6 +782,7 @@ import {
   syncScopeOriginalContent,
 } from "../web/modules/modals.js";
 import {
+  formatBytes,
   getToolCategory,
   initTheme,
   parseArguments,
@@ -1632,6 +1633,7 @@ describe("state.js, flags.js & security_hints.js", () => {
     assert.equal(store.initialStateLoaded, true);
     assert.equal(store.lastStateSeq, 5);
     assert.equal(store.draftFlags.provider, "aimlapi");
+    assert.equal(store.state.session.history_limit, 768000);
 
     const stale = applyState({ state_seq: 4, session: { status: "stopped" } });
     assert.equal(stale, false);
@@ -1817,6 +1819,7 @@ describe("state.js, flags.js & security_hints.js", () => {
   it("computeFlagsDiffState, getLlmKeyMeta, hasActiveLlmApiKey, and security_hints enforce API-key-only aimlapi/openai defaults", () => {
     assert.deepEqual(VALID_LLM_PROVIDERS, ["aimlapi", "openai"]);
     assert.equal(DEFAULT_STATE.session.flags.provider, "aimlapi");
+    assert.equal(DEFAULT_STATE.session.history_limit, 768000);
     assert.equal(DEFAULT_STATE.health.llm.provider, "aimlapi");
     assert.equal(DEFAULT_STATE.health.llm.model, "aimlapi/qwen4-35b-a3b-uncensored");
     assert.equal(DEFAULT_STATE.health.llm.url, "https://api.aimlapi.com/v1");
@@ -2848,7 +2851,7 @@ describe("views.js", () => {
         tools: [],
         mcp_servers: {},
         history_bytes: 0,
-        history_limit: 240000,
+        history_limit: 768000,
         last_error: null,
       };
       store.draftFlags = { ...store.state.session.flags };
@@ -2925,6 +2928,28 @@ describe("views.js", () => {
     renderPhaseBanner();
     assert.equal(els.phaseBanner.hidden, false);
     assert.match(els.phaseBannerSub.textContent, /проверка \(api\)/i);
+  });
+
+  it("renderSessionAndBudget falls back to 768000 bytes when session.history_limit is missing or zero", () => {
+    store.state.session = {
+      status: "running",
+      phase: "idle",
+      flags: { ...DEFAULT_STATE.session.flags },
+      tools: [],
+      mcp_servers: {},
+      history_bytes: 384000,
+      history_limit: 0,
+      last_error: null,
+    };
+
+    renderSessionAndBudget();
+    assert.equal(els.contextBudgetPct.textContent, "50%");
+    assert.equal(els.contextBudgetBar.getAttribute("aria-valuenow"), "50");
+    assert.equal(
+      els.contextBudgetText.textContent,
+      `${formatBytes(384000)} / ${formatBytes(768000)} байт`
+    );
+    assert.ok(els.contextBudgetFill.classList.contains("level-ok"));
   });
 });
 

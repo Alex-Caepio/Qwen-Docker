@@ -92,7 +92,7 @@ export const DEFAULT_STATE = {
     tools: [],
     mcp_servers: {},
     history_bytes: 0,
-    history_limit: 240000,
+    history_limit: 768000,
     last_error: null,
   },
   health: {
