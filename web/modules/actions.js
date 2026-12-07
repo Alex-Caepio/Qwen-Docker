@@ -18,7 +18,6 @@ import {
 import {
   copyText,
   isEditableTarget,
-  isInteractiveTarget,
   showToast,
   toggleTheme,
 } from "./utils.js";
@@ -48,6 +47,7 @@ import {
 } from "./modals.js";
 import {
   renderApprovalDock,
+  renderBypassControls,
   renderComposer,
   renderEmptyErrorBanner,
   renderFlags,
@@ -205,7 +205,16 @@ export async function handleLlmKeyClear() {
   }
 }
 
+export function clearBypassConfirmPending() {
+  if (store.bypassConfirmTimerId !== null) {
+    clearTimeout(store.bypassConfirmTimerId);
+    store.bypassConfirmTimerId = null;
+  }
+  store.bypassConfirmPending = false;
+}
+
 export async function handleBypassToggle(nextEnabled) {
+  clearBypassConfirmPending();
   const target = Boolean(nextEnabled);
   if (store.inFlight.bypass) {
     renderFlags();
@@ -240,6 +249,28 @@ export async function handleBypassToggle(nextEnabled) {
   }
 }
 
+export async function handleComposerBypassClick() {
+  if (store.inFlight.bypass) return;
+  if (Boolean(store.draftFlags.bypass_permissions)) {
+    await handleBypassToggle(false);
+    return;
+  }
+  if (!store.bypassConfirmPending) {
+    clearBypassConfirmPending();
+    store.bypassConfirmPending = true;
+    store.bypassConfirmTimerId = setTimeout(() => {
+      store.bypassConfirmTimerId = null;
+      if (store.bypassConfirmPending) {
+        store.bypassConfirmPending = false;
+        renderBypassControls();
+      }
+    }, 4500);
+    renderBypassControls();
+    return;
+  }
+  await handleBypassToggle(true);
+}
+
 export async function handleSessionStart() {
   if (store.inFlight.start) return;
   for (const inputEl of [
@@ -256,6 +287,7 @@ export async function handleSessionStart() {
       typeof inputEl.checkValidity === "function" &&
       !inputEl.checkValidity()
     ) {
+      if (els.launchFlagsDetails) els.launchFlagsDetails.open = true;
       if (els.advancedFlagsDetails) els.advancedFlagsDetails.open = true;
       inputEl.reportValidity?.();
       inputEl.focus?.();
@@ -559,6 +591,12 @@ export function handleGlobalKeydown(ev) {
       closeMobileSidebar();
       return;
     }
+    if (store.bypassConfirmPending) {
+      ev.preventDefault();
+      clearBypassConfirmPending();
+      renderBypassControls();
+      return;
+    }
     if (hasPendingApproval && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.repeat) {
       if (ev.target?.tagName === "SELECT") {
         return;
@@ -570,6 +608,18 @@ export function handleGlobalKeydown(ev) {
         if (typeof ev.target.blur === "function") {
           ev.target.blur();
         }
+        return;
+      }
+      if (
+        els.approvalJsonDetails?.open &&
+        ev.target &&
+        (ev.target === els.approvalJsonDetails ||
+          (typeof els.approvalJsonDetails.contains === "function" &&
+            els.approvalJsonDetails.contains(ev.target)))
+      ) {
+        ev.preventDefault();
+        els.approvalJsonDetails.open = false;
+        els.approvalJsonDetails.querySelector?.("summary")?.focus?.();
         return;
       }
       ev.preventDefault();
@@ -586,12 +636,7 @@ export function handleGlobalKeydown(ev) {
   if (!hasPendingApproval) return;
   if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.repeat) return;
 
-  if (
-    isInteractiveTarget(ev.target, {
-      allowButtons: [els.approveYesBtn, els.approveNoBtn].filter(Boolean),
-      allowContainers: [els.approvalJsonDetails].filter(Boolean),
-    })
-  ) {
+  if (isEditableTarget(ev.target)) {
     return;
   }
 
@@ -621,6 +666,12 @@ export function bindEvents() {
   els.sidebarToggleBtn?.addEventListener("click", openMobileSidebar);
   els.sidebarCloseBtn?.addEventListener("click", () => closeMobileSidebar());
   els.sidebarBackdrop?.addEventListener("click", () => closeMobileSidebar());
+  els.llmSetupDetails?.addEventListener("toggle", () => {
+    if (!store.suppressDisclosureSync) store.llmSetupUserToggled = true;
+  });
+  els.mcpToolsDetails?.addEventListener("toggle", () => {
+    if (!store.suppressDisclosureSync) store.mcpToolsUserToggled = true;
+  });
 
   els.chatScroll?.addEventListener("scroll", updateJumpToBottomVisibility, { passive: true });
   els.jumpToBottomBtn?.addEventListener("click", () => {
@@ -720,8 +771,9 @@ export function bindEvents() {
   els.flagBypass?.addEventListener("change", () => {
     handleBypassToggle(els.flagBypass.checked);
   });
-  els.composerBypassBtn?.addEventListener("click", () => {
-    handleBypassToggle(!Boolean(store.draftFlags.bypass_permissions));
+  els.composerBypassBtn?.addEventListener("click", handleComposerBypassClick);
+  els.composerBypassDisableBtn?.addEventListener("click", () => {
+    handleBypassToggle(false);
   });
 
   els.sessionStartBtn?.addEventListener("click", handleSessionStart);
@@ -734,6 +786,8 @@ export function bindEvents() {
 
   els.editScopeBtn?.addEventListener("click", openScopeModal);
   els.emptyScopeBtn?.addEventListener("click", openScopeModal);
+  els.readinessScope?.addEventListener("click", openScopeModal);
+  els.emptyErrorLogsBtn?.addEventListener("click", () => openModal(els.logsModal));
   els.emptyErrorDismiss?.addEventListener("click", () => {
     store.mobileErrorDismissedKey = String(store.state.session.last_error || "").trim();
     renderEmptyErrorBanner();
@@ -796,12 +850,21 @@ export function bindEvents() {
   els.approveYesBtn?.addEventListener("click", () => submitApproval(true));
   els.approveNoBtn?.addEventListener("click", () => submitApproval(false));
 
-  els.composerKeyFocusBtn?.addEventListener("click", () => {
+  const focusLlmKeyInput = () => {
     if (els.sidebar?.inert) {
       openMobileSidebar();
     }
+    if (els.llmSetupDetails) {
+      store.llmSetupUserToggled = true;
+      els.llmSetupDetails.open = true;
+    }
+    els.llmApiKeyInput?.scrollIntoView?.({ behavior: "smooth", block: "center" });
     els.llmApiKeyInput?.focus();
-  });
+  };
+
+  els.composerKeyFocusBtn?.addEventListener("click", focusLlmKeyInput);
+  els.readinessKey?.addEventListener("click", focusLlmKeyInput);
+  els.healthLlmFocusBtn?.addEventListener("click", focusLlmKeyInput);
 
   els.composerForm?.addEventListener("submit", (ev) => {
     ev.preventDefault();

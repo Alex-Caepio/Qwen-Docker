@@ -29,6 +29,7 @@ const ELEMENT_ID_MAP = {
   healthLlmPills: "health-llm-pills",
   healthLlmKey: "health-llm-key",
   healthLlmDetail: "health-llm-detail",
+  healthLlmFocusBtn: "health-llm-focus-btn",
 
   healthDocker: "health-docker",
   healthDockerBadge: "health-docker-badge",
@@ -40,6 +41,8 @@ const ELEMENT_ID_MAP = {
   buildNoCache: "build-no-cache",
 
   flagProvider: "flag-provider",
+  llmSetupDetails: "llm-setup-details",
+  llmSetupSummary: "llm-setup-summary",
   flagModel: "flag-model",
   flagModelClearBtn: "flag-model-clear-btn",
   llmModelList: "llm-model-list",
@@ -57,6 +60,7 @@ const ELEMENT_ID_MAP = {
   llmRestartHint: "llm-restart-hint",
 
   flagsDirtyBadge: "flags-dirty-badge",
+  launchFlagsDetails: "launch-flags-details",
   flagNetwork: "flag-network",
   flagNetworkWarning: "flag-network-warning",
   flagLogin: "flag-login",
@@ -86,6 +90,7 @@ const ELEMENT_ID_MAP = {
   contextBudgetText: "context-budget-text",
 
   toolsTotalBadge: "tools-total-badge",
+  mcpToolsDetails: "mcp-tools-details",
   mcpToolsContainer: "mcp-tools-container",
 
   scopeDirtyBadge: "scope-dirty-badge",
@@ -121,12 +126,21 @@ const ELEMENT_ID_MAP = {
   emptyState: "empty-state",
   emptyErrorBanner: "empty-error-banner",
   emptyErrorText: "empty-error-text",
+  emptyErrorLogsBtn: "empty-error-logs-btn",
   emptyErrorDismiss: "empty-error-dismiss",
   emptyStatusHint: "empty-status-hint",
+  emptyReadiness: "empty-readiness",
+  readinessKey: "readiness-key",
+  readinessKeyText: "readiness-key-text",
+  readinessDocker: "readiness-docker",
+  readinessDockerText: "readiness-docker-text",
+  readinessScope: "readiness-scope",
+  readinessScopeText: "readiness-scope-text",
   emptyStartBtn: "empty-start-btn",
   emptyBuildBtn: "empty-build-btn",
   emptyScopeBtn: "empty-scope-btn",
   emptyPrompts: "empty-prompts",
+  emptyPromptsLabel: "empty-prompts-label",
   messagesList: "messages-list",
   jumpToBottomBtn: "jump-to-bottom-btn",
 
@@ -143,6 +157,8 @@ const ELEMENT_ID_MAP = {
   composerKeyWarning: "composer-key-warning",
   composerKeyWarningText: "composer-key-warning-text",
   composerKeyFocusBtn: "composer-key-focus-btn",
+  composerBypassBanner: "composer-bypass-banner",
+  composerBypassDisableBtn: "composer-bypass-disable-btn",
   composerForm: "composer-form",
   composerInput: "composer-input",
   composerBypassBtn: "composer-bypass-btn",

@@ -789,8 +789,11 @@ import {
 import {
   appendLogToLogsModal,
   closeModal,
+  closeMobileSidebar,
+  initSidebarResponsiveness,
   isScopeModalDirty,
   openModal,
+  openMobileSidebar,
   openScopeModal,
   renderLogsModal,
   resetModalStateForTest,
@@ -798,6 +801,7 @@ import {
 } from "../web/modules/modals.js";
 import {
   formatBytes,
+  formatRuPlural,
   getToolCategory,
   initTheme,
   parseArguments,
@@ -823,6 +827,7 @@ import {
   collectFlagsPayload,
   handleBuildImage,
   handleCancelTurn,
+  handleComposerBypassClick,
   handleComposerSubmit,
   handleContinueTurn,
   handleGlobalKeydown,
@@ -911,9 +916,10 @@ function installWorkbenchElements(env) {
     ["health-llm-title", "span", "health-llm"],
     ["health-llm-badge", "span", "health-llm"],
     ["health-llm-model", "div", "health-llm"],
-    ["health-llm-pills", "div", "health-llm"],
+    ["health-llm-pills", "div", "health-llm", { hidden: true }],
     ["health-llm-key", "span", "health-llm-pills"],
     ["health-llm-detail", "div", "health-llm"],
+    ["health-llm-focus-btn", "button", "health-llm", { hidden: true }],
 
     ["health-docker", "article", "sidebar"],
     ["health-docker-badge", "span", "health-docker"],
@@ -924,7 +930,9 @@ function installWorkbenchElements(env) {
     ["build-image-btn-text", "span", "build-image-btn"],
     ["build-no-cache", "input", "health-docker", { type: "checkbox" }],
 
-    ["flag-provider", "select", "sidebar", { value: "aimlapi" }],
+    ["llm-setup-details", "details", "sidebar"],
+    ["llm-setup-summary", "span", "llm-setup-details"],
+    ["flag-provider", "select", "llm-setup-details", { value: "aimlapi" }],
     ["flag-model", "input", "sidebar", { type: "text" }],
     ["flag-model-clear-btn", "button", "sidebar", { hidden: true }],
     ["llm-model-list", "datalist", "sidebar"],
@@ -941,7 +949,8 @@ function installWorkbenchElements(env) {
     ["llm-key-required-hint", "div", "llm-key-section"],
     ["llm-restart-hint", "div", "sidebar", { hidden: true }],
 
-    ["flags-dirty-badge", "span", "sidebar", { hidden: true }],
+    ["launch-flags-details", "details", "sidebar"],
+    ["flags-dirty-badge", "span", "launch-flags-details", { hidden: true }],
     ["flag-network", "input", "sidebar", { type: "checkbox" }],
     ["flag-network-warning", "span", "sidebar", { hidden: true }],
     ["flag-login", "input", "sidebar", { type: "checkbox" }],
@@ -970,8 +979,9 @@ function installWorkbenchElements(env) {
     ["context-budget-fill", "div", "context-budget-bar"],
     ["context-budget-text", "div", "sidebar"],
 
-    ["tools-total-badge", "span", "sidebar"],
-    ["mcp-tools-container", "div", "sidebar"],
+    ["mcp-tools-details", "details", "sidebar"],
+    ["tools-total-badge", "span", "mcp-tools-details"],
+    ["mcp-tools-container", "div", "mcp-tools-details"],
 
     ["scope-dirty-badge", "span", "sidebar", { hidden: true }],
     ["scope-preview", "pre", "sidebar"],
@@ -1005,13 +1015,22 @@ function installWorkbenchElements(env) {
     ["chat-scroll", "div", "main-pane"],
     ["empty-error-banner", "div", "main-pane", { hidden: true }],
     ["empty-error-text", "span", "empty-error-banner"],
+    ["empty-error-logs-btn", "button", "empty-error-banner"],
     ["empty-error-dismiss", "button", "empty-error-banner"],
     ["empty-state", "section", "chat-scroll"],
     ["empty-status-hint", "p", "empty-state"],
+    ["empty-readiness", "div", "empty-state"],
+    ["readiness-key", "button", "empty-readiness"],
+    ["readiness-key-text", "span", "readiness-key"],
+    ["readiness-docker", "span", "empty-readiness"],
+    ["readiness-docker-text", "span", "readiness-docker"],
+    ["readiness-scope", "button", "empty-readiness"],
+    ["readiness-scope-text", "span", "readiness-scope"],
     ["empty-start-btn", "button", "empty-state"],
     ["empty-build-btn", "button", "empty-state", { hidden: true }],
     ["empty-scope-btn", "button", "empty-state"],
-    ["empty-prompts", "div", "empty-state", { hidden: true }],
+    ["empty-prompts", "div", "empty-state"],
+    ["empty-prompts-label", "span", "empty-prompts"],
     ["messages-list", "div", "chat-scroll", { hidden: true }],
     ["jump-to-bottom-btn", "button", "main-pane", { hidden: true }],
 
@@ -1028,6 +1047,8 @@ function installWorkbenchElements(env) {
     ["composer-key-warning", "div", "main-pane", { hidden: true }],
     ["composer-key-warning-text", "span", "composer-key-warning"],
     ["composer-key-focus-btn", "button", "composer-key-warning"],
+    ["composer-bypass-banner", "div", "main-pane", { hidden: true }],
+    ["composer-bypass-disable-btn", "button", "composer-bypass-banner"],
     ["composer-form", "form", "main-pane"],
     ["composer-input", "textarea", "composer-form"],
     ["composer-bypass-btn", "button", "composer-form"],
@@ -3233,16 +3254,13 @@ describe("views.js", () => {
       assert.equal(els.healthLlmTitle.textContent, title);
       assert.equal(els.healthLlm.dataset.state, "warn");
       assert.equal(els.healthLlmBadge.textContent, "Ключ не задан");
-      assert.equal(els.healthLlmPills.hidden, false);
-      assert.equal(els.healthLlmKey.textContent, "Ключ: не задан");
-      assert.ok(els.healthLlmKey.classList.contains("is-warn"));
+      assert.equal(els.healthLlmPills.hidden, true);
       assert.ok(els.healthLlmDetail.textContent.includes(envVar));
 
       renderFlags();
       assert.equal(els.llmBaseUrlGroup.hidden, false);
       assert.equal(els.llmKeySection.hidden, false);
-      assert.equal(els.llmKeyRequiredHint.hidden, false);
-      assert.ok(els.llmKeyRequiredHint.textContent.includes(envVar));
+      assert.equal(els.llmKeyRequiredHint.hidden, true);
       assert.equal(els.llmKeyStatus.textContent, "Ключ: не задан");
       assert.ok(els.llmKeyStatus.classList.contains("badge-amber"));
 
@@ -3808,6 +3826,140 @@ describe("actions.js", () => {
 
     await handleRetryPrompt("Повтори проверку");
     assert.ok(calls.some((c) => c.url === "/api/chat/prompt" && c.body?.text === "Повтори проверку"));
+  });
+
+  it("hardens Bypass toggle with two-step confirmation, Escape disarm, and main-pane banner, plus approval keyboard ergonomics and pre-flight readiness", async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ url, body });
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-harden" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    // 1. Pre-flight readiness & stopped prompt chips (F3)
+    store.initialStateLoaded = true;
+    store.state.session.status = "stopped";
+    store.state.scope.content = "# Scope\nЦель: https://example.test/app";
+    store.state.health = {
+      llm: { ok: false, provider: "aimlapi", api_key_set: false, key_source: "none", detail: "" },
+      docker: { ok: false, image_exists: false, image: "qwen:1", detail: "Docker daemon unavailable" },
+    };
+    renderAll();
+    assert.equal(els.emptyPrompts.hidden, false);
+    assert.match(els.emptyPromptsLabel.textContent, /Подготовить первый запрос/);
+    assert.ok(els.readinessKey.classList.contains("is-warn"));
+    assert.ok(els.readinessDocker.classList.contains("is-err"));
+    assert.match(els.readinessScopeText.textContent, /https:\/\/example\.test\/app/);
+    assert.ok(els.healthDockerDetail.classList.contains("is-err"));
+    assert.equal(els.healthLlmFocusBtn.hidden, false);
+
+    // 2. Two-step Bypass arming + Escape disarm + persistent main-pane banner (F2)
+    await handleComposerBypassClick();
+    assert.equal(store.bypassConfirmPending, true);
+    assert.equal(els.composerBypassText.textContent, "Подтвердить Bypass?");
+    assert.ok(els.composerBypassBtn.classList.contains("is-confirming"));
+    assert.equal(calls.some((c) => c.url === "/api/session/bypass"), false);
+
+    handleGlobalKeydown({ key: "Escape", target: domEnv.doc.body, preventDefault() {} });
+    assert.equal(store.bypassConfirmPending, false);
+    assert.equal(els.composerBypassText.textContent, "Bypass: ВЫКЛ");
+
+    await handleComposerBypassClick();
+    assert.equal(store.bypassConfirmPending, true);
+    await handleComposerBypassClick();
+    assert.equal(store.bypassConfirmPending, false);
+    assert.ok(calls.some((c) => c.url === "/api/session/bypass" && c.body?.enabled === true));
+    assert.equal(els.composerBypassBanner.hidden, false);
+
+    // Disabling Bypass happens immediately in one click
+    await handleComposerBypassClick();
+    assert.ok(calls.some((c) => c.url === "/api/session/bypass" && c.body?.enabled === false));
+    assert.equal(els.composerBypassBanner.hidden, true);
+
+    // 3. Approval Esc inside open #approval-json-details closes details first; Y works on sidebar button focus (F5)
+    store.state.pending_approval = { id: "apr-harden", name: "bash", arguments: '{"command":"ls"}' };
+    store.approvalAppearedAt = Date.now() - 1000;
+    els.approvalJsonDetails.open = true;
+    const jsonChild = domEnv.doc.createElement("pre");
+    els.approvalJsonDetails.appendChild(jsonChild);
+    handleGlobalKeydown({ key: "Escape", target: jsonChild, preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(els.approvalJsonDetails.open, false);
+    assert.equal(calls.some((c) => c.url === "/api/chat/approve"), false);
+
+    handleGlobalKeydown({ key: "y", target: els.sessionStartBtn, preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(
+      calls.some(
+        (c) => c.url === "/api/chat/approve" && c.body?.id === "apr-harden" && c.body?.allow === true
+      )
+    );
+  });
+
+  it("polish covers Russian pluralization, logs modal focus & empty state, mobile drawer ARIA, and assistant reply copy", async () => {
+    assert.equal(formatRuPlural(1, "строка", "строки", "строк"), "строка");
+    assert.equal(formatRuPlural(2, "строка", "строки", "строк"), "строки");
+    assert.equal(formatRuPlural(5, "строка", "строки", "строк"), "строк");
+    assert.equal(formatRuPlural(11, "строка", "строки", "строк"), "строк");
+    assert.equal(formatRuPlural(21, "строка", "строки", "строк"), "строка");
+
+    // 1. Logs modal empty state & active filter tab initial focus (F12)
+    store.state.logs = [];
+    store.logSources = new Set(["all"]);
+    openModal(els.logsModal);
+    assert.match(els.logsStream.textContent, /события контейнеров, сборки образа и сервера/);
+    const activeTab = els.logsFilterBar.querySelector('[aria-selected="true"]');
+    assert.ok(activeTab);
+    assert.equal(domEnv.doc.activeElement, activeTab);
+    closeModal(els.logsModal);
+
+    // 2. Mobile drawer sets role="dialog" and aria-modal="true" only when open (F6)
+    const origMatchMedia = domEnv.win.matchMedia;
+    domEnv.win.matchMedia = () => ({ matches: true, addEventListener() {} });
+    try {
+      initSidebarResponsiveness();
+      openMobileSidebar();
+      assert.equal(els.sidebar.getAttribute("role"), "dialog");
+      assert.equal(els.sidebar.getAttribute("aria-modal"), "true");
+      closeMobileSidebar({ restoreFocus: false });
+      assert.equal(els.sidebar.getAttribute("role"), null);
+      assert.equal(els.sidebar.getAttribute("aria-modal"), null);
+    } finally {
+      domEnv.win.matchMedia = origMatchMedia;
+      initSidebarResponsiveness();
+    }
+
+    // 3. Assistant reply copy button hidden while streaming, visible when complete, + plural tool lines (F13, F14)
+    const copiedTexts = [];
+    const origClipboard = globalThis.navigator.clipboard;
+    globalThis.navigator.clipboard = {
+      async writeText(text) {
+        copiedTexts.push(text);
+      },
+    };
+    try {
+      store.state.messages = [
+        { id: "m-stream", role: "assistant", content: "Partial text", streaming: true },
+        { id: "m-done", role: "assistant", content: "Final answer", truncated: true, streaming: false },
+        { id: "m-tool", role: "tool", name: "bash", content: "line1\nline2", approved: true },
+      ];
+      renderMessages();
+      const cards = els.messagesList.children;
+      const streamCopy = cards[0].querySelector(".msg-copy-btn");
+      const doneCopy = cards[1].querySelector(".msg-copy-btn");
+      assert.equal(streamCopy.hidden, true);
+      assert.equal(doneCopy.hidden, false);
+      assert.match(cards[1].textContent, /сокращено/);
+      assert.match(cards[2].textContent, /2 строки/);
+      doneCopy.click();
+      await new Promise((r) => setTimeout(r, 5));
+      assert.deepEqual(copiedTexts, ["Final answer"]);
+    } finally {
+      globalThis.navigator.clipboard = origClipboard;
+    }
   });
 });
 

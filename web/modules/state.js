@@ -50,6 +50,11 @@ export const store = {
   lastRenderedModelListKey: "",
   lastRenderedMcpToolsKey: "",
   lastRenderedApprovalKey: "",
+  llmSetupUserToggled: false,
+  mcpToolsUserToggled: false,
+  suppressDisclosureSync: false,
+  bypassConfirmPending: false,
+  bypassConfirmTimerId: null,
 
   toolOpenState: new Map(),
   thinkingOpenState: new Map(),
@@ -153,6 +158,14 @@ export function resetStateStoreForTest() {
   store.lastRenderedModelListKey = "";
   store.lastRenderedMcpToolsKey = "";
   store.lastRenderedApprovalKey = "";
+  store.llmSetupUserToggled = false;
+  store.mcpToolsUserToggled = false;
+  store.suppressDisclosureSync = false;
+  if (store.bypassConfirmTimerId !== null) {
+    clearTimeout(store.bypassConfirmTimerId);
+    store.bypassConfirmTimerId = null;
+  }
+  store.bypassConfirmPending = false;
   for (const key of Object.keys(store.inFlight)) {
     store.inFlight[key] = false;
   }

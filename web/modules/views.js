@@ -20,7 +20,7 @@ import {
 } from "./security_hints.js";
 import { formatBytes, formatElapsed, getToolCategory, parseArguments } from "./utils.js";
 import { store } from "./state.js";
-import { renderMessages, syncMessageActionButtons } from "./messages.js";
+import { renderMessages, renderPreFlightReadiness, syncMessageActionButtons } from "./messages.js";
 import {
   renderLogsBadge,
   renderLogsModal,
@@ -181,10 +181,13 @@ export function renderHealth() {
   if (els.healthLlmTitle) els.healthLlmTitle.textContent = meta.title;
 
   const keyMeta = getLlmKeyMeta(llm, provider);
-  if (els.healthLlmPills) els.healthLlmPills.hidden = false;
+  if (els.healthLlmPills) els.healthLlmPills.hidden = !keyMeta.isSet;
   if (els.healthLlmKey) {
     els.healthLlmKey.className = keyMeta.pillCls;
     els.healthLlmKey.textContent = keyMeta.label;
+  }
+  if (els.healthLlmFocusBtn) {
+    els.healthLlmFocusBtn.hidden = keyMeta.isSet;
   }
 
   let llmState = "err";
@@ -212,7 +215,7 @@ export function renderHealth() {
     meta.defaultBaseUrl;
   const llmDetail =
     (llm && llm.detail) ||
-    (!keyMeta.isSet ? `Требуется API-ключ ${meta.envVar}` : llmUrl || "");
+    (!keyMeta.isSet ? `Переменная ${meta.envVar}` : llmUrl || "");
 
   if (els.healthLlm) els.healthLlm.dataset.state = llmState;
   if (els.healthLlmBadge) {
@@ -223,7 +226,10 @@ export function renderHealth() {
     els.healthLlmModel.textContent = llmModel;
     els.healthLlmModel.title = llmUrl ? `${llmModel} (${llmUrl})` : llmModel;
   }
-  if (els.healthLlmDetail) els.healthLlmDetail.textContent = llmDetail;
+  if (els.healthLlmDetail) {
+    els.healthLlmDetail.textContent = llmDetail;
+    els.healthLlmDetail.classList.toggle("is-err", llmState === "err");
+  }
 
   // Docker
   let dockerState = "ok";
@@ -278,7 +284,10 @@ export function renderHealth() {
               ? "browser-seccomp (без sudo)"
               : "browser-seccomp";
   }
-  if (els.healthDockerDetail) els.healthDockerDetail.textContent = docker.detail || "";
+  if (els.healthDockerDetail) {
+    els.healthDockerDetail.textContent = docker.detail || "";
+    els.healthDockerDetail.classList.toggle("is-err", dockerState === "err");
+  }
   renderApparmorBanner();
 
   const building = Boolean(docker.building || store.inFlight.build);
@@ -299,11 +308,15 @@ export function renderHealth() {
           ? "Пересобрать (устарел)"
           : "Пересобрать образ";
   }
+  if (!store.state.messages.length) {
+    renderPreFlightReadiness();
+  }
 }
 
 export function renderBypassControls() {
   const enabled = Boolean(store.draftFlags.bypass_permissions);
   const busy = Boolean(store.inFlight.bypass);
+  const confirming = !enabled && Boolean(store.bypassConfirmPending);
 
   if (els.flagBypass) {
     els.flagBypass.checked = enabled;
@@ -312,22 +325,37 @@ export function renderBypassControls() {
   if (els.flagBypassWarning) {
     els.flagBypassWarning.hidden = !enabled;
   }
+  if (els.composerBypassBanner) {
+    els.composerBypassBanner.hidden = !enabled;
+  }
+  if (els.composerBypassDisableBtn) {
+    els.composerBypassDisableBtn.disabled = busy;
+  }
   if (els.composerBypassBtn) {
     els.composerBypassBtn.disabled = busy;
     els.composerBypassBtn.classList.toggle("is-active", enabled);
+    els.composerBypassBtn.classList.toggle("is-confirming", confirming);
     els.composerBypassBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
     els.composerBypassBtn.title = enabled
       ? "Bypass Permissions: ВКЛ — инструменты запускаются автоматически (нажмите, чтобы выключить)"
-      : "Bypass Permissions: ВЫКЛ — каждый инструмент требует подтверждения [y/N] (нажмите, чтобы включить)";
+      : confirming
+        ? "Нажмите ещё раз для включения Bypass Permissions (или Esc для отмены)"
+        : "Bypass Permissions: ВЫКЛ — каждый инструмент требует подтверждения [y/N] (нажмите, чтобы включить)";
     els.composerBypassBtn.setAttribute(
       "aria-label",
       enabled
         ? "Bypass: ВКЛ — выключить авто-подтверждение инструментов"
-        : "Bypass: ВЫКЛ — включить авто-подтверждение инструментов"
+        : confirming
+          ? "Подтвердить включение Bypass Permissions"
+          : "Bypass: ВЫКЛ — включить авто-подтверждение инструментов"
     );
   }
   if (els.composerBypassText) {
-    els.composerBypassText.textContent = enabled ? "Bypass: ВКЛ" : "Bypass: ВЫКЛ";
+    els.composerBypassText.textContent = enabled
+      ? "Bypass: ВКЛ"
+      : confirming
+        ? "Подтвердить Bypass?"
+        : "Bypass: ВЫКЛ";
   }
 }
 
@@ -409,10 +437,7 @@ export function renderFlags() {
       : "Введите API-ключ...";
   }
   if (els.llmKeyRequiredHint) {
-    els.llmKeyRequiredHint.hidden = keyMeta.isSet;
-    if (!keyMeta.isSet) {
-      els.llmKeyRequiredHint.textContent = `Для работы с ${meta.title} требуется API-ключ (${meta.envVar}). Введите ключ выше и нажмите «Применить».`;
-    }
+    els.llmKeyRequiredHint.hidden = true;
   }
   renderLlmKeyControls();
   renderModelDatalist();
@@ -434,8 +459,30 @@ export function renderFlags() {
   if (els.flagsDirtyBadge) els.flagsDirtyBadge.hidden = !(isRunning && isDiff);
   if (els.llmRestartHint) els.llmRestartHint.hidden = !(isRunning && isLlmDiff);
 
+  if (els.llmSetupSummary) {
+    const keyLabel = keyMeta.isSet ? keyMeta.label : "нужен ключ";
+    els.llmSetupSummary.textContent = `${meta.title} • ${keyLabel}${isRunning && isLlmDiff ? " • Нужен рестарт" : ""}`;
+  }
+  if (els.llmSetupDetails && store.initialStateLoaded && !store.llmSetupUserToggled) {
+    const llmNeedsAttention =
+      !keyMeta.isSet ||
+      (isRunning && isLlmDiff) ||
+      Boolean(store.state.health?.llm && store.state.health.llm.ok === false);
+    if (els.llmSetupDetails.open !== llmNeedsAttention) {
+      store.suppressDisclosureSync = true;
+      try {
+        els.llmSetupDetails.open = llmNeedsAttention;
+      } finally {
+        store.suppressDisclosureSync = false;
+      }
+    }
+  }
+
   renderBypassControls();
   renderApparmorBanner();
+  if (!store.state.messages.length) {
+    renderPreFlightReadiness();
+  }
 }
 
 export function renderEmptyErrorBanner() {
@@ -575,6 +622,14 @@ export function renderMcpTools() {
 
   const totalCount = entries.reduce((sum, [, list]) => sum + list.length, 0);
   if (els.toolsTotalBadge) els.toolsTotalBadge.textContent = String(totalCount);
+  if (els.mcpToolsDetails && !store.mcpToolsUserToggled && totalCount === 0 && els.mcpToolsDetails.open) {
+    store.suppressDisclosureSync = true;
+    try {
+      els.mcpToolsDetails.open = false;
+    } finally {
+      store.suppressDisclosureSync = false;
+    }
+  }
 
   container.replaceChildren();
   if (entries.length === 0) {
@@ -641,6 +696,9 @@ export function renderScopeCard() {
   if (els.scopeApplyNewBtn) {
     els.scopeApplyNewBtn.hidden = !(dirty && store.state.session.status === "running");
     els.scopeApplyNewBtn.disabled = !canTriggerNewChat();
+  }
+  if (!store.state.messages.length) {
+    renderPreFlightReadiness();
   }
 }
 
@@ -933,7 +991,7 @@ export function renderComposer() {
     els.composerKeyWarning.hidden = !(st === "running" && !hasApiKey);
   }
   if (els.composerKeyWarningText && st === "running" && !hasApiKey) {
-    els.composerKeyWarningText.textContent = `Для отправки запроса укажите API-ключ (${activeMeta.envVar}) в панели LLM слева.`;
+    els.composerKeyWarningText.textContent = `Для отправки запроса укажите API-ключ (${activeMeta.envVar}) в панели управления.`;
   }
 
   if (els.composerInput) {
@@ -941,7 +999,7 @@ export function renderComposer() {
       els.composerInput.placeholder =
         st === "starting"
           ? "Сессия запускается, подождите..."
-          : "Запустите сессию в боковой панели, чтобы начать работу";
+          : "Сначала запустите сессию...";
     } else if (store.state.pending_approval || ph === "waiting_approval") {
       els.composerInput.placeholder =
         "Подтвердите или отклоните запуск инструмента выше (Y / N / Esc)...";
@@ -950,10 +1008,12 @@ export function renderComposer() {
     } else if (ph !== "idle") {
       els.composerInput.placeholder = "Qwen выполняет задачу... Можно подготовить следующий запрос";
     } else if (!hasApiKey) {
-      els.composerInput.placeholder = `Укажите API-ключ (${activeMeta.envVar}) в панели LLM слева перед отправкой запроса`;
+      els.composerInput.placeholder = `Укажите API-ключ (${activeMeta.envVar}) в панели слева...`;
     } else {
-      els.composerInput.placeholder =
-        "Введите задачу для Qwen... (Enter — отправить, Shift+Enter — новая строка, /new — новый чат)";
+      els.composerInput.placeholder = "Введите задачу для Qwen...";
+    }
+    if (!els.composerInput.value) {
+      els.composerInput.style.height = "";
     }
   }
   renderBypassControls();

@@ -20,6 +20,7 @@ import {
 import {
   cancelFrame,
   copyText,
+  formatRuPlural,
   formatTimestamp,
   getToolCategory,
   parseArguments,
@@ -32,8 +33,9 @@ import {
   renderMarkdownBlock,
   splitMarkdownBlocks,
 } from "./markdown.js";
+import { LLM_PROVIDER_META, normalizeProvider } from "./constants.js";
 import { applyReasoningDelta, store } from "./state.js";
-import { hasActiveLlmApiKey } from "./flags.js";
+import { getLlmKeyMeta, hasActiveLlmApiKey } from "./flags.js";
 
 const messageCallbacks = {
   onPhaseChange: () => {},
@@ -871,10 +873,16 @@ function updateAssistantCardNode(
     if (!isStreaming && msg.finish_reason && msg.finish_reason !== "stop") {
       metaParts.push(String(msg.finish_reason));
     } else if (!isStreaming && msg.truncated) {
-      metaParts.push("truncated");
+      metaParts.push("сокращено");
     }
     entry.meta.textContent = metaParts.join(" • ");
     renderAssistantToolCalls(entry.toolCallsContainer, msg.tool_calls);
+  }
+
+  const copySource = extracted.content.trim() || combinedReasoning.trim();
+  entry.copyTextSource = copySource;
+  if (entry.copyBtn) {
+    entry.copyBtn.hidden = isStreaming || !copySource;
   }
 
   if (
@@ -1098,7 +1106,7 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
         summary.textContent = `Сводка проверки: запросов ${reqs}, проверок ${resCount}, находок ${fCount}`;
       }
     } else {
-      summary.textContent = `Результат выполнения (${lineCount} строк, ${outputText.length} симв.)`;
+      summary.textContent = `Результат выполнения (${lineCount} ${formatRuPlural(lineCount, "строка", "строки", "строк")}, ${outputText.length} симв.)`;
     }
     details.appendChild(summary);
 
@@ -1162,10 +1170,21 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
   roleTag.textContent = "Qwen";
   headLeft.appendChild(roleTag);
 
+  const headRight = document.createElement("div");
+  headRight.className = "msg-card-head-right";
+
   const meta = document.createElement("span");
   meta.className = "msg-meta mono";
 
-  head.append(headLeft, meta);
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "btn btn-ghost btn-xs msg-copy-btn";
+  copyBtn.textContent = "Копировать";
+  copyBtn.setAttribute("aria-label", "Копировать ответ");
+  copyBtn.hidden = true;
+
+  headRight.append(meta, copyBtn);
+  head.append(headLeft, headRight);
 
   const bodyContainer = document.createElement("div");
   bodyContainer.className = "msg-card-body";
@@ -1185,6 +1204,8 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
     card,
     headLeft,
     meta,
+    copyBtn,
+    copyTextSource: "",
     bodyContainer,
     toolCallsContainer,
     actionsContainer,
@@ -1204,6 +1225,9 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
     mdBlocks: [],
     caretEl: null,
   };
+  copyBtn.addEventListener("click", () => {
+    copyText(entry.copyTextSource || "", copyBtn);
+  });
   updateAssistantCardNode(entry, msg, { isLastAssistant });
   return entry;
 }
@@ -1396,6 +1420,87 @@ export function handleAssistantDelta(payload) {
   scheduleStreamingFlush();
 }
 
+function setReadinessState(el, stateCls) {
+  if (!el) return;
+  el.classList.remove("is-ok", "is-warn", "is-err", "is-info");
+  if (stateCls) el.classList.add(stateCls);
+}
+
+function summarizeScopeReadiness(rawContent) {
+  const withoutComments = String(rawContent || "").replace(/<!--[\s\S]*?-->/g, "");
+  const lines = withoutComments
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  if (lines.length === 0) return "";
+  const first = lines[0].replace(/^[-*]\s+/, "").trim();
+  return first.length > 68 ? `${first.slice(0, 65)}...` : first;
+}
+
+export function renderPreFlightReadiness() {
+  if (els.readinessKey && els.readinessKeyText) {
+    const provider = normalizeProvider(
+      store.draftFlags.provider ||
+        store.state.session?.flags?.provider ||
+        store.state.health?.llm?.provider
+    );
+    const meta = LLM_PROVIDER_META[provider] || LLM_PROVIDER_META.aimlapi;
+    const keyMeta = getLlmKeyMeta(store.state.health.llm, provider);
+    const hasKey = hasActiveLlmApiKey();
+    if (hasKey) {
+      setReadinessState(els.readinessKey, "is-ok");
+      els.readinessKeyText.textContent = `${meta.title}: ключ готов`;
+    } else {
+      setReadinessState(els.readinessKey, "is-warn");
+      els.readinessKeyText.textContent = `${meta.title}: задать ключ`;
+    }
+    els.readinessKey.title = hasKey
+      ? `${meta.title} (${keyMeta.label}) — нажать, чтобы открыть настройки LLM`
+      : `Требуется API-ключ ${meta.envVar} — нажать для ввода`;
+  }
+
+  if (els.readinessDocker && els.readinessDockerText) {
+    const docker = store.state.health.docker || {};
+    if (docker.building || store.inFlight.build) {
+      setReadinessState(els.readinessDocker, "is-info");
+      els.readinessDockerText.textContent = "Docker: сборка образа...";
+    } else if (!docker.image_exists) {
+      setReadinessState(els.readinessDocker, "is-err");
+      els.readinessDockerText.textContent = "Docker: образ не собран";
+    } else if (docker.image_stale) {
+      setReadinessState(els.readinessDocker, "is-warn");
+      els.readinessDockerText.textContent = "Docker: образ устарел";
+    } else if (!docker.ok) {
+      setReadinessState(els.readinessDocker, "is-err");
+      els.readinessDockerText.textContent = "Docker: ошибка";
+    } else {
+      setReadinessState(els.readinessDocker, "is-ok");
+      els.readinessDockerText.textContent = "Docker: готов";
+    }
+  }
+
+  if (els.readinessScope && els.readinessScopeText) {
+    const loaded = Boolean(store.initialStateLoaded);
+    els.readinessScope.disabled = !loaded;
+    if (!loaded) {
+      setReadinessState(els.readinessScope, "");
+      els.readinessScopeText.textContent = "SCOPE.md: загрузка...";
+      els.readinessScope.title = "Загрузка SCOPE.md";
+    } else {
+      const summary = summarizeScopeReadiness(store.state.scope.content);
+      if (summary) {
+        setReadinessState(els.readinessScope, "is-ok");
+        els.readinessScopeText.textContent = `SCOPE.md: ${summary}`;
+        els.readinessScope.title = `Активный SCOPE.md: ${summary} (нажать для редактирования)`;
+      } else {
+        setReadinessState(els.readinessScope, "is-info");
+        els.readinessScopeText.textContent = "SCOPE.md: без ограничений";
+        els.readinessScope.title = "SCOPE.md пуст (разрешены публичные и локальные цели) — нажать для редактирования";
+      }
+    }
+  }
+}
+
 export function renderMessages() {
   const msgs = store.state.messages;
   const hasMessages = msgs.length > 0;
@@ -1428,7 +1533,14 @@ export function renderMessages() {
     if (els.emptyScopeBtn) {
       els.emptyScopeBtn.disabled = !store.initialStateLoaded;
     }
-    if (els.emptyPrompts) els.emptyPrompts.hidden = st !== "running";
+    renderPreFlightReadiness();
+    if (els.emptyPrompts) els.emptyPrompts.hidden = false;
+    if (els.emptyPromptsLabel) {
+      els.emptyPromptsLabel.textContent =
+        st === "running"
+          ? "Примеры задач (вставить в поле ввода):"
+          : "Подготовить первый запрос (вставить в поле ввода):";
+    }
     if (els.emptyStatusHint) {
       const imageLabel = String(store.state.health.docker?.image || "").trim();
       const imageSuffix = imageLabel ? ` ${imageLabel}` : "";
@@ -1436,15 +1548,13 @@ export function renderMessages() {
       els.emptyStatusHint.textContent =
         st === "running"
           ? hasApiKey
-            ? "Сессия активна. Выберите готовый сценарий или введите запрос ниже."
-            : "Сессия активна, но не задан API-ключ. Введите API-ключ в панели LLM слева перед отправкой запроса."
+            ? "Сессия активна. Выберите сценарий или введите запрос ниже."
+            : "Сессия активна. Задайте API-ключ, чтобы отправлять запросы."
           : st === "starting"
             ? "Идёт запуск Docker-контейнеров и инициализация MCP-серверов..."
             : imgMissing
               ? `Docker-образ${imageSuffix} ещё не собран. Соберите образ и запустите сессию.`
-              : hasApiKey
-                ? "Сессия остановлена. Проверьте параметры слева и запустите контейнерную среду."
-                : "Сессия остановлена. Укажите API-ключ провайдера слева, проверьте параметры и запустите контейнерную среду.";
+              : "Сессия остановлена. Проверьте готовность и запустите среду.";
     }
 
     if (els.messagesList && (els.messagesList.childElementCount > 0 || store.renderedMessageCache.size > 0)) {

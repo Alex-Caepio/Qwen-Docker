@@ -1,6 +1,6 @@
 import { MAX_LOGS } from "./constants.js";
 import { els } from "./dom.js";
-import { formatBytes, formatTimestamp } from "./utils.js";
+import { formatBytes, formatRuPlural, formatTimestamp } from "./utils.js";
 import { store } from "./state.js";
 
 const FOCUSABLE_SELECTOR = [
@@ -125,6 +125,16 @@ export function openModal(modalEl) {
   let initialTarget = null;
   if (modalEl === els.scopeModal && els.scopeEditorTextarea) {
     initialTarget = els.scopeEditorTextarea;
+  } else if (modalEl === els.logsModal) {
+    const activeTab =
+      els.logsFilterBar && typeof els.logsFilterBar.querySelector === "function"
+        ? els.logsFilterBar.querySelector('[aria-selected="true"]')
+        : null;
+    initialTarget =
+      (activeTab && isElementVisibleForFocus(activeTab) ? activeTab : null) ||
+      els.logsStream ||
+      getFocusableElements(modalEl)[0] ||
+      null;
   } else {
     initialTarget = getFocusableElements(modalEl)[0] || null;
   }
@@ -159,7 +169,7 @@ export function updateScopeStats() {
   const text = els.scopeEditorTextarea.value || "";
   const bytes = new TextEncoder().encode(text).length;
   const lines = text ? text.split("\n").length : 0;
-  els.scopeEditorStats.textContent = `${formatBytes(bytes)} байт • ${lines} строк`;
+  els.scopeEditorStats.textContent = `${formatBytes(bytes)} байт • ${lines} ${formatRuPlural(lines, "строка", "строки", "строк")}`;
   if (els.scopeSaveBtn) {
     els.scopeSaveBtn.disabled = Boolean(store.inFlight.scopeSave) || !isScopeModalDirty();
   }
@@ -188,13 +198,21 @@ export function isMobileSidebarOpen() {
 export function syncSidebarAccessibility() {
   if (!els.sidebar) return;
   const isMobileViewport = Boolean(mobileMediaQuery && mobileMediaQuery.matches);
-  const isHiddenMobile = isMobileViewport && !els.sidebar.classList.contains("is-open");
+  const isMobileOpen = isMobileViewport && els.sidebar.classList.contains("is-open");
+  const isHiddenMobile = isMobileViewport && !isMobileOpen;
 
   els.sidebar.inert = isHiddenMobile;
   if (isHiddenMobile) {
     els.sidebar.setAttribute("aria-hidden", "true");
   } else {
     els.sidebar.removeAttribute("aria-hidden");
+  }
+  if (isMobileOpen) {
+    els.sidebar.setAttribute("role", "dialog");
+    els.sidebar.setAttribute("aria-modal", "true");
+  } else {
+    els.sidebar.removeAttribute("role");
+    els.sidebar.removeAttribute("aria-modal");
   }
   if (!isMobileViewport && els.sidebar.classList.contains("is-open")) {
     els.sidebar.classList.remove("is-open");
@@ -338,7 +356,8 @@ function renderLogEntriesFull(targetEl, items, autoScroll) {
   if (!items.length) {
     const empty = document.createElement("div");
     empty.className = "muted-empty";
-    empty.textContent = "Записей пока нет.";
+    empty.textContent =
+      "Записей пока нет. Здесь будут отображаться события контейнеров, сборки образа и сервера.";
     targetEl.appendChild(empty);
     return;
   }
