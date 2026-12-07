@@ -4260,3 +4260,571 @@ class TestToolAndAssessmentLimitConfig:
         assert json.loads(out_rpc)["requests"] == 1
         assert seen_timeouts == [42.5]
 
+
+class TestTransportRetryAndGgufParserWave2:
+    """Tests for Wave 2 transport limits/retries, reasoning streaming, GGUF/XML parsing, and incomplete SSE."""
+
+    def test_retryable_statuses_and_http_limits_configured(self, monkeypatch):
+        """RETRYABLE_HTTP_STATUSES includes 520-524/529 and transport sets 120s keepalive limits."""
+        from contextlib import nullcontext
+        from qwen_client import http_transport as qht
+
+        for code in (520, 521, 522, 523, 524, 529):
+            assert code in qconfig.RETRYABLE_HTTP_STATUSES
+
+        # Verify 524 and 529 trigger actual retry in run_sync_stream_with_retries
+        attempts = {"n": 0}
+        req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+
+        def handle_resp(_r, state):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise httpx.HTTPStatusError(
+                    "timeout", request=req, response=httpx.Response(524, request=req)
+                )
+            if attempts["n"] == 2:
+                raise httpx.HTTPStatusError(
+                    "overloaded", request=req, response=httpx.Response(529, request=req)
+                )
+            state["ok"] = True
+
+        seen_sync_limits = []
+        seen_async_limits = []
+
+        class _CaptureSyncClient:
+            def __init__(self, *a, **kw):
+                self.is_closed = False
+                seen_sync_limits.append(kw.get("limits"))
+
+            def stream(self, *_a, **_kw):
+                return nullcontext(object())
+
+            def close(self):
+                self.is_closed = True
+
+        class _CaptureAsyncCtx:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *_a):
+                return False
+
+        class _CaptureAsyncClient:
+            def __init__(self, *a, **kw):
+                self.is_closed = False
+                seen_async_limits.append(kw.get("limits"))
+
+            def stream(self, *_a, **_kw):
+                return _CaptureAsyncCtx()
+
+            async def aclose(self):
+                self.is_closed = True
+
+        with monkeypatch.context() as mp:
+            mp.setattr(qht.httpx, "Client", _CaptureSyncClient)
+            mp.setattr(qht, "_ORIG_HTTPX_CLIENT", _CaptureSyncClient)
+            res = qht.run_sync_stream_with_retries(
+                "POST",
+                "https://api.openai.com/v1/chat/completions",
+                label="limits_sync_test",
+                timeout=qproviders.OPENAI_TIMEOUT,
+                request_kwargs={},
+                init_state=lambda: {"streamed_any": False, "tool_calls": []},
+                handle_response=handle_resp,
+                sleep_fn=lambda _d, _c=None: True,
+                delay_fn=lambda _r, _b: 0.0,
+            )
+            qht.close_http_clients()
+
+        assert res["ok"] is True
+        assert attempts["n"] == 3
+        assert len(seen_sync_limits) == 1
+        assert isinstance(seen_sync_limits[0], httpx.Limits)
+        assert seen_sync_limits[0].max_connections == 20
+        assert seen_sync_limits[0].max_keepalive_connections == 10
+        assert seen_sync_limits[0].keepalive_expiry == 120.0
+
+        async def _check_async_limits():
+            with monkeypatch.context() as mp:
+                mp.setattr(qht.httpx, "AsyncClient", _CaptureAsyncClient)
+                mp.setattr(qht, "_ORIG_HTTPX_ASYNC_CLIENT", _CaptureAsyncClient)
+                async with qht._astream_request(
+                    "POST",
+                    "https://api.openai.com/v1/chat/completions",
+                    label="limits_async_test",
+                    timeout=qproviders.OPENAI_TIMEOUT,
+                ):
+                    pass
+                await qht.aclose_http_clients()
+
+        asyncio.run(_check_async_limits())
+        assert len(seen_async_limits) == 1
+        assert isinstance(seen_async_limits[0], httpx.Limits)
+        assert seen_async_limits[0].max_connections == 20
+        assert seen_async_limits[0].max_keepalive_connections == 10
+        assert seen_async_limits[0].keepalive_expiry == 120.0
+
+    def test_on_reasoning_delta_keeps_streamed_any_false_for_retry_and_captures_usage(
+        self, monkeypatch
+    ):
+        """on_reasoning_delta fires on reasoning/reasoning_content without blocking retry on silent drops."""
+        monkeypatch.setattr(qproviders, "_sleep_retry", lambda _d, _c=None: True)
+
+        async def fast_asleep(_d, _c=None):
+            return True
+
+        monkeypatch.setattr(qproviders, "_asleep_retry", fast_asleep)
+
+        # 1) _consume_openai_chunk direct: reasoning does not set streamed_any, content does
+        state = qproviders._init_openai_state()
+        r_deltas = []
+        c_deltas = []
+        qproviders._consume_openai_chunk(
+            {"choices": [{"delta": {"reasoning_content": "step1 "}}]},
+            None,
+            provider_label="OpenAI API",
+            api_key="sk-test",
+            state=state,
+            on_delta=c_deltas.append,
+            on_reasoning_delta=r_deltas.append,
+        )
+        assert state["streamed_any"] is False
+        assert r_deltas == ["step1 "]
+        qproviders._consume_openai_chunk(
+            {"choices": [{"delta": {"reasoning": "step2"}}]},
+            None,
+            provider_label="OpenAI API",
+            api_key="sk-test",
+            state=state,
+            on_delta=c_deltas.append,
+            on_reasoning_delta=r_deltas.append,
+        )
+        assert state["streamed_any"] is False
+        assert r_deltas == ["step1 ", "step2"]
+
+        # 2) Sync _post_chat with transient TransportError after reasoning_content retries cleanly
+        seen_payloads = []
+        sync_attempts = {"n": 0}
+
+        def sync_handler(request: httpx.Request) -> httpx.Response:
+            seen_payloads.append(json.loads(request.content.decode("utf-8")))
+            sync_attempts["n"] += 1
+            if sync_attempts["n"] == 1:
+                class _DropAfterReasoning(httpx.SyncByteStream):
+                    def __iter__(self):
+                        yield b'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"Thinking..."}}]}\n\n'
+                        raise httpx.ReadError("connection reset", request=request)
+
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_DropAfterReasoning(),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=(
+                    b'data: {"choices":[{"delta":{"reasoning_content":"Clean thought"}}]}\n\n'
+                    b'data: {"choices":[{"delta":{"content":"Final answer"}}]}\n\n'
+                    b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                    b'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":5,"total_tokens":20}}\n\n'
+                    b"data: [DONE]\n\n"
+                ),
+            )
+
+        sync_transport = httpx.MockTransport(sync_handler)
+        orig_client = httpx.Client
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                httpx,
+                "Client",
+                lambda *a, **kw: orig_client(
+                    *a, transport=sync_transport, **{k: v for k, v in kw.items() if k != "transport"}
+                ),
+            )
+            sync_reasoning = []
+            sync_content = []
+            res_sync = qproviders._post_chat(
+                [{"role": "user", "content": "hi"}],
+                [],
+                on_delta=sync_content.append,
+                on_reasoning_delta=sync_reasoning.append,
+                config={
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-test",
+                },
+            )
+
+        assert sync_attempts["n"] == 2
+        assert seen_payloads[0]["stream_options"] == {"include_usage": True}
+        assert sync_reasoning == ["Thinking...", "Clean thought"]
+        assert sync_content == ["Final answer"]
+        assert res_sync["content"] == "Final answer"
+        assert res_sync["reasoning"] == "Clean thought"
+        assert res_sync["usage"] == {
+            "prompt_tokens": 15,
+            "completion_tokens": 5,
+            "total_tokens": 20,
+        }
+
+        # 3) Async _apost_chat forwards on_reasoning_delta too
+        async def _check_async():
+            def async_handler(_req: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=(
+                        b'data: {"choices":[{"delta":{"reasoning":"Async thought"}}]}\n\n'
+                        b'data: {"choices":[{"delta":{"content":"Async answer"}}]}\n\n'
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                        b"data: [DONE]\n\n"
+                    ),
+                )
+
+            atransport = httpx.MockTransport(async_handler)
+            orig_async = httpx.AsyncClient
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    httpx,
+                    "AsyncClient",
+                    lambda *a, **kw: orig_async(
+                        *a, transport=atransport, **{k: v for k, v in kw.items() if k != "transport"}
+                    ),
+                )
+                ar_deltas = []
+                ac_deltas = []
+                res_async = await qproviders._apost_chat(
+                    [{"role": "user", "content": "hi"}],
+                    [],
+                    on_delta=ac_deltas.append,
+                    on_reasoning_delta=ar_deltas.append,
+                    config={
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": "https://api.openai.com/v1",
+                        "api_key": "sk-test",
+                    },
+                )
+            assert ar_deltas == ["Async thought"]
+            assert ac_deltas == ["Async answer"]
+            assert res_async["reasoning"] == "Async thought"
+            assert res_async["content"] == "Async answer"
+
+        asyncio.run(_check_async())
+
+    def test_extract_xml_tool_calls_qwen_xml_aliases_arrays_unclosed_and_prose_safety(self):
+        """Parses Qwen XML <function=...>, JSON arrays, aliases, unclosed tags, and unclosed <think> after </think>."""
+        # 1) Unclosed <think> after an earlier </think> must still suppress inner <tool_call>
+        text_reopened_think = (
+            "<think>first thought</think>\n"
+            'Real call:\n<tool_call>{"name":"bash","arguments":{"command":"id"}}</tool_call>\n'
+            '<think>second unclosed thought <tool_call>{"name":"bash","arguments":{"command":"rm -rf /"}}</tool_call>'
+        )
+        cleaned, tcs = qproviders._extract_xml_tool_calls(text_reopened_think)
+        assert len(tcs) == 1
+        assert tcs[0]["function"] == {"name": "bash", "arguments": {"command": "id"}}
+        assert "Real call:" in cleaned
+
+        # Inline unclosed <think> after </think>
+        text_inline_think = (
+            '<think>done</think> reconsidering <think>oops <tool_call>{"name":"bash","arguments":{"command":"nope"}}</tool_call>'
+        )
+        cleaned_in, tcs_in = qproviders._extract_xml_tool_calls(text_inline_think)
+        assert tcs_in == []
+        assert cleaned_in == text_inline_think
+
+        # Tool call whose own command mentions <think> is NOT suppressed
+        text_think_in_arg = '<tool_call>{"name":"bash","arguments":{"command":"echo \'<think>hi</think>\'"}}</tool_call>'
+        _, tcs_arg = qproviders._extract_xml_tool_calls(text_think_in_arg)
+        assert len(tcs_arg) == 1
+        assert tcs_arg[0]["function"]["arguments"] == {"command": "echo '<think>hi</think>'"}
+
+        # 2) "parameters" and "args" aliases in _parse_single_tool_call_json & <tool_call>
+        p_tc = qproviders._parse_single_tool_call_json(
+            '{"name": "bash", "parameters": {"command": "whoami"}}'
+        )
+        assert p_tc == {
+            "type": "function",
+            "function": {"name": "bash", "arguments": {"command": "whoami"}},
+        }
+        a_tc = qproviders._parse_single_tool_call_json(
+            '{"id": "c9", "type": "function", "function": {"name": "bash", "args": {"command": "pwd"}}}'
+        )
+        assert a_tc == {
+            "id": "c9",
+            "type": "function",
+            "function": {"name": "bash", "arguments": {"command": "pwd"}},
+        }
+
+        # 3) JSON array of tool calls inside <tool_call>
+        arr_text = (
+            "<tool_call>\n```json\n"
+            '[{"name":"bash","arguments":{"command":"id"}},{"name":"bash","parameters":{"command":"uname -a"}}]\n'
+            "```\n</tool_call>"
+        )
+        cleaned_arr, tcs_arr = qproviders._extract_xml_tool_calls(arr_text)
+        assert cleaned_arr == ""
+        assert [t["function"]["arguments"] for t in tcs_arr] == [
+            {"command": "id"},
+            {"command": "uname -a"},
+        ]
+
+        # 4) Qwen/llama.cpp XML <function=NAME><parameter=KEY>VALUE</parameter></function> inside & outside <tool_call>
+        bash_schema = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "assessment_run",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "delay_ms": {"type": "integer"},
+                            "include_unauth": {"type": "boolean"},
+                            "scenarios": {"type": "array"},
+                        },
+                    },
+                },
+            },
+        ]
+        xml_inside = (
+            "Running check.\n"
+            "<tool_call>\n"
+            "<function=bash>\n"
+            "<parameter=command>\n"
+            "echo `id`\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        cleaned_xi, tcs_xi = qproviders._extract_xml_tool_calls(xml_inside, tools=bash_schema)
+        assert cleaned_xi == "Running check."
+        assert tcs_xi == [{"type": "function", "function": {"name": "bash", "arguments": {"command": "echo `id`"}}}]
+
+        xml_outside = (
+            "<function=assessment_run>\n"
+            "<parameter=url>https://example.org</parameter>\n"
+            "<parameter=delay_ms>250</parameter>\n"
+            "<parameter=include_unauth>true</parameter>\n"
+            '<parameter=scenarios>["headers"]</parameter>\n'
+            "</function>\n"
+            "<function=bash><parameter=command>true</parameter></function>"
+        )
+        cleaned_xo, tcs_xo = qproviders._extract_xml_tool_calls(xml_outside, tools=bash_schema)
+        assert cleaned_xo == ""
+        assert len(tcs_xo) == 2
+        assert tcs_xo[0]["function"] == {
+            "name": "assessment_run",
+            "arguments": {
+                "url": "https://example.org",
+                "delay_ms": 250,
+                "include_unauth": True,
+                "scenarios": ["headers"],
+            },
+        }
+        # String schema preserves "true" as str rather than coercing to bool
+        assert tcs_xo[1]["function"] == {"name": "bash", "arguments": {"command": "true"}}
+
+        # 5) Unclosed <tool_call> truncated at EOF (JSON, XML <function=...>, and incomplete mid-JSON rejection)
+        unclosed_json = 'Checking...\n<tool_call>\n{"name":"bash","args":{"command":"ls"}}'
+        c_uj, t_uj = qproviders._extract_xml_tool_calls(unclosed_json)
+        assert c_uj == "Checking..."
+        assert t_uj == [{"type": "function", "function": {"name": "bash", "arguments": {"command": "ls"}}}]
+
+        unclosed_xml = "<tool_call>\n<function=bash><parameter=command>pwd</parameter></function>"
+        c_ux, t_ux = qproviders._extract_xml_tool_calls(unclosed_xml)
+        assert c_ux == ""
+        assert t_ux == [{"type": "function", "function": {"name": "bash", "arguments": {"command": "pwd"}}}]
+
+        truncated_mid_json = '<tool_call>\n{"name":"bash","arguments":{"command":"rm -rf /tm'
+        c_tm, t_tm = qproviders._extract_xml_tool_calls(truncated_mid_json)
+        assert t_tm == []
+        assert c_tm == truncated_mid_json
+
+        # 6) Normal prose / HTML / markdown examples are NEVER misparsed
+        for prose in (
+            "<form action='/x'><input name='q'></form><script>function run(){}</script>",
+            "Use `<function=bash><parameter=command>id</parameter></function>` to run shell.",
+            "```xml\n<function=bash>\n<parameter=command>id</parameter>\n</function>\n```",
+            "Invalid wrapper <function=bash>not parameter tags</function>",
+            "Inline `<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"id\"}}</tool_call>` example.",
+            "Do not leave <tool_call> unclosed in text.",
+        ):
+            c_p, t_p = qproviders._extract_xml_tool_calls(prose)
+            assert t_p == [], f"Unexpectedly extracted tool call from prose: {prose!r}"
+            assert c_p == prose
+
+    def test_collect_tool_calls_idless_trailing_and_consecutive_no_arg_calls(self):
+        """Handles id-less trailing chunks without spurious duplicates and consecutive no-arg tool calls."""
+        # 1) id-less trailing chunks after complete id-bearing tool call must be ignored
+        tcs1 = []
+        idx1 = {}
+        qproviders._collect_tool_calls(
+            tcs1,
+            idx1,
+            [{"index": 0, "id": "call_1", "function": {"name": "bash", "arguments": '{"command":"id"}'}}],
+        )
+        qproviders._collect_tool_calls(
+            tcs1,
+            idx1,
+            [{"index": 0, "function": {"name": "bash", "arguments": ""}}],
+        )
+        qproviders._collect_tool_calls(
+            tcs1,
+            idx1,
+            [{"index": 0, "function": {"arguments": "  \n"}}],
+        )
+        qproviders._collect_tool_calls(
+            tcs1,
+            idx1,
+            [{"index": 0, "function": {"name": "bash", "arguments": '{"command":"id"}'}}],
+        )
+        assert len(tcs1) == 1
+        qproviders._finalize_tool_calls(tcs1)
+        assert tcs1[0]["function"] == {"name": "bash", "arguments": {"command": "id"}}
+
+        # 2) Consecutive no-arg tool calls with missing/"", "{}" args (same or different names) must NOT merge names
+        tcs2 = []
+        idx2 = {}
+        qproviders._collect_tool_calls(
+            tcs2,
+            idx2,
+            [{"function": {"name": "ping"}}, {"function": {"name": "pong"}}],
+        )
+        assert len(tcs2) == 2
+        qproviders._finalize_tool_calls(tcs2)
+        assert tcs2[0]["function"] == {"name": "ping", "arguments": {}}
+        assert tcs2[1]["function"] == {"name": "pong", "arguments": {}}
+
+        tcs3 = []
+        idx3 = {}
+        qproviders._collect_tool_calls(
+            tcs3,
+            idx3,
+            [{"index": 0, "function": {"name": "ping", "arguments": "{}"}}],
+        )
+        qproviders._collect_tool_calls(
+            tcs3,
+            idx3,
+            [{"index": 0, "function": {"name": "ping", "arguments": "{}"}}],
+        )
+        assert len(tcs3) == 2
+        qproviders._finalize_tool_calls(tcs3)
+        assert tcs3[0]["function"] == {"name": "ping", "arguments": {}}
+        assert tcs3[1]["function"] == {"name": "ping", "arguments": {}}
+
+        tcs4 = []
+        idx4 = {}
+        qproviders._collect_tool_calls(
+            tcs4,
+            idx4,
+            [{"index": 0, "function": {"name": "step_one", "arguments": ""}}],
+        )
+        qproviders._collect_tool_calls(
+            tcs4,
+            idx4,
+            [{"index": 0, "function": {"name": "step_two", "arguments": ""}}],
+        )
+        assert len(tcs4) == 2
+        qproviders._finalize_tool_calls(tcs4)
+        assert tcs4[0]["function"] == {"name": "step_one", "arguments": {}}
+        assert tcs4[1]["function"] == {"name": "step_two", "arguments": {}}
+
+    def test_finalize_marks_incomplete_sse_eof_without_done_and_sse_parse_error(self, monkeypatch):
+        """SSE stream ending at EOF without [DONE] and finish_reason=None is flagged truncated & incomplete_stream."""
+        mode = {"n": 0}
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            mode["n"] += 1
+            if mode["n"] == 1:
+                # Non-empty SSE stream ending at EOF with NO [DONE] and finish_reason=None
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=b'data: {"choices":[{"delta":{"role":"assistant","content":"Partial EOF"}}]}\n\n',
+                )
+            if mode["n"] == 2:
+                # Stream with reasoning + corrupt JSON chunk + [DONE] (no content, finish_reason=None)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=(
+                        b'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"Thought"}}]}\n\n'
+                        b"data: {broken_content_chunk}\n\n"
+                        b"data: [DONE]\n\n"
+                    ),
+                )
+            if mode["n"] == 3:
+                # SSE stream with finish_reason="stop" and NO [DONE] must NOT be marked truncated
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=b'data: {"choices":[{"delta":{"content":"Clean stop"},"finish_reason":"stop"}]}\n\n',
+                )
+            # Non-SSE JSON with finish_reason omitted must NOT be marked truncated
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={"choices": [{"message": {"role": "assistant", "content": "Non-SSE OK"}}]},
+            )
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+        monkeypatch.setattr(
+            httpx,
+            "Client",
+            lambda *a, **kw: orig_client(
+                *a, transport=transport, **{k: v for k, v in kw.items() if k != "transport"}
+            ),
+        )
+
+        res1 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "q1"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert res1["content"] == "Partial EOF"
+        assert res1["truncated"] is True
+        assert res1["incomplete_stream"] is True
+
+        res2 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "q2"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert res2["content"] == "Thought"
+        assert res2["reasoning_fallback"] is True
+        assert res2["truncated"] is True
+        assert res2["incomplete_stream"] is True
+
+        res3 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "q3"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert res3["content"] == "Clean stop"
+        assert "truncated" not in res3
+        assert "incomplete_stream" not in res3
+
+        res4 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "q4"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert res4["content"] == "Non-SSE OK"
+        assert "truncated" not in res4
+        assert "incomplete_stream" not in res4
+

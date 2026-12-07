@@ -27,6 +27,11 @@ _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _ORIG_TIME_SLEEP = time.sleep
 
 _ERROR_BODY_MAX_BYTES = 65536
+_DEFAULT_HTTP_LIMITS = httpx.Limits(
+    max_connections=20,
+    max_keepalive_connections=10,
+    keepalive_expiry=120.0,
+)
 
 _CLIENT_LOCK = threading.Lock()
 _HTTP_CLIENTS: dict[tuple, httpx.Client] = {}
@@ -75,12 +80,16 @@ def _stream_request(
         return httpx.stream(method, url, timeout=timeout, **kwargs)
     if httpx.Client is not _ORIG_HTTPX_CLIENT:
         trust_env = kwargs.pop("trust_env", False)
-        client = httpx.Client(trust_env=trust_env, timeout=timeout)
+        client = httpx.Client(
+            trust_env=trust_env, timeout=timeout, limits=_DEFAULT_HTTP_LIMITS
+        )
         return _OwnedClientStream(client, method, url, **kwargs)
 
     trust_env = kwargs.pop("trust_env", False)
     if trust_env:
-        client = httpx.Client(trust_env=True, timeout=timeout)
+        client = httpx.Client(
+            trust_env=True, timeout=timeout, limits=_DEFAULT_HTTP_LIMITS
+        )
         return _OwnedClientStream(client, method, url, **kwargs)
 
     key = _timeout_key(label, timeout)
@@ -89,7 +98,9 @@ def _stream_request(
         stale_clients = _pop_stale_cert_clients(_HTTP_CLIENTS, key)
         client = _HTTP_CLIENTS.get(key)
         if client is None or client.is_closed:
-            client = httpx.Client(trust_env=False, timeout=timeout)
+            client = httpx.Client(
+                trust_env=False, timeout=timeout, limits=_DEFAULT_HTTP_LIMITS
+            )
             _HTTP_CLIENTS[key] = client
     for old in stale_clients:
         try:
@@ -126,7 +137,9 @@ def _astream_request(
     """Open an async httpx streaming request, pooling per-loop AsyncClients."""
     trust_env = kwargs.pop("trust_env", False)
     if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT or trust_env:
-        client = httpx.AsyncClient(trust_env=trust_env, timeout=timeout)
+        client = httpx.AsyncClient(
+            trust_env=trust_env, timeout=timeout, limits=_DEFAULT_HTTP_LIMITS
+        )
         return _OwnedAsyncClientStream(client, method, url, **kwargs)
 
     loop = asyncio.get_running_loop()
@@ -139,7 +152,9 @@ def _astream_request(
         stale_clients = _pop_stale_cert_clients(pool, key)
         client = pool.get(key)
         if client is None or client.is_closed:
-            client = httpx.AsyncClient(trust_env=False, timeout=timeout)
+            client = httpx.AsyncClient(
+                trust_env=False, timeout=timeout, limits=_DEFAULT_HTTP_LIMITS
+            )
             pool[key] = client
     stream_ctx = client.stream(method, url, **kwargs)
     if stale_clients:
