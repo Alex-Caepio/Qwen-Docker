@@ -117,12 +117,14 @@ def _effective_limits(
     if raw_limit >= 100000:
         effective_byte_limit = max(1024, raw_limit - tools_bytes)
         out_reserve = max(0, int(max_tokens)) if max_tokens is not None else DEFAULT_CLOUD_MAX_TOKENS
-        cloud_token_cap = max(4096, 120000 - out_reserve - tools_tokens)
+        cloud_window = max(120000, raw_limit // 2)
+        cloud_token_cap = max(4096, cloud_window - out_reserve - tools_tokens)
         default_cloud_tok = max(1024, (effective_byte_limit * 9) // 10)
+        token_ceiling = max(105000, raw_limit // 3)
         if token_limit is not None:
             effective_token_limit = max(64, int(token_limit) - tools_tokens)
         else:
-            effective_token_limit = min(105000, cloud_token_cap, default_cloud_tok)
+            effective_token_limit = min(token_ceiling, cloud_token_cap, default_cloud_tok)
         return effective_byte_limit, effective_token_limit
 
     extra_tools_overhead = max(0, tools_bytes - 8192)

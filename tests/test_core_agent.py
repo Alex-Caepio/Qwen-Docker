@@ -189,7 +189,9 @@ class TestHistoryAndRecovery:
         tight_limit = 14000
         huge_scope = "Allow: https://example.com/api/v1\n" * 500
         assert len(huge_scope.encode("utf-8")) > tight_limit
-        assert qconfig.HISTORY_LIMIT == qconfig.DEFAULT_CLOUD_HISTORY_LIMIT == 240000
+        assert qconfig.HISTORY_LIMIT == qconfig.DEFAULT_CLOUD_HISTORY_LIMIT == 768000
+        assert qconfig.MAX_TOOL_STEPS == qconfig.DEFAULT_CLOUD_MAX_TOOL_STEPS == 300
+        assert qconfig.DEFAULT_CLOUD_MAX_TOKENS == 16384
         monkeypatch.setattr(client, "_read_scope", lambda: huge_scope)
         emitted = []
         monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
@@ -2216,6 +2218,15 @@ class TestWave1Hardening:
         assert b_def < 240000
         assert t_def <= 120000 - 32768
 
+        # Scaled cloud default (768000) scales past 105000 (~256k tokens) instead of staying capped at 105000
+        b_scaled, t_scaled = qhistory._effective_limits(768000, max_tokens=16384)
+        assert b_scaled == 768000
+        assert t_scaled == 256000
+        b_scaled_tools, t_scaled_tools = qhistory._effective_limits(768000, tools=big_tools, max_tokens=16384)
+        assert b_scaled_tools < 768000
+        assert t_scaled_tools > 105000
+        assert t_scaled_tools == 256000
+
         # _format_openai_messages never emits empty tool_call_id
         msgs = [
             {"role": "user", "content": "go"},
@@ -3747,18 +3758,19 @@ class TestGgufAndReasoningRobustness:
     """Tests for long-thinking timeouts, Qwen/GGUF temperature, <think> cleanup, overflow recovery, and GGUF parsing."""
 
     def test_timeout_defaults_and_model_temperature_selection(self, monkeypatch):
-        """OPENAI_TIMEOUT uses 600s read timeout, honors overrides, and avoids greedy 0.0 for Qwen/GGUF models."""
+        """OPENAI_TIMEOUT uses 1800s read timeout, honors overrides, and avoids greedy 0.0 for Qwen/GGUF models."""
         assert qconfig.OPENAI_TIMEOUT.connect == 20.0
-        assert qconfig.OPENAI_TIMEOUT.read == 600.0
+        assert qconfig.OPENAI_TIMEOUT.read == 1800.0
         assert qconfig.OPENAI_TIMEOUT.write == 30.0
         assert qconfig.OPENAI_TIMEOUT.pool == 20.0
 
         monkeypatch.delenv("LLM_TIMEOUT", raising=False)
         monkeypatch.delenv("LLM_READ_TIMEOUT", raising=False)
         monkeypatch.delenv("LLM_TEMPERATURE", raising=False)
+        monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
 
         default_to = qproviders._resolve_provider_timeout("OPENAI_TIMEOUT", qproviders.OPENAI_TIMEOUT)
-        assert default_to.read == 600.0
+        assert default_to.read == 1800.0
 
         monkeypatch.setenv("LLM_READ_TIMEOUT", "900")
         assert qproviders._resolve_provider_timeout("OPENAI_TIMEOUT", qproviders.OPENAI_TIMEOUT).read == 900.0
@@ -3779,6 +3791,7 @@ class TestGgufAndReasoningRobustness:
                 api_key="sk-test",
             )
             assert payload["temperature"] == 0.6
+            assert payload["max_tokens"] == 16384
 
         _, _, _, gpt_payload, _ = qproviders._prepare_openai_request(
             [{"role": "user", "content": "hi"}],

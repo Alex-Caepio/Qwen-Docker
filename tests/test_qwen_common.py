@@ -85,8 +85,9 @@ class TestProviderResolution:
 
     def test_history_limit_and_max_tool_steps_defaults_and_env(self):
         """HISTORY_LIMIT and MAX_TOOL_STEPS use cloud defaults and LLM_HISTORY_LIMIT is honored."""
-        assert qwen_common.HISTORY_LIMIT == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT == 240000
-        assert qwen_common.MAX_TOOL_STEPS == qwen_common.DEFAULT_CLOUD_MAX_TOOL_STEPS == 120
+        assert qwen_common.HISTORY_LIMIT == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT == 768000
+        assert qwen_common.MAX_TOOL_STEPS == qwen_common.DEFAULT_CLOUD_MAX_TOOL_STEPS == 300
+        assert qwen_common.DEFAULT_CLOUD_MAX_TOKENS == 16384
         assert (
             qwen_common.history_limit_for_provider("aimlapi", env={})
             == qwen_common.DEFAULT_CLOUD_HISTORY_LIMIT
@@ -111,9 +112,10 @@ class TestProviderResolution:
         assert default_cfg["base_url"] == qwen_common.DEFAULT_AIMLAPI_URL
         assert default_cfg["api_key"] == ""
         assert default_cfg["api_key_source"] == "none"
-        assert default_cfg["history_limit"] == 240000
+        assert default_cfg["history_limit"] == 768000
         assert default_cfg["token_limit"] is None
-        assert default_cfg["max_steps"] == 120
+        assert default_cfg["max_steps"] == 300
+        assert default_cfg["max_tokens"] == 16384
         assert "num_ctx" not in default_cfg
         assert "num_predict" not in default_cfg
 

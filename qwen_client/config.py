@@ -51,7 +51,7 @@ FLAGS = _STORE_TRUE_FLAGS + ["bypass-permissions", "no-bypass"]
 TOOL_CALL_TIMEOUT = 150.0
 MCP_STARTUP_TIMEOUT = 30.0
 TOOL_OUTPUT_MAX_CHARS = 4000
-OPENAI_TIMEOUT = httpx.Timeout(connect=20.0, read=600.0, write=30.0, pool=20.0)
+OPENAI_TIMEOUT = httpx.Timeout(connect=20.0, read=1800.0, write=30.0, pool=20.0)
 RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 HISTORY_COMPACT_PREFIX = "[сокращено из-за лимита истории]\n"
 SYSTEM_PROMPT_PREFIX = (
