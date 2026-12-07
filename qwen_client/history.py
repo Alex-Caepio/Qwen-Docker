@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import math
 import re
 
 from qwen_common import DEFAULT_CLOUD_MAX_TOKENS, decode_utf8_bounded
@@ -102,17 +103,32 @@ def _estimate_tools_tokens(tools_or_registry) -> int:
         return 0
 
 
+def _normalize_token_scale(token_scale: float | None) -> float:
+    """Clamp calibrated token multiplier to [1.0, 5.0] for safe budget tightening."""
+    if token_scale is None or isinstance(token_scale, bool):
+        return 1.0
+    try:
+        val = float(token_scale)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(val) or val <= 1.0:
+        return 1.0
+    return min(5.0, val)
+
+
 def _effective_limits(
     history_limit: int,
     *,
     tools=None,
     token_limit: int | None = None,
     max_tokens: int | None = None,
+    token_scale: float = 1.0,
 ) -> tuple[int, int]:
-    """Return (effective_byte_limit, effective_token_limit) accounting for tool schemas and max_tokens."""
+    """Return (effective_byte_limit, effective_token_limit) accounting for tool schemas, max_tokens, and calibration."""
     tools_bytes = _estimate_tools_bytes(tools)
     tools_tokens = _estimate_tools_tokens(tools)
     raw_limit = int(history_limit)
+    scale = _normalize_token_scale(token_scale)
 
     if raw_limit >= 100000:
         effective_byte_limit = max(1024, raw_limit - tools_bytes)
@@ -122,21 +138,29 @@ def _effective_limits(
         default_cloud_tok = max(1024, (effective_byte_limit * 9) // 10)
         token_ceiling = max(105000, raw_limit // 3)
         if token_limit is not None:
-            effective_token_limit = max(64, int(token_limit) - tools_tokens)
+            scaled_limit = max(64, int(int(token_limit) / scale)) if scale > 1.0 else int(token_limit)
+            effective_token_limit = max(64, scaled_limit - tools_tokens)
         else:
-            effective_token_limit = min(token_ceiling, cloud_token_cap, default_cloud_tok)
+            base_token_limit = min(token_ceiling, cloud_token_cap, default_cloud_tok)
+            effective_token_limit = (
+                max(64, int(base_token_limit / scale)) if scale > 1.0 else base_token_limit
+            )
         return effective_byte_limit, effective_token_limit
 
     extra_tools_overhead = max(0, tools_bytes - 8192)
     effective_byte_limit = max(1024, raw_limit - extra_tools_overhead)
     if token_limit is not None:
-        effective_token_limit = max(64, int(token_limit) - tools_tokens)
+        scaled_limit = max(64, int(int(token_limit) / scale)) if scale > 1.0 else int(token_limit)
+        effective_token_limit = max(64, scaled_limit - tools_tokens)
     else:
         extra_tools_tokens = max(0, tools_tokens - 2048)
         out_reserve = max(0, int(max_tokens)) if max_tokens is not None else 0
-        effective_token_limit = max(
+        base_token_limit = max(
             512,
             (effective_byte_limit * 9) // 10 - extra_tools_tokens - out_reserve,
+        )
+        effective_token_limit = (
+            max(64, int(base_token_limit / scale)) if scale > 1.0 else base_token_limit
         )
     return effective_byte_limit, effective_token_limit
 
@@ -206,6 +230,149 @@ def _find_last_user_idx(h: list) -> int | None:
     return None
 
 
+def _shrink_message_content(
+    msg: dict,
+    *,
+    min_bytes: int,
+    keep_bytes: int,
+    force_recompact: bool = False,
+) -> bool:
+    """Compact msg['content'] with HISTORY_COMPACT_PREFIX when over min_bytes, shrinking strictly."""
+    content = msg.get("content")
+    if not isinstance(content, str):
+        return False
+    already = content.startswith(HISTORY_COMPACT_PREFIX)
+    if already and not force_recompact:
+        return False
+    cur_bytes = _utf8_len(content)
+    if cur_bytes <= min_bytes:
+        return False
+    raw = content[len(HISTORY_COMPACT_PREFIX) :] if already else content
+    compacted = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(raw, keep_bytes)
+    if _utf8_len(compacted) >= cur_bytes:
+        return False
+    msg["content"] = compacted
+    return True
+
+
+def _unwrap_compacted_args(args) -> tuple[str | None, bool, bool]:
+    """Return (raw_text, was_dict, already_compacted) for tool_calls[*].function.arguments."""
+    if isinstance(args, dict):
+        marker = args.get("_compacted")
+        if isinstance(marker, str) and marker.startswith(HISTORY_COMPACT_PREFIX):
+            return marker[len(HISTORY_COMPACT_PREFIX) :], True, True
+        return json.dumps(args, ensure_ascii=False), True, False
+    if isinstance(args, str):
+        stripped = args.strip()
+        if stripped.startswith("{") and '"_compacted"' in stripped[:40]:
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                marker = parsed.get("_compacted")
+                if isinstance(marker, str) and marker.startswith(HISTORY_COMPACT_PREFIX):
+                    return marker[len(HISTORY_COMPACT_PREFIX) :], False, True
+        if args.startswith(HISTORY_COMPACT_PREFIX):
+            return args[len(HISTORY_COMPACT_PREFIX) :], False, True
+        return args, False, False
+    return None, False, False
+
+
+def _compact_assistant_tool_call_args(
+    msg: dict,
+    *,
+    min_bytes: int,
+    keep_bytes: int,
+    force_recompact: bool = False,
+    collapse_to_empty: bool = False,
+) -> bool:
+    """Shrink oversized tool_calls[*].function.arguments while preserving valid JSON shape."""
+    tcs = msg.get("tool_calls")
+    if not isinstance(tcs, list) or not tcs:
+        return False
+    changed = False
+    for tc in tcs:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            continue
+        args = fn.get("arguments")
+        raw_text, was_dict, already_compacted = _unwrap_compacted_args(args)
+        if raw_text is None:
+            continue
+        if already_compacted and not force_recompact and not collapse_to_empty:
+            continue
+        cur_bytes = _utf8_len(json.dumps(args, ensure_ascii=False)) if was_dict else _utf8_len(args)
+        if cur_bytes <= min_bytes:
+            continue
+        if collapse_to_empty:
+            new_val = {} if was_dict else "{}"
+        else:
+            compacted = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(raw_text, keep_bytes)
+            new_val = (
+                {"_compacted": compacted}
+                if was_dict
+                else json.dumps({"_compacted": compacted}, ensure_ascii=False)
+            )
+        new_bytes = _utf8_len(json.dumps(new_val, ensure_ascii=False)) if was_dict else _utf8_len(new_val)
+        if new_bytes < cur_bytes:
+            fn["arguments"] = new_val
+            changed = True
+    return changed
+
+
+def _progressive_shrink_index(
+    h: list,
+    tracker: _IncrementalHistoryBudget,
+    idx: int,
+    effective_limit: int,
+    effective_token_limit: int,
+    *,
+    keep_steps: tuple[int, ...] = (2400, 1200, 600, 300, 150, 60, 20),
+    shrink_args: bool = False,
+    allow_empty_args: bool = False,
+) -> bool:
+    """Progressively shrink h[idx] content and/or tool_call arguments until within budget."""
+    msg = h[idx]
+    if not isinstance(msg, dict):
+        return False
+    changed = False
+    for keep in keep_steps:
+        if not tracker.over_budget(effective_limit, effective_token_limit):
+            return changed
+        min_b = max(keep + 80, 100)
+        did_c = _shrink_message_content(
+            msg, min_bytes=min_b, keep_bytes=keep, force_recompact=True
+        )
+        did_a = (
+            _compact_assistant_tool_call_args(
+                msg, min_bytes=min_b, keep_bytes=keep, force_recompact=True
+            )
+            if shrink_args and msg.get("role") == "assistant"
+            else False
+        )
+        if did_c or did_a:
+            tracker.update(idx, msg)
+            changed = True
+    if (
+        allow_empty_args
+        and msg.get("role") == "assistant"
+        and tracker.over_budget(effective_limit, effective_token_limit)
+        and _compact_assistant_tool_call_args(
+            msg,
+            min_bytes=2,
+            keep_bytes=0,
+            force_recompact=True,
+            collapse_to_empty=True,
+        )
+    ):
+        tracker.update(idx, msg)
+        changed = True
+    return changed
+
+
 def _compact_history_if_needed(
     h,
     history_limit: int,
@@ -213,13 +380,18 @@ def _compact_history_if_needed(
     tools=None,
     token_limit: int | None = None,
     max_tokens: int | None = None,
+    token_scale: float = 1.0,
 ):
     """Compact older messages oldest-first when history exceeds byte or token budget."""
     if not h:
         return h
 
     effective_limit, effective_token_limit = _effective_limits(
-        history_limit, tools=tools, token_limit=token_limit, max_tokens=max_tokens
+        history_limit,
+        tools=tools,
+        token_limit=token_limit,
+        max_tokens=max_tokens,
+        token_scale=token_scale,
     )
     tracker = _IncrementalHistoryBudget(h)
 
@@ -255,17 +427,10 @@ def _compact_history_if_needed(
             msg = h[idx]
             if not isinstance(msg, dict) or msg.get("role") != "tool":
                 continue
-            content = msg.get("content")
-            if (
-                not isinstance(content, str)
-                or _utf8_len(content) <= 400
-                or content.startswith(HISTORY_COMPACT_PREFIX)
-            ):
-                continue
-            msg["content"] = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(content, 300)
-            tracker.update(idx, msg)
-            if not tracker.over_budget(effective_limit, effective_token_limit):
-                return h
+            if _shrink_message_content(msg, min_bytes=400, keep_bytes=300):
+                tracker.update(idx, msg)
+                if not tracker.over_budget(effective_limit, effective_token_limit):
+                    return h
 
     # Stage 2: shrink older large assistant/user messages in h[1:-2], protecting active user prompt.
     active_user_idx = _find_last_user_idx(h)
@@ -276,17 +441,10 @@ def _compact_history_if_needed(
             msg = h[idx]
             if not isinstance(msg, dict) or msg.get("role") not in ("assistant", "user"):
                 continue
-            content = msg.get("content")
-            if (
-                not isinstance(content, str)
-                or _utf8_len(content) <= 600
-                or content.startswith(HISTORY_COMPACT_PREFIX)
-            ):
-                continue
-            msg["content"] = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(content, 400)
-            tracker.update(idx, msg)
-            if not tracker.over_budget(effective_limit, effective_token_limit):
-                return h
+            if _shrink_message_content(msg, min_bytes=600, keep_bytes=400):
+                tracker.update(idx, msg)
+                if not tracker.over_budget(effective_limit, effective_token_limit):
+                    return h
 
     # Stage 3: shrink remaining older tool outputs, protecting the newest unseen h[-1] tool result.
     if len(h) > 2:
@@ -294,19 +452,23 @@ def _compact_history_if_needed(
             msg = h[idx]
             if not isinstance(msg, dict) or msg.get("role") != "tool":
                 continue
-            content = msg.get("content")
-            if (
-                not isinstance(content, str)
-                or _utf8_len(content) <= 300
-                or content.startswith(HISTORY_COMPACT_PREFIX)
-            ):
-                continue
-            msg["content"] = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(content, 200)
-            tracker.update(idx, msg)
-            if not tracker.over_budget(effective_limit, effective_token_limit):
-                return h
+            if _shrink_message_content(msg, min_bytes=300, keep_bytes=200):
+                tracker.update(idx, msg)
+                if not tracker.over_budget(effective_limit, effective_token_limit):
+                    return h
 
-    # Stage 4: drop oldest complete conversation turns after h[0] while preserving valid roles.
+    # Stage 4: shrink oversized tool_calls[*].function.arguments in older assistant messages h[1:-2].
+    if len(h) > 3:
+        for idx in range(1, len(h) - 2):
+            msg = h[idx]
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            if _compact_assistant_tool_call_args(msg, min_bytes=400, keep_bytes=200):
+                tracker.update(idx, msg)
+                if not tracker.over_budget(effective_limit, effective_token_limit):
+                    return h
+
+    # Stage 5: drop oldest complete conversation turns after h[0] while preserving valid roles.
     while len(h) > 2 and tracker.over_budget(effective_limit, effective_token_limit):
         last_user_idx = _find_last_user_idx(h)
 
@@ -334,6 +496,72 @@ def _compact_history_if_needed(
                 tracker.delete_slice(2, cut)
                 continue
         break
+
+    # Single-turn deadlock recovery: preserve [assistant(tool_calls) -> tool] pairing and h[1] until last resort.
+    if tracker.over_budget(effective_limit, effective_token_limit):
+        if len(h) > 3:
+            for idx in range(2, len(h) - 1):
+                _progressive_shrink_index(
+                    h,
+                    tracker,
+                    idx,
+                    effective_limit,
+                    effective_token_limit,
+                    keep_steps=(400, 200),
+                    shrink_args=True,
+                )
+                if not tracker.over_budget(effective_limit, effective_token_limit):
+                    return h
+        if len(h) > 2:
+            _progressive_shrink_index(
+                h,
+                tracker,
+                len(h) - 1,
+                effective_limit,
+                effective_token_limit,
+                keep_steps=(2400, 1200, 600, 300, 150, 60, 20),
+                shrink_args=True,
+            )
+            if not tracker.over_budget(effective_limit, effective_token_limit):
+                return h
+        if len(h) > 3:
+            for idx in range(2, len(h) - 1):
+                _progressive_shrink_index(
+                    h,
+                    tracker,
+                    idx,
+                    effective_limit,
+                    effective_token_limit,
+                    keep_steps=(120, 60, 20),
+                    shrink_args=True,
+                    allow_empty_args=True,
+                )
+                if not tracker.over_budget(effective_limit, effective_token_limit):
+                    return h
+        if len(h) > 2:
+            _progressive_shrink_index(
+                h,
+                tracker,
+                len(h) - 1,
+                effective_limit,
+                effective_token_limit,
+                keep_steps=(20,),
+                shrink_args=True,
+                allow_empty_args=True,
+            )
+            if not tracker.over_budget(effective_limit, effective_token_limit):
+                return h
+        if len(h) >= 2 and isinstance(h[1], dict) and h[1].get("role") != "system":
+            _progressive_shrink_index(
+                h,
+                tracker,
+                1,
+                effective_limit,
+                effective_token_limit,
+                keep_steps=(2400, 1200, 600, 300, 150, 60, 20),
+                shrink_args=True,
+                allow_empty_args=True,
+            )
 
     return h
 
@@ -416,9 +644,11 @@ def _format_openai_messages(messages) -> list[dict]:
 
 __all__ = [
     "_compact_history_if_needed",
+    "_effective_limits",
     "_estimate_tokens",
     "_estimate_tools_bytes",
     "_format_openai_messages",
     "_history_bytes",
+    "_strip_think_blocks",
     "ensure_valid_history_tail",
 ]

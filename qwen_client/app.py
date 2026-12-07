@@ -14,6 +14,7 @@ from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from qwen_common import provider_env_key_name, redact_secret
+from qwen_client import config as _config
 from qwen_client.config import (
     MCP_STARTUP_TIMEOUT,
     RuntimeConfig,
@@ -50,6 +51,7 @@ _ORIG_POST_CHAT_OPENAI = _providers._post_chat_openai
 _ORIG_RUN_RPC = _run_rpc
 _ORIG_RUN_CLI = _run_cli
 _ORIG_STDIO_CLIENT = stdio_client
+_INITIAL_TOOL_CALL_TIMEOUT = TOOL_CALL_TIMEOUT
 
 
 def _harden_process_secrets() -> None:
@@ -77,12 +79,25 @@ def _harden_process_secrets() -> None:
 _get_client_override = get_client_override
 
 
+def _accepts_kwarg(fn, kw_name: str) -> bool:
+    """Return True if fn explicitly accepts kw_name or **kwargs."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if kw_name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _build_chat_kwargs(
     fn,
     *,
     llm_cfg: dict,
     cancel_event: threading.Event | None = None,
     on_retry=None,
+    on_reasoning_delta=None,
 ) -> tuple[bool, dict]:
     """Return (signature_ok, supported_kwargs) for calling fn with optional keyword args."""
     try:
@@ -98,6 +113,10 @@ def _build_chat_kwargs(
         kwargs["cancel_event"] = cancel_event
     if on_retry is not None and ("on_retry" in params or has_varkw):
         kwargs["on_retry"] = on_retry
+    if on_reasoning_delta is not None and (
+        "on_reasoning_delta" in params or has_varkw
+    ):
+        kwargs["on_reasoning_delta"] = on_reasoning_delta
     return True, kwargs
 
 
@@ -125,26 +144,33 @@ def _invoke_post_chat(
     llm_cfg: dict,
     cancel_event: threading.Event | None = None,
     on_retry=None,
+    on_reasoning_delta=None,
 ):
     fn = _resolve_sync_chat_override()
     if fn is _ORIG_POST_CHAT:
         prov = str(llm_cfg.get("provider") or "aimlapi")
         ov = get_client_override("_post_chat_openai", None, _ORIG_POST_CHAT_OPENAI)
         if ov is not None:
-            return ov(
-                h,
-                tool_defs,
-                on_delta=on_delta,
-                provider=prov,
-                model_name=llm_cfg.get("model"),
-                base_url=llm_cfg.get("base_url"),
-                api_key=llm_cfg.get("api_key", ""),
-                max_tokens=llm_cfg.get("max_tokens"),
-                cancel_event=cancel_event,
-                on_retry=on_retry,
-            )
+            ov_kwargs: dict = {
+                "provider": prov,
+                "model_name": llm_cfg.get("model"),
+                "base_url": llm_cfg.get("base_url"),
+                "api_key": llm_cfg.get("api_key", ""),
+                "max_tokens": llm_cfg.get("max_tokens"),
+                "cancel_event": cancel_event,
+                "on_retry": on_retry,
+            }
+            if on_reasoning_delta is not None and _accepts_kwarg(
+                ov, "on_reasoning_delta"
+            ):
+                ov_kwargs["on_reasoning_delta"] = on_reasoning_delta
+            return ov(h, tool_defs, on_delta=on_delta, **ov_kwargs)
     sig_ok, kwargs = _build_chat_kwargs(
-        fn, llm_cfg=llm_cfg, cancel_event=cancel_event, on_retry=on_retry
+        fn,
+        llm_cfg=llm_cfg,
+        cancel_event=cancel_event,
+        on_retry=on_retry,
+        on_reasoning_delta=on_reasoning_delta,
     )
     if not sig_ok:
         return fn(h, tool_defs, on_delta=on_delta)
@@ -159,6 +185,7 @@ async def _invoke_apost_chat(
     llm_cfg: dict,
     cancel_event: threading.Event | None = None,
     on_retry=None,
+    on_reasoning_delta=None,
 ):
     fn = _resolve_sync_chat_override()
     prov = str(llm_cfg.get("provider") or "aimlapi")
@@ -168,17 +195,24 @@ async def _invoke_apost_chat(
         and httpx.Client is _providers._ORIG_HTTPX_CLIENT
         and httpx.stream is _providers._ORIG_HTTPX_STREAM
     ):
-        return await _providers._apost_chat(
-            h,
-            tool_defs,
-            on_delta=on_delta,
-            config=llm_cfg,
-            cancel_event=cancel_event,
-            on_retry=on_retry,
-        )
+        apost_kwargs: dict = {
+            "on_delta": on_delta,
+            "config": llm_cfg,
+            "cancel_event": cancel_event,
+            "on_retry": on_retry,
+        }
+        if on_reasoning_delta is not None and _accepts_kwarg(
+            _providers._apost_chat, "on_reasoning_delta"
+        ):
+            apost_kwargs["on_reasoning_delta"] = on_reasoning_delta
+        return await _providers._apost_chat(h, tool_defs, **apost_kwargs)
     if inspect.iscoroutinefunction(fn):
         sig_ok, kwargs = _build_chat_kwargs(
-            fn, llm_cfg=llm_cfg, cancel_event=cancel_event, on_retry=on_retry
+            fn,
+            llm_cfg=llm_cfg,
+            cancel_event=cancel_event,
+            on_retry=on_retry,
+            on_reasoning_delta=on_reasoning_delta,
         )
         if not sig_ok:
             return await fn(h, tool_defs, on_delta=on_delta)
@@ -191,6 +225,7 @@ async def _invoke_apost_chat(
         llm_cfg=llm_cfg,
         cancel_event=cancel_event,
         on_retry=on_retry,
+        on_reasoning_delta=on_reasoning_delta,
     )
     if inspect.isawaitable(res):
         return await res
@@ -410,12 +445,16 @@ async def main(args=None) -> int:
                     assessment_runtime,
                     dispatcher=get_assessment_dispatcher(),
                 )
+            resolved_timeout = _config.resolve_tool_call_timeout(
+                local_value=TOOL_CALL_TIMEOUT,
+                local_initial=_INITIAL_TOOL_CALL_TIMEOUT,
+            )
             return await call_mcp_tool(
                 registry,
                 n,
                 d,
                 check_or_test=bool(getattr(cur, "check", False) or getattr(cur, "test", False)),
-                timeout=TOOL_CALL_TIMEOUT,
+                timeout=resolved_timeout,
                 reconnect_cb=reconnect_for_tool,
             )
 
@@ -432,6 +471,7 @@ async def main(args=None) -> int:
                 llm_cfg=llm_cfg,
                 cancel_event=kwargs.get("cancel_event"),
                 on_retry=kwargs.get("on_retry"),
+                on_reasoning_delta=kwargs.get("on_reasoning_delta"),
             )
 
         async def achat(h, names, on_delta=None, **kwargs):
@@ -443,6 +483,7 @@ async def main(args=None) -> int:
                 llm_cfg=llm_cfg,
                 cancel_event=kwargs.get("cancel_event"),
                 on_retry=kwargs.get("on_retry"),
+                on_reasoning_delta=kwargs.get("on_reasoning_delta"),
             )
 
         if getattr(cur, "check", False):
