@@ -59,6 +59,20 @@ _OPENAI_REASONING_MODEL_RE = re.compile(
     r"^(?:[^/]+/)?(?:o1|o3|o4|gpt-5)(?:$|[.-])",
     re.IGNORECASE,
 )
+_SAMPLING_THINKING_MODEL_RE = re.compile(
+    r"(?:qwen|qwq|deepseek|gguf|uncensored|thinking|reasoner|(?:^|[/_.-])r1(?:$|[/_.-]))",
+    re.IGNORECASE,
+)
+_THINK_SPAN_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_SPAN_RE = re.compile(
+    r"^\s*<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL
+)
+_TOOL_CALL_TAG_RE = re.compile(
+    r"<tool_call\b[^>]*>(.*?)</tool_call>", re.IGNORECASE | re.DOTALL
+)
+_CODE_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL
+)
 
 
 def _run_coro_sync(coro_fn):
@@ -117,6 +131,13 @@ def _is_openai_reasoning_model(model_name: str | None) -> bool:
     if not isinstance(model_name, str) or not model_name.strip():
         return False
     return _OPENAI_REASONING_MODEL_RE.match(model_name.strip()) is not None
+
+
+def _default_temperature_for_model(model_name: str | None) -> float:
+    """Avoid greedy 0.0 repetition loops on Qwen/GGUF/thinking models unless overridden."""
+    if isinstance(model_name, str) and _SAMPLING_THINKING_MODEL_RE.search(model_name):
+        return 0.6
+    return 0.0
 
 
 def _sync_sleep_proxy(delay: float, cancel_event: threading.Event | None = None) -> bool:
@@ -215,8 +236,34 @@ def _parse_tool_index(val) -> int | None:
     return None
 
 
+def _has_tool_call_fields(tc: dict, fn: dict) -> bool:
+    return bool(
+        _is_complete_tool_call(tc)
+        or (isinstance(fn.get("name"), str) and fn.get("name"))
+        or (isinstance(fn.get("arguments"), str) and fn.get("arguments") != "")
+        or isinstance(fn.get("arguments"), dict)
+    )
+
+
+def _classify_tool_slot_action(slot: dict, tc: dict, fn: dict) -> str:
+    """Return 'new', 'skip', or 'merge' for an incoming tool_call chunk against slot."""
+    slot_id = slot.get("id")
+    tc_id = tc.get("id")
+    has_slot_id = isinstance(slot_id, str) and bool(slot_id.strip())
+    has_tc_id = isinstance(tc_id, str) and bool(tc_id.strip())
+    if has_slot_id and has_tc_id:
+        if slot_id.strip() != tc_id.strip():
+            return "new"
+        if _is_complete_tool_call(slot):
+            return "skip"
+        return "merge"
+    if _is_complete_tool_call(slot) and _has_tool_call_fields(tc, fn):
+        return "new"
+    return "merge"
+
+
 def _collect_tool_calls(tool_calls: list, indexed: dict, incoming) -> None:
-    """Collect complete tool_call dicts or merge incremental indexed chunks."""
+    """Collect complete tool_call dicts or merge incremental indexed/unindexed chunks."""
     if not isinstance(incoming, list):
         return
     for tc in incoming:
@@ -226,37 +273,28 @@ def _collect_tool_calls(tool_calls: list, indexed: dict, incoming) -> None:
         fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
         fn_idx = _parse_tool_index(fn.get("index"))
         if top_idx is not None:
-            slot = indexed.get(top_idx)
-            if slot is None:
-                slot = {}
-                indexed[top_idx] = slot
-                tool_calls.append(slot)
-            _merge_tool_call(slot, tc)
+            key: int | tuple[str, int] = top_idx
         elif fn_idx is not None:
             key = ("fn", fn_idx)
-            slot = indexed.get(key)
-            has_new_call_fields = bool(
-                _is_complete_tool_call(tc)
-                or (isinstance(fn.get("name"), str) and fn.get("name"))
-                or (isinstance(fn.get("arguments"), str) and fn.get("arguments") != "")
-                or isinstance(fn.get("arguments"), dict)
-            )
-            if slot is None:
-                slot = {}
-                indexed[key] = slot
-                tool_calls.append(slot)
-                _merge_tool_call(slot, tc)
-            elif not (_is_complete_tool_call(slot) and has_new_call_fields):
-                _merge_tool_call(slot, tc)
-            else:
-                new_slot: dict = {}
-                indexed[key] = new_slot
-                _merge_tool_call(new_slot, tc)
-                tool_calls.append(new_slot)
         else:
-            new_slot = {}
-            _merge_tool_call(new_slot, tc)
-            tool_calls.append(new_slot)
+            key = ("_unindexed", 0)
+
+        slot = indexed.get(key)
+        if slot is None:
+            slot = {}
+            indexed[key] = slot
+            tool_calls.append(slot)
+            _merge_tool_call(slot, tc)
+            continue
+
+        action = _classify_tool_slot_action(slot, tc, fn)
+        if action == "skip":
+            continue
+        if action == "new":
+            slot = {}
+            indexed[key] = slot
+            tool_calls.append(slot)
+        _merge_tool_call(slot, tc)
 
 
 def _finalize_tool_calls(tool_calls: list) -> None:
@@ -368,6 +406,8 @@ def _init_openai_state() -> dict:
         "refusal_parts": [],
         "tool_calls": [],
         "indexed_tool_calls": {},
+        "has_structured_tool_calls": False,
+        "sse_parse_error": None,
         "finish_reason": None,
         "usage": None,
         "streamed_any": False,
@@ -427,9 +467,21 @@ def _consume_openai_chunk(
     if refusal:
         state["refusal_parts"].append(refusal)
 
+    fc = delta_obj.get("function_call")
     if delta_obj.get("tool_calls"):
+        state["has_structured_tool_calls"] = True
         _collect_tool_calls(
             state["tool_calls"], state["indexed_tool_calls"], delta_obj.get("tool_calls")
+        )
+    elif (
+        isinstance(fc, dict)
+        and not state.get("has_structured_tool_calls")
+        and (fc.get("name") or fc.get("arguments") not in (None, ""))
+    ):
+        _collect_tool_calls(
+            state["tool_calls"],
+            state["indexed_tool_calls"],
+            [{"index": 0, "type": "function", "function": fc}],
         )
 
 
@@ -494,7 +546,9 @@ def _prepare_openai_request(
     if _is_openai_reasoning_model(resolved_model):
         payload["max_completion_tokens"] = resolved_max_tokens
     else:
-        payload["temperature"] = _resolve_temperature(0.0)
+        payload["temperature"] = _resolve_temperature(
+            _default_temperature_for_model(resolved_model)
+        )
         payload["max_tokens"] = resolved_max_tokens
     if tools:
         payload["tools"] = tools
@@ -608,10 +662,8 @@ def _flush_sse_data_buffer(
     try:
         data = json.loads(payload_str)
     except json.JSONDecodeError as exc:
-        detail = _redact_secret(exc.msg, api_key)
-        raise httpx.HTTPError(
-            f"{provider_label}: некорректный JSON в потоке ответа ({detail})"
-        ) from None
+        state["sse_parse_error"] = _redact_secret(exc.msg, api_key)
+        return
     if isinstance(data, dict):
         _consume_openai_chunk(
             data,
@@ -712,6 +764,25 @@ def _process_openai_sse_line(
     try:
         data = json.loads(joined)
     except json.JSONDecodeError:
+        if len(sse_data_buf) > 1:
+            try:
+                single = json.loads(payload_str)
+            except json.JSONDecodeError:
+                single = None
+            if isinstance(single, dict) and (
+                isinstance(single.get("choices"), list)
+                or "error" in single
+                or single.get("object") in ("chat.completion.chunk", "chat.completion")
+            ):
+                sse_data_buf.clear()
+                _consume_openai_chunk(
+                    single,
+                    r,
+                    provider_label=provider_label,
+                    api_key=api_key,
+                    state=state,
+                    on_delta=on_delta,
+                )
         return False
     sse_data_buf.clear()
     if isinstance(data, dict):
@@ -726,12 +797,110 @@ def _process_openai_sse_line(
     return False
 
 
+def _parse_single_tool_call_json(raw_inner: str) -> dict | None:
+    """Parse one <tool_call> JSON body into an OpenAI-style tool_call dict, or None."""
+    body = (raw_inner or "").strip()
+    if not body:
+        return None
+    fence_m = _CODE_FENCE_RE.match(body)
+    if fence_m:
+        body = fence_m.group(1).strip()
+    if not body.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    allowed_outer_keys = {"name", "arguments", "id", "type", "function"}
+    if not set(parsed.keys()).issubset(allowed_outer_keys):
+        return None
+
+    fn_raw = parsed.get("function") if isinstance(parsed.get("function"), dict) else parsed
+    if not set(fn_raw.keys()).issubset({"name", "arguments", "id", "type"}):
+        return None
+
+    name = fn_raw.get("name")
+    if not isinstance(name, str):
+        return None
+    clean_name = name.strip()
+    if not clean_name or any(ch.isspace() for ch in clean_name):
+        return None
+
+    if "arguments" in fn_raw:
+        args = fn_raw.get("arguments")
+        if args is not None and not isinstance(args, (dict, str)):
+            return None
+    elif set(fn_raw.keys()) != {"name"}:
+        return None
+    else:
+        args = {}
+
+    tc: dict = {
+        "type": "function",
+        "function": {
+            "name": clean_name,
+            "arguments": {} if args is None else args,
+        },
+    }
+    tc_id = parsed.get("id")
+    if isinstance(tc_id, str) and tc_id.strip():
+        tc["id"] = tc_id.strip()
+    return tc
+
+
+def _extract_xml_tool_calls(
+    text: str, *, ignore_think: bool = True
+) -> tuple[str, list[dict]]:
+    """Extract valid <tool_call>...</tool_call> JSON calls outside <think> spans."""
+    if not text or "<tool_call" not in text.lower():
+        return text, []
+
+    think_spans: list[tuple[int, int]] = []
+    if ignore_think and "<think" in text.lower():
+        think_spans = [m.span() for m in _THINK_SPAN_RE.finditer(text)]
+        if "</think>" not in text.lower():
+            unclosed_m = _UNCLOSED_THINK_SPAN_RE.match(text)
+            if unclosed_m:
+                think_spans.append(unclosed_m.span())
+
+    extracted: list[dict] = []
+    remove_spans: list[tuple[int, int]] = []
+    for m in _TOOL_CALL_TAG_RE.finditer(text):
+        ms, me = m.span()
+        if any(ms < te and me > ts for ts, te in think_spans):
+            continue
+        parsed_tc = _parse_single_tool_call_json(m.group(1))
+        if parsed_tc is not None:
+            extracted.append(parsed_tc)
+            remove_spans.append((ms, me))
+
+    if not extracted:
+        return text, []
+
+    parts: list[str] = []
+    cursor = 0
+    for rs, re_idx in remove_spans:
+        parts.append(text[cursor:rs])
+        cursor = re_idx
+    parts.append(text[cursor:])
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
+    return cleaned, extracted
+
+
 def _finalize_openai_result(state: dict, *, provider_label: str, on_delta) -> dict:
     content = "".join(state["content_parts"])
-    tool_calls = state["tool_calls"]
+    tool_calls = list(state["tool_calls"])
     reasoning = "".join(state["reasoning_parts"])
     refusal = "".join(state["refusal_parts"])
     reasoning_fallback = False
+
+    if content and not tool_calls:
+        content, parsed_tcs = _extract_xml_tool_calls(content, ignore_think=True)
+        if parsed_tcs:
+            tool_calls.extend(parsed_tcs)
 
     if not content and not tool_calls:
         if refusal:
@@ -739,12 +908,20 @@ def _finalize_openai_result(state: dict, *, provider_label: str, on_delta) -> di
             if on_delta is not None and not state["streamed_any"]:
                 on_delta(content)
         elif reasoning:
-            content = reasoning
-            reasoning_fallback = True
-            if on_delta is not None and not state["streamed_any"]:
-                on_delta(content)
+            _, reasoning_tcs = _extract_xml_tool_calls(reasoning, ignore_think=False)
+            if reasoning_tcs:
+                tool_calls.extend(reasoning_tcs)
+            else:
+                content = reasoning
+                reasoning_fallback = True
+                if on_delta is not None and not state["streamed_any"]:
+                    on_delta(content)
 
     if not content and not tool_calls:
+        if state.get("sse_parse_error"):
+            raise httpx.HTTPError(
+                f"{provider_label}: некорректный JSON в потоке ответа ({state['sse_parse_error']})"
+            )
         raise httpx.HTTPError(
             f"{provider_label} вернул пустой ответ "
             f"(finish_reason={state['finish_reason'] or 'unknown'})"

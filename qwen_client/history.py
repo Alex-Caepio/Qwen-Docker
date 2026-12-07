@@ -4,9 +4,30 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import re
 
 from qwen_common import DEFAULT_CLOUD_MAX_TOKENS, decode_utf8_bounded
 from qwen_client.config import HISTORY_COMPACT_PREFIX
+
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_LEADING_THINK_RE = re.compile(
+    r"^\s*<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL
+)
+
+
+def _strip_think_blocks(content: str, *, has_tool_calls: bool) -> str:
+    """Strip <think>...</think> blocks from assistant content while keeping valid shape."""
+    if "<think" not in content.lower():
+        return content
+    cleaned = _THINK_BLOCK_RE.sub("", content)
+    if "</think>" not in content.lower():
+        cleaned = _UNCLOSED_LEADING_THINK_RE.sub("", cleaned)
+    if cleaned == content:
+        return content
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if not cleaned and not has_tool_calls:
+        return "[thinking omitted]"
+    return cleaned
 
 
 def _history_bytes(h) -> int:
@@ -99,7 +120,7 @@ def _effective_limits(
         cloud_token_cap = max(4096, 120000 - out_reserve - tools_tokens)
         default_cloud_tok = max(1024, (effective_byte_limit * 9) // 10)
         if token_limit is not None:
-            effective_token_limit = max(256, int(token_limit) - tools_tokens)
+            effective_token_limit = max(64, int(token_limit) - tools_tokens)
         else:
             effective_token_limit = min(105000, cloud_token_cap, default_cloud_tok)
         return effective_byte_limit, effective_token_limit
@@ -107,10 +128,14 @@ def _effective_limits(
     extra_tools_overhead = max(0, tools_bytes - 8192)
     effective_byte_limit = max(1024, raw_limit - extra_tools_overhead)
     if token_limit is not None:
-        effective_token_limit = max(256, int(token_limit) - tools_tokens)
+        effective_token_limit = max(64, int(token_limit) - tools_tokens)
     else:
         extra_tools_tokens = max(0, tools_tokens - 2048)
-        effective_token_limit = max(512, (effective_byte_limit * 9) // 10 - extra_tools_tokens)
+        out_reserve = max(0, int(max_tokens)) if max_tokens is not None else 0
+        effective_token_limit = max(
+            512,
+            (effective_byte_limit * 9) // 10 - extra_tools_tokens - out_reserve,
+        )
     return effective_byte_limit, effective_token_limit
 
 
@@ -199,11 +224,25 @@ def _compact_history_if_needed(
     if not tracker.over_budget(effective_limit, effective_token_limit):
         return h
 
-    # Stage 0: strip dead reasoning_content from history entries if present.
+    # Stage 0: strip dead reasoning fields and <think>...</think> blocks from history entries.
     for idx in range(1, len(h)):
         msg = h[idx]
-        if isinstance(msg, dict) and "reasoning_content" in msg:
-            msg.pop("reasoning_content", None)
+        if not isinstance(msg, dict):
+            continue
+        changed = False
+        for dead_key in ("reasoning_content", "reasoning"):
+            if dead_key in msg:
+                msg.pop(dead_key, None)
+                changed = True
+        if msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
+            stripped = _strip_think_blocks(
+                msg["content"],
+                has_tool_calls=bool(msg.get("tool_calls")),
+            )
+            if stripped != msg["content"]:
+                msg["content"] = stripped
+                changed = True
+        if changed:
             tracker.update(idx, msg)
     if not tracker.over_budget(effective_limit, effective_token_limit):
         return h

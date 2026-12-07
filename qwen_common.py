@@ -28,7 +28,7 @@ DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 
 DEFAULT_CLOUD_HISTORY_LIMIT = 240000
 HISTORY_LIMIT = DEFAULT_CLOUD_HISTORY_LIMIT
-DEFAULT_CLOUD_MAX_TOOL_STEPS = 40
+DEFAULT_CLOUD_MAX_TOOL_STEPS = 120
 MAX_TOOL_STEPS = DEFAULT_CLOUD_MAX_TOOL_STEPS
 DEFAULT_CLOUD_MAX_TOKENS = 8192
 
@@ -306,6 +306,19 @@ def parse_positive_int_env(
     return value
 
 
+def parse_optional_positive_int_env(
+    name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    """Parse an optional positive integer environment variable, returning None if unset."""
+    source = os.environ if env is None else env
+    raw = str(source.get(name) or "").strip()
+    if not raw:
+        return None
+    return parse_positive_int_env(name, 1, env=source)
+
+
 def normalize_provider(raw: str | None = None, *, default: str = "aimlapi") -> str:
     """Normalize provider name, falling back to default if unknown."""
     prov = str(raw or "").strip().lower()
@@ -500,6 +513,7 @@ def resolve_llm_config(
         "LLM_MAX_STEPS", DEFAULT_CLOUD_MAX_TOOL_STEPS, env=source
     )
     history_limit = history_limit_for_provider(prov, env=source, strict=True)
+    token_limit = parse_optional_positive_int_env("LLM_TOKEN_LIMIT", env=source)
     active_model = resolve_model(prov, model, env=source)
     active_base_url = resolve_base_url(prov, base_url, env=source)
     if not validate_base_url(active_base_url):
@@ -516,6 +530,7 @@ def resolve_llm_config(
         "api_key": api_key,
         "api_key_source": key_source,
         "history_limit": history_limit,
+        "token_limit": token_limit,
         "max_steps": max_steps,
         "max_tokens": max_tokens,
     }

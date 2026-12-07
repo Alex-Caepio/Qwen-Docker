@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import sys
 import threading
 import uuid
@@ -13,6 +14,7 @@ import httpx
 from qwen_common import (
     DEFAULT_CLOUD_MAX_TOOL_STEPS,
     MAX_TOOL_STEPS,
+    parse_optional_positive_int_env,
     redact_secret,
     redact_url_credentials,
 )
@@ -35,6 +37,8 @@ from qwen_client.assessment_tools import public_assessment_args, public_assessme
 from qwen_client.history import (
     _compact_history_if_needed,
     _effective_limits,
+    _estimate_tokens,
+    _estimate_tools_tokens,
     _history_bytes,
     _history_over_budget,
     ensure_valid_history_tail,
@@ -206,18 +210,103 @@ def _prepare_turn_scope(
     return h, raw_scope
 
 
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"(?:"
+    r"context[\s_-]*length(?:[\s_-]*exceeded)?"
+    r"|maximum[\s_-]+context"
+    r"|exceeds?[\s_-]+(?:the[\s_-]+)?(?:available[\s_-]+)?context"
+    r"|context[\s_-]*(?:window|limit|size)[\s_-]*(?:exceeded|overflow|full|reached)"
+    r"|\bn_ctx\b"
+    r"|too[\s_-]+many[\s_-]+tokens"
+    r"|prompt[\s_-]+(?:is[\s_-]+)?too[\s_-]+long"
+    r"|input[\s_-]+(?:is[\s_-]+)?too[\s_-]+long"
+    r"|max_model_len"
+    r"|please[\s_-]+reduce[\s_-]+(?:the[\s_-]+length|your[\s_-]+(?:prompt|messages))"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_context_overflow_error(exc: Exception) -> bool:
+    """Return True if exc is a non-retryable HTTP/SSE status error indicating context overflow."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    resp = getattr(exc, "response", None)
+    eff_status = getattr(exc, "effective_status", None)
+    status = eff_status if eff_status is not None else getattr(resp, "status_code", None)
+    if status not in (400, 413, 422, 200, None):
+        return False
+    parts = [str(exc) or ""]
+    if resp is not None:
+        try:
+            if getattr(resp, "is_stream_consumed", True):
+                txt = getattr(resp, "text", "") or ""
+                if txt:
+                    parts.append(str(txt))
+        except Exception:
+            pass
+    return _CONTEXT_OVERFLOW_RE.search("\n".join(parts)) is not None
+
+
+def _compact_for_context_overflow(
+    h: list,
+    registry: dict,
+    history_limit: int,
+    current_token_limit: int | None,
+    max_tokens: int | None,
+) -> tuple[int, bool]:
+    """Tighten token_limit below current prompt tokens and compact h; return (new_token_limit, shrunk)."""
+    prev_bytes = _history_bytes(h)
+    prev_tokens = _estimate_tokens(h)
+    tools_tokens = _estimate_tools_tokens(registry)
+    cur_prompt_tokens = prev_tokens + tools_tokens
+
+    base_limit = (
+        cur_prompt_tokens
+        if current_token_limit is None
+        else min(current_token_limit, cur_prompt_tokens)
+    )
+    target_hist_tokens = max(64, (prev_tokens * 2) // 3)
+    new_token_limit = min(base_limit - 1, target_hist_tokens + tools_tokens)
+    new_token_limit = max(tools_tokens + 64, new_token_limit)
+    if new_token_limit >= cur_prompt_tokens and prev_tokens > 64:
+        new_token_limit = tools_tokens + max(
+            64, prev_tokens - max(1, prev_tokens // 3)
+        )
+
+    _compact_history_if_needed(
+        h,
+        history_limit,
+        tools=registry,
+        token_limit=new_token_limit,
+        max_tokens=max_tokens,
+    )
+    shrunk = _history_bytes(h) < prev_bytes or _estimate_tokens(h) < prev_tokens
+    return new_token_limit, shrunk
+
+
 def _check_turn_history_budget(
     h: list,
     registry: dict,
     history_limit: int,
     max_tokens: int | None,
     *,
+    token_limit: int | None = None,
     is_rpc: bool,
 ) -> bool:
     """Compact history and report True if it still exceeds the effective turn budget."""
-    _compact_history_if_needed(h, history_limit, tools=registry, max_tokens=max_tokens)
+    _compact_history_if_needed(
+        h,
+        history_limit,
+        tools=registry,
+        token_limit=token_limit,
+        max_tokens=max_tokens,
+    )
     effective_byte_limit, effective_token_limit = _effective_limits(
-        history_limit, tools=registry, max_tokens=max_tokens
+        history_limit,
+        tools=registry,
+        token_limit=token_limit,
+        max_tokens=max_tokens,
     )
     if not _history_over_budget(h, effective_byte_limit, effective_token_limit):
         return False
@@ -251,13 +340,14 @@ def _make_delta_callback(
         _emit({"event": "status", "state": "thinking"})
         _emit({"event": "assistant_start", "id": stream_id})
 
-        def on_rpc_delta(delta, sid=stream_id):
+        def on_rpc_delta(delta, sid=stream_id, state=streamed):
             if not delta:
                 return
             if cancel_event is not None and cancel_event.is_set():
                 return
             if turn_state is not None and turn_state.get("cancelled"):
                 return
+            state[0] = True
             if turn_state is not None:
                 turn_state["partial_content"].append(delta)
             _emit({"event": "assistant_delta", "id": sid, "delta": delta})
@@ -509,6 +599,7 @@ async def _run_turn(
     history_limit: int = HISTORY_LIMIT,
     max_steps: int | None = None,
     max_tokens: int | None = None,
+    token_limit: int | None = None,
     cancel_event: threading.Event | None = None,
     redact_secrets=(),
     turn_state: dict | None = None,
@@ -518,6 +609,11 @@ async def _run_turn(
         bypass_state = {"enabled": False}
     turn_secrets: set[str] = set(redact_secrets or ())
     active_max_steps = MAX_TOOL_STEPS if max_steps is None else max_steps
+    active_token_limit = (
+        token_limit
+        if token_limit is not None
+        else parse_optional_positive_int_env("LLM_TOKEN_LIMIT")
+    )
     prev_len = len(h)
 
     h, _ = _prepare_turn_scope(h, text, history_limit, is_rpc=is_rpc)
@@ -534,10 +630,17 @@ async def _run_turn(
     for step in range(active_max_steps):
         last_step_had_tools = False
         if _check_turn_history_budget(
-            h, registry, history_limit, max_tokens, is_rpc=is_rpc
+            h,
+            registry,
+            history_limit,
+            max_tokens,
+            token_limit=active_token_limit,
+            is_rpc=is_rpc,
         ):
             completed_all_steps = False
             break
+        if step == 0:
+            prev_len = min(prev_len, max(0, len(h) - 1))
 
         step_base_len = len(h)
         stream_id = f"step_{step}_{uuid.uuid4().hex[:8]}"
@@ -554,40 +657,82 @@ async def _run_turn(
             turn_state=turn_state,
         )
 
-        try:
-            m = await _invoke_turn_chat(
-                chat_fn,
-                h,
-                registry,
-                on_delta,
-                cancel_event=cancel_event,
-                on_retry=on_retry,
-            )
-        except asyncio.CancelledError:
-            _rollback_chat_cancel(
-                h,
-                step,
-                step_base_len,
-                prev_len,
-                is_rpc=is_rpc,
-                cancel_event=cancel_event,
-                turn_state=turn_state,
-            )
-            raise
-        except Exception as exc:
-            _handle_chat_error(
-                h,
-                exc,
-                step,
-                prev_len,
-                stream_id,
-                streamed,
-                turn_secrets,
-                history_limit,
-                is_rpc=is_rpc,
-                turn_state=turn_state,
-            )
-            completed_all_steps = False
+        m = None
+        step_failed = False
+        for overflow_attempt in range(3):
+            try:
+                m = await _invoke_turn_chat(
+                    chat_fn,
+                    h,
+                    registry,
+                    on_delta,
+                    cancel_event=cancel_event,
+                    on_retry=on_retry,
+                )
+                if overflow_attempt > 0 and active_token_limit is not None:
+                    post_prompt_tokens = _estimate_tokens(h) + _estimate_tools_tokens(
+                        registry
+                    )
+                    if post_prompt_tokens > active_token_limit:
+                        active_token_limit = post_prompt_tokens
+                break
+            except asyncio.CancelledError:
+                _rollback_chat_cancel(
+                    h,
+                    step,
+                    step_base_len,
+                    prev_len,
+                    is_rpc=is_rpc,
+                    cancel_event=cancel_event,
+                    turn_state=turn_state,
+                )
+                raise
+            except Exception as exc:
+                if (
+                    overflow_attempt < 2
+                    and not streamed[0]
+                    and _is_context_overflow_error(exc)
+                ):
+                    active_token_limit, shrunk = _compact_for_context_overflow(
+                        h,
+                        registry,
+                        history_limit,
+                        active_token_limit,
+                        max_tokens,
+                    )
+                    if shrunk:
+                        if step == 0:
+                            prev_len = min(prev_len, max(0, len(h) - 1))
+                        step_base_len = len(h)
+                        if turn_state is not None:
+                            turn_state["history"] = h
+                            turn_state["partial_content"] = []
+                        warn_msg = (
+                            "Превышен лимит контекста модели; история сжата, "
+                            f"повторная попытка ({overflow_attempt + 1}/2)."
+                        )
+                        if is_rpc:
+                            _emit({"event": "warning", "message": warn_msg})
+                        else:
+                            show(warn_msg)
+                        continue
+                _handle_chat_error(
+                    h,
+                    exc,
+                    step,
+                    prev_len,
+                    stream_id,
+                    streamed,
+                    turn_secrets,
+                    history_limit,
+                    is_rpc=is_rpc,
+                    turn_state=turn_state,
+                )
+                completed_all_steps = False
+                step_failed = True
+                break
+
+        if step_failed or m is None:
             break
 
         content = m.get("content") or ""
@@ -711,6 +856,7 @@ async def _run_cli(
         if cli_key:
             active_secrets = (cli_key,)
     cli_max_tokens = llm_config.get("max_tokens") if isinstance(llm_config, dict) else None
+    cli_token_limit = llm_config.get("token_limit") if isinstance(llm_config, dict) else None
     show(
         "/new очищает историю, /bypass переключает авто-разрешение, "
         "/scope показывает SCOPE.md, /quit завершает чат. Сеть Bash "
@@ -757,6 +903,7 @@ async def _run_cli(
                 history_limit=history_limit,
                 max_steps=active_max_steps,
                 max_tokens=cli_max_tokens,
+                token_limit=cli_token_limit,
                 redact_secrets=active_secrets,
             )
         except asyncio.CancelledError:
@@ -934,6 +1081,7 @@ async def _run_rpc_prompt(
             history_limit=active_history_limit,
             max_steps=active_max_steps,
             max_tokens=cfg.get("max_tokens"),
+            token_limit=cfg.get("token_limit"),
             cancel_event=cancel_ev,
             redact_secrets=active_secrets,
             turn_state=turn_state,

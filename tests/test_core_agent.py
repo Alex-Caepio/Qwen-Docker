@@ -3743,3 +3743,357 @@ class TestWave3Cleanup:
         assert host_mismatch_err is not None and "Host" in host_mismatch_err
 
 
+class TestGgufAndReasoningRobustness:
+    """Tests for long-thinking timeouts, Qwen/GGUF temperature, <think> cleanup, overflow recovery, and GGUF parsing."""
+
+    def test_timeout_defaults_and_model_temperature_selection(self, monkeypatch):
+        """OPENAI_TIMEOUT uses 600s read timeout, honors overrides, and avoids greedy 0.0 for Qwen/GGUF models."""
+        assert qconfig.OPENAI_TIMEOUT.connect == 20.0
+        assert qconfig.OPENAI_TIMEOUT.read == 600.0
+        assert qconfig.OPENAI_TIMEOUT.write == 30.0
+        assert qconfig.OPENAI_TIMEOUT.pool == 20.0
+
+        monkeypatch.delenv("LLM_TIMEOUT", raising=False)
+        monkeypatch.delenv("LLM_READ_TIMEOUT", raising=False)
+        monkeypatch.delenv("LLM_TEMPERATURE", raising=False)
+
+        default_to = qproviders._resolve_provider_timeout("OPENAI_TIMEOUT", qproviders.OPENAI_TIMEOUT)
+        assert default_to.read == 600.0
+
+        monkeypatch.setenv("LLM_READ_TIMEOUT", "900")
+        assert qproviders._resolve_provider_timeout("OPENAI_TIMEOUT", qproviders.OPENAI_TIMEOUT).read == 900.0
+        monkeypatch.delenv("LLM_READ_TIMEOUT", raising=False)
+
+        for model_id in (
+            "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            "aimlapi/qwen4-35b-a3b-uncensored",
+            "Qwen/QwQ-32B",
+            "deepseek-ai/DeepSeek-R1",
+            "local/custom-thinking-model",
+        ):
+            _, _, _, payload, _ = qproviders._prepare_openai_request(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                model_name=model_id,
+                api_key="sk-test",
+            )
+            assert payload["temperature"] == 0.6
+
+        _, _, _, gpt_payload, _ = qproviders._prepare_openai_request(
+            [{"role": "user", "content": "hi"}],
+            [],
+            provider="openai",
+            model_name="gpt-4o-mini",
+            api_key="sk-test",
+        )
+        assert gpt_payload["temperature"] == 0.0
+
+        monkeypatch.setenv("LLM_TEMPERATURE", "0.0")
+        _, _, _, forced_payload, _ = qproviders._prepare_openai_request(
+            [{"role": "user", "content": "hi"}],
+            [],
+            provider="openai",
+            model_name="AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            api_key="sk-test",
+        )
+        assert forced_payload["temperature"] == 0.0
+
+    def test_stage0_strips_think_blocks_and_effective_limits_reserves_max_tokens(self):
+        """Stage 0 strips <think> blocks while preserving valid shape, and small history_limit respects max_tokens."""
+        # Small history_limit (< 100000) without explicit token_limit subtracts max_tokens output reserve
+        _, tok_no_res = qhistory._effective_limits(32000)
+        _, tok_with_res = qhistory._effective_limits(32000, max_tokens=8192)
+        assert tok_with_res == tok_no_res - 8192
+
+        _, tok_explicit = qhistory._effective_limits(32000, token_limit=12000, max_tokens=8192)
+        assert tok_explicit == 12000
+
+        # Stage 0 strips <think>...</think> and preserves non-think text & valid assistant message shape
+        huge_think = "reasoning step " * 200
+        h = [
+            {"role": "system", "content": "SCOPE: ok"},
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": f"<think>{huge_think}</think>\n\nAnswer one."},
+            {"role": "user", "content": "turn 2"},
+            {
+                "role": "assistant",
+                "content": f"<think>{huge_think}</think>",
+                "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": {"command": "id"}}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "uid=1000"},
+            {"role": "user", "content": "turn 3"},
+            {"role": "assistant", "content": f"<think>{huge_think}</think>"},
+            {"role": "user", "content": "turn 4"},
+        ]
+        qhistory._compact_history_if_needed(h, history_limit=5000, token_limit=300)
+        assert len(h) == 9  # all turns survived once <think> traces were stripped
+        assert h[2]["content"] == "Answer one."
+        assert h[4]["content"] == "" and h[4]["tool_calls"][0]["id"] == "c1"
+        assert h[7]["content"] == "[thinking omitted]"
+        assert "<think>" not in json.dumps(h, ensure_ascii=False).lower()
+
+        # Unclosed prose mentioning <think> mid-sentence is NOT stripped, while unclosed leading <think> is
+        assert qhistory._strip_think_blocks("Use <think> tags carefully.", has_tool_calls=False) == "Use <think> tags carefully."
+        assert qhistory._strip_think_blocks("<think>truncated trace", has_tool_calls=False) == "[thinking omitted]"
+
+    def test_run_turn_context_overflow_recovery_and_partial_stream_guard(self, monkeypatch):
+        """_run_turn tightens token_limit, compacts history, and retries up to 2x on overflow before partial output."""
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+        emitted: list[dict] = []
+        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+
+        # 1) Succeeds after 2 context-overflow errors (HTTP 400 and SSE 200 error) when no partial text streamed
+        seen_hist_tokens: list[int] = []
+        req = httpx.Request("POST", "https://local.llm/v1/chat/completions")
+
+        def chat_recover(h, reg, on_delta=None):
+            seen_hist_tokens.append(qhistory._estimate_tokens(h))
+            if len(seen_hist_tokens) == 1:
+                resp = httpx.Response(400, request=req, json={"error": {"message": "exceeds the available context size"}})
+                raise httpx.HTTPStatusError("HTTP 400: exceeds the available context size", request=req, response=resp)
+            if len(seen_hist_tokens) == 2:
+                resp = httpx.Response(200, request=req, json={"error": {"message": "too many tokens for n_ctx"}})
+                raise httpx.HTTPStatusError("HTTP 200: too many tokens for n_ctx", request=req, response=resp)
+            return {"role": "assistant", "content": "Recovered after compaction"}
+
+        initial_history = [
+            {"role": "system", "content": "SCOPE: ok"},
+            {"role": "user", "content": "old u1 " + ("A" * 600)},
+            {"role": "assistant", "content": "<think>" + ("T" * 1500) + "</think>\nOld answer 1"},
+            {"role": "user", "content": "old u2 " + ("B" * 600)},
+            {"role": "assistant", "content": "Old answer 2 " + ("C" * 600)},
+        ]
+        h_out, should_quit = asyncio.run(
+            qrpc._run_turn(
+                initial_history,
+                "latest question",
+                {},
+                chat_recover,
+                lambda n, a: ("", False),
+                is_rpc=True,
+                bypass_state={"enabled": False},
+                max_steps=3,
+            )
+        )
+        assert not should_quit
+        assert len(seen_hist_tokens) == 3
+        assert seen_hist_tokens[0] > seen_hist_tokens[1] > seen_hist_tokens[2]
+        assert any(e.get("event") == "assistant" and e.get("content") == "Recovered after compaction" for e in emitted)
+        assert sum(1 for e in emitted if e.get("event") == "warning") == 2
+        assert h_out[-1]["content"] == "Recovered after compaction"
+
+        # 2) Does NOT retry if partial output was already streamed via RPC on_delta
+        emitted.clear()
+        partial_calls = {"n": 0}
+
+        def chat_partial_then_overflow(h, reg, on_delta=None):
+            partial_calls["n"] += 1
+            on_delta("Partial ")
+            resp = httpx.Response(400, request=req, json={"error": "context_length_exceeded"})
+            raise httpx.HTTPStatusError("HTTP 400: context_length_exceeded", request=req, response=resp)
+
+        asyncio.run(
+            qrpc._run_turn(
+                [
+                    {"role": "system", "content": "SCOPE: ok"},
+                    {"role": "user", "content": "u1 " + ("X" * 500)},
+                    {"role": "assistant", "content": "a1 " + ("Y" * 500)},
+                ],
+                "q",
+                {},
+                chat_partial_then_overflow,
+                lambda n, a: ("", False),
+                is_rpc=True,
+                bypass_state={"enabled": False},
+            )
+        )
+        assert partial_calls["n"] == 1
+        assert any(e.get("event") == "error" for e in emitted)
+
+        # 3) Respects LLM_TOKEN_LIMIT env var directly in _run_turn
+        emitted.clear()
+        seen_by_env: list[list[dict]] = []
+        monkeypatch.setenv("LLM_TOKEN_LIMIT", "450")
+        asyncio.run(
+            qrpc._run_turn(
+                [
+                    {"role": "system", "content": "SCOPE: ok"},
+                    {"role": "user", "content": "u1 " + ("Z" * 800)},
+                    {"role": "assistant", "content": "a1 " + ("W" * 800)},
+                ],
+                "short prompt",
+                {},
+                lambda h, reg, on_delta=None: (seen_by_env.append(list(h)), {"role": "assistant", "content": "ok"})[1],
+                lambda n, a: ("", False),
+                is_rpc=True,
+                bypass_state={"enabled": False},
+            )
+        )
+        assert len(seen_by_env) == 1
+        assert qhistory._estimate_tokens(seen_by_env[0]) <= 450
+
+        # 4) Caps automatic overflow retries at 2 (3 total attempts) if overflow persists
+        monkeypatch.delenv("LLM_TOKEN_LIMIT", raising=False)
+        emitted.clear()
+        exhaust_calls = {"n": 0}
+
+        def chat_always_overflow(h, reg, on_delta=None):
+            exhaust_calls["n"] += 1
+            resp = httpx.Response(413, request=req, json={"error": "maximum context length exceeded"})
+            raise httpx.HTTPStatusError("HTTP 413: maximum context length exceeded", request=req, response=resp)
+
+        asyncio.run(
+            qrpc._run_turn(
+                [
+                    {"role": "system", "content": "SCOPE: ok"},
+                    {"role": "user", "content": "u1 " + ("A" * 1200)},
+                    {"role": "assistant", "content": "a1 " + ("B" * 1200)},
+                    {"role": "user", "content": "u2 " + ("C" * 1200)},
+                    {"role": "assistant", "content": "a2 " + ("D" * 1200)},
+                ],
+                "latest q",
+                {},
+                chat_always_overflow,
+                lambda n, a: ("", False),
+                is_rpc=True,
+                bypass_state={"enabled": False},
+            )
+        )
+        assert exhaust_calls["n"] == 3
+        assert any(e.get("event") == "error" for e in emitted)
+
+    def test_gguf_tool_call_fallbacks_legacy_function_call_and_malformed_sse(self, monkeypatch):
+        """Parses <tool_call> in content/reasoning, legacy function_call, unindexed deltas, and bad SSE chunks."""
+        # 1) Unindexed streaming chunks + duplicate echoed complete chunk with same id
+        tcs: list[dict] = []
+        idx: dict = {}
+        qproviders._collect_tool_calls(tcs, idx, [{"id": "call_1", "function": {"name": "bash", "arguments": ""}}])
+        qproviders._collect_tool_calls(tcs, idx, [{"function": {"arguments": '{"command":'}}])
+        qproviders._collect_tool_calls(tcs, idx, [{"function": {"arguments": '"id"}'}}])
+        # Duplicate complete echo with same id should be ignored, not concatenated
+        qproviders._collect_tool_calls(
+            tcs, idx, [{"id": "call_1", "function": {"name": "bash", "arguments": '{"command":"id"}'}}]
+        )
+        # Reused index 0 with a new id starts a second call
+        qproviders._collect_tool_calls(
+            tcs, idx, [{"index": 0, "id": "call_2", "function": {"name": "bash", "arguments": '{"command":"pwd"}'}}]
+        )
+        assert len(tcs) == 2
+        qproviders._finalize_tool_calls(tcs)
+        assert tcs[0]["function"]["arguments"] == {"command": "id"}
+        assert tcs[1]["function"]["arguments"] == {"command": "pwd"}
+
+        # 2) Streamed responses: <tool_call> in content (ignoring <think> scratchpad), <tool_call> in reasoning,
+        #    legacy function_call, malformed SSE chunk recovery, and normal text untouched
+        mode = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            mode["n"] += 1
+            if mode["n"] == 1:
+                # <think> mentions a rejected <tool_call>, real <tool_call> follows </think>, plus a malformed SSE chunk
+                body = (
+                    b"data: {corrupt_keepalive_chunk}\n\n"
+                    b'data: {"choices":[{"delta":{"role":"assistant","content":"<think>not <tool_call>{\\"name\\":\\"bash\\",\\"arguments\\":{\\"command\\":\\"nope\\"}}</tool_call></think>\\nChecking...\\n<tool_call>\\n```json\\n{\\"name\\":\\"bash\\",\\"arguments\\":{\\"command\\":\\"id\\"}}\\n```\\n</tool_call>"}}]}\n\n'
+                    b"data: {bad_without_blank_line}\n"
+                    b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            if mode["n"] == 2:
+                # Reasoning-only output containing <tool_call> under finish_reason="length"
+                body = (
+                    b'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"Need pwd <tool_call>{\\"name\\":\\"bash\\",\\"arguments\\":{\\"command\\":\\"pwd\\"}}</tool_call>"}}]}\n\n'
+                    b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            if mode["n"] == 3:
+                # Legacy function_call across chunks
+                body = (
+                    b'data: {"choices":[{"delta":{"role":"assistant","function_call":{"name":"bash","arguments":"{\\"command\\":"}}}]}\n\n'
+                    b'data: {"choices":[{"delta":{"function_call":{"arguments":"\\"whoami\\"}"}},"finish_reason":"function_call"}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            if mode["n"] == 4:
+                # Normal text response mentioning <tool_call> prose (invalid JSON) stays untouched
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Normal text with <tool_call>not json</tool_call> stays intact.",
+                                },
+                            }
+                        ]
+                    },
+                )
+            # Only invalid SSE JSON chunks -> raises HTTPError
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b"data: {only_corrupt}\n\ndata: [DONE]\n\n",
+            )
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.Client
+        monkeypatch.setattr(
+            httpx,
+            "Client",
+            lambda *a, **kw: orig_client(*a, transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
+        )
+
+        res1 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "run id"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert len(res1["tool_calls"]) == 1
+        assert res1["tool_calls"][0]["function"] == {"name": "bash", "arguments": {"command": "id"}}
+        assert "Checking..." in res1["content"]
+        assert "nope" in res1["content"]
+
+        deltas2: list[str] = []
+        res2 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "run pwd"}],
+            [],
+            on_delta=deltas2.append,
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert res2["content"] == ""
+        assert deltas2 == []
+        assert res2["finish_reason"] == "length"
+        assert res2["tool_calls"][0]["function"] == {"name": "bash", "arguments": {"command": "pwd"}}
+
+        res3 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "whoami"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert res3["tool_calls"][0]["function"] == {"name": "bash", "arguments": {"command": "whoami"}}
+
+        res4 = qproviders._post_chat_openai(
+            [{"role": "user", "content": "explain"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+        )
+        assert "tool_calls" not in res4
+        assert res4["content"] == "Normal text with <tool_call>not json</tool_call> stays intact."
+
+        with pytest.raises(httpx.HTTPError, match="некорректный JSON"):
+            qproviders._post_chat_openai(
+                [{"role": "user", "content": "broken"}],
+                [],
+                provider="openai",
+                api_key="sk-test",
+            )
+
