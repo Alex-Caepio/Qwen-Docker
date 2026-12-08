@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 from typing import TYPE_CHECKING, Callable
@@ -11,8 +12,15 @@ from .constants import (
     MAX_MESSAGES,
     MAX_TOOL_OUTPUT_CHARS,
     now_iso,
+    now_utc_iso,
     redact_secret,
     redact_url_credentials,
+)
+from .session_store import (
+    build_session_summary,
+    compute_history_bytes,
+    sanitize_llm_history,
+    sanitize_session_state,
 )
 
 if TYPE_CHECKING:
@@ -122,6 +130,8 @@ class RpcEventReducer:
             "tool_result": self._on_tool_result,
             "history_limit": self._on_history_limit,
             "history_cleared": self._on_history_cleared,
+            "history_state": self._on_history_state,
+            "history_synced": self._on_history_synced,
             "cancelled": self._on_cancelled,
             "retry": self._on_retry,
             "error": self._on_error,
@@ -167,6 +177,8 @@ class RpcEventReducer:
         """Append message under ctrl._lock and enforce MAX_MESSAGES retention."""
         ctrl = self._ctrl
         ctrl._messages.append(msg)
+        ctrl._active_session_updated_at = now_utc_iso()
+        ctrl._sync_active_session_meta_unlocked()
         ctrl._dirty = True
         if len(ctrl._messages) <= MAX_MESSAGES:
             return False
@@ -186,13 +198,16 @@ class RpcEventReducer:
         handler = self._handlers.get(etype_str) if etype is not None else None
         if handler is None:
             return
-        handoff_args: tuple | None = None
+        handoff_result = None
         with self._ctrl._lock:
             if gen != self._ctrl._session_gen:
                 return
-            handoff_args = handler(gen, ev)
-        if handoff_args is not None:
-            self._complete_ready_handoff(gen, ev, *handoff_args)
+            handoff_result = handler(gen, ev)
+        if handoff_result is not None:
+            if etype_str == "ready":
+                self._complete_ready_handoff(gen, ev, *handoff_result)
+            elif etype_str == "history_cleared" and isinstance(handoff_result, dict):
+                self._ctrl._archive_session_record_to_disk(handoff_result)
         if etype_str not in (
             "assistant_delta",
             "reasoning_delta",
@@ -264,7 +279,13 @@ class RpcEventReducer:
             )
             else None
         )
-        if post_lock_api_key is None and post_lock_bypass is None:
+        eff_history = ctrl._history_for_ready_sync_unlocked()
+        needs_history_sync = post_lock_proc is not None and bool(eff_history)
+        if (
+            post_lock_api_key is None
+            and post_lock_bypass is None
+            and not needs_history_sync
+        ):
             ctrl._session["status"] = "running"
             ctrl._append_log_unlocked("session", "Сессия готова к работе.")
             ctrl._state_seq += 1
@@ -295,11 +316,12 @@ class RpcEventReducer:
         initial_bypass: bool | None,
         scope_changed: bool,
     ) -> None:
-        """Sync API key and bypass settings with container while still in 'starting'."""
+        """Sync API key, bypass, and LLM history with container while still in 'starting'."""
         ctrl = self._ctrl
         pending_key = initial_api_key
         sent_key = initial_api_key[1] if initial_api_key is not None else ""
         pending_bypass = initial_bypass
+        history_synced = False
 
         for _ in range(16):
             if pending_key is not None:
@@ -363,6 +385,7 @@ class RpcEventReducer:
                             ctrl._pending_bypass_override = None
                             ctrl._session["flags"]["bypass_permissions"] = pending_bypass
 
+            history_payload: dict | None = None
             with ctrl._lock:
                 if gen != ctrl._session_gen:
                     return
@@ -375,13 +398,46 @@ class RpcEventReducer:
                     if cur_key != sent_key:
                         pending_key = (active_prov, cur_key)
                 if pending_key is None and pending_bypass is None:
-                    ctrl._session["status"] = "running"
-                    ctrl._append_log_unlocked("session", "Сессия готова к работе.")
-                    ctrl._state_seq += 1
-                    if scope_changed:
-                        ctrl._emit_domain_unlocked("scope")
-                    ctrl._emit_domain_unlocked("session_status")
-                    return
+                    if post_lock_proc is not None and not history_synced:
+                        eff_history = ctrl._history_for_ready_sync_unlocked()
+                        if eff_history:
+                            history_payload = {
+                                "cmd": "set_history",
+                                "history": copy.deepcopy(eff_history),
+                                "session_state": copy.deepcopy(ctrl._llm_session_state),
+                            }
+                    if history_payload is None:
+                        ctrl._preserve_history_on_start = False
+                        ctrl._session["status"] = "running"
+                        ctrl._append_log_unlocked("session", "Сессия готова к работе.")
+                        ctrl._state_seq += 1
+                        if scope_changed:
+                            ctrl._emit_domain_unlocked("scope")
+                        ctrl._emit_domain_unlocked("session_status")
+                        return
+
+            if history_payload is not None:
+                ok_hist, err_hist = ctrl._send_rpc_cmd(
+                    history_payload,
+                    expected_gen=gen,
+                    expected_proc=post_lock_proc,
+                )
+                with ctrl._lock:
+                    if gen != ctrl._session_gen:
+                        return
+                    if not ok_hist:
+                        err_msg = (
+                            err_hist or "Ошибка синхронизации истории сессии при запуске"
+                        )
+                        ctrl._append_log_unlocked("error", err_msg)
+                        ctrl._session["status"] = "error"
+                        ctrl._session["last_error"] = err_msg
+                        ctrl._state_seq += 1
+                        if scope_changed:
+                            ctrl._emit_domain_unlocked("scope")
+                        ctrl._emit_domain_unlocked("session_status")
+                        return
+                    history_synced = True
 
         with ctrl._lock:
             if gen != ctrl._session_gen:
@@ -798,23 +854,66 @@ class RpcEventReducer:
         ctrl._state_seq += 1
         ctrl._emit_domain_unlocked("state" if trimmed else "message", msg=limit_msg)
 
-    def _on_history_cleared(self, _gen: int, ev: dict) -> None:
+    def _on_history_state(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
-        ctrl._messages = []
-        ctrl._streaming_msg_by_id.clear()
-        ctrl._pending_approval = None
-        ctrl._pending_args_by_id.clear()
+        secrets_tuple = ctrl._all_persisted_redact_secrets_unlocked()
+        raw_history = ev.get("history")
+        if isinstance(raw_history, list):
+            ctrl._llm_history = sanitize_llm_history(
+                raw_history, extra_secrets=secrets_tuple
+            )
+        raw_ss = ev.get("session_state")
+        if isinstance(raw_ss, dict):
+            ctrl._llm_session_state = sanitize_session_state(raw_ss)
+        sync_history_bytes_unlocked(ctrl._session, ev)
+        sync_history_limit_unlocked(ctrl._session, ev)
+        if ctrl._session.get("history_bytes", 0) <= 0 and ctrl._llm_history:
+            ctrl._session["history_bytes"] = compute_history_bytes(ctrl._llm_history)
+        ctrl._active_session_updated_at = now_utc_iso()
+        if ctrl._state_file is not None and (ctrl._messages or ctrl._llm_history):
+            rec = ctrl._build_active_session_record_unlocked(
+                secrets_tuple,
+                updated_at=ctrl._active_session_updated_at,
+                include_logs=False,
+            )
+            ctrl._sessions_cache[ctrl._active_session_id] = build_session_summary(
+                rec,
+                active_session_id=ctrl._active_session_id,
+                extra_secrets=secrets_tuple,
+            )
+        ctrl._dirty = True
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _on_history_synced(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        sync_history_bytes_unlocked(ctrl._session, ev)
+        sync_history_limit_unlocked(ctrl._session, ev)
+        ctrl._dirty = True
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _on_history_cleared(self, _gen: int, ev: dict) -> dict | None:
+        ctrl = self._ctrl
+        archive_record: dict | None = None
+        if (ctrl._messages or ctrl._llm_history) and ctrl._sessions_dir is not None:
+            secrets_tuple = ctrl._all_persisted_redact_secrets_unlocked()
+            archive_record = ctrl._build_active_session_record_unlocked(secrets_tuple)
+        new_id = str(uuid.uuid4())
+        if archive_record is not None:
+            ctrl._sessions_cache[archive_record["id"]] = build_session_summary(
+                archive_record,
+                active_session_id=new_id,
+                extra_secrets=secrets_tuple,
+            )
+        ctrl._reset_active_session_unlocked(new_id=new_id)
         sync_history_bytes_unlocked(ctrl._session, ev, default_zero=True)
         sync_history_limit_unlocked(ctrl._session, ev)
-        ctrl._session["last_error"] = None
-        ctrl._session["step"] = 0
-        ctrl._session["step_limit_reached"] = False
-        ctrl._session["active_tool"] = None
-        ctrl._scope["dirty_since_session"] = False
         ctrl._dirty = True
         ctrl._state_seq += 1
         ctrl._append_log_unlocked("session", "История чата очищена (/new).")
         ctrl._emit_domain_unlocked("state")
+        return archive_record
 
     def _cleanup_trailing_unresolved_tool_calls_unlocked(self) -> bool:
         """Drop trailing unresolved assistant.tool_calls (and empty tail placeholder) on cancel."""

@@ -617,6 +617,9 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if path == "/api/scope":
                 self._send_json(200, self.controller.get_scope())
                 return
+            if path == "/api/sessions":
+                self._send_json(200, self.controller.list_sessions())
+                return
             if path == "/api/assessment/catalog":
                 self._send_json(200, self.controller.get_assessment_catalog())
                 return
@@ -1165,6 +1168,38 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/chat/export":
             self._send_json(200, self.controller.export_chat())
+            return
+
+        if path == "/api/sessions/save":
+            status, payload = self.controller.save_current_session(
+                title=body.get("title")
+            )
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/sessions/load":
+            status, payload = self.controller.load_session(body.get("id"))
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/sessions/rename":
+            status, payload = self.controller.rename_session(
+                body.get("id"), body.get("title")
+            )
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/sessions/delete":
+            status, payload = self.controller.delete_session(body.get("id"))
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/sessions/export":
+            req_id = body.get("id")
+            if req_id == "":
+                req_id = None
+            status, payload = self.controller.export_session(req_id)
+            self._send_json(status, payload)
             return
 
         if path == "/api/scope":
