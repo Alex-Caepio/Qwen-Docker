@@ -17,13 +17,12 @@ from qwen_common import DEFAULT_CLOUD_MAX_TOOL_STEPS
 
 from .constants import (
     IMAGE_NAME,
+    SAFE_PERSISTED_FLAG_KEYS,
     SHELL_IMAGE_NAME,
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
     history_limit_for_provider,
-    provider_env_key_name,
     redact_secret,
-    redact_url_credentials,
     resolve_base_url,
     resolve_model,
     strip_ansi,
@@ -46,6 +45,7 @@ from .docker_ops import (
     start_loopback_uds_relay,
 )
 from .host_probe import resolve_runtime_images
+from .session_store import build_session_summary, compute_history_bytes
 
 if TYPE_CHECKING:
     from .controller import AppController
@@ -62,25 +62,6 @@ FLOAT_TUNING_BOUNDS: dict[str, tuple[float, float]] = {
     "read_timeout": (10.0, 7200.0),
     "temperature": (0.0, 2.0),
 }
-
-SAFE_PERSISTED_FLAG_KEYS: tuple[str, ...] = (
-    "network",
-    "login",
-    "security",
-    "bypass_permissions",
-    "require_apparmor",
-    "host_network",
-    "local_llm_uds",
-    "provider",
-    "model",
-    "base_url",
-    "max_steps",
-    "read_timeout",
-    "max_tokens",
-    "history_limit",
-    "token_limit",
-    "temperature",
-)
 
 
 def validate_nullable_int_flag(
@@ -235,7 +216,13 @@ class SessionSupervisor:
                 ctrl._session["browser_enabled"] = False
                 ctrl._session["tools"] = []
                 ctrl._session["mcp_servers"] = {}
-                ctrl._session["history_bytes"] = 0
+                eff_history = ctrl._effective_llm_history_unlocked()
+                prev_hb = int(ctrl._session.get("history_bytes") or 0)
+                ctrl._session["history_bytes"] = (
+                    prev_hb
+                    if (prev_hb > 0 and eff_history)
+                    else compute_history_bytes(eff_history)
+                )
                 ctrl._session["step"] = 0
                 ctrl._session["step_limit_reached"] = False
                 ctrl._pending_approval = None
@@ -452,6 +439,7 @@ class SessionSupervisor:
             if ctrl._shutdown_event.is_set():
                 return 503, "Сервер завершает работу"
 
+            archive_record: dict | None = None
             with ctrl._lock:
                 if ctrl._health["docker"].get("building"):
                     return 409, "Дождитесь завершения сборки образа"
@@ -486,46 +474,37 @@ class SessionSupervisor:
                 ctrl.close_all_ws_connections_unlocked()
                 ctrl._session["tools"] = []
                 ctrl._session["mcp_servers"] = {}
-                ctrl._session["history_bytes"] = 0
                 ctrl._session["last_error"] = None
                 if effective_preserve_messages:
                     ctrl._finalize_streaming_messages_unlocked()
+                    eff_history = ctrl._effective_llm_history_unlocked()
+                    ctrl._preserve_history_on_start = bool(eff_history or ctrl._messages)
+                    prev_hb = int(ctrl._session.get("history_bytes") or 0)
+                    ctrl._session["history_bytes"] = (
+                        prev_hb
+                        if (prev_hb > 0 and eff_history)
+                        else compute_history_bytes(eff_history)
+                    )
                 else:
-                    ctrl._messages = []
-                    ctrl._streaming_msg_by_id.clear()
+                    if (ctrl._messages or ctrl._llm_history) and ctrl._sessions_dir is not None:
+                        secrets_tuple = ctrl._all_persisted_redact_secrets_unlocked()
+                        archive_record = ctrl._build_active_session_record_unlocked(
+                            secrets_tuple
+                        )
+                    new_id = str(uuid.uuid4())
+                    if archive_record is not None:
+                        ctrl._sessions_cache[archive_record["id"]] = build_session_summary(
+                            archive_record,
+                            active_session_id=new_id,
+                            extra_secrets=secrets_tuple,
+                        )
+                    ctrl._reset_active_session_unlocked(new_id=new_id)
+                ctrl._sync_active_session_meta_unlocked()
                 ctrl._pending_approval = None
                 ctrl._pending_args_by_id.clear()
                 ctrl._scope["dirty_since_session"] = False
 
-                prov = str(new_flags.get("provider") or "aimlapi")
-                eff_key, key_source = ctrl._effective_api_key_unlocked(prov)
-                resolved_url = resolve_base_url(prov, str(new_flags.get("base_url") or ""))
-                resolved_model = resolve_model(prov, str(new_flags.get("model") or ""))
-                prev_llm = dict(ctrl._health.get("llm") or {})
-                changed_target = (
-                    prev_llm.get("provider") != prov
-                    or prev_llm.get("url") != redact_url_credentials(resolved_url)
-                    or prev_llm.get("model") != resolved_model
-                )
-                keys_set, key_sources = ctrl._llm_key_maps_unlocked()
-                prev_llm.update(
-                    {
-                        "provider": prov,
-                        "url": redact_url_credentials(resolved_url),
-                        "model": resolved_model,
-                        "api_key_set": bool(eff_key),
-                        "key_source": key_source,
-                        "api_keys_set": keys_set,
-                        "key_sources": key_sources,
-                    }
-                )
-                if changed_target:
-                    prev_llm["ok"] = False
-                    prev_llm["detail"] = "Проверка не выполнялась"
-                if not eff_key:
-                    prev_llm["ok"] = False
-                    prev_llm["detail"] = f"Не задан API-ключ {provider_env_key_name(prov)}"
-                ctrl._health["llm"] = prev_llm
+                ctrl._sync_llm_health_for_flags_unlocked(new_flags)
                 ctrl._state_seq += 1
                 ctrl._dirty = True
 
@@ -537,6 +516,8 @@ class SessionSupervisor:
                 ctrl._session_threads[gen] = t
                 ctrl._emit_domain_unlocked("state")
 
+            if archive_record is not None:
+                ctrl._archive_session_record_to_disk(archive_record)
             ctrl.persist_state()
             t.start()
             return 200, None

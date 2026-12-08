@@ -40,6 +40,7 @@ SHELL_IMAGE_NAME = "qwen-caido-shell:1"
 DEFAULT_PORT = 8765
 MAX_LOGS = 4000
 MAX_MESSAGES = 2000
+MAX_SAVED_SESSIONS = 100
 MAX_TOOL_OUTPUT_CHARS = 65536
 MAX_SSE_SUBSCRIBERS = 32
 MAX_BROWSER_WS_CLIENTS = 4
@@ -134,6 +135,24 @@ LOGIN_RESOURCE_FLAGS = (
 
 VALID_SECURITY_MODES = ("auto", "apparmor", "unconfined", "seccomp")
 VALID_CLIENT_NETWORKS = ("bridge", "host")
+SAFE_PERSISTED_FLAG_KEYS: tuple[str, ...] = (
+    "network",
+    "login",
+    "security",
+    "bypass_permissions",
+    "require_apparmor",
+    "host_network",
+    "local_llm_uds",
+    "provider",
+    "model",
+    "base_url",
+    "max_steps",
+    "read_timeout",
+    "max_tokens",
+    "history_limit",
+    "token_limit",
+    "temperature",
+)
 
 CSP_POLICY = (
     "default-src 'self'; "
