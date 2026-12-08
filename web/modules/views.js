@@ -25,6 +25,10 @@ import {
   renderLogsBadge,
   renderLogsModal,
 } from "./modals.js";
+import {
+  renderSessionsBadge,
+  renderSessionsModal,
+} from "./sessions.js";
 
 export function renderPhaseTimersOnly() {
   const formatted = formatElapsed(Date.now() - store.phaseStartedAt);
@@ -532,6 +536,29 @@ export function renderSessionAndBudget() {
   const canNewChat = canTriggerNewChat();
   if (els.chatNewBtn) els.chatNewBtn.disabled = !canNewChat;
   if (els.scopeApplyNewBtn) els.scopeApplyNewBtn.disabled = !canNewChat;
+
+  const activeTitle = String(store.state.session?.active_session_title || "").trim();
+  if (els.sessionActiveTitle) {
+    els.sessionActiveTitle.hidden = !activeTitle;
+    els.sessionActiveTitle.textContent = activeTitle;
+    els.sessionActiveTitle.title = activeTitle;
+  }
+
+  const hasMessages =
+    Array.isArray(store.state.messages) && store.state.messages.length > 0;
+  const persistenceDisabled = store.sessionsPersistenceEnabled === false;
+  if (els.sessionSaveBtn) {
+    els.sessionSaveBtn.disabled =
+      !hasMessages || persistenceDisabled || Boolean(store.inFlight.sessionSave);
+  }
+  if (els.chatExportBtn) {
+    els.chatExportBtn.disabled =
+      !hasMessages || Boolean(store.inFlight.sessionExport);
+  }
+  renderSessionsBadge();
+  if (els.sessionsModal && !els.sessionsModal.hidden) {
+    renderSessionsModal();
+  }
 
   if (els.sessionLastError) {
     if (store.state.session.last_error) {

@@ -15,6 +15,7 @@ import {
   applyIncrementalEvent,
   applyState,
   normalizeHealth,
+  normalizeSessionsList,
   store,
 } from "./state.js";
 
@@ -53,6 +54,7 @@ const transportCallbacks = {
   onRenderMessages: () => {},
   onRenderScopeCard: () => {},
   onRenderComposer: () => {},
+  onRenderSessions: () => {},
   onCancelStreamingFlush: () => {},
   onAuthFailure: () => {},
   onPageHide: () => {},
@@ -634,6 +636,22 @@ export async function apiPost(path, body = {}) {
         store.state.scope = { ...DEFAULT_STATE.scope, ...data };
         transportCallbacks.onRenderScopeCard();
       }
+      if (Array.isArray(data.sessions)) {
+        store.state.sessions = normalizeSessionsList(data.sessions);
+        if (data.session && typeof data.session === "object") {
+          if (typeof data.session.id === "string" && data.session.is_active) {
+            store.state.session.active_session_id = data.session.id;
+          }
+          if (
+            typeof data.session.title === "string" &&
+            (data.session.is_active ||
+              (data.session.id && data.session.id === store.state.session.active_session_id))
+          ) {
+            store.state.session.active_session_title = data.session.title;
+          }
+        }
+        transportCallbacks.onRenderSessions();
+      }
     }
   }
   return data;
@@ -979,6 +997,7 @@ const INCREMENTAL_SSE_EVENTS = new Set([
   "scope",
   "session_status",
   "message",
+  "sessions",
   "assessment_started",
   "assessment_finished",
 ]);
@@ -1248,6 +1267,7 @@ export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
     "scope",
     "session_status",
     "message",
+    "sessions",
     "assistant_delta",
     "reasoning_delta",
     "log",
