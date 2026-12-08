@@ -58,15 +58,29 @@ export function renderHeader() {
           ? "Запуск MCP..."
           : ph === "waiting_approval"
             ? "Ожидает подтверждения..."
-            : ph === "running_tool"
-              ? "Выполняет инструмент..."
-              : ph === "streaming"
-                ? "Генерирует ответ..."
-                : "Думает...";
+            : ph === "waiting_takeover"
+              ? "Ожидает управления..."
+              : ph === "running_tool"
+                ? "Выполняет инструмент..."
+                : ph === "streaming"
+                  ? "Генерирует ответ..."
+                  : "Думает...";
       if (els.headerPhaseLabel) els.headerPhaseLabel.textContent = label;
-      els.headerPhasePill.classList.toggle("phase-waiting", ph === "waiting_approval");
+      els.headerPhasePill.classList.toggle(
+        "phase-waiting",
+        ph === "waiting_approval" || ph === "waiting_takeover"
+      );
       els.headerPhasePill.classList.toggle("phase-streaming", ph === "streaming");
       renderPhaseTimersOnly();
+    }
+  }
+  if (els.toggleBrowserBtn) {
+    els.toggleBrowserBtn.setAttribute("aria-pressed", String(Boolean(store.browserPaneOpen)));
+    if (els.browserBadge) {
+      els.browserBadge.hidden = !(
+        st === "running" &&
+        (store.state.session.browser_enabled || ph === "waiting_takeover")
+      );
     }
   }
 }
@@ -711,6 +725,7 @@ export function renderPhaseBanner() {
   }
   if (!active) {
     if (els.cancelTurnBtn) els.cancelTurnBtn.hidden = true;
+    if (els.phaseReturnBrowserBtn) els.phaseReturnBrowserBtn.hidden = true;
     if (els.phaseBannerStep) {
       els.phaseBannerStep.hidden = true;
       els.phaseBannerStep.textContent = "";
@@ -718,13 +733,23 @@ export function renderPhaseBanner() {
     return;
   }
 
-  const canCancel = st === "running" && (ph === "thinking" || ph === "streaming" || ph === "running_tool");
+  const canCancel =
+    st === "running" &&
+    (ph === "thinking" || ph === "streaming" || ph === "running_tool" || ph === "waiting_takeover");
   if (els.cancelTurnBtn) {
     els.cancelTurnBtn.hidden = !canCancel;
     els.cancelTurnBtn.disabled = Boolean(store.inFlight.cancel);
   }
+  if (els.phaseReturnBrowserBtn) {
+    const showReturn = st === "running" && ph === "waiting_takeover";
+    els.phaseReturnBrowserBtn.hidden = !showReturn;
+    els.phaseReturnBrowserBtn.disabled = Boolean(store.inFlight.browserTakeover);
+  }
 
-  els.phaseBanner.classList.toggle("phase-waiting", ph === "waiting_approval");
+  els.phaseBanner.classList.toggle(
+    "phase-waiting",
+    ph === "waiting_approval" || ph === "waiting_takeover"
+  );
   els.phaseBanner.classList.toggle("phase-streaming", ph === "streaming");
   if (st === "starting") {
     els.phaseBannerTitle.textContent = "Запуск контейнеров и MCP-серверов...";

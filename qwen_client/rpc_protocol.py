@@ -149,6 +149,27 @@ def _apply_set_bypass(msg: dict, bypass_state: dict | None) -> bool:
     return enabled
 
 
+def _apply_set_browser_takeover(msg: dict, takeover_state: dict | None) -> bool:
+    """Apply set_browser_takeover RPC message and emit browser_takeover_changed."""
+    raw_enabled = msg.get("enabled")
+    if not isinstance(raw_enabled, bool):
+        _rpc_emit(
+            {
+                "event": "error",
+                "message": "Invalid set_browser_takeover 'enabled': expected boolean",
+            }
+        )
+        return bool(takeover_state.get("enabled")) if takeover_state is not None else False
+    enabled = raw_enabled
+    if takeover_state is not None:
+        was_enabled = bool(takeover_state.get("enabled"))
+        takeover_state["enabled"] = enabled
+        if was_enabled and not enabled:
+            takeover_state["needs_tab_sync"] = True
+    _rpc_emit({"event": "browser_takeover_changed", "enabled": enabled})
+    return enabled
+
+
 class _AsyncStdinDispatcher:
     """Background stdin reader dispatching RPC commands via asyncio.Queue."""
 
@@ -158,13 +179,20 @@ class _AsyncStdinDispatcher:
         bypass_state: dict,
         *,
         get_history_stats=None,
+        takeover_state: dict | None = None,
     ) -> None:
         self._reader = reader
         self._bypass_state = bypass_state
+        self._takeover_state = (
+            takeover_state
+            if takeover_state is not None
+            else {"enabled": False, "needs_tab_sync": False}
+        )
         self._get_history_stats = get_history_stats
         self.cmd_queue: asyncio.Queue[dict | None] = asyncio.Queue()
         self.approval_queue: asyncio.Queue[dict | None] = asyncio.Queue()
         self.bypass_event = asyncio.Event()
+        self.takeover_event = asyncio.Event()
         self.cancel_event = asyncio.Event()
         self.quit_event = asyncio.Event()
         self.eof_event = asyncio.Event()
@@ -177,6 +205,11 @@ class _AsyncStdinDispatcher:
         self._prompt_seqs: dict[int, int] = {}
         self._pending_assessments: dict[str, asyncio.Future[tuple[int, dict]]] = {}
         self._pending_kinds: dict[str, str] = {}
+
+    @property
+    def takeover_state(self) -> dict:
+        """Return mutable browser takeover state dictionary."""
+        return self._takeover_state
 
     def start(self) -> None:
         if self._task is None:
@@ -316,6 +349,11 @@ class _AsyncStdinDispatcher:
                     self.bypass_event.set()
                     continue
 
+                if cmd == "set_browser_takeover":
+                    _apply_set_browser_takeover(msg, self._takeover_state)
+                    self.takeover_event.set()
+                    continue
+
                 if cmd == "cancel":
                     self._cmd_seq += 1
                     self.cancel_event.set()
@@ -375,8 +413,31 @@ class _AsyncStdinDispatcher:
                     self._active_turn_task.cancel()
             self._cancel_pending_assessments()
             self._prompt_seqs.clear()
+            self.takeover_event.set()
             self.approval_queue.put_nowait(None)
             self.cmd_queue.put_nowait(None)
+
+    async def wait_for_takeover_release(self) -> bool:
+        """Wait until browser takeover is released, or return False on quit/EOF."""
+        while True:
+            if self.quit_event.is_set() or self.eof_event.is_set():
+                return False
+            if not self._takeover_state.get("enabled"):
+                return True
+            self.takeover_event.clear()
+            if not self._takeover_state.get("enabled"):
+                return True
+            take_task = asyncio.create_task(self.takeover_event.wait())
+            quit_task = asyncio.create_task(self.quit_event.wait())
+            eof_task = asyncio.create_task(self.eof_event.wait())
+            wait_tasks = {take_task, quit_task, eof_task}
+            try:
+                await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in wait_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*wait_tasks, return_exceptions=True)
 
     async def next_command(self) -> dict | None:
         """Return next main command from queue, or None on quit/EOF."""
@@ -552,6 +613,7 @@ async def _wait_for_approval(
 __all__ = [
     "_AsyncLineReader",
     "_AsyncStdinDispatcher",
+    "_apply_set_browser_takeover",
     "_apply_set_bypass",
     "_read_rpc_command",
     "_rpc_emit",

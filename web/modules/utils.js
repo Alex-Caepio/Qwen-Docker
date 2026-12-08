@@ -219,6 +219,15 @@ export function isEditableTarget(el) {
   return tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT";
 }
 
+export function isBrowserViewportTarget(el) {
+  if (!el || typeof el !== "object") return false;
+  if (el.id === "browser-canvas") return true;
+  if (typeof el.closest === "function") {
+    return Boolean(el.closest("#browser-canvas"));
+  }
+  return false;
+}
+
 export function isInteractiveTarget(el, { allowButtons = [], allowContainers = [] } = {}) {
   if (!el || typeof el !== "object") return false;
   if (isEditableTarget(el)) return true;

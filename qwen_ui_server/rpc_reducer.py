@@ -7,7 +7,13 @@ import subprocess
 from typing import TYPE_CHECKING, Callable
 import uuid
 
-from .constants import MAX_MESSAGES, MAX_TOOL_OUTPUT_CHARS, now_iso, redact_secret
+from .constants import (
+    MAX_MESSAGES,
+    MAX_TOOL_OUTPUT_CHARS,
+    now_iso,
+    redact_secret,
+    redact_url_credentials,
+)
 
 if TYPE_CHECKING:
     from .controller import AppController
@@ -103,6 +109,7 @@ class RpcEventReducer:
             "mcp_ready": self._on_mcp_ready,
             "ready": self._on_ready,
             "bypass_changed": self._on_bypass_changed,
+            "browser_takeover_changed": self._on_browser_takeover_changed,
             "step_progress": self._on_step_progress,
             "step_limit": self._on_step_limit,
             "tool_start": self._on_tool_start,
@@ -186,7 +193,13 @@ class RpcEventReducer:
             handoff_args = handler(gen, ev)
         if handoff_args is not None:
             self._complete_ready_handoff(gen, ev, *handoff_args)
-        if etype_str not in ("assistant_delta", "reasoning_delta", "step_progress", "status"):
+        if etype_str not in (
+            "assistant_delta",
+            "reasoning_delta",
+            "step_progress",
+            "status",
+            "browser_takeover_changed",
+        ):
             self._ctrl.persist_state()
 
     def _on_mcp_ready(self, _gen: int, ev: dict) -> None:
@@ -210,6 +223,7 @@ class RpcEventReducer:
         ctrl._session["last_error"] = None
         ctrl._session["step"] = 0
         ctrl._session["step_limit_reached"] = False
+        ctrl._session["active_tool"] = None
         raw_max_steps = ev.get("max_steps")
         if (
             isinstance(raw_max_steps, int)
@@ -388,6 +402,49 @@ class RpcEventReducer:
         ctrl._state_seq += 1
         ctrl._emit_domain_unlocked("session_status")
 
+    def _on_browser_takeover_changed(self, _gen: int, ev: dict) -> None:
+        ctrl = self._ctrl
+        ctrl._session["browser_takeover"] = bool(ev.get("enabled"))
+        ctrl._state_seq += 1
+        ctrl._emit_domain_unlocked("session_status")
+
+    def _summarize_active_tool_unlocked(
+        self, name: str, args: dict | None
+    ) -> dict | None:
+        tool_name = str(name or "").strip()
+        if not tool_name:
+            return None
+        target = ""
+        if isinstance(args, dict):
+            raw_url = args.get("url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                target = self._redact_text_unlocked(
+                    redact_url_credentials(raw_url.strip())
+                )
+            elif (
+                tool_name == "browser_type"
+                or args.get("element")
+                or args.get("ref")
+            ):
+                elem = str(args.get("element") or "").strip()
+                ref = str(args.get("ref") or "").strip()
+                raw_target = (
+                    f"{elem} ({ref})"
+                    if (elem and ref)
+                    else (elem or ref)
+                )
+                if raw_target:
+                    target = self._redact_text_unlocked(raw_target)
+            elif isinstance(args.get("command"), str) and args["command"].strip():
+                target = self._redact_text_unlocked(args["command"].strip())
+            elif isinstance(args.get("action"), str) and args["action"].strip():
+                target = self._redact_text_unlocked(args["action"].strip())
+        if target:
+            target = " ".join(target.split())
+            if len(target) > 120:
+                target = target[:117] + "..."
+        return {"name": tool_name, "target": target}
+
     def _on_step_progress(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
         raw_step = ev.get("step")
@@ -453,7 +510,11 @@ class RpcEventReducer:
         args = ev.get("arguments")
         if call_id is not None and isinstance(args, dict):
             ctrl._pending_args_by_id[str(call_id)] = args
+        tool_name = str(ev.get("name") or "")
         ctrl._session["phase"] = "running_tool"
+        ctrl._session["active_tool"] = self._summarize_active_tool_unlocked(
+            tool_name, args if isinstance(args, dict) else None
+        )
         ctrl._state_seq += 1
         if ev.get("auto_approved"):
             ctrl._append_log_unlocked("tool", f"Запуск {ev.get('name')} (Bypass)")
@@ -465,6 +526,7 @@ class RpcEventReducer:
         ctrl._session["phase"] = new_phase
         if new_phase == "idle":
             ctrl._session["step"] = 0
+            ctrl._session["active_tool"] = None
         ctrl._state_seq += 1
         ctrl._emit_domain_unlocked("session_status")
 
@@ -682,6 +744,7 @@ class RpcEventReducer:
             and ctrl._pending_approval is None
         ):
             ctrl._session["phase"] = "thinking"
+        ctrl._session["active_tool"] = None
         msg: dict = {
             "id": call_id,
             "role": "tool",
@@ -746,6 +809,7 @@ class RpcEventReducer:
         ctrl._session["last_error"] = None
         ctrl._session["step"] = 0
         ctrl._session["step_limit_reached"] = False
+        ctrl._session["active_tool"] = None
         ctrl._scope["dirty_since_session"] = False
         ctrl._dirty = True
         ctrl._state_seq += 1
@@ -816,6 +880,8 @@ class RpcEventReducer:
         ctrl._session["phase"] = "idle"
         ctrl._session["step"] = 0
         ctrl._session["step_limit_reached"] = False
+        ctrl._session["active_tool"] = None
+        ctrl._session["active_tool"] = None
         ctrl._dirty = True
         ctrl._state_seq += 1
         ctrl._append_log_unlocked("session", "Текущий шаг отменён.")
@@ -859,6 +925,7 @@ class RpcEventReducer:
             "streaming",
             "running_tool",
             "waiting_approval",
+            "waiting_takeover",
         ):
             ctrl._session["phase"] = "idle"
             ctrl._session["step"] = 0
@@ -866,6 +933,7 @@ class RpcEventReducer:
                 mark_interrupted_if_nonempty=True,
                 force_interrupted=is_partial_ev,
             )
+        ctrl._session["active_tool"] = None
         ctrl._pending_approval = None
         ctrl._pending_args_by_id.clear()
         err_msg = self._redact_text_unlocked(

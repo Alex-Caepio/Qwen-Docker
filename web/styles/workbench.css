@@ -231,6 +231,202 @@
   position: relative;
 }
 
+.app-shell.browser-open .workspace-grid {
+  grid-template-columns: 356px minmax(360px, 1fr) minmax(420px, 1.15fr);
+  grid-template-areas: "sidebar main browser";
+}
+
+.browser-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent, #22d3ee);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.browser-dot[hidden] {
+  display: none;
+}
+
+.browser-pane {
+  grid-area: browser;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+  background: var(--surface-elevated, #0f172a);
+}
+
+.browser-pane[hidden] {
+  display: none;
+}
+
+.browser-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+  flex-wrap: wrap;
+}
+
+.browser-pane-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.browser-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--text-muted, #94a3b8);
+  flex-shrink: 0;
+}
+
+.browser-pane.is-connected .browser-status-dot {
+  background: var(--success, #10b981);
+}
+
+.browser-pane.is-takeover .browser-status-dot {
+  background: var(--warning, #f59e0b);
+}
+
+.browser-pane-status-text {
+  font-size: 0.84rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.browser-pane-activity {
+  font-size: 0.74rem;
+  color: var(--text-muted, #94a3b8);
+  background: var(--surface-muted, rgba(148, 163, 184, 0.12));
+  padding: 2px 6px;
+  border-radius: 6px;
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.browser-pane-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.browser-viewport-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 220px;
+  background: #020617;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 8px;
+}
+
+.browser-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #020617;
+  outline: none;
+  cursor: default;
+}
+
+.browser-pane.is-takeover .browser-canvas {
+  cursor: crosshair;
+}
+
+.browser-canvas:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent, #22d3ee);
+}
+
+.browser-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  background: rgba(2, 6, 23, 0.9);
+  color: var(--text-primary, #e2e8f0);
+}
+
+.browser-overlay[hidden] {
+  display: none;
+}
+
+.browser-privacy-overlay {
+  background: rgba(15, 23, 42, 0.98);
+  backdrop-filter: blur(12px);
+}
+
+.browser-overlay-title {
+  font-size: 0.96rem;
+}
+
+.browser-overlay-sub {
+  margin: 0;
+  max-width: 360px;
+  font-size: 0.84rem;
+  color: var(--text-muted, #94a3b8);
+}
+
+.browser-pane-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+  font-size: 0.76rem;
+  color: var(--text-muted, #94a3b8);
+}
+
+.browser-pane-hint {
+  min-width: 0;
+}
+
+.browser-pane-resolution {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1200px) {
+  .app-shell.browser-open .workspace-grid {
+    grid-template-columns: 356px minmax(0, 1fr);
+    grid-template-areas: "sidebar main";
+  }
+
+  .app-shell.browser-open .browser-pane {
+    position: fixed;
+    top: 56px;
+    right: 0;
+    bottom: 0;
+    width: min(560px, 100vw);
+    z-index: 40;
+    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.45);
+  }
+}
+
 /* Sidebar */
 .sidebar {
   grid-area: sidebar;
@@ -2427,9 +2623,14 @@ kbd {
     display: inline-flex;
   }
 
-  .workspace-grid {
+  .workspace-grid,
+  .app-shell.browser-open .workspace-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: "main";
+  }
+
+  .app-shell.browser-open .browser-pane {
+    width: 100vw;
   }
 
   .sidebar {

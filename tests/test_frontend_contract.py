@@ -27,6 +27,8 @@ EXPECTED_MODULES = (
     "modals.js",
     "views.js",
     "actions.js",
+    "vnc_client.js",
+    "browser_pane.js",
 )
 IMPORT_RE = re.compile(
     r"""(?:import\s+(?:[^'"]*\s+from\s+)?|export\s+[^'"]*\s+from\s+)['"](\.[^'"]+)['"]"""
@@ -548,3 +550,27 @@ class TestEsModuleGraphAndJsContracts:
         assert unit_proc.returncode == 0, (
             f"node --test {unit_test_file} failed:\n{unit_proc.stdout}\n{unit_proc.stderr}"
         )
+
+
+def test_embedded_browser_pane_dom_and_csp_contract() -> None:
+    """Verify embedded VNC browser DOM structure exists cleanly without inline CSS/JS or loose CSP."""
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    for required_id in (
+        'id="toggle-browser-btn"',
+        'id="browser-badge"',
+        'id="phase-return-browser-btn"',
+        'id="browser-pane"',
+        'id="browser-canvas"',
+        'id="browser-takeover-btn"',
+        'id="browser-hide-input-btn"',
+        'id="browser-release-focus-btn"',
+        'id="browser-close-btn"',
+        'id="browser-offline-overlay"',
+        'id="browser-privacy-overlay"',
+        'id="browser-pane-resolution"',
+    ):
+        assert required_id in html, f"index.html missing {required_id}"
+    assert "noVNC" not in html
+    assert not re.search(r"<iframe\b", html, flags=re.IGNORECASE)
+    assert not re.search(r"\bstyle\s*=", html, flags=re.IGNORECASE)
+

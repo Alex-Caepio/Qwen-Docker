@@ -79,4 +79,58 @@ if [[ -n "${QWEN_LLM_UDS_SOCKET:-}" && -n "${QWEN_LLM_UDS_PORT:-}" ]]; then
     fi
 fi
 
+if [[ -n "${QWEN_VNC_SOCKET:-}" ]]; then
+    if [[ ! "${QWEN_VNC_SOCKET}" =~ ^/vnc/[A-Za-z0-9._-]+$ ]] || [[ "${QWEN_VNC_SOCKET}" == *".."* ]]; then
+        echo "Ошибка: некорректный путь QWEN_VNC_SOCKET='${QWEN_VNC_SOCKET}'." >&2
+        exit 1
+    fi
+    if [[ ! -d /vnc || ! -w /vnc ]]; then
+        echo "Ошибка: каталог /vnc недоступен для записи UID $(id -u)." >&2
+        exit 1
+    fi
+    _qwen_vnc_geom="${QWEN_VNC_GEOMETRY:-1280x720}"
+    if [[ ! "$_qwen_vnc_geom" =~ ^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$ ]]; then
+        echo "Ошибка: некорректная геометрия QWEN_VNC_GEOMETRY='${_qwen_vnc_geom}'." >&2
+        exit 1
+    fi
+    mkdir -p /tmp/.X11-unix
+    chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+    rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 "$QWEN_VNC_SOCKET"
+    env -u AIMLAPI_API_KEY -u OPENAI_API_KEY -u LLM_API_KEY \
+        Xvnc :99 -rfbunixpath "$QWEN_VNC_SOCKET" -rfbunixmode 0666 \
+        -nolisten tcp -SecurityTypes None -AlwaysShared \
+        -geometry "$_qwen_vnc_geom" -depth 24 >/tmp/xvnc.log 2>&1 &
+    _qwen_xvnc_pid=$!
+    _qwen_vnc_ready=0
+    for _ in $(seq 1 80); do
+        if ! kill -0 "$_qwen_xvnc_pid" 2>/dev/null; then
+            echo "Ошибка: Xvnc завершился преждевременно." >&2
+            tail -n 20 /tmp/xvnc.log >&2 2>/dev/null || true
+            exit 1
+        fi
+        if [[ -S /tmp/.X11-unix/X99 && -S "$QWEN_VNC_SOCKET" ]]; then
+            _qwen_vnc_ready=1
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ $_qwen_vnc_ready -eq 0 ]]; then
+        echo "Ошибка: Xvnc не создал X11/VNC сокеты вовремя." >&2
+        tail -n 20 /tmp/xvnc.log >&2 2>/dev/null || true
+        kill "$_qwen_xvnc_pid" 2>/dev/null || true
+        exit 1
+    fi
+    export DISPLAY=:99
+    env -u AIMLAPI_API_KEY -u OPENAI_API_KEY -u LLM_API_KEY \
+        DISPLAY=:99 matchbox-window-manager -use_titlebar yes >/tmp/matchbox.log 2>&1 &
+    _qwen_wm_pid=$!
+    sleep 0.05
+    if ! kill -0 "$_qwen_wm_pid" 2>/dev/null; then
+        echo "Ошибка: matchbox-window-manager завершился преждевременно." >&2
+        tail -n 20 /tmp/matchbox.log >&2 2>/dev/null || true
+        kill "$_qwen_xvnc_pid" 2>/dev/null || true
+        exit 1
+    fi
+fi
+
 exec /venv/bin/python /app/client.py "$@"

@@ -32,9 +32,11 @@ from .constants import (
 )
 from .docker_ops import (
     SessionResources,
+    VncSocketDir,
     build_child_env,
     build_client_container_cmd,
     build_shell_container_cmd,
+    create_vnc_socket_dir,
     env_local_llm_uds,
     env_require_apparmor,
     ensure_profiles_volume,
@@ -154,6 +156,8 @@ class SessionSupervisor:
         uds_socket_dir: str | Path | None = None,
         uds_target_port: int | None = None,
         uds_listen_port: int | None = None,
+        vnc_socket_dir: str | Path | None = None,
+        blocked_ui_port: int | None = None,
     ) -> list[str]:
         ctrl = self._ctrl
         with ctrl._lock:
@@ -172,6 +176,11 @@ class SessionSupervisor:
             else bool(selinux_enforcing)
         )
         img = client_image or cached_client_img or resolve_runtime_images()[0]
+        extra_kw: dict = {}
+        if vnc_socket_dir is not None:
+            extra_kw["vnc_socket_dir"] = vnc_socket_dir
+        if blocked_ui_port is not None:
+            extra_kw["blocked_ui_port"] = blocked_ui_port
         return build_client_container_cmd(
             base_dir=ctrl.base_dir,
             scope_path=ctrl.scope_path,
@@ -190,6 +199,7 @@ class SessionSupervisor:
             uds_target_port=uds_target_port,
             uds_listen_port=uds_listen_port,
             log_fn=ctrl.append_log,
+            **extra_kw,
         )
 
     def stop_session_under_lifecycle_lock(self, *, reset_status: bool = True) -> None:
@@ -213,11 +223,16 @@ class SessionSupervisor:
             ctrl._client_name = None
             ctrl._shell_cid = None
             ctrl._ipc_volume = None
+            ctrl._vnc_socket_dir = None
+            ctrl.close_all_ws_connections_unlocked()
             ctrl._pending_bypass_override = None
+            ctrl._session["browser_takeover"] = False
+            ctrl._session["active_tool"] = None
             if reset_status:
                 ctrl._session["status"] = "stopped"
                 ctrl._session["phase"] = "idle"
                 ctrl._session["effective_security"] = None
+                ctrl._session["browser_enabled"] = False
                 ctrl._session["tools"] = []
                 ctrl._session["mcp_servers"] = {}
                 ctrl._session["history_bytes"] = 0
@@ -464,6 +479,11 @@ class SessionSupervisor:
                     else ctrl._resolve_host_max_steps()
                 )
                 ctrl._session["step_limit_reached"] = False
+                ctrl._session["browser_enabled"] = False
+                ctrl._session["browser_takeover"] = False
+                ctrl._session["active_tool"] = None
+                ctrl._vnc_socket_dir = None
+                ctrl.close_all_ws_connections_unlocked()
                 ctrl._session["tools"] = []
                 ctrl._session["mcp_servers"] = {}
                 ctrl._session["history_bytes"] = 0
@@ -548,6 +568,11 @@ class SessionSupervisor:
                 ctrl._session["phase"] = "idle"
                 ctrl._session["step"] = 0
                 ctrl._session["last_error"] = message
+                ctrl._vnc_socket_dir = None
+                ctrl.close_all_ws_connections_unlocked()
+                ctrl._session["browser_enabled"] = False
+                ctrl._session["browser_takeover"] = False
+                ctrl._session["active_tool"] = None
                 ctrl._pending_approval = None
                 ctrl._pending_bypass_override = None
                 ctrl._pending_args_by_id.clear()
@@ -805,6 +830,31 @@ class SessionSupervisor:
                         f"Включён локальный UDS-туннель (socat) для loopback-адреса LLM (127.0.0.1:{uds_lport}).",
                     )
 
+            eff_sec = ctrl._resolve_security_mode(
+                str(live_flags.get("security", "auto")), apparmor_loaded
+            )
+            vnc_dir: VncSocketDir | None = None
+            if eff_sec != "seccomp":
+                try:
+                    vnc_dir = create_vnc_socket_dir(
+                        rootless=bool(docker_probe.get("rootless", False))
+                    )
+                except Exception as exc:
+                    ctrl._fail_session(
+                        gen, f"Ошибка подготовки VNC-сокета браузера: {exc}"
+                    )
+                    return
+                with res._lock:
+                    if res.aborted:
+                        vnc_dir.close()
+                        return
+                    res.vnc_socket_dir = vnc_dir
+
+            vnc_mount_dir = vnc_dir.vnc_dir if vnc_dir is not None else None
+            blocked_ui_port = (
+                ctrl.port if (vnc_dir is not None and client_network == "host") else None
+            )
+
             client_name = f"qwen-ui-client-{os.getpid()}-{gen}"
             if uds_relay is not None:
                 client_cmd = self.build_client_container_cmd(
@@ -821,6 +871,8 @@ class SessionSupervisor:
                     uds_socket_dir=uds_relay.socket_dir,
                     uds_target_port=uds_relay.target_port,
                     uds_listen_port=uds_relay.listen_port,
+                    vnc_socket_dir=vnc_mount_dir,
+                    blocked_ui_port=blocked_ui_port,
                 )
             else:
                 client_cmd = ctrl.build_client_container_cmd(
@@ -834,15 +886,20 @@ class SessionSupervisor:
                     pass_api_key_via_env=False,
                     enable_assessment_tool=True,
                     client_network=client_network,
+                    vnc_socket_dir=vnc_mount_dir,
+                    blocked_ui_port=blocked_ui_port,
                 )
 
-            eff_sec = ctrl._resolve_security_mode(
-                str(live_flags.get("security", "auto")), apparmor_loaded
-            )
             with ctrl._lock:
                 if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
                     return
                 ctrl._session["effective_security"] = eff_sec
+                ctrl._vnc_socket_dir = vnc_dir
+                ctrl._session["browser_enabled"] = (
+                    vnc_dir is not None and eff_sec != "seccomp"
+                )
+                ctrl._session["browser_takeover"] = False
+                ctrl._session["active_tool"] = None
                 ctrl._state_seq += 1
                 ctrl._emit_domain_unlocked("session_status")
 
@@ -1041,6 +1098,11 @@ class SessionSupervisor:
                             ctrl._session["phase"] = "idle"
                             ctrl._session["step"] = 0
                             ctrl._session["effective_security"] = None
+                            ctrl._vnc_socket_dir = None
+                            ctrl.close_all_ws_connections_unlocked()
+                            ctrl._session["browser_enabled"] = False
+                            ctrl._session["browser_takeover"] = False
+                            ctrl._session["active_tool"] = None
                             ctrl._pending_approval = None
                             ctrl._pending_args_by_id.clear()
                             ctrl._streaming_msg_by_id.clear()
@@ -1063,6 +1125,7 @@ class SessionSupervisor:
                 res_cname = res.client_name
                 res_scid = res.shell_cid
                 res_vol = res.ipc_volume
+                res_vnc = getattr(res, "vnc_socket_dir", None)
             with ctrl._lock:
                 if ctrl._client_proc is res_proc:
                     ctrl._client_proc = None
@@ -1072,6 +1135,13 @@ class SessionSupervisor:
                     ctrl._shell_cid = None
                 if ctrl._ipc_volume == res_vol:
                     ctrl._ipc_volume = None
+                if res_vnc is not None and ctrl._vnc_socket_dir is res_vnc:
+                    ctrl._vnc_socket_dir = None
+                    ctrl.close_all_ws_connections_unlocked()
+                if gen == ctrl._session_gen:
+                    ctrl._session["browser_enabled"] = False
+                    ctrl._session["browser_takeover"] = False
+                    ctrl._session["active_tool"] = None
             res.cleanup_once(log_fn=ctrl.append_log)
             if err_thread is not None and err_thread.is_alive():
                 err_thread.join(timeout=1.5)

@@ -19,6 +19,7 @@ from qwen_common import (
     redact_url_credentials,
 )
 from qwen_client.config import (
+    CONTEXT_OVERFLOW_RE,
     HISTORY_LIMIT,
     SCOPE_MAX_BYTES,
     _DEFAULT_SCOPE_READER,
@@ -244,21 +245,7 @@ def _prepare_turn_scope(
     return h, raw_scope
 
 
-_CONTEXT_OVERFLOW_RE = re.compile(
-    r"(?:"
-    r"context[\s_-]*length(?:[\s_-]*exceeded)?"
-    r"|maximum[\s_-]+context"
-    r"|exceeds?[\s_-]+(?:the[\s_-]+)?(?:available[\s_-]+)?context"
-    r"|context[\s_-]*(?:window|limit|size)[\s_-]*(?:exceeded|overflow|full|reached)"
-    r"|\bn_ctx\b"
-    r"|too[\s_-]+many[\s_-]+tokens"
-    r"|prompt[\s_-]+(?:is[\s_-]+)?too[\s_-]+long"
-    r"|input[\s_-]+(?:is[\s_-]+)?too[\s_-]+long"
-    r"|max_model_len"
-    r"|please[\s_-]+reduce[\s_-]+(?:the[\s_-]+length|your[\s_-]+(?:prompt|messages))"
-    r")",
-    re.IGNORECASE,
-)
+_CONTEXT_OVERFLOW_RE = CONTEXT_OVERFLOW_RE
 
 
 def _is_context_overflow_error(exc: Exception) -> bool:

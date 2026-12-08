@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,6 +12,7 @@ import queue
 import secrets
 import select
 import socket
+import struct
 import sys
 import time
 import traceback
@@ -18,14 +22,103 @@ from .constants import (
     ALLOWED_MODULE_RE,
     ALLOWED_STYLE_RE,
     DEFAULT_PORT,
+    MAX_BROWSER_WS_CLIENTS,
     MAX_REQUEST_BODY_BYTES,
     MAX_SSE_SUBSCRIBERS,
+    MAX_WS_FRAME_BYTES,
     SECURITY_HEADERS,
     STATIC_ROUTES,
     now_iso,
     redact_secret,
 )
 from .controller import AppController, TooManySubscribersError
+
+
+_WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class _WsProtocolError(Exception):
+    def __init__(self, code: int, reason: str) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+
+
+def _ws_encode_frame(opcode: int, payload: bytes = b"") -> bytes:
+    """Encode an unmasked server->client RFC 6455 WebSocket frame."""
+    b0 = 0x80 | (opcode & 0x0F)
+    n = len(payload)
+    if n < 126:
+        header = bytes((b0, n))
+    elif n <= 0xFFFF:
+        header = struct.pack("!BBH", b0, 126, n)
+    else:
+        header = struct.pack("!BBQ", b0, 127, n)
+    return header + payload
+
+
+def _ws_send_close(sock: socket.socket, code: int = 1000, reason: str = "") -> None:
+    payload = struct.pack("!H", code) + reason.encode("utf-8", errors="ignore")[:123]
+    try:
+        sock.sendall(_ws_encode_frame(0x8, payload))
+    except OSError:
+        pass
+
+
+def _ws_try_decode_frame(buf: bytearray) -> tuple[bool, int, bytes] | None:
+    """Decode one masked client->server RFC 6455 frame from `buf` in-place, or None if incomplete."""
+    if len(buf) < 2:
+        return None
+    b0 = buf[0]
+    b1 = buf[1]
+    fin = bool(b0 & 0x80)
+    rsv = b0 & 0x70
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    length = b1 & 0x7F
+
+    if rsv != 0:
+        raise _WsProtocolError(1002, "Non-zero RSV bits")
+    if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+        raise _WsProtocolError(1002, "Unsupported WebSocket opcode")
+    if not masked:
+        raise _WsProtocolError(1002, "Client frames must be masked")
+    if opcode >= 0x8 and (not fin or length > 125):
+        raise _WsProtocolError(1002, "Invalid control frame")
+
+    pos = 2
+    if length == 126:
+        if len(buf) < 4:
+            return None
+        length = struct.unpack("!H", buf[2:4])[0]
+        pos = 4
+    elif length == 127:
+        if len(buf) < 10:
+            return None
+        length = struct.unpack("!Q", buf[2:10])[0]
+        if length >> 63:
+            raise _WsProtocolError(1002, "Invalid 64-bit payload length")
+        pos = 10
+
+    if length > MAX_WS_FRAME_BYTES:
+        raise _WsProtocolError(1009, "WebSocket frame too large")
+
+    total = pos + 4 + length
+    if len(buf) < total:
+        return None
+
+    mask = bytes(buf[pos : pos + 4])
+    masked_data = bytes(buf[pos + 4 : total])
+    del buf[:total]
+
+    if not masked_data:
+        return fin, opcode, b""
+
+    mask_rep = (mask * ((len(masked_data) // 4) + 1))[: len(masked_data)]
+    payload = (
+        int.from_bytes(masked_data, "big") ^ int.from_bytes(mask_rep, "big")
+    ).to_bytes(len(masked_data), "big")
+    return fin, opcode, payload
 
 
 class QwenUIHandler(BaseHTTPRequestHandler):
@@ -371,6 +464,13 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                     extra_headers={"Allow": "GET"},
                 )
                 return
+            if req_path == "/api/browser/ws":
+                self._send_json(
+                    405,
+                    {"error": "Method not allowed"},
+                    extra_headers={"Allow": "GET"},
+                )
+                return
             if req_path == "/api/llm/models":
                 self._send_json(
                     405,
@@ -478,6 +578,10 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self._serve_web_file(
                 f"styles/{style_name}", "text/css; charset=utf-8"
             )
+            return
+
+        if path == "/api/browser/ws":
+            self._handle_browser_ws(params)
             return
 
         if path.startswith("/api/"):
@@ -668,6 +772,258 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         finally:
             self.controller.remove_subscriber(q)
 
+    def _validate_ws_upgrade_headers(self) -> tuple[bool, str, int, str]:
+        """Validate Origin/Sec-Fetch-Site and RFC 6455 handshake headers."""
+        allowed = self._allowed_host_netlocs()
+        ok_org, origin = self._get_single_header("Origin")
+        if not ok_org or origin is None or not self._valid_same_origin_url(origin, allowed):
+            return False, "Forbidden: invalid or missing Origin", 403, ""
+
+        ok_ref, referer = self._get_single_header("Referer")
+        if not ok_ref or (referer is not None and not self._valid_same_origin_url(referer, allowed)):
+            return False, "Forbidden: invalid Referer", 403, ""
+
+        ok_sf, sec_fetch_site = self._get_single_header("Sec-Fetch-Site")
+        if not ok_sf or (
+            sec_fetch_site is not None and sec_fetch_site.strip().lower() != "same-origin"
+        ):
+            return False, "Forbidden: cross-site WebSocket rejected", 403, ""
+
+        ok_upg, upgrade = self._get_single_header("Upgrade")
+        if not ok_upg or not upgrade or upgrade.strip().lower() != "websocket":
+            return False, "Bad WebSocket Upgrade header", 400, ""
+
+        conn_hdr = self.headers.get("Connection") or ""
+        conn_tokens = {tok.strip().lower() for tok in conn_hdr.split(",") if tok.strip()}
+        if "upgrade" not in conn_tokens:
+            return False, "Bad Connection header for WebSocket", 400, ""
+
+        ok_ver, ver = self._get_single_header("Sec-WebSocket-Version")
+        if not ok_ver or (ver or "").strip() != "13":
+            return False, "Unsupported Sec-WebSocket-Version", 400, ""
+
+        ok_key, raw_key = self._get_single_header("Sec-WebSocket-Key")
+        if not ok_key or not raw_key:
+            return False, "Missing Sec-WebSocket-Key", 400, ""
+        key = raw_key.strip()
+        try:
+            decoded_key = base64.b64decode(key.encode("ascii"), validate=True)
+        except (UnicodeEncodeError, binascii.Error):
+            return False, "Invalid Sec-WebSocket-Key", 400, ""
+        if len(decoded_key) != 16:
+            return False, "Invalid Sec-WebSocket-Key length", 400, ""
+
+        return True, "", 200, key
+
+    def _connect_vnc_uds_with_wait(self, session_gen: int, timeout_seconds: float = 2.0) -> tuple[socket.socket | None, int, str]:
+        """Wait up to timeout_seconds for the container VNC Unix socket to accept connections."""
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            if self.controller._shutdown_event.is_set() or not self.controller.is_ws_session_active(session_gen):
+                return None, 409, "Сессия браузера завершена"
+            sock_path = self.controller.get_vnc_target(session_gen)
+            if not sock_path:
+                return None, 409, "VNC-сокет браузера недоступен"
+            uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                remaining = max(0.05, deadline - time.monotonic())
+                uds.settimeout(min(0.5, remaining))
+                uds.connect(sock_path)
+                return uds, 200, ""
+            except OSError:
+                try:
+                    uds.close()
+                except OSError:
+                    pass
+                now = time.monotonic()
+                if now >= deadline:
+                    return None, 503, "VNC-сервер браузера ещё не готов"
+                time.sleep(min(0.05, deadline - now))
+
+    def _handle_browser_ws(self, params: dict[str, list[str]]) -> None:
+        self.close_connection = True
+        ok_hdr, err_msg, err_status, ws_key = self._validate_ws_upgrade_headers()
+        if not ok_hdr:
+            self._send_json(err_status, {"error": err_msg})
+            return
+
+        tickets = params.get("ticket") or []
+        if len(tickets) != 1 or not tickets[0]:
+            self._send_json(403, {"error": "Forbidden: missing WebSocket ticket"})
+            return
+
+        ok_ticket, session_gen = self.controller.consume_ws_ticket(tickets[0])
+        if not ok_ticket or session_gen is None:
+            self._send_json(403, {"error": "Forbidden: invalid or expired WebSocket ticket"})
+            return
+
+        uds, uds_status, uds_err = self._connect_vnc_uds_with_wait(session_gen)
+        if uds is None:
+            self._send_json(uds_status, {"error": uds_err})
+            return
+
+        registered = False
+        try:
+            if not self.controller.register_ws_connection(
+                session_gen, self.connection, max_clients=MAX_BROWSER_WS_CLIENTS
+            ):
+                self._send_json(
+                    503,
+                    {"error": "Превышен лимит активных подключений к браузеру"},
+                    extra_headers={"Retry-After": "2"},
+                )
+                return
+            registered = True
+
+            accept_token = base64.b64encode(
+                hashlib.sha1((ws_key + _WS_MAGIC_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept_token)
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.flush()
+
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+            # Drain any pipelined/coalesced client bytes from BufferedReader before raw select().
+            client_buf = bytearray()
+            self.connection.settimeout(0.0)
+            try:
+                while len(client_buf) < MAX_WS_FRAME_BYTES + 14:
+                    chunk = self.rfile.read1(65536)
+                    if not chunk:
+                        break
+                    client_buf.extend(chunk)
+            except BlockingIOError:
+                pass
+            self.connection.settimeout(5.0)
+            uds.settimeout(5.0)
+
+            frag_opcode: int | None = None
+            frag_buf = bytearray()
+            close_sent = False
+            last_rx = time.monotonic()
+            ping_sent_at: float | None = None
+
+            def _pump_client_frames() -> bool:
+                nonlocal frag_opcode, close_sent, ping_sent_at
+                while True:
+                    try:
+                        decoded = _ws_try_decode_frame(client_buf)
+                    except _WsProtocolError as exc:
+                        _ws_send_close(self.connection, exc.code, exc.reason)
+                        close_sent = True
+                        return False
+                    if decoded is None:
+                        return True
+                    fin, opcode, payload = decoded
+                    if opcode == 0x8:
+                        close_code = 1000
+                        if len(payload) >= 2:
+                            candidate = struct.unpack("!H", payload[:2])[0]
+                            if 1000 <= candidate <= 4999 and candidate not in (1004, 1005, 1006, 1015):
+                                close_code = candidate
+                        _ws_send_close(self.connection, close_code)
+                        close_sent = True
+                        return False
+                    if opcode == 0x9:
+                        self.connection.sendall(_ws_encode_frame(0xA, payload))
+                        continue
+                    if opcode == 0xA:
+                        ping_sent_at = None
+                        continue
+                    if opcode == 0x1:
+                        _ws_send_close(self.connection, 1003, "Binary frames only")
+                        close_sent = True
+                        return False
+                    if opcode == 0x0:
+                        if frag_opcode is None:
+                            _ws_send_close(self.connection, 1002, "Unexpected continuation")
+                            close_sent = True
+                            return False
+                        if len(frag_buf) + len(payload) > MAX_WS_FRAME_BYTES:
+                            _ws_send_close(self.connection, 1009, "Message exceeds limit")
+                            close_sent = True
+                            return False
+                        frag_buf.extend(payload)
+                        if fin:
+                            uds.sendall(bytes(frag_buf))
+                            frag_buf.clear()
+                            frag_opcode = None
+                        continue
+                    # opcode == 0x2 (binary)
+                    if frag_opcode is not None:
+                        _ws_send_close(self.connection, 1002, "Interleaved binary frame")
+                        close_sent = True
+                        return False
+                    if fin:
+                        if payload:
+                            uds.sendall(payload)
+                    else:
+                        frag_opcode = 0x2
+                        frag_buf.clear()
+                        frag_buf.extend(payload)
+
+            if client_buf and not _pump_client_frames():
+                return
+
+            while (
+                not self.controller._shutdown_event.is_set()
+                and self.controller.is_ws_session_active(session_gen)
+            ):
+                readable, _, _ = select.select([self.connection, uds], [], [], 0.25)
+                now = time.monotonic()
+
+                if self.connection in readable:
+                    chunk = self.connection.recv(65536)
+                    if not chunk:
+                        break
+                    last_rx = now
+                    ping_sent_at = None
+                    client_buf.extend(chunk)
+                    if not _pump_client_frames():
+                        break
+
+                if uds in readable:
+                    vnc_data = uds.recv(65536)
+                    if not vnc_data:
+                        _ws_send_close(self.connection, 1001, "VNC stream ended")
+                        close_sent = True
+                        break
+                    self.connection.sendall(_ws_encode_frame(0x2, vnc_data))
+
+                if not readable:
+                    if ping_sent_at is None and (now - last_rx) >= 20.0:
+                        self.connection.sendall(_ws_encode_frame(0x9, b"qwen-vnc"))
+                        ping_sent_at = now
+                    elif ping_sent_at is not None and (now - ping_sent_at) >= 10.0:
+                        _ws_send_close(self.connection, 1001, "Keepalive timeout")
+                        close_sent = True
+                        break
+
+            if not close_sent and (
+                self.controller._shutdown_event.is_set()
+                or not self.controller.is_ws_session_active(session_gen)
+            ):
+                _ws_send_close(self.connection, 1001, "Browser session closed")
+        except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError, ValueError):
+            pass
+        finally:
+            if registered:
+                self.controller.unregister_ws_connection(self.connection)
+            try:
+                uds.close()
+            except OSError:
+                pass
+
     def do_POST(self) -> None:
         try:
             if not self._is_valid_host():
@@ -837,6 +1193,20 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         if path == "/api/assessment/cancel":
             payload = self.controller.cancel_http_assessment()
             self._send_json(200, payload)
+            return
+
+        if path == "/api/browser/ws-ticket":
+            status, payload = self.controller.issue_ws_ticket()
+            self._send_json(status, payload)
+            return
+
+        if path == "/api/browser/takeover":
+            enabled = body.get("enabled")
+            if not isinstance(enabled, bool):
+                self._send_json(400, {"error": "Поле enabled должно быть булевым"})
+                return
+            status, payload = self.controller.set_browser_takeover(enabled)
+            self._send_json(status, payload)
             return
 
         if path == "/api/health/refresh":

@@ -415,6 +415,87 @@ class TestProvidersStreamingAndMerging:
         assert attempts["n"] == 2
         assert res["content"] == "Recovered"
 
+    def test_post_chat_openai_retries_http_200_524_api_error(self, monkeypatch):
+        """HTTP 200 SSE/JSON payloads wrapping upstream 524 status code trigger retry and succeed."""
+        attempts = {"n": 0}
+        retries = []
+
+        async def fast_asleep(_delay, _cancel=None):
+            return True
+
+        monkeypatch.setattr(qproviders, "_asleep_retry", fast_asleep)
+        monkeypatch.setattr(qproviders, "_retry_delay_seconds", lambda _r, _b: 0.1)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=(
+                        b'data: {"error":{"message":"524 status code (no body)",'
+                        b'"type":"api_error","code":null,"request_id":"gWeme4NObOofxZ0SDuoR6"}}\n\n'
+                    ),
+                )
+            if attempts["n"] == 2:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json={
+                        "message": "524 status code (no body)",
+                        "type": "api_error",
+                        "code": None,
+                        "request_id": "req-unwrapped-524",
+                    },
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"choices":[{"delta":{"content":"Recovered after 524"}}]}\n\ndata: [DONE]\n\n',
+            )
+
+        atransport = httpx.MockTransport(handler)
+        orig_async = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda *a, **kw: orig_async(
+                *a, transport=atransport, **{k: v for k, v in kw.items() if k != "transport"}
+            ),
+        )
+
+        res = asyncio.run(
+            qproviders._apost_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="aimlapi",
+                api_key="sk-test",
+                on_retry=retries.append,
+            )
+        )
+        assert attempts["n"] == 3
+        assert res["content"] == "Recovered after 524"
+        assert [r["reason"] for r in retries] == ["HTTP 524", "HTTP 524"]
+
+    def test_extract_error_status_covers_retryable_codes_without_token_false_positives(self):
+        """_extract_error_status infers retryable codes from messages without mistaking token counts or request IDs."""
+        cases = [
+            ({"message": "524 status code (no body)", "type": "api_error", "code": None}, 524),
+            ({"message": "520 status code (no body)", "type": "api_error", "code": None}, 520),
+            ({"message": "521 Web Server Is Down", "type": "api_error", "code": None}, 521),
+            ({"message": "522 Connection Timed Out", "type": "api_error", "code": None}, 522),
+            ({"message": "523 Origin Is Unreachable", "type": "api_error", "code": None}, 523),
+            ({"message": "529 Site is overloaded", "type": "api_error", "code": None}, 529),
+            ({"message": "500 Internal Server Error", "type": "api_error", "code": None}, 500),
+            ({"message": "502 Bad Gateway", "type": "api_error", "code": None}, 502),
+            ({"message": "504 Gateway Timeout", "type": "api_error", "code": None}, 504),
+            ({"message": "Gateway timeout waiting for upstream", "type": "api_error"}, 504),
+            ({"message": "This model's maximum context length is 400 tokens, however you requested 500 tokens", "code": None}, None),
+            ({"message": "Invalid input parameter", "type": "invalid_request_error", "request_id": "524"}, None),
+        ]
+        for payload, expected in cases:
+            assert qproviders._extract_error_status(payload) == expected, f"Failed for {payload!r}"
+
     def test_post_chat_requires_api_key_for_both_providers_and_rejects_ollama(self, monkeypatch):
         """Both aimlapi and openai require non-empty api_key (even for custom base_url), and ollama is rejected."""
         called = {"n": 0}

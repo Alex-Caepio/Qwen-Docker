@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 from mcp import ClientSession
 
 from qwen_client import config as _config
@@ -33,24 +34,87 @@ def normalize_schema(schema) -> dict:
     return params
 
 
-def build_playwright_args(cur) -> list[str]:
-    """Build @playwright/mcp CLI args using --isolated when not --login."""
+_EPHEMERAL_PROFILE_DIR = Path("/tmp/pw-profile")
+
+
+def write_playwright_config(path: Path) -> Path:
+    """Write @playwright/mcp JSON config maximizing Chromium window on Xvfb."""
+    payload = {
+        "browser": {
+            "launchOptions": {
+                "args": ["--start-maximized", "--window-position=0,0"],
+            }
+        }
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+    except BaseException:
+        raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def prepare_ephemeral_profile(profile_dir: Path = _EPHEMERAL_PROFILE_DIR) -> Path:
+    """Ensure ephemeral Chromium profile dir exists with 0700 and clear stale lock files."""
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(profile_dir, 0o700)
+    except OSError:
+        pass
+    for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        try:
+            (profile_dir / lock_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return profile_dir
+
+
+def build_playwright_args(
+    cur,
+    *,
+    proxy_port: int | None = None,
+    config_path: str | Path | None = None,
+    virtual_display: bool | None = None,
+) -> list[str]:
+    """Build @playwright/mcp CLI args for virtual display, --login, or --isolated mode."""
+    is_virtual_display = (
+        bool(virtual_display)
+        if virtual_display is not None
+        else bool((os.getenv("QWEN_VNC_SOCKET") or "").strip())
+    )
     pw_args = [
         str(PLAYWRIGHT_CLI_PATH.resolve()),
         "--executable-path",
         "/usr/bin/chromium",
         "--sandbox",
     ]
-    if getattr(cur, "login", False):
+    use_login = bool(getattr(cur, "login", False))
+    if use_login:
         pw_args += [
             "--user-data-dir",
             str((PROFILES_DIR / "logged-in").resolve()),
         ]
+    elif is_virtual_display:
+        pw_args += [
+            "--user-data-dir",
+            str(_EPHEMERAL_PROFILE_DIR),
+        ]
     else:
         pw_args += ["--isolated"]
 
-    if not getattr(cur, "login", False) or not (os.getenv("DISPLAY") or "").strip():
+    if not is_virtual_display and (not use_login or not (os.getenv("DISPLAY") or "").strip()):
         pw_args += ["--headless"]
+
+    if proxy_port is not None:
+        pw_args += ["--proxy-server", f"http://127.0.0.1:{int(proxy_port)}"]
+    if config_path is not None:
+        pw_args += ["--config", str(config_path)]
 
     return pw_args
 
@@ -230,10 +294,36 @@ async def call_mcp_tool(
     return output, is_error
 
 
+async def sync_tabs_after_takeover(
+    registry: dict,
+    *,
+    timeout: float | None = None,
+    reconnect_cb=None,
+) -> str | None:
+    """List open browser tabs via Playwright MCP after manual user takeover ends."""
+    entry = registry.get("browser_tabs")
+    if not isinstance(entry, tuple) or not entry or entry[0] is None:
+        return None
+    out, is_error = await call_mcp_tool(
+        registry,
+        "browser_tabs",
+        {"action": "list"},
+        timeout=timeout,
+        reconnect_cb=reconnect_cb,
+    )
+    if is_error:
+        return None
+    cleaned = (out or "").strip()
+    return cleaned or None
+
+
 __all__ = [
     "add_mcp_server",
     "build_playwright_args",
     "call_mcp_tool",
     "format_mcp_result",
     "normalize_schema",
+    "prepare_ephemeral_profile",
+    "sync_tabs_after_takeover",
+    "write_playwright_config",
 ]

@@ -107,6 +107,9 @@ export const DEFAULT_STATE = {
   session: {
     status: "stopped",
     phase: "idle",
+    browser_enabled: false,
+    browser_takeover: false,
+    active_tool: null,
     step: 0,
     max_steps: 300,
     step_limit_reached: false,
