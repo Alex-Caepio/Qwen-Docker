@@ -2,6 +2,7 @@ import { MAX_LOGS } from "./constants.js";
 import { els } from "./dom.js";
 import { formatBytes, formatRuPlural, formatTimestamp } from "./utils.js";
 import { store } from "./state.js";
+import { renderSessionsModal } from "./sessions.js";
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -69,11 +70,13 @@ function trapTabKey(ev, container) {
 export function hasOpenModal() {
   return Boolean(
     (els.scopeModal && !els.scopeModal.hidden) ||
-      (els.logsModal && !els.logsModal.hidden)
+      (els.logsModal && !els.logsModal.hidden) ||
+      (els.sessionsModal && !els.sessionsModal.hidden)
   );
 }
 
 export function getTopOpenModal() {
+  if (els.sessionsModal && !els.sessionsModal.hidden) return els.sessionsModal;
   if (els.logsModal && !els.logsModal.hidden) return els.logsModal;
   if (els.scopeModal && !els.scopeModal.hidden) return els.scopeModal;
   return null;
@@ -125,11 +128,21 @@ export function openModal(modalEl) {
     store.unreadLogsCount = 0;
     renderLogsBadge();
     renderLogsModal({ forceFull: true });
+  } else if (modalEl === els.sessionsModal) {
+    store.sessionsRenamingId = "";
+    renderSessionsModal({ force: true });
   }
 
   let initialTarget = null;
   if (modalEl === els.scopeModal && els.scopeEditorTextarea) {
     initialTarget = els.scopeEditorTextarea;
+  } else if (modalEl === els.sessionsModal) {
+    initialTarget =
+      (els.sessionsSearchInput && isElementVisibleForFocus(els.sessionsSearchInput)
+        ? els.sessionsSearchInput
+        : null) ||
+      getFocusableElements(modalEl)[0] ||
+      null;
   } else if (modalEl === els.logsModal) {
     const activeTab =
       els.logsFilterBar && typeof els.logsFilterBar.querySelector === "function"
@@ -160,6 +173,9 @@ export function closeModal(modalEl, { force = false } = {}) {
   }
 
   modalEl.hidden = true;
+  if (modalEl === els.sessionsModal) {
+    store.sessionsRenamingId = "";
+  }
   syncBackgroundInertness();
   const prev = modalPrevFocus.get(modalEl);
   modalPrevFocus.delete(modalEl);
@@ -297,7 +313,7 @@ export function handleOverlayFocusTrap(ev) {
 }
 
 export function bindModalBackdropGuards() {
-  [els.scopeModal, els.logsModal].forEach((modal) => {
+  [els.scopeModal, els.logsModal, els.sessionsModal].forEach((modal) => {
     if (!modal) return;
     modal.addEventListener("pointerdown", (ev) => {
       backdropPointerDownModal = ev.target === modal ? modal : null;

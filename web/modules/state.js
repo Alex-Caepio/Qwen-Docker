@@ -60,6 +60,11 @@ export const store = {
   browserAutoOpenedKey: "",
   browserUserDismissedKey: "",
 
+  sessionsSearchQuery: "",
+  sessionsRenamingId: "",
+  sessionsPersistenceEnabled: true,
+  sessionsFetchSeq: 0,
+
   toolOpenState: new Map(),
   thinkingOpenState: new Map(),
   renderedMessageCache: new Map(),
@@ -80,6 +85,11 @@ export const store = {
     models: false,
     llmKey: false,
     browserTakeover: false,
+    sessionSave: false,
+    sessionLoad: false,
+    sessionRename: false,
+    sessionDelete: false,
+    sessionExport: false,
   },
 };
 
@@ -98,6 +108,7 @@ const DEFAULT_CALLBACKS = {
   onRenderLogsModal: () => {},
   onRenderLogs: () => {},
   onRenderLogsBadge: () => {},
+  onRenderSessionsModal: () => {},
   onUpdateTimers: () => {},
   onInitialModels: () => {},
   onCancelStreamFlush: () => {},
@@ -105,6 +116,7 @@ const DEFAULT_CALLBACKS = {
   onApprovalChanged: () => {},
   onAssessmentEvent: () => {},
   isLogsModalOpen: () => false,
+  isSessionsModalOpen: () => false,
 };
 
 const callbacks = { ...DEFAULT_CALLBACKS };
@@ -175,6 +187,10 @@ export function resetStateStoreForTest() {
   store.browserMasked = false;
   store.browserAutoOpenedKey = "";
   store.browserUserDismissedKey = "";
+  store.sessionsSearchQuery = "";
+  store.sessionsRenamingId = "";
+  store.sessionsPersistenceEnabled = true;
+  store.sessionsFetchSeq = 0;
   for (const key of Object.keys(store.inFlight)) {
     store.inFlight[key] = false;
   }
@@ -269,7 +285,49 @@ export function normalizeSession(rawSessionInput) {
       rawSession.mcp_servers && typeof rawSession.mcp_servers === "object"
         ? rawSession.mcp_servers
         : {},
+    active_session_id: String(rawSession.active_session_id ?? ""),
+    active_session_title: String(rawSession.active_session_title ?? ""),
   };
+}
+
+export function normalizeSessionSummary(rawItem) {
+  const item = rawItem && typeof rawItem === "object" ? rawItem : null;
+  if (!item || !item.id) return null;
+  const id = String(item.id).trim();
+  if (!id) return null;
+  const parsedMsgCount = Number(item.message_count);
+  const parsedUserCount = Number(item.user_message_count);
+  const parsedBytes = Number(item.history_bytes);
+  const parsedLimit = Number(item.history_limit);
+  return {
+    id,
+    title: String(item.title ?? ""),
+    created_at: String(item.created_at ?? ""),
+    updated_at: String(item.updated_at ?? ""),
+    provider: normalizeProvider(item.provider),
+    model: String(item.model ?? ""),
+    message_count:
+      Number.isFinite(parsedMsgCount) && parsedMsgCount >= 0
+        ? Math.trunc(parsedMsgCount)
+        : 0,
+    user_message_count:
+      Number.isFinite(parsedUserCount) && parsedUserCount >= 0
+        ? Math.trunc(parsedUserCount)
+        : 0,
+    history_bytes:
+      Number.isFinite(parsedBytes) && parsedBytes >= 0 ? parsedBytes : 0,
+    history_limit:
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? parsedLimit
+        : DEFAULT_STATE.session.history_limit,
+    preview: String(item.preview ?? ""),
+    is_active: Boolean(item.is_active),
+  };
+}
+
+export function normalizeSessionsList(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList.map(normalizeSessionSummary).filter(Boolean);
 }
 
 export function normalizeState(raw) {
@@ -284,6 +342,7 @@ export function normalizeState(raw) {
       ...(next.scope || {}),
     },
     messages: Array.isArray(next.messages) ? next.messages : [],
+    sessions: normalizeSessionsList(next.sessions),
     pending_approval: next.pending_approval || null,
     logs: Array.isArray(next.logs) ? next.logs.slice(-MAX_LOGS) : [],
   };
@@ -406,7 +465,15 @@ function applySessionAndApproval(rawSession, rawPendingApproval) {
   const prevPhase = store.state.session.phase;
   const prevStatus = store.state.session.status;
   const prevStepLimitReached = Boolean(store.state.session.step_limit_reached);
-  const nextSession = normalizeSession(rawSession);
+  const mergedRawSession =
+    rawSession && typeof rawSession === "object" ? { ...rawSession } : {};
+  if (!Object.hasOwn(mergedRawSession, "active_session_id")) {
+    mergedRawSession.active_session_id = store.state.session.active_session_id || "";
+  }
+  if (!Object.hasOwn(mergedRawSession, "active_session_title")) {
+    mergedRawSession.active_session_title = store.state.session.active_session_title || "";
+  }
+  const nextSession = normalizeSession(mergedRawSession);
   store.state.session = nextSession;
   if (rawPendingApproval !== undefined) {
     store.state.pending_approval = rawPendingApproval || null;
@@ -520,14 +587,22 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
   const prevLogs = store.state.logs;
   const prevMessages = store.state.messages;
   const prevFlags = store.state.session.flags;
+  const prevSessionId = String(store.state.session?.active_session_id || "");
   const nextState = normalizeState(raw);
+  const nextSessionId = String(nextState.session?.active_session_id || "");
+  const switchedSession = Boolean(prevSessionId && nextSessionId && prevSessionId !== nextSessionId);
 
-  if (prevMessages.length > 0 && nextState.messages.length === 0) {
+  if ((prevMessages.length > 0 && nextState.messages.length === 0) || switchedSession) {
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
   }
+  if (switchedSession) {
+    store.sessionsRenamingId = "";
+  }
 
-  const preservedStreams = preserveActiveStreamDeltas(prevMessages, nextState);
+  const preservedStreams = switchedSession
+    ? false
+    : preserveActiveStreamDeltas(prevMessages, nextState);
   if (!preservedStreams) {
     callbacks.onCancelStreamFlush();
   }
@@ -636,6 +711,23 @@ export function applyIncrementalEvent(eventName, raw) {
   if (eventName === "scope" && raw.scope && typeof raw.scope === "object") {
     store.state.scope = { ...DEFAULT_STATE.scope, ...raw.scope };
     callbacks.onRenderScopeCard();
+    return true;
+  }
+
+  if (eventName === "sessions") {
+    if (Array.isArray(raw.sessions)) {
+      store.state.sessions = normalizeSessionsList(raw.sessions);
+    }
+    if (typeof raw.active_session_id === "string") {
+      store.state.session.active_session_id = raw.active_session_id;
+    }
+    if (typeof raw.active_session_title === "string") {
+      store.state.session.active_session_title = raw.active_session_title;
+    }
+    callbacks.onRenderSessionAndBudget();
+    if (callbacks.isSessionsModalOpen()) {
+      callbacks.onRenderSessionsModal();
+    }
     return true;
   }
 

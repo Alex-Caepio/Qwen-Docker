@@ -22,7 +22,7 @@ import {
   showToast,
   toggleTheme,
 } from "./utils.js";
-import { store } from "./state.js";
+import { normalizeSessionsList, store } from "./state.js";
 import {
   apiGet,
   apiPost,
@@ -31,9 +31,17 @@ import {
 } from "./transport.js";
 import {
   registerMessageCallbacks,
+  renderMessages,
   scrollChatToBottom,
   updateJumpToBottomVisibility,
 } from "./messages.js";
+import {
+  buildExportFilename,
+  downloadTextFile,
+  isSessionTurnBusy,
+  registerSessionCallbacks,
+  renderSessionsModal,
+} from "./sessions.js";
 import {
   bindModalBackdropGuards,
   closeMobileSidebar,
@@ -296,7 +304,11 @@ export async function handleSessionStart() {
     }
   }
   const submitted = collectFlagsPayload();
-  const requestPayload = { ...submitted };
+  const requestPayload = {
+    ...submitted,
+    preserve_messages:
+      Array.isArray(store.state.messages) && store.state.messages.length > 0,
+  };
   let isCustomUrl = false;
   let customCacheKey = "";
 
@@ -349,7 +361,7 @@ export async function handleSessionStop() {
 }
 
 export async function handleNewChat() {
-  if (store.inFlight.newChat) return;
+  if (store.inFlight.newChat) return false;
   store.inFlight.newChat = true;
   renderSessionAndBudget();
   renderComposer();
@@ -357,14 +369,272 @@ export async function handleNewChat() {
     await apiPost("/api/chat/new", {});
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
+    store.sessionsRenamingId = "";
+    renderMessages();
     showToast("История чата очищена.", "ok");
+    return true;
   } catch (err) {
     showToast(`Ошибка сброса чата: ${err.message}`, "error");
+    return false;
   } finally {
     store.inFlight.newChat = false;
     renderSessionAndBudget();
     renderComposer();
   }
+}
+
+export async function handleRefreshSessions({ quiet = true } = {}) {
+  const reqSeq = ++store.sessionsFetchSeq;
+  try {
+    const data = await apiGet("/api/sessions");
+    if (reqSeq !== store.sessionsFetchSeq) return false;
+    if (data && typeof data === "object") {
+      if (Array.isArray(data.sessions)) {
+        store.state.sessions = normalizeSessionsList(data.sessions);
+      }
+      if (typeof data.active_session_id === "string") {
+        store.state.session.active_session_id = data.active_session_id;
+      }
+      if (typeof data.active_session_title === "string") {
+        store.state.session.active_session_title = data.active_session_title;
+      }
+      if (typeof data.persistence_enabled === "boolean") {
+        store.sessionsPersistenceEnabled = data.persistence_enabled;
+      }
+      renderSessionAndBudget();
+      if (els.sessionsModal && !els.sessionsModal.hidden) {
+        renderSessionsModal({ force: true });
+      }
+    }
+    return true;
+  } catch (err) {
+    if (reqSeq !== store.sessionsFetchSeq) return false;
+    if (!quiet) {
+      showToast(`Не удалось загрузить историю сессий: ${err.message}`, "error");
+    }
+    return false;
+  }
+}
+
+export async function handleOpenSessionsModal() {
+  openModal(els.sessionsModal);
+  if (store.initialStateLoaded && !store.authFailed) {
+    await handleRefreshSessions({ quiet: true });
+  }
+}
+
+export async function handleSaveCurrentSession(title = undefined) {
+  if (store.inFlight.sessionSave) return false;
+  if (!Array.isArray(store.state.messages) || store.state.messages.length === 0) {
+    showToast("Нет сообщений для сохранения.", "amber");
+    return false;
+  }
+
+  store.inFlight.sessionSave = true;
+  renderSessionAndBudget();
+  try {
+    const payload =
+      typeof title === "string" && title.trim() ? { title: title.trim() } : {};
+    const data = await apiPost("/api/sessions/save", payload);
+    const savedTitle = String(
+      data?.session?.title || store.state.session?.active_session_title || ""
+    ).trim();
+    showToast(
+      savedTitle ? `Сессия сохранена: «${savedTitle}»` : "Сессия сохранена.",
+      "ok"
+    );
+    return true;
+  } catch (err) {
+    showToast(`Не удалось сохранить сессию: ${err.message}`, "error");
+    return false;
+  } finally {
+    store.inFlight.sessionSave = false;
+    renderSessionAndBudget();
+  }
+}
+
+export async function handleLoadSession(sessionId) {
+  if (store.inFlight.sessionLoad) return false;
+  const id = String(sessionId || "").trim();
+  if (!id) return false;
+  if (isSessionTurnBusy(store.state)) {
+    showToast(
+      "Дождитесь завершения текущего хода или подтверждения инструмента.",
+      "amber"
+    );
+    return false;
+  }
+
+  store.inFlight.sessionLoad = true;
+  if (els.sessionsModal && !els.sessionsModal.hidden) {
+    renderSessionsModal();
+  }
+  try {
+    const data = await apiPost("/api/sessions/load", { id });
+    store.sessionsRenamingId = "";
+    store.toolOpenState.clear();
+    store.thinkingOpenState.clear();
+    closeModal(els.sessionsModal);
+    closeMobileSidebar({ restoreFocus: false });
+    renderFlags();
+    renderMessages();
+    scrollChatToBottom();
+    const loadedTitle = String(
+      store.state.session?.active_session_title || ""
+    ).trim();
+    if (data?.synced_live) {
+      showToast(
+        loadedTitle
+          ? `Сессия «${loadedTitle}» загружена в контейнер.`
+          : "Сессия загружена в контейнер.",
+        "ok"
+      );
+    } else {
+      showToast(
+        loadedTitle
+          ? `Сессия «${loadedTitle}» восстановлена.`
+          : "Сессия восстановлена.",
+        "ok"
+      );
+    }
+    return true;
+  } catch (err) {
+    showToast(`Не удалось загрузить сессию: ${err.message}`, "error");
+    return false;
+  } finally {
+    store.inFlight.sessionLoad = false;
+    renderSessionAndBudget();
+    renderComposer();
+  }
+}
+
+export async function handleRenameSession(sessionId, rawTitle) {
+  if (store.inFlight.sessionRename) return false;
+  const id = String(sessionId || "").trim();
+  const title = String(rawTitle || "").trim();
+  if (!id) return false;
+  if (!title) {
+    showToast("Введите непустое название сессии.", "amber");
+    return false;
+  }
+  if (title.length > 120) {
+    showToast("Название сессии не должно превышать 120 символов.", "amber");
+    return false;
+  }
+
+  store.inFlight.sessionRename = true;
+  if (els.sessionsModal && !els.sessionsModal.hidden) {
+    renderSessionsModal();
+  }
+  try {
+    await apiPost("/api/sessions/rename", { id, title });
+    store.sessionsRenamingId = "";
+    showToast(`Сессия переименована: «${title}»`, "ok");
+    return true;
+  } catch (err) {
+    showToast(`Не удалось переименовать сессию: ${err.message}`, "error");
+    return false;
+  } finally {
+    store.inFlight.sessionRename = false;
+    renderSessionAndBudget();
+    if (els.sessionsModal && !els.sessionsModal.hidden && !store.sessionsRenamingId) {
+      renderSessionsModal({ force: true });
+    }
+  }
+}
+
+export async function handleDeleteSession(
+  sessionId,
+  { skipConfirm = false, title = "" } = {}
+) {
+  if (store.inFlight.sessionDelete) return false;
+  const id = String(sessionId || "").trim();
+  if (!id) return false;
+
+  if (!skipConfirm) {
+    const label =
+      String(title || "").trim() ||
+      store.state.sessions.find((s) => s.id === id)?.title ||
+      "Сессия без названия";
+    const confirmed =
+      typeof window !== "undefined" && typeof window.confirm === "function"
+        ? window.confirm(
+            `Удалить сохранённую сессию «${label}»? Это действие нельзя отменить.`
+          )
+        : true;
+    if (!confirmed) return false;
+  }
+
+  store.inFlight.sessionDelete = true;
+  if (els.sessionsModal && !els.sessionsModal.hidden) {
+    renderSessionsModal();
+  }
+  try {
+    await apiPost("/api/sessions/delete", { id });
+    if (store.sessionsRenamingId === id) {
+      store.sessionsRenamingId = "";
+    }
+    renderMessages();
+    showToast("Сессия удалена.", "ok");
+    return true;
+  } catch (err) {
+    showToast(`Не удалось удалить сессию: ${err.message}`, "error");
+    return false;
+  } finally {
+    store.inFlight.sessionDelete = false;
+    renderSessionAndBudget();
+    renderComposer();
+    if (els.sessionsModal && !els.sessionsModal.hidden) {
+      renderSessionsModal({ force: true });
+    }
+  }
+}
+
+async function exportSessionFromEndpoint(path, payload, format = "md") {
+  if (store.inFlight.sessionExport) return false;
+  const normalizedFormat = format === "json" ? "json" : "md";
+  store.inFlight.sessionExport = true;
+  renderSessionAndBudget();
+  try {
+    const data = await apiPost(path, payload);
+    const metaForName = {
+      ...(store.state.session || {}),
+      ...(data?.session && typeof data.session === "object" ? data.session : {}),
+    };
+    const filename = buildExportFilename(
+      metaForName,
+      data?.exported_at,
+      normalizedFormat
+    );
+    if (normalizedFormat === "json") {
+      downloadTextFile(
+        JSON.stringify(data, null, 2),
+        "application/json;charset=utf-8",
+        filename
+      );
+      showToast("Сессия экспортирована в JSON.", "ok");
+    } else {
+      const mdText = typeof data?.markdown === "string" ? data.markdown : "";
+      downloadTextFile(mdText, "text/markdown;charset=utf-8", filename);
+      showToast("Сессия экспортирована в Markdown (.md).", "ok");
+    }
+    return true;
+  } catch (err) {
+    showToast(`Не удалось экспортировать сессию: ${err.message}`, "error");
+    return false;
+  } finally {
+    store.inFlight.sessionExport = false;
+    renderSessionAndBudget();
+  }
+}
+
+export async function handleExportSession(sessionId = null, format = "md") {
+  const payload = sessionId ? { id: String(sessionId).trim() } : {};
+  return exportSessionFromEndpoint("/api/sessions/export", payload, format);
+}
+
+export async function handleChatExport(format = "md") {
+  return exportSessionFromEndpoint("/api/chat/export", {}, format);
 }
 
 export async function handleCancelTurn() {
@@ -577,6 +847,17 @@ export function handleGlobalKeydown(ev) {
   const hasPendingApproval = Boolean(store.state.pending_approval);
 
   if (ev.key === "Escape") {
+    if (els.sessionsModal && !els.sessionsModal.hidden) {
+      ev.preventDefault();
+      if (store.sessionsRenamingId) {
+        const prevId = store.sessionsRenamingId;
+        store.sessionsRenamingId = "";
+        renderSessionsModal({ force: true, restoreRenameFocusId: prevId });
+        return;
+      }
+      closeModal(els.sessionsModal);
+      return;
+    }
     if (els.logsModal && !els.logsModal.hidden) {
       ev.preventDefault();
       closeModal(els.logsModal);
@@ -772,6 +1053,12 @@ export function bindEvents() {
     onContinueTurn: handleContinueTurn,
     onRetryPrompt: handleRetryPrompt,
   });
+  registerSessionCallbacks({
+    onLoadSession: handleLoadSession,
+    onRenameSession: handleRenameSession,
+    onDeleteSession: (id, title) => handleDeleteSession(id, { title }),
+    onExportSession: handleExportSession,
+  });
   els.flagBypass?.addEventListener("change", () => {
     handleBypassToggle(els.flagBypass.checked);
   });
@@ -787,6 +1074,8 @@ export function bindEvents() {
   els.chatNewBtn?.addEventListener("click", handleNewChat);
   els.composerNewBtn?.addEventListener("click", handleNewChat);
   els.scopeApplyNewBtn?.addEventListener("click", handleNewChat);
+  els.sessionSaveBtn?.addEventListener("click", () => handleSaveCurrentSession());
+  els.chatExportBtn?.addEventListener("click", () => handleChatExport("md"));
 
   els.editScopeBtn?.addEventListener("click", openScopeModal);
   els.emptyScopeBtn?.addEventListener("click", openScopeModal);
@@ -831,6 +1120,25 @@ export function bindEvents() {
       renderComposer();
       els.composerInput.focus();
     });
+  });
+
+  els.openSessionsBtn?.addEventListener("click", handleOpenSessionsModal);
+  els.sessionsSaveCurrentBtn?.addEventListener("click", () => handleSaveCurrentSession());
+  els.sessionsNewChatBtn?.addEventListener("click", async () => {
+    const ok = await handleNewChat();
+    if (ok) closeModal(els.sessionsModal);
+  });
+  els.sessionsSearchInput?.addEventListener("input", () => {
+    store.sessionsSearchQuery = els.sessionsSearchInput.value || "";
+    renderSessionsModal({ force: true });
+  });
+  els.sessionsSearchClearBtn?.addEventListener("click", () => {
+    store.sessionsSearchQuery = "";
+    if (els.sessionsSearchInput) {
+      els.sessionsSearchInput.value = "";
+      els.sessionsSearchInput.focus();
+    }
+    renderSessionsModal({ force: true });
   });
 
   els.openLogsBtn?.addEventListener("click", () => openModal(els.logsModal));
