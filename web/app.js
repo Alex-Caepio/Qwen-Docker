@@ -42,22 +42,42 @@ import {
   handleRefreshModels,
   handleRetryPrompt,
 } from "./modules/actions.js";
+import {
+  handleBrowserAuthFailure,
+  handleBrowserPageHide,
+  handleBrowserPageShow,
+  initBrowserPane,
+  renderBrowserPane,
+} from "./modules/browser_pane.js";
 
 function init() {
   refreshEls();
   initAuthToken();
   initTheme();
   initSidebarResponsiveness();
+  initBrowserPane();
 
   registerStateCallbacks({
-    onRenderAll: renderAll,
-    onRenderHeader: renderHeader,
+    onRenderAll: () => {
+      renderAll();
+      renderBrowserPane();
+    },
+    onRenderHeader: () => {
+      renderHeader();
+      renderBrowserPane();
+    },
     onRenderHealth: renderHealth,
     onRenderFlags: renderFlags,
-    onRenderSessionAndBudget: renderSessionAndBudget,
+    onRenderSessionAndBudget: () => {
+      renderSessionAndBudget();
+      renderBrowserPane();
+    },
     onRenderMcpTools: renderMcpTools,
     onRenderScopeCard: renderScopeCard,
-    onRenderPhaseBanner: renderPhaseBanner,
+    onRenderPhaseBanner: () => {
+      renderPhaseBanner();
+      renderBrowserPane();
+    },
     onRenderMessages: renderMessages,
     onRenderApprovalDock: renderApprovalDock,
     onRenderComposer: renderComposer,
@@ -76,6 +96,7 @@ function init() {
     onAssessmentEvent: () => {
       renderHeader();
       renderPhaseBanner();
+      renderBrowserPane();
     },
     isLogsModalOpen: () => Boolean(els.logsModal && !els.logsModal.hidden),
   });
@@ -90,6 +111,9 @@ function init() {
     onRenderScopeCard: renderScopeCard,
     onRenderComposer: renderComposer,
     onCancelStreamingFlush: cancelScheduledStreamingFlush,
+    onAuthFailure: handleBrowserAuthFailure,
+    onPageHide: handleBrowserPageHide,
+    onPageShow: handleBrowserPageShow,
   });
 
   registerMessageCallbacks({
@@ -97,6 +121,7 @@ function init() {
       updatePhaseTimerTracking();
       renderHeader();
       renderPhaseBanner();
+      renderBrowserPane();
       renderComposer();
       renderSessionAndBudget();
     },
@@ -108,6 +133,7 @@ function init() {
   bindLifecycleEvents();
   document.addEventListener("keydown", handleOverlayFocusTrap);
   renderAll();
+  renderBrowserPane();
   startInitialSync();
 }
 

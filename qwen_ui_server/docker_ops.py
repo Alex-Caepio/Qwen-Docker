@@ -230,24 +230,10 @@ def start_loopback_uds_relay(
         if not os.path.exists(sock_path):
             raise RuntimeError("socat не создал Unix-сокет вовремя.")
 
-        acl_ok = False
-        setfacl_bin = None if rootless else shutil.which("setfacl")
-        if setfacl_bin:
-            r_dir = subprocess.run(
-                [setfacl_bin, "-m", "u:10001:rx", sock_dir],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            r_sock = subprocess.run(
-                [setfacl_bin, "-m", "u:10001:rw", sock_path],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            acl_ok = r_dir.returncode == 0 and r_sock.returncode == 0
+        acl_ok = _try_setfacl_uid_10001(
+            ((sock_dir, "u:10001:rx"), (sock_path, "u:10001:rw")),
+            rootless=rootless,
+        )
         if not acl_ok:
             os.chmod(sock_dir, 0o711)
             os.chmod(sock_path, 0o666)
@@ -272,6 +258,65 @@ def start_loopback_uds_relay(
         raise
 
 
+def _try_setfacl_uid_10001(
+    entries: tuple[tuple[str, str], ...],
+    *,
+    rootless: bool = False,
+) -> bool:
+    """Apply POSIX ACL entries for container UID 10001 when running non-rootless."""
+    setfacl_bin = None if rootless else shutil.which("setfacl")
+    if not setfacl_bin:
+        return False
+    for target_path, acl_spec in entries:
+        res = subprocess.run(
+            [setfacl_bin, "-m", acl_spec, target_path],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+    return True
+
+
+class VncSocketDir:
+    """Host-isolated temporary directory holding the container VNC Unix socket."""
+
+    def __init__(self, parent_dir: str, vnc_dir: str, socket_path: str) -> None:
+        self.parent_dir = parent_dir
+        self.vnc_dir = vnc_dir
+        self.socket_path = socket_path
+        self._closed = False
+
+    def close(self) -> None:
+        """Idempotently remove the host temporary parent directory."""
+        if self._closed:
+            return
+        self._closed = True
+        shutil.rmtree(self.parent_dir, ignore_errors=True)
+
+
+def create_vnc_socket_dir(*, rootless: bool = False) -> VncSocketDir:
+    """Create a 0700 host parent dir with an inner vnc/ mount dir writable by UID 10001."""
+    parent_dir = tempfile.mkdtemp(prefix="qwen-vnc-")
+    try:
+        os.chmod(parent_dir, 0o700)
+        vnc_dir = os.path.join(parent_dir, "vnc")
+        os.mkdir(vnc_dir, 0o700)
+        os.chmod(vnc_dir, 0o700)
+        if not _try_setfacl_uid_10001(((vnc_dir, "u:10001:rwx"),), rootless=rootless):
+            os.chmod(vnc_dir, 0o777)
+        return VncSocketDir(
+            parent_dir=parent_dir,
+            vnc_dir=vnc_dir,
+            socket_path=os.path.join(vnc_dir, "vnc.sock"),
+        )
+    except Exception:
+        shutil.rmtree(parent_dir, ignore_errors=True)
+        raise
+
+
 class SessionResources:
     """Tracks containers and IPC volume for one session generation with race-safe cleanup."""
 
@@ -283,6 +328,7 @@ class SessionResources:
         self.shell_cid: str | None = None
         self.ipc_volume: str | None = None
         self.uds_relay: LoopbackUdsRelay | None = None
+        self.vnc_socket_dir: VncSocketDir | None = None
         self.reader_threads: tuple[threading.Thread, ...] = ()
         self.aborted = False
 
@@ -304,12 +350,14 @@ class SessionResources:
             shell_cid = self.shell_cid
             ipc_vol = self.ipc_volume
             uds_relay = self.uds_relay
+            vnc_socket_dir = self.vnc_socket_dir
             reader_threads = self.reader_threads
             self.client_proc = None
             self.client_name = None
             self.shell_cid = None
             self.ipc_volume = None
             self.uds_relay = None
+            self.vnc_socket_dir = None
             self.reader_threads = ()
         if (
             client_proc is None
@@ -317,6 +365,7 @@ class SessionResources:
             and not shell_cid
             and not ipc_vol
             and uds_relay is None
+            and vnc_socket_dir is None
         ):
             return
         cleanup_session_resources(
@@ -325,6 +374,7 @@ class SessionResources:
             shell_cid,
             ipc_vol,
             uds_relay=uds_relay,
+            vnc_socket_dir=vnc_socket_dir,
             reader_threads=reader_threads,
             log_fn=log_fn,
         )
@@ -387,6 +437,7 @@ def cleanup_session_resources(
     ipc_vol: str | None,
     *,
     uds_relay: LoopbackUdsRelay | None = None,
+    vnc_socket_dir: VncSocketDir | None = None,
     reader_threads: tuple[threading.Thread, ...] = (),
     log_fn: Callable[[str, str], None] | None = None,
 ) -> None:
@@ -458,6 +509,13 @@ def cleanup_session_resources(
         except Exception as exc:
             if log_fn:
                 log_fn("session", f"Предупреждение при остановке UDS-туннеля: {exc}")
+
+    if vnc_socket_dir is not None:
+        try:
+            vnc_socket_dir.close()
+        except Exception as exc:
+            if log_fn:
+                log_fn("session", f"Предупреждение при удалении каталога VNC-сокета: {exc}")
 
 
 def resolve_security_mode(
@@ -844,10 +902,13 @@ def build_client_container_cmd(
     uds_socket_dir: str | Path | None = None,
     uds_target_port: int | None = None,
     uds_listen_port: int | None = None,
+    vnc_socket_dir: str | Path | None = None,
+    blocked_ui_port: int | None = None,
     log_fn: Callable[[str, str], None] | None = None,
 ) -> list[str]:
     """Build `docker run` command for the RPC client container."""
     ro_opt = "ro,z" if selinux_enforcing else "ro"
+    rw_opt = "rw,z" if selinux_enforcing else "rw"
     eff_net = resolve_client_network(
         "host" if flags.get("host_network") is True else client_network
     )
@@ -965,30 +1026,44 @@ def build_client_container_cmd(
     if enable_assessment_tool:
         cmd += ["-e", "QWEN_ASSESSMENT_RPC=1", "-e", "QWEN_ASSESSMENT_RPC_TIMEOUT"]
 
-    xauth_path, socket_path, x11_warnings = validate_xauth_env(
-        os.environ.get("QWEN_XAUTH", ""),
-        os.environ.get("DISPLAY", ""),
-    )
-    if log_fn:
-        for w in x11_warnings:
-            log_fn("session", w)
-        if flags.get("login") and not xauth_path:
-            log_fn(
-                "session",
-                "Внимание: режим --login без валидного QWEN_XAUTH/DISPLAY запускает браузер в headless-режиме.",
-            )
+    if blocked_ui_port is not None and not isinstance(blocked_ui_port, bool):
+        cmd += ["-e", f"QWEN_UI_PORT={int(blocked_ui_port)}"]
 
-    if xauth_path:
+    embedded_vnc_active = vnc_socket_dir is not None and eff_sec != "seccomp"
+    if embedded_vnc_active:
         cmd += [
-            "-e",
-            "DISPLAY",
-            "-e",
-            "XAUTHORITY=/xauth",
             "-v",
-            f"{xauth_path}:/xauth:{ro_opt}",
+            f"{vnc_socket_dir}:/vnc:{rw_opt}",
+            "-e",
+            "DISPLAY=:99",
+            "-e",
+            "QWEN_VNC_SOCKET=/vnc/vnc.sock",
         ]
-        if socket_path:
-            cmd += ["-v", f"{socket_path}:{socket_path}:ro"]
+    else:
+        xauth_path, socket_path, x11_warnings = validate_xauth_env(
+            os.environ.get("QWEN_XAUTH", ""),
+            os.environ.get("DISPLAY", ""),
+        )
+        if log_fn:
+            for w in x11_warnings:
+                log_fn("session", w)
+            if flags.get("login") and not xauth_path:
+                log_fn(
+                    "session",
+                    "Внимание: режим --login без валидного QWEN_XAUTH/DISPLAY запускает браузер в headless-режиме.",
+                )
+
+        if xauth_path:
+            cmd += [
+                "-e",
+                "DISPLAY",
+                "-e",
+                "XAUTHORITY=/xauth",
+                "-v",
+                f"{xauth_path}:/xauth:{ro_opt}",
+            ]
+            if socket_path:
+                cmd += ["-v", f"{socket_path}:{socket_path}:ro"]
 
     cmd += [client_image, "--rpc"]
     for flag in ("network", "login"):
@@ -1116,6 +1191,9 @@ def build_child_env(
         "QWEN_ASSESSMENT_RPC",
         "QWEN_LLM_UDS_SOCKET",
         "QWEN_LLM_UDS_PORT",
+        "QWEN_VNC_SOCKET",
+        "QWEN_VNC_GEOMETRY",
+        "QWEN_UI_PORT",
     ):
         child_env.pop(env_name, None)
 

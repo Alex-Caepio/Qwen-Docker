@@ -55,6 +55,10 @@ export const store = {
   suppressDisclosureSync: false,
   bypassConfirmPending: false,
   bypassConfirmTimerId: null,
+  browserPaneOpen: false,
+  browserMasked: false,
+  browserAutoOpenedKey: "",
+  browserUserDismissedKey: "",
 
   toolOpenState: new Map(),
   thinkingOpenState: new Map(),
@@ -75,6 +79,7 @@ export const store = {
     bypass: false,
     models: false,
     llmKey: false,
+    browserTakeover: false,
   },
 };
 
@@ -166,6 +171,10 @@ export function resetStateStoreForTest() {
     store.bypassConfirmTimerId = null;
   }
   store.bypassConfirmPending = false;
+  store.browserPaneOpen = false;
+  store.browserMasked = false;
+  store.browserAutoOpenedKey = "";
+  store.browserUserDismissedKey = "";
   for (const key of Object.keys(store.inFlight)) {
     store.inFlight[key] = false;
   }
@@ -249,6 +258,12 @@ export function normalizeSession(rawSessionInput) {
           ? Math.trunc(normalizedFlags.history_limit)
           : DEFAULT_STATE.session.history_limit,
     flags: normalizedFlags,
+    browser_enabled: Boolean(rawSession.browser_enabled),
+    browser_takeover: Boolean(rawSession.browser_takeover),
+    active_tool:
+      rawSession.active_tool && typeof rawSession.active_tool === "object"
+        ? { ...rawSession.active_tool }
+        : null,
     tools: Array.isArray(rawSession.tools) ? rawSession.tools : [],
     mcp_servers:
       rawSession.mcp_servers && typeof rawSession.mcp_servers === "object"

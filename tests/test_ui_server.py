@@ -7068,3 +7068,627 @@ def test_wave3_state_since_seq_and_sse_fast_disconnect_cleanup(running_server):
             timeout=2.0,
         ) as resp:
             assert resp.status_code == 200
+
+
+def test_browser_ws_constants_and_watch_files():
+    from qwen_ui_server import constants as c
+
+    assert c.MAX_BROWSER_WS_CLIENTS == 4
+    assert c.MAX_WS_FRAME_BYTES == 16 * 1024 * 1024
+    assert c.WS_TICKET_TTL_SECONDS == 30.0
+    assert "qwen_client/browser_proxy.py" in c.CLIENT_WATCH_FILES
+    assert "qwen_client/browser_proxy.py" in c.WATCH_FILES
+
+
+def test_rpc_reducer_tracks_active_tool_and_browser_takeover_without_leaking_typed_text(
+    isolated_controller,
+):
+    ctrl = isolated_controller
+    with ctrl._lock:
+        ctrl._session_gen = 1
+        ctrl._session["status"] = "running"
+
+    ctrl._handle_rpc_event(1, {"event": "browser_takeover_changed", "enabled": True})
+    assert ctrl.get_state()["session"]["browser_takeover"] is True
+
+    ctrl._handle_rpc_event(1, {"event": "status", "state": "waiting_takeover"})
+    assert ctrl.get_state()["session"]["phase"] == "waiting_takeover"
+
+    ctrl._handle_rpc_event(
+        1,
+        {
+            "event": "tool_start",
+            "id": "t1",
+            "name": "browser_navigate",
+            "arguments": {"url": "https://user:supersecret@app.test/login"},
+            "auto_approved": True,
+        },
+    )
+    active = ctrl.get_state()["session"]["active_tool"]
+    assert active["name"] == "browser_navigate"
+    assert "supersecret" not in active["target"]
+    assert "app.test/login" in active["target"]
+
+    # browser_type must never copy typed secret text into active_tool.target
+    ctrl._handle_rpc_event(
+        1,
+        {
+            "event": "tool_start",
+            "id": "t2",
+            "name": "browser_type",
+            "arguments": {"element": "Password field", "text": "MyP@ssw0rd!"},
+            "auto_approved": False,
+        },
+    )
+    active2 = ctrl.get_state()["session"]["active_tool"]
+    assert active2["name"] == "browser_type"
+    assert "MyP@ssw0rd!" not in active2["target"]
+    assert "Password field" in active2["target"]
+
+    ctrl._handle_rpc_event(
+        1,
+        {
+            "event": "tool_result",
+            "id": "t2",
+            "name": "browser_type",
+            "approved": True,
+            "output": "ok",
+        },
+    )
+    assert ctrl.get_state()["session"]["active_tool"] is None
+
+    # Error during waiting_takeover resets phase to idle
+    ctrl._handle_rpc_event(1, {"event": "status", "state": "waiting_takeover"})
+    ctrl._handle_rpc_event(1, {"event": "error", "message": "boom"})
+    assert ctrl.get_state()["session"]["phase"] == "idle"
+
+
+def test_controller_ws_tickets_socket_tracking_and_set_browser_takeover(
+    isolated_controller, tmp_path
+):
+    from qwen_ui_server.docker_ops import VncSocketDir
+
+    ctrl = isolated_controller
+    st_stopped, _ = ctrl.issue_ws_ticket()
+    assert st_stopped == 409
+
+    fake_vnc = VncSocketDir(
+        parent_dir=str(tmp_path),
+        vnc_dir=str(tmp_path),
+        socket_path=str(tmp_path / "vnc.sock"),
+    )
+    sent_cmds = []
+    ctrl._send_rpc_cmd = lambda payload, **_kw: (sent_cmds.append(payload) or True, None)
+
+    with ctrl._lock:
+        ctrl._session_gen = 5
+        ctrl._session["status"] = "running"
+        ctrl._session["phase"] = "waiting_takeover"
+        ctrl._session["browser_enabled"] = True
+        ctrl._vnc_socket_dir = fake_vnc
+
+    st_ok, body = ctrl.issue_ws_ticket(ttl_seconds=30.0)
+    assert st_ok == 200 and body["ttl_seconds"] == 30
+    ticket = body["ticket"]
+
+    ok1, gen1 = ctrl.consume_ws_ticket(ticket)
+    assert ok1 is True and gen1 == 5
+    # Single-use: second consume fails
+    assert ctrl.consume_ws_ticket(ticket) == (False, None)
+
+    a, b = socket.socketpair()
+    try:
+        assert ctrl.register_ws_connection(5, a, max_clients=1) is True
+        assert ctrl.register_ws_connection(5, b, max_clients=1) is False  # cap enforced
+
+        # Seccomp / disabled live browser returns 409 when toggling takeover
+        with ctrl._lock:
+            ctrl._session["browser_enabled"] = False
+        st_disabled, err_disabled = ctrl.set_browser_takeover(True)
+        assert st_disabled == 409
+        assert err_disabled.get("error")
+
+        with ctrl._lock:
+            ctrl._session["browser_enabled"] = True
+        st_tk, tk_body = ctrl.set_browser_takeover(True)
+        assert st_tk == 200
+        assert sent_cmds[-1] == {"cmd": "set_browser_takeover", "enabled": True}
+        assert tk_body["session"]["browser_takeover"] is True
+
+        # cancel_turn works during waiting_takeover
+        st_can, _ = ctrl.cancel_turn()
+        assert st_can == 200
+
+        with ctrl._lock:
+            ctrl.close_all_ws_connections_unlocked()
+        assert ctrl.is_ws_session_active(5) is True  # session_gen still 5 until bumped
+    finally:
+        a.close()
+        b.close()
+
+
+def test_session_supervisor_creates_vnc_dir_for_auto_skips_for_seccomp_and_cleans_up(
+    isolated_controller, tmp_path, monkeypatch
+):
+    from qwen_ui_server import session_supervisor as ss
+    from qwen_ui_server.constants import CLIENT_IMAGE_NAME, SHELL_IMAGE_NAME
+    from qwen_ui_server.docker_ops import SessionResources, VncSocketDir
+
+    (tmp_path / "browser-seccomp.json").write_text("{}", encoding="utf-8")
+    ctrl = isolated_controller
+    seen_cmds = []
+    created_dirs = []
+
+    def fake_create_vnc_dir(*, rootless=False):
+        d = tmp_path / f"vnc-{len(created_dirs)}"
+        d.mkdir()
+        vd = VncSocketDir(
+            parent_dir=str(d), vnc_dir=str(d), socket_path=str(d / "vnc.sock")
+        )
+        created_dirs.append(vd)
+        return vd
+
+    monkeypatch.setattr(
+        ctrl,
+        "_probe_docker",
+        lambda: {
+            "ok": True,
+            "image_exists": True,
+            "client_image": CLIENT_IMAGE_NAME,
+            "shell_image": SHELL_IMAGE_NAME,
+            "apparmor_loaded": False,
+            "apparmor_enabled": False,
+            "selinux": False,
+            "rootless": False,
+        },
+    )
+    monkeypatch.setattr(ss, "create_vnc_socket_dir", fake_create_vnc_dir)
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.ensure_scope_file", lambda *_a, **_kw: False
+    )
+    monkeypatch.setattr(
+        "qwen_ui_server.docker_ops.docker_rm_force", lambda *_a, **_kw: (True, "")
+    )
+    monkeypatch.setattr(
+        "qwen_ui_server.docker_ops.docker_volume_rm", lambda *_a, **_kw: (True, "")
+    )
+    monkeypatch.setattr(
+        "qwen_ui_server.controller.subprocess.run",
+        lambda cmd, **_kw: types.SimpleNamespace(
+            returncode=0,
+            stdout="ipc-v\n" if cmd[:3] == ["docker", "volume", "create"] else "sh-cid\n",
+            stderr="",
+        ),
+    )
+
+    class _FakeProc:
+        def __init__(self, cmd, **_kw):
+            seen_cmds.append(cmd)
+            self.stdin = types.SimpleNamespace(
+                closed=False, write=lambda _s: None, flush=lambda: None, close=lambda: None
+            )
+            self.stdout = iter(['{"event":"ready","tools":["bash"]}\n'])
+            self.stderr = iter([])
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr("qwen_ui_server.controller.subprocess.Popen", _FakeProc)
+
+    with ctrl._lock:
+        ctrl._health["docker"].update(
+            {
+                "ok": True,
+                "image_exists": True,
+                "client_image": CLIENT_IMAGE_NAME,
+                "shell_image": SHELL_IMAGE_NAME,
+            }
+        )
+        ctrl._session["flags"]["security"] = "auto"
+        ctrl._session_gen = 30
+        ctrl._session["status"] = "starting"
+    ctrl._run_session_thread(30, SessionResources(30))
+    assert any("QWEN_VNC_SOCKET=/vnc/vnc.sock" in c for c in seen_cmds[0])
+    assert len(created_dirs) == 1
+    assert not Path(created_dirs[0].parent_dir).exists()
+
+    seen_cmds.clear()
+    with ctrl._lock:
+        ctrl._session["flags"]["security"] = "seccomp"
+        ctrl._session_gen = 31
+        ctrl._session["status"] = "starting"
+    ctrl._run_session_thread(31, SessionResources(31))
+    assert all("QWEN_VNC_SOCKET=/vnc/vnc.sock" not in c for c in seen_cmds[0])
+    assert len(created_dirs) == 1  # skipped in seccomp
+
+
+def _make_ws_masked_frame(opcode: int, payload: bytes, *, fin: bool = True, masked: bool = True) -> bytes:
+    b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    mask_bit = 0x80 if masked else 0x00
+    n = len(payload)
+    if n < 126:
+        header = bytes([b0, mask_bit | n])
+    elif n < 65536:
+        header = bytes([b0, mask_bit | 126]) + n.to_bytes(2, "big")
+    else:
+        header = bytes([b0, mask_bit | 127]) + n.to_bytes(8, "big")
+    if not masked:
+        return header + payload
+    mask = b"\x37\xfa\x21\x3d"
+    masked_payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return header + mask + masked_payload
+
+
+def _read_ws_frame(sock: socket.socket, buf: bytearray, *, timeout: float = 3.0) -> tuple[int, bytes]:
+    sock.settimeout(timeout)
+    while len(buf) < 2:
+        chunk = sock.recv(4096)
+        assert chunk, "Unexpected EOF waiting for WS frame header"
+        buf.extend(chunk)
+    b0, b1 = buf[0], buf[1]
+    assert (b1 & 0x80) == 0, "Server WS frame must not be masked"
+    opcode = b0 & 0x0F
+    length = b1 & 0x7F
+    pos = 2
+    if length == 126:
+        while len(buf) < 4:
+            buf.extend(sock.recv(4096))
+        length = int.from_bytes(buf[2:4], "big")
+        pos = 4
+    elif length == 127:
+        while len(buf) < 10:
+            buf.extend(sock.recv(4096))
+        length = int.from_bytes(buf[2:10], "big")
+        pos = 10
+    while len(buf) < pos + length:
+        chunk = sock.recv(4096)
+        assert chunk, "Unexpected EOF waiting for WS frame payload"
+        buf.extend(chunk)
+    payload = bytes(buf[pos : pos + length])
+    del buf[: pos + length]
+    return opcode, payload
+
+
+def _read_http_response_head(sock: socket.socket, *, timeout: float = 3.0) -> tuple[bytes, bytearray]:
+    sock.settimeout(timeout)
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        assert chunk, f"Unexpected EOF reading HTTP headers (got {buf!r})"
+        buf.extend(chunk)
+    sep = buf.index(b"\r\n\r\n")
+    head = bytes(buf[:sep])
+    rest = bytearray(buf[sep + 4 :])
+    return head, rest
+
+
+def test_http_server_browser_ws_takeover_ticket_head_and_cswh_guards(running_server, tmp_path):
+    import base64
+    from qwen_ui_server.docker_ops import VncSocketDir
+
+    _srv, ctrl, base = running_server
+    with httpx.Client(trust_env=False) as client:
+        # HEAD /api/browser/ws -> 405 with Allow: GET
+        r_head = client.head(f"{base}/api/browser/ws")
+        assert r_head.status_code == 405
+        assert r_head.headers.get("allow") == "GET"
+
+        # POST /api/browser/takeover validation + 409 when inactive
+        r_bad = client.post(
+            f"{base}/api/browser/takeover",
+            json={"enabled": "yes"},
+            headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+        )
+        assert r_bad.status_code == 400
+
+        r_inact = client.post(
+            f"{base}/api/browser/takeover",
+            json={"enabled": True},
+            headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+        )
+        assert r_inact.status_code == 409
+
+        r_tick_inact = client.post(
+            f"{base}/api/browser/ws-ticket",
+            headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+        )
+        assert r_tick_inact.status_code == 409
+
+    # Activate browser session and check CSWSH / RFC 6455 header validation
+    writes: list[str] = []
+
+    class _Stdin:
+        closed = False
+
+        def write(self, data: str) -> None:
+            writes.append(data)
+
+        def flush(self) -> None:
+            return
+
+    vnc_sock = tmp_path / "vnc.sock"
+    with ctrl._lock:
+        ctrl._session_gen = 55
+        ctrl._session["status"] = "running"
+        ctrl._session["browser_enabled"] = True
+        ctrl._vnc_socket_dir = VncSocketDir(
+            parent_dir=str(tmp_path), vnc_dir=str(tmp_path), socket_path=str(vnc_sock)
+        )
+        ctrl._client_proc = types.SimpleNamespace(stdin=_Stdin(), poll=lambda: None)
+
+    with httpx.Client(trust_env=False) as client:
+        r_tk = client.post(
+            f"{base}/api/browser/takeover",
+            json={"enabled": True},
+            headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+        )
+        assert r_tk.status_code == 200
+        assert any("set_browser_takeover" in w for w in writes)
+
+        r_ticket = client.post(
+            f"{base}/api/browser/ws-ticket",
+            headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+        )
+        assert r_ticket.status_code == 200
+        ticket = r_ticket.json()["ticket"]
+
+    ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+
+    def _raw_upgrade(headers_extra: str, query: str) -> bytes:
+        with socket.create_connection(("127.0.0.1", ctrl.port), timeout=3.0) as s:
+            req = (
+                f"GET /api/browser/ws{query} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{ctrl.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"{headers_extra}"
+                f"\r\n"
+            ).encode("ascii")
+            s.sendall(req)
+            head, _ = _read_http_response_head(s)
+            return head
+
+    # Cross-origin rejected (403)
+    assert b" 403 " in _raw_upgrade("Origin: http://evil.invalid\r\n", f"?ticket={ticket}").splitlines()[0]
+    # Missing Origin rejected (403)
+    assert b" 403 " in _raw_upgrade("", f"?ticket={ticket}").splitlines()[0]
+    # Sec-Fetch-Site cross-site rejected (403)
+    assert b" 403 " in _raw_upgrade(
+        f"Origin: {base}\r\nSec-Fetch-Site: cross-site\r\n", f"?ticket={ticket}"
+    ).splitlines()[0]
+    # Bad Sec-WebSocket-Key rejected (400) without burning valid ticket
+    with socket.create_connection(("127.0.0.1", ctrl.port), timeout=3.0) as s:
+        s.sendall(
+            (
+                f"GET /api/browser/ws?ticket={ticket} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{ctrl.port}\r\n"
+                f"Origin: {base}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"Sec-WebSocket-Key: not-16-bytes\r\n\r\n"
+            ).encode("ascii")
+        )
+        head, _ = _read_http_response_head(s)
+        assert b" 400 " in head.splitlines()[0]
+
+    # Invalid ticket rejected (403)
+    assert b" 403 " in _raw_upgrade(f"Origin: {base}\r\n", "?ticket=bogus-ticket").splitlines()[0]
+    # Valid ticket is still present after rejected 403/400 header checks; without UDS listener returns 503 after 2s wait
+    assert b" 503 " in _raw_upgrade(f"Origin: {base}\r\n", f"?ticket={ticket}").splitlines()[0]
+
+    with ctrl._lock:
+        ctrl._client_proc = None
+        ctrl._session["status"] = "stopped"
+        ctrl._session["browser_enabled"] = False
+        ctrl._vnc_socket_dir = None
+
+
+def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_server, tmp_path):
+    import base64
+    import hashlib
+    from qwen_ui_server.constants import SECURITY_HEADERS
+    from qwen_ui_server.docker_ops import VncSocketDir
+
+    _srv, ctrl, base = running_server
+    sock_path = tmp_path / "vnc.sock"
+    server_uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server_uds.bind(str(sock_path))
+    server_uds.listen(4)
+
+    received_by_uds: list[bytes] = []
+    uds_accepted = threading.Event()
+    stop_uds = threading.Event()
+
+    def _handle_uds_conn(c: socket.socket) -> None:
+        try:
+            c.sendall(b"RFB 003.008\n")
+            c.settimeout(0.2)
+            while not stop_uds.is_set():
+                try:
+                    data = c.recv(4096)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                received_by_uds.append(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def _mock_x11vnc():
+        conns = []
+        conn_threads = []
+        server_uds.settimeout(0.2)
+        try:
+            while not stop_uds.is_set():
+                try:
+                    c, _ = server_uds.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conns.append(c)
+                uds_accepted.set()
+                t = threading.Thread(target=_handle_uds_conn, args=(c,), daemon=True)
+                t.start()
+                conn_threads.append(t)
+        finally:
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            for t in conn_threads:
+                t.join(timeout=1.0)
+
+    uds_thread = threading.Thread(target=_mock_x11vnc, daemon=True)
+    uds_thread.start()
+
+    try:
+        with ctrl._lock:
+            ctrl._session_gen = 77
+            ctrl._session["status"] = "running"
+            ctrl._session["browser_enabled"] = True
+            ctrl._vnc_socket_dir = VncSocketDir(
+                parent_dir=str(tmp_path), vnc_dir=str(tmp_path), socket_path=str(sock_path)
+            )
+
+        with httpx.Client(trust_env=False) as client:
+            r1 = client.post(
+                f"{base}/api/browser/ws-ticket",
+                headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+            )
+            assert r1.status_code == 200
+            ticket1 = r1.json()["ticket"]
+
+            r2 = client.post(
+                f"{base}/api/browser/ws-ticket",
+                headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+            )
+            assert r2.status_code == 200
+            ticket2 = r2.json()["ticket"]
+
+        ws_key = base64.b64encode(b"abcdefghijklmnop").decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+
+        # 1) Cookieless WebSocket upgrade + pipelined client WS binary frame in same TCP sendall
+        ws_sock = socket.create_connection(("127.0.0.1", ctrl.port), timeout=4.0)
+        try:
+            pipelined_frame = _make_ws_masked_frame(0x2, b"RFB 003.008\n")
+            upgrade_req = (
+                f"GET /api/browser/ws?ticket={ticket1} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{ctrl.port}\r\n"
+                f"Origin: {base}\r\n"
+                f"Sec-Fetch-Site: same-origin\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: keep-alive, Upgrade\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            ws_sock.sendall(upgrade_req + pipelined_frame)
+
+            head_bytes, rest_buf = _read_http_response_head(ws_sock)
+            head_text = head_bytes.decode("ascii", errors="replace")
+            assert head_text.startswith("HTTP/1.1 101"), head_text
+            headers_lower = {}
+            for line in head_text.splitlines()[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers_lower[k.strip().lower()] = v.strip()
+            assert headers_lower.get("sec-websocket-accept") == expected_accept
+            for hk, hv in SECURITY_HEADERS.items():
+                assert headers_lower.get(hk.lower()) == hv
+
+            # Read server->client RFB handshake frame
+            op, payload = _read_ws_frame(ws_sock, rest_buf)
+            assert op == 0x2
+            assert payload == b"RFB 003.008\n"
+
+            # Pipelined client->UDS frame MUST have been drained and forwarded without deadlock
+            deadline = time.monotonic() + 2.0
+            while b"RFB 003.008\n" not in b"".join(received_by_uds) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert b"RFB 003.008\n" in b"".join(received_by_uds)
+
+            # Ping -> Pong roundtrip
+            ws_sock.sendall(_make_ws_masked_frame(0x9, b"hb"))
+            op_pong, pong_payload = _read_ws_frame(ws_sock, rest_buf)
+            assert op_pong == 0xA and pong_payload == b"hb"
+
+            # Reusing single-use ticket1 must fail with 403
+            with socket.create_connection(("127.0.0.1", ctrl.port), timeout=2.0) as s_replay:
+                s_replay.sendall(upgrade_req)
+                replay_head, _ = _read_http_response_head(s_replay)
+                assert b" 403 " in replay_head.splitlines()[0]
+
+            # Unmasked client frame on ticket2 must trigger RFC 6455 close code 1002
+            with socket.create_connection(("127.0.0.1", ctrl.port), timeout=3.0) as ws_unmasked:
+                ws_unmasked.sendall(
+                    (
+                        f"GET /api/browser/ws?ticket={ticket2} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{ctrl.port}\r\n"
+                        f"Origin: {base}\r\n"
+                        f"Upgrade: websocket\r\n"
+                        f"Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Version: 13\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                u_head, u_buf = _read_http_response_head(ws_unmasked)
+                assert b"101" in u_head.splitlines()[0]
+                op0, p0 = _read_ws_frame(ws_unmasked, u_buf)
+                assert op0 == 0x2 and p0 == b"RFB 003.008\n"
+                ws_unmasked.sendall(_make_ws_masked_frame(0x2, b"bad", masked=False))
+                op_c, p_c = _read_ws_frame(ws_unmasked, u_buf)
+                assert op_c == 0x8 and len(p_c) >= 2
+                assert int.from_bytes(p_c[:2], "big") == 1002
+
+            # Ending session closes registered WS socket cleanly
+            with ctrl._lock:
+                ctrl._session["status"] = "stopped"
+                ctrl._session["browser_enabled"] = False
+                ctrl._vnc_socket_dir = None
+                ctrl.close_all_ws_connections_unlocked()
+
+            # Wait briefly for proxy thread to unregister
+            t_wait = time.monotonic() + 2.0
+            while time.monotonic() < t_wait:
+                with ctrl._lock:
+                    if not ctrl._active_ws_sockets:
+                        break
+                time.sleep(0.02)
+            with ctrl._lock:
+                assert len(ctrl._active_ws_sockets) == 0
+        finally:
+            ws_sock.close()
+    finally:
+        stop_uds.set()
+        try:
+            server_uds.close()
+        except OSError:
+            pass
+        uds_thread.join(timeout=2.0)
+        with ctrl._lock:
+            ctrl._session["status"] = "stopped"
+            ctrl._session["browser_enabled"] = False
+            ctrl._vnc_socket_dir = None
+            ctrl.close_all_ws_connections_unlocked()
+
+
+
+

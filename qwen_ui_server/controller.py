@@ -9,11 +9,13 @@ import os
 from pathlib import Path
 import queue
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from typing import TYPE_CHECKING
 import uuid
 
 from qwen_common import DEFAULT_CLOUD_MAX_TOOL_STEPS
@@ -38,11 +40,13 @@ from .constants import (
     BASE_DIR,
     CLIENT_IMAGE_NAME,
     DEFAULT_PORT,
+    MAX_BROWSER_WS_CLIENTS,
     MAX_LOGS,
     MAX_MESSAGES,
     SHELL_IMAGE_NAME,
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
+    WS_TICKET_TTL_SECONDS,
     history_limit_for_provider,
     now_iso,
     now_utc_iso,
@@ -93,6 +97,9 @@ from .session_supervisor import (
     validate_nullable_int_flag,
 )
 
+if TYPE_CHECKING:
+    from .docker_ops import VncSocketDir
+
 
 class AppController:
     """Manages session state, Docker containers, health checks, SCOPE.md, and SSE."""
@@ -133,6 +140,9 @@ class AppController:
         self._api_key_overrides: dict[str, str] = {}
         self._retired_secrets: collections.deque[str] = collections.deque(maxlen=512)
         self._bootstrap_codes: dict[str, float] = {}
+        self._ws_tickets: dict[str, tuple[float, int]] = {}
+        self._active_ws_sockets: set[socket.socket] = set()
+        self._vnc_socket_dir: VncSocketDir | None = None
         self._assessment_coordinator = AssessmentCoordinator(
             self,
             hooks_module=sys.modules[__name__],
@@ -316,6 +326,9 @@ class AppController:
             "step": 0,
             "max_steps": eff_max_steps,
             "step_limit_reached": False,
+            "browser_enabled": False,
+            "browser_takeover": False,
+            "active_tool": None,
             "last_error": env_warnings[0] if env_warnings else None,
         }
         self._host_caps = detect_host_capabilities()
@@ -455,6 +468,134 @@ class AppController:
                 return False
             self._bootstrap_codes.pop(matched_key, None)
             return True
+
+    def issue_ws_ticket(
+        self, *, ttl_seconds: float = WS_TICKET_TTL_SECONDS
+    ) -> tuple[int, dict]:
+        """Issue a single-use short-lived WS capability ticket bound to active session_gen."""
+        now = time.monotonic()
+        ttl = max(1.0, float(ttl_seconds))
+        with self._lock:
+            if self._shutdown_event.is_set() or self._session.get("status") not in (
+                "starting",
+                "running",
+            ):
+                return 409, {"error": "Сессия не запущена"}
+            if not self._session.get("browser_enabled") or self._vnc_socket_dir is None:
+                return 409, {"error": "Встроенный браузер недоступен в текущей сессии"}
+            if not getattr(self._vnc_socket_dir, "socket_path", ""):
+                return 409, {"error": "VNC-сокет браузера не настроен"}
+
+            expired = [
+                k for k, (exp, _gen) in self._ws_tickets.items() if exp <= now
+            ]
+            for k in expired:
+                self._ws_tickets.pop(k, None)
+            while len(self._ws_tickets) >= 64:
+                oldest_key = next(iter(self._ws_tickets))
+                self._ws_tickets.pop(oldest_key, None)
+
+            ticket = secrets.token_urlsafe(24)
+            self._ws_tickets[ticket] = (now + ttl, self._session_gen)
+
+        ttl_out: int | float = int(ttl) if ttl.is_integer() else ttl
+        return 200, {"ok": True, "ticket": ticket, "ttl_seconds": ttl_out}
+
+    def consume_ws_ticket(self, ticket: str) -> tuple[bool, int | None]:
+        """Consume a single-use WS ticket if unexpired and matching the current browser session."""
+        if not ticket or not isinstance(ticket, str):
+            return False, None
+        now = time.monotonic()
+        with self._lock:
+            expired = [
+                k for k, (exp, _gen) in self._ws_tickets.items() if exp <= now
+            ]
+            for k in expired:
+                self._ws_tickets.pop(k, None)
+            matched_key: str | None = None
+            for k in self._ws_tickets:
+                if secrets.compare_digest(ticket, k):
+                    matched_key = k
+            if matched_key is None:
+                return False, None
+            _exp, gen = self._ws_tickets.pop(matched_key)
+            if (
+                self._shutdown_event.is_set()
+                or gen != self._session_gen
+                or self._session.get("status") not in ("starting", "running")
+                or not self._session.get("browser_enabled")
+            ):
+                return False, None
+            return True, gen
+
+    def get_vnc_target(self, expected_gen: int) -> str | None:
+        """Return host VNC Unix socket path when session generation is active."""
+        with self._lock:
+            if (
+                self._shutdown_event.is_set()
+                or expected_gen != self._session_gen
+                or self._session.get("status") not in ("starting", "running")
+                or not self._session.get("browser_enabled")
+                or self._vnc_socket_dir is None
+            ):
+                return None
+            sock_path = str(getattr(self._vnc_socket_dir, "socket_path", "") or "")
+            return sock_path or None
+
+    def is_ws_session_active(self, expected_gen: int) -> bool:
+        """Return True while the WS session generation and live browser remain active."""
+        with self._lock:
+            return (
+                not self._shutdown_event.is_set()
+                and expected_gen == self._session_gen
+                and self._session.get("status") in ("starting", "running")
+                and bool(self._session.get("browser_enabled"))
+            )
+
+    def register_ws_connection(
+        self,
+        expected_gen: int,
+        sock: socket.socket,
+        *,
+        max_clients: int = MAX_BROWSER_WS_CLIENTS,
+    ) -> bool:
+        """Register an active browser WebSocket socket under concurrency cap."""
+        with self._lock:
+            if (
+                self._shutdown_event.is_set()
+                or expected_gen != self._session_gen
+                or self._session.get("status") not in ("starting", "running")
+                or not self._session.get("browser_enabled")
+            ):
+                return False
+            if (
+                max_clients is not None
+                and max_clients >= 0
+                and len(self._active_ws_sockets) >= max_clients
+            ):
+                return False
+            self._active_ws_sockets.add(sock)
+            return True
+
+    def unregister_ws_connection(self, sock: socket.socket) -> None:
+        """Remove a closed browser WebSocket socket from tracking."""
+        with self._lock:
+            self._active_ws_sockets.discard(sock)
+
+    def close_all_ws_connections_unlocked(self) -> None:
+        """Close all tracked browser WebSocket sockets and clear WS tickets under _lock."""
+        self._ws_tickets.clear()
+        sockets = list(self._active_ws_sockets)
+        self._active_ws_sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _all_known_secrets_unlocked(self) -> tuple[str, ...]:
         secrets_list: list[str] = [
@@ -1329,7 +1470,14 @@ class AppController:
         enable_assessment_tool: bool = False,
         require_apparmor: bool | None = None,
         client_network: str | None = None,
+        vnc_socket_dir: str | Path | None = None,
+        blocked_ui_port: int | None = None,
     ) -> list[str]:
+        extra_kw: dict = {}
+        if vnc_socket_dir is not None:
+            extra_kw["vnc_socket_dir"] = vnc_socket_dir
+        if blocked_ui_port is not None:
+            extra_kw["blocked_ui_port"] = blocked_ui_port
         return self._session_supervisor.build_client_container_cmd(
             client_name=client_name,
             ipc_vol=ipc_vol,
@@ -1342,6 +1490,7 @@ class AppController:
             enable_assessment_tool=enable_assessment_tool,
             require_apparmor=require_apparmor,
             client_network=client_network,
+            **extra_kw,
         )
 
     def _stop_session_under_lifecycle_lock(
@@ -1578,6 +1727,7 @@ class AppController:
                 "streaming",
                 "running_tool",
                 "waiting_approval",
+                "waiting_takeover",
             ):
                 return 409, {"error": "Нет активного шага для отмены"}
             snap_gen = self._session_gen
@@ -1708,6 +1858,50 @@ class AppController:
         self.persist_state()
         return 200, self.get_state()
 
+    def set_browser_takeover(self, enabled: bool) -> tuple[int, dict]:
+        """Toggle user Takeover mode for the embedded browser and sync with RPC client."""
+        if not isinstance(enabled, bool):
+            return 400, {"error": "Поле enabled должно быть булевым"}
+
+        with self._lock:
+            status = self._session.get("status")
+            if status != "running":
+                return 409, {"error": "Сессия не запущена"}
+            if not self._session.get("browser_enabled"):
+                return 409, {
+                    "error": "Встроенный браузер недоступен в текущей конфигурации (например, режим seccomp)"
+                }
+            snap_gen = self._session_gen
+            snap_proc = self._client_proc
+
+        ok, err = self._send_rpc_cmd(
+            {"cmd": "set_browser_takeover", "enabled": enabled},
+            expected_gen=snap_gen,
+            expected_proc=snap_proc,
+        )
+        if not ok:
+            with self._lock:
+                stale = self._session_gen != snap_gen
+            if stale:
+                return 409, {"error": "Сессия перезапущена или остановлена"}
+            err_msg = err or "Ошибка отправки set_browser_takeover"
+            self.append_log("error", err_msg)
+            return 500, {"error": err_msg}
+
+        log_msg = (
+            "Управление браузером передано пользователю (Takeover)."
+            if enabled
+            else "Управление браузером возвращено агенту."
+        )
+        with self._lock:
+            if self._session_gen != snap_gen:
+                return 409, {"error": "Сессия перезапущена или остановлена"}
+            self._session["browser_takeover"] = enabled
+            self._state_seq += 1
+            self._append_log_unlocked("session", log_msg)
+            self._emit_domain_unlocked("session_status")
+        return 200, self.get_state()
+
     def new_chat(self) -> tuple[int, dict]:
         with self._lock:
             status = self._session["status"]
@@ -1777,6 +1971,11 @@ class AppController:
         with self._lifecycle_lock:
             self._stop_session_under_lifecycle_lock(reset_status=False)
         with self._lock:
+            self.close_all_ws_connections_unlocked()
+            self._vnc_socket_dir = None
+            self._session["browser_enabled"] = False
+            self._session["browser_takeover"] = False
+            self._session["active_tool"] = None
             if any(m.get("streaming") for m in self._messages):
                 self._finalize_streaming_messages_unlocked(
                     mark_interrupted_if_nonempty=True

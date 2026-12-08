@@ -54,6 +54,12 @@
           <span class="sse-text">Подключение...</span>
         </button>
 
+        <button type="button" id="toggle-browser-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-label="Показать или скрыть встроенный браузер" title="Встроенный браузер">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6.5" cy="6.5" r="1" fill="currentColor"/><circle cx="9.5" cy="6.5" r="1" fill="currentColor"/></svg>
+          <span class="btn-label-hide-xs">Браузер</span>
+          <span id="browser-badge" class="browser-dot" hidden></span>
+        </button>
+
         <a id="open-assessment" class="btn btn-secondary btn-sm" href="/assessment" aria-label="Защитный аудит" title="Защитный аудит">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H5v16h14V5h-3M8 3h8v4H8zM8 14l2 2 5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span class="btn-label-hide-xs">Аудит</span>
@@ -466,6 +472,9 @@
           </div>
           <div class="phase-banner-right">
             <span id="phase-banner-step" class="mono phase-banner-step" hidden></span>
+            <button type="button" id="phase-return-browser-btn" class="btn btn-primary btn-xs" hidden title="Вернуть управление браузером агенту">
+              <span>Вернуть браузер агенту</span>
+            </button>
             <button type="button" id="cancel-turn-btn" class="btn btn-danger-outline btn-xs" hidden title="Остановить текущий ход">
               <span>Остановить</span>
             </button>
@@ -678,6 +687,50 @@
           </div>
         </footer>
       </main>
+
+      <!-- Embedded VNC Browser Pane -->
+      <aside id="browser-pane" class="browser-pane" aria-label="Встроенный браузер" hidden>
+        <div class="browser-pane-header">
+          <div class="browser-pane-title-group">
+            <span id="browser-pane-status-dot" class="browser-status-dot" aria-hidden="true"></span>
+            <span id="browser-pane-status-text" class="browser-pane-status-text">Браузер не запущен</span>
+            <span id="browser-pane-activity" class="browser-pane-activity mono" hidden></span>
+          </div>
+          <div class="browser-pane-controls">
+            <button type="button" id="browser-takeover-btn" class="btn btn-secondary btn-xs" aria-pressed="false" title="Перехватить управление мышью и клавиатурой">
+              <span>Перехватить</span>
+            </button>
+            <button type="button" id="browser-hide-input-btn" class="btn btn-ghost btn-xs" aria-pressed="false" title="Скрыть экран и поставить трансляцию на паузу">
+              <span>Скрыть экран</span>
+            </button>
+            <button type="button" id="browser-release-focus-btn" class="btn btn-ghost btn-xs" hidden title="Вернуть фокус в чат (Ctrl+Shift+Esc)">
+              <span>Отпустить фокус</span>
+            </button>
+            <button type="button" id="browser-close-btn" class="icon-btn icon-btn-sm" aria-label="Скрыть панель браузера" title="Скрыть панель браузера">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="browser-viewport-wrap" class="browser-viewport-wrap">
+          <canvas id="browser-canvas" class="browser-canvas" tabindex="0" aria-label="Экран встроенного браузера"></canvas>
+
+          <div id="browser-offline-overlay" class="browser-overlay">
+            <strong id="browser-offline-title" class="browser-overlay-title">Встроенный браузер не запущен</strong>
+            <p id="browser-offline-sub" class="browser-overlay-sub">Запустите сессию в режиме auto/unconfined, чтобы видеть действия браузера в реальном времени.</p>
+          </div>
+
+          <div id="browser-privacy-overlay" class="browser-overlay browser-privacy-overlay" hidden>
+            <strong class="browser-overlay-title">Экран скрыт</strong>
+            <p class="browser-overlay-sub">Трансляция поставлена на паузу. Нажмите «Показать экран», чтобы возобновить отображение.</p>
+          </div>
+        </div>
+
+        <div class="browser-pane-footer">
+          <span id="browser-pane-hint" class="browser-pane-hint">Режим наблюдения · Нажмите «Перехватить» для ввода · <kbd>Ctrl+Shift+Esc</kbd> освобождает фокус</span>
+          <span id="browser-pane-resolution" class="mono browser-pane-resolution">—</span>
+        </div>
+      </aside>
     </div>
   </div>
 

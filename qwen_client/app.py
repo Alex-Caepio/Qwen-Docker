@@ -7,7 +7,9 @@ from contextlib import AsyncExitStack
 import ctypes
 import inspect
 import os
+from pathlib import Path
 import sys
+import tempfile
 import threading
 import httpx
 from mcp import StdioServerParameters
@@ -25,10 +27,14 @@ from qwen_client.config import (
     set_client_parsed_args,
     show,
 )
+from qwen_client.browser_proxy import BrowserFilterProxy
 from qwen_client.mcp_tools import (
     add_mcp_server,
     build_playwright_args,
     call_mcp_tool,
+    prepare_ephemeral_profile,
+    sync_tabs_after_takeover,
+    write_playwright_config,
 )
 from qwen_client.assessment_tools import (
     TOOL_DEFINITIONS as ASSESSMENT_TOOL_DEFINITIONS,
@@ -322,8 +328,39 @@ async def main(args=None) -> int:
                     except Exception:
                         pass
 
-        stack.push_async_callback(_close_all_server_handles)
+        is_virtual_display = bool((os.getenv("QWEN_VNC_SOCKET") or "").strip())
+        blocked_ports: list[int] = []
+        for port_env in ("QWEN_LLM_UDS_PORT", "QWEN_UI_PORT"):
+            raw_port = (os.getenv(port_env) or "").strip()
+            if not raw_port:
+                continue
+            try:
+                p_num = int(raw_port)
+            except ValueError:
+                continue
+            if 1 <= p_num <= 65535:
+                blocked_ports.append(p_num)
+        browser_proxy = BrowserFilterProxy(blocked_loopback_ports=blocked_ports)
+        await browser_proxy.start()
+        # Push proxy/HTTP/config cleanups before server handle teardown so LIFO
+        # closes MCP subprocesses (Chromium/Playwright) before shutting down the proxy.
+        stack.push_async_callback(browser_proxy.aclose)
+
+        pw_config_path: Path | None = None
+        if is_virtual_display:
+            pw_config_path = Path(tempfile.gettempdir()) / f"pw-mcp-config-{os.getpid()}.json"
+            write_playwright_config(pw_config_path)
+
+            def _remove_pw_config(cfg_path: Path = pw_config_path) -> None:
+                try:
+                    cfg_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            stack.callback(_remove_pw_config)
+
         stack.push_async_callback(aclose_http_clients)
+        stack.push_async_callback(_close_all_server_handles)
 
         def local(cmd: str, cmd_args: list[str]):
             pass_env = {
@@ -331,6 +368,7 @@ async def main(args=None) -> int:
                 for k in (
                     "DISPLAY",
                     "XAUTHORITY",
+                    "HOME",
                     "PATH",
                     "SSL_CERT_FILE",
                     "NODE_EXTRA_CA_CERTS",
@@ -421,12 +459,56 @@ async def main(args=None) -> int:
                 ),
                 "bash",
             )
-            pw_args = build_playwright_args(cur)
+            pw_args = build_playwright_args(
+                cur,
+                proxy_port=browser_proxy.port,
+                config_path=pw_config_path,
+                virtual_display=is_virtual_display,
+            )
+
+            def _playwright_transport():
+                if is_virtual_display and not getattr(cur, "login", False):
+                    prepare_ephemeral_profile()
+                return local("node", pw_args)
+
             await register_server(
                 "Playwright",
-                lambda: local("node", pw_args),
+                _playwright_transport,
                 "browser_navigate browser_snapshot browser_click browser_type browser_evaluate browser_tabs",
             )
+            if (
+                is_virtual_display
+                and not is_check
+                and not getattr(cur, "test", False)
+            ):
+                warmup_tool = (
+                    "browser_tabs"
+                    if "browser_tabs" in registry
+                    else ("browser_navigate" if "browser_navigate" in registry else "")
+                )
+                if warmup_tool:
+                    warmup_args = (
+                        {"action": "list"}
+                        if warmup_tool == "browser_tabs"
+                        else {"url": "about:blank"}
+                    )
+                    try:
+                        await call_mcp_tool(
+                            registry,
+                            warmup_tool,
+                            warmup_args,
+                            check_or_test=False,
+                            timeout=min(
+                                10.0,
+                                _config.resolve_tool_call_timeout(
+                                    local_value=TOOL_CALL_TIMEOUT,
+                                    local_initial=_INITIAL_TOOL_CALL_TIMEOUT,
+                                ),
+                            ),
+                            reconnect_cb=reconnect_for_tool,
+                        )
+                    except Exception:
+                        pass
         except Exception as exc:
             err_msg = redact_secret(
                 f"Ошибка запуска MCP: {exc or type(exc).__name__}",
@@ -449,7 +531,24 @@ async def main(args=None) -> int:
                 local_value=TOOL_CALL_TIMEOUT,
                 local_initial=_INITIAL_TOOL_CALL_TIMEOUT,
             )
-            return await call_mcp_tool(
+            tabs_info: str | None = None
+            if n.startswith("browser_"):
+                disp = get_assessment_dispatcher()
+                t_state = (
+                    getattr(disp, "takeover_state", None)
+                    if disp is not None
+                    else None
+                )
+                if isinstance(t_state, dict) and t_state.get("needs_tab_sync"):
+                    t_state["needs_tab_sync"] = False
+                    action = d.get("action") if isinstance(d, dict) else None
+                    if not (n == "browser_tabs" and action == "list"):
+                        tabs_info = await sync_tabs_after_takeover(
+                            registry,
+                            timeout=min(10.0, resolved_timeout),
+                            reconnect_cb=reconnect_for_tool,
+                        )
+            out, is_err = await call_mcp_tool(
                 registry,
                 n,
                 d,
@@ -457,6 +556,21 @@ async def main(args=None) -> int:
                 timeout=resolved_timeout,
                 reconnect_cb=reconnect_for_tool,
             )
+            if tabs_info and n != "browser_tabs" and not is_err:
+                sync_note = (
+                    "\n\n[После ручного управления — актуальные вкладки браузера:\n"
+                    f"{tabs_info}\n"
+                    'При необходимости выберите вкладку через browser_tabs(action="select", index=...) '
+                    "и обновите browser_snapshot.]"
+                )
+                max_chars = _config.resolve_tool_output_max_chars()
+                if len(out) + len(sync_note) > max_chars:
+                    keep = max(0, max_chars - len(sync_note) - 32)
+                    prefix = out[:keep] + "\n...[truncated]" if keep > 0 else ""
+                    out = prefix + sync_note
+                else:
+                    out = out + sync_note
+            return out, is_err
 
         async def call(n: str, d: dict) -> str:
             text, _ = await call_detailed(n, d)

@@ -68,7 +68,7 @@ usage() {
   QWEN_REQUIRE_APPARMOR 1/true — требовать загруженный профиль AppArmor qwen-browser
   QWEN_CLIENT_NETWORK   Сеть контейнера client: bridge (по умолч.) или host
   QWEN_IMAGE            Единый образ для client и shell (переопределяет split-образы)
-  QWEN_XAUTH            Абсолютный путь к читаемому xauth-файлу для X11 (предпочтительно ACL u:10001:r)
+  QWEN_XAUTH            Абсолютный путь к читаемому xauth-файлу для X11 в CLI (предпочтительно ACL u:10001:r; для встроенного VNC-браузера используйте ./qwen-ui)
 EOF
 }
 
@@ -583,6 +583,8 @@ if [[ -n "${QWEN_XAUTH:-}" ]]; then
         echo "Ошибка: не удалось безопасно определить локальный X11-сокет из DISPLAY='$DISPLAY' (ожидается формат :N или unix/:N)." >&2
         exit 1
     fi
+elif [[ $has_login -eq 1 && $is_rpc -eq 0 ]]; then
+    echo "Примечание: CLI run --login без QWEN_XAUTH/DISPLAY запускает браузер в headless-режиме; для встроенного VNC-браузера используйте ./qwen-ui --login." >&2
 fi
 
 if [[ -n "${SSL_CERT_FILE:-}" ]]; then

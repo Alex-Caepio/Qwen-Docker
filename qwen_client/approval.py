@@ -38,6 +38,7 @@ MAX_ASSESSMENT_RUNS_PER_TURN = resolve_positive_int_env(
     "QWEN_MAX_ASSESSMENT_RUNS", DEFAULT_MAX_ASSESSMENT_RUNS_PER_TURN
 )
 _INITIAL_MAX_ASSESSMENT_RUNS = MAX_ASSESSMENT_RUNS_PER_TURN
+_ORIG_RPC_EMIT = _default_rpc_emit
 
 
 def _resolve_max_assessment_runs_per_turn() -> int:
@@ -60,7 +61,7 @@ def _emit_rpc(payload: dict) -> None:
     tg_mod = sys.modules.get("qwen_client.tool_guardrails")
     if tg_mod is not None:
         fn = getattr(tg_mod, "_rpc_emit", None)
-        if callable(fn) and fn is not _default_rpc_emit:
+        if callable(fn) and fn is not _ORIG_RPC_EMIT:
             fn(payload)
             return
     _default_rpc_emit(payload)
@@ -219,6 +220,20 @@ def _validate_assessment_delay(args: dict) -> str | None:
     return None
 
 
+async def _wait_if_browser_takeover(name: str, reader, *, is_rpc: bool) -> bool:
+    """Pause browser_* execution while user browser takeover is enabled."""
+    if not is_rpc or not name.startswith("browser_") or reader is None:
+        return True
+    t_state = getattr(reader, "takeover_state", None)
+    if not isinstance(t_state, dict) or not t_state.get("enabled"):
+        return True
+    wait_fn = getattr(reader, "wait_for_takeover_release", None)
+    if not callable(wait_fn):
+        return True
+    _emit_rpc({"event": "status", "state": "waiting_takeover"})
+    return bool(await wait_fn())
+
+
 async def _authorize_tool_call(
     call_id: str,
     name: str,
@@ -231,7 +246,10 @@ async def _authorize_tool_call(
     bypass_state: dict,
     history_limit: int,
 ) -> tuple[bool, bool, bool]:
-    """Run bypass/manual confirmation returning (allow, auto_approved, should_quit)."""
+    """Run takeover pause, bypass/manual confirmation returning (allow, auto_approved, should_quit)."""
+    if not await _wait_if_browser_takeover(name, reader, is_rpc=is_rpc):
+        return False, False, True
+
     is_auto_allowed = name == "assessment_catalog"
     allow_bypass = True
 
@@ -417,6 +435,8 @@ async def handle_tool_call(
                 if should_quit:
                     return None, True
                 if allow:
+                    if not await _wait_if_browser_takeover(n, reader, is_rpc=is_rpc):
+                        return None, True
                     approved = True
                     if n == "assessment_run" and turn_state is not None:
                         turn_state["assessment_runs"] = (

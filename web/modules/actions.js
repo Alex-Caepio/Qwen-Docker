@@ -17,6 +17,7 @@ import {
 } from "./flags.js";
 import {
   copyText,
+  isBrowserViewportTarget,
   isEditableTarget,
   showToast,
   toggleTheme,
@@ -598,6 +599,9 @@ export function handleGlobalKeydown(ev) {
       return;
     }
     if (hasPendingApproval && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.repeat) {
+      if (isBrowserViewportTarget(ev.target)) {
+        return;
+      }
       if (ev.target?.tagName === "SELECT") {
         return;
       }
@@ -636,7 +640,7 @@ export function handleGlobalKeydown(ev) {
   if (!hasPendingApproval) return;
   if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.repeat) return;
 
-  if (isEditableTarget(ev.target)) {
+  if (isEditableTarget(ev.target) || isBrowserViewportTarget(ev.target)) {
     return;
   }
 

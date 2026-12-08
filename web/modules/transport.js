@@ -54,6 +54,9 @@ const transportCallbacks = {
   onRenderScopeCard: () => {},
   onRenderComposer: () => {},
   onCancelStreamingFlush: () => {},
+  onAuthFailure: () => {},
+  onPageHide: () => {},
+  onPageShow: () => {},
 };
 
 export function registerTransportCallbacks(nextCallbacks) {
@@ -519,6 +522,7 @@ export function handleAuthFailure(message) {
     els.authErrorDetail.textContent = message;
   }
   transportCallbacks.onRenderAuthBanner();
+  transportCallbacks.onAuthFailure();
   showToast(
     message ||
       "Ошибка авторизации (403). Введите токен или откройте URL с ?token=... из терминала для повторного входа.",
@@ -1318,6 +1322,7 @@ export function teardownSseOnPageHide() {
   closeSSE();
   stopPolling();
   clearSseRetryTimer();
+  transportCallbacks.onPageHide();
 }
 
 export function bindLifecycleEvents() {
@@ -1343,6 +1348,7 @@ export function bindLifecycleEvents() {
       if (!authInvalidated) {
         fetchState({ quiet: true });
         connectSSE({ silent: false });
+        transportCallbacks.onPageShow(ev);
       }
     }
   });

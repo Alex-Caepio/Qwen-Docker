@@ -906,6 +906,8 @@ function installWorkbenchElements(env) {
     ["header-phase-pill", "div", "topbar", { hidden: true }],
     ["header-phase-label", "span", "header-phase-pill"],
     ["header-phase-timer", "span", "header-phase-pill"],
+    ["toggle-browser-btn", "button", "topbar", { attrs: { "aria-pressed": "false" } }],
+    ["browser-badge", "span", "toggle-browser-btn", { hidden: true }],
     ["session-status-pill", "div", "topbar"],
     ["session-status-text", "span", "session-status-pill"],
     ["sse-indicator", "button", "topbar"],
@@ -999,7 +1001,24 @@ function installWorkbenchElements(env) {
     ["phase-banner-sub", "span", "phase-banner"],
     ["phase-banner-step", "span", "phase-banner", { hidden: true }],
     ["phase-banner-timer", "span", "phase-banner"],
+    ["phase-return-browser-btn", "button", "phase-banner", { hidden: true }],
     ["cancel-turn-btn", "button", "phase-banner", { hidden: true }],
+
+    ["browser-pane", "aside", "app-shell", { hidden: true, attrs: { class: "browser-pane" } }],
+    ["browser-pane-status-text", "span", "browser-pane"],
+    ["browser-pane-activity", "span", "browser-pane"],
+    ["browser-takeover-btn", "button", "browser-pane", { attrs: { "aria-pressed": "false" } }],
+    ["browser-hide-input-btn", "button", "browser-pane", { attrs: { "aria-pressed": "false" } }],
+    ["browser-release-focus-btn", "button", "browser-pane"],
+    ["browser-close-btn", "button", "browser-pane"],
+    ["browser-viewport-wrap", "div", "browser-pane"],
+    ["browser-canvas", "canvas", "browser-viewport-wrap", { attrs: { tabindex: "0" } }],
+    ["browser-offline-overlay", "div", "browser-viewport-wrap"],
+    ["browser-offline-title", "strong", "browser-offline-overlay"],
+    ["browser-offline-sub", "p", "browser-offline-overlay"],
+    ["browser-privacy-overlay", "div", "browser-viewport-wrap", { hidden: true }],
+    ["browser-pane-hint", "span", "browser-pane"],
+    ["browser-pane-resolution", "span", "browser-pane"],
 
     ["apparmor-banner", "div", "main-pane", { hidden: true }],
     ["apparmor-icon-info", "svg", "apparmor-banner"],
@@ -7358,3 +7377,649 @@ describe("assessment.js", () => {
     }
   });
 });
+
+describe("VncClient RFB 3.8 protocol", () => {
+  function makeTestCanvas() {
+    const ops = [];
+    const ctx = {
+      createImageData(w, h) {
+        return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+      },
+      putImageData(img, x, y) {
+        ops.push({ type: "putImageData", x, y, width: img.width, height: img.height, data: new Uint8Array(img.data) });
+      },
+      drawImage(_src, sx, sy, sw, sh, dx, dy, dw, dh) {
+        ops.push({ type: "drawImage", sx, sy, sw, sh, dx, dy, dw, dh });
+      },
+    };
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext(kind) {
+        return kind === "2d" ? ctx : null;
+      },
+    };
+    return { canvas, ctx, ops };
+  }
+
+  function makeFakeWebSocketClass() {
+    const instances = [];
+    class FakeWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+
+      constructor(url) {
+        this.url = url;
+        this.binaryType = "blob";
+        this.readyState = FakeWebSocket.CONNECTING;
+        this.sent = [];
+        this.onopen = null;
+        this.onmessage = null;
+        this.onclose = null;
+        this.onerror = null;
+        instances.push(this);
+      }
+
+      send(data) {
+        this.sent.push(new Uint8Array(data));
+      }
+
+      close(code = 1000, reason = "") {
+        if (this.readyState === FakeWebSocket.CLOSED) return;
+        this.readyState = FakeWebSocket.CLOSED;
+        this.onclose?.({ code, reason, wasClean: true });
+      }
+
+      triggerOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.({});
+      }
+
+      triggerMessage(bytes) {
+        const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        this.onmessage?.({ data: u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) });
+      }
+    }
+    return { FakeWebSocket, instances };
+  }
+
+  function buildServerInit(width, height, name = "QwenBrowser") {
+    const nameBytes = new TextEncoder().encode(name);
+    const buf = new Uint8Array(24 + nameBytes.length);
+    const dv = new DataView(buf.buffer);
+    dv.setUint16(0, width, false);
+    dv.setUint16(2, height, false);
+    buf[4] = 32; // bpp
+    buf[5] = 24; // depth
+    buf[6] = 0;  // little endian
+    buf[7] = 1;  // true-color
+    dv.setUint16(8, 255, false);
+    dv.setUint16(10, 255, false);
+    dv.setUint16(12, 255, false);
+    buf[14] = 0;
+    buf[15] = 8;
+    buf[16] = 16;
+    dv.setUint32(20, nameBytes.length, false);
+    buf.set(nameBytes, 24);
+    return buf;
+  }
+
+  it("completes RFB 3.8 handshake, renders Raw/CopyRect/Zlib frames, handles resize/pause/clipboard, and tears down zlib without Z_BUF_ERROR", async () => {
+    const { VncClient, domEventToKeysym } = await import("../web/modules/vnc_client.js");
+    const zlib = await import("node:zlib");
+    const { FakeWebSocket, instances } = makeFakeWebSocketClass();
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = FakeWebSocket;
+
+    const { canvas, ops } = makeTestCanvas();
+    const resizes = [];
+    const states = [];
+    const errors = [];
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const client = new VncClient(canvas, {
+        onResize: (w, h) => resizes.push([w, h]),
+        onStateChange: (st) => states.push(st),
+        onError: (e) => errors.push(e),
+      });
+
+      client.connect("ws://127.0.0.1:9999/api/browser/ws?ticket=abc");
+      assert.equal(instances.length, 1);
+      const ws = instances[0];
+      assert.equal(ws.binaryType, "arraybuffer");
+
+      ws.triggerOpen();
+      ws.triggerMessage(new TextEncoder().encode("RFB 003.008\n"));
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(new TextDecoder().decode(ws.sent.shift()), "RFB 003.008\n");
+
+      // Security types: count=1, type=1 (None)
+      ws.triggerMessage(new Uint8Array([1, 1]));
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(Array.from(ws.sent.shift()), [1]);
+
+      // SecurityResult OK (0)
+      ws.triggerMessage(new Uint8Array([0, 0, 0, 0]));
+      await new Promise((r) => setTimeout(r, 10));
+      // ClientInit (shared=1)
+      assert.deepEqual(Array.from(ws.sent.shift()), [1]);
+
+      // ServerInit 4x4 split into two tiny TCP/WS chunks to verify byte queue reassembly
+      const initPkt = buildServerInit(4, 4, "Test");
+      ws.triggerMessage(initPkt.subarray(0, 9));
+      ws.triggerMessage(initPkt.subarray(9));
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(canvas.width, 4);
+      assert.equal(canvas.height, 4);
+      assert.deepEqual(resizes[0], [4, 4]);
+      assert.equal(states.at(-1), "connected");
+
+      // Client sent SetPixelFormat, SetEncodings, initial non-incremental FramebufferUpdateRequest
+      const postInitSent = ws.sent.splice(0);
+      assert.ok(postInitSent.some((m) => m[0] === 0), "Expected SetPixelFormat");
+      assert.ok(postInitSent.some((m) => m[0] === 2), "Expected SetEncodings");
+      assert.ok(postInitSent.some((m) => m[0] === 3 && m[1] === 0), "Expected initial non-incremental FBU request");
+
+      // FramebufferUpdate with 2 rectangles: Raw (2x2 at 0,0) + CopyRect (2x2 from 0,0 to 2,2)
+      const rawPixels = new Uint8Array(2 * 2 * 4);
+      for (let i = 0; i < 4; i++) {
+        rawPixels[i * 4] = 10 + i;
+        rawPixels[i * 4 + 1] = 20 + i;
+        rawPixels[i * 4 + 2] = 30 + i;
+        rawPixels[i * 4 + 3] = 0; // padding byte -> alpha must be clamped to 255
+      }
+      const fbu1 = new Uint8Array(4 + 12 + rawPixels.length + 12 + 4);
+      const dv1 = new DataView(fbu1.buffer);
+      fbu1[0] = 0; // FramebufferUpdate
+      dv1.setUint16(2, 2, false); // 2 rects
+      // Rect 0: Raw
+      dv1.setUint16(4, 0, false);
+      dv1.setUint16(6, 0, false);
+      dv1.setUint16(8, 2, false);
+      dv1.setUint16(10, 2, false);
+      dv1.setInt32(12, 0, false);
+      fbu1.set(rawPixels, 16);
+      // Rect 1: CopyRect
+      const r1Off = 16 + rawPixels.length;
+      dv1.setUint16(r1Off, 2, false);
+      dv1.setUint16(r1Off + 2, 2, false);
+      dv1.setUint16(r1Off + 4, 2, false);
+      dv1.setUint16(r1Off + 6, 2, false);
+      dv1.setInt32(r1Off + 8, 1, false);
+      dv1.setUint16(r1Off + 12, 0, false);
+      dv1.setUint16(r1Off + 14, 0, false);
+      ws.triggerMessage(fbu1);
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(ops[0].type, "putImageData");
+      assert.equal(ops[0].data[0], 10);
+      assert.equal(ops[0].data[3], 255);
+      assert.equal(ops[1].type, "drawImage");
+      assert.equal(ops[1].dx, 2);
+
+      // Next FramebufferUpdate: Zlib encoding (6) with 2 sequential Z_SYNC_FLUSH rectangles
+      const deflater = zlib.createDeflate();
+      const deflateSyncFlush = (input) =>
+        new Promise((resolve, reject) => {
+          const chunks = [];
+          const onData = (c) => chunks.push(c);
+          deflater.on("data", onData);
+          deflater.once("error", reject);
+          deflater.write(input);
+          deflater.flush(zlib.constants.Z_SYNC_FLUSH, () => {
+            deflater.off("data", onData);
+            resolve(Buffer.concat(chunks));
+          });
+        });
+
+      const zRaw1 = new Uint8Array([99, 100, 101, 0]); // 1x1 pixel
+      const zComp1 = await deflateSyncFlush(zRaw1);
+      const zRaw2 = new Uint8Array([200, 201, 202, 0]); // 1x1 pixel
+      const zComp2 = await deflateSyncFlush(zRaw2);
+
+      const fbuZ = new Uint8Array(4 + (12 + 4 + zComp1.length) + (12 + 4 + zComp2.length));
+      const dvZ = new DataView(fbuZ.buffer);
+      fbuZ[0] = 0;
+      dvZ.setUint16(2, 2, false);
+      let off = 4;
+      for (const [rx, ry, zc] of [
+        [1, 0, zComp1],
+        [2, 0, zComp2],
+      ]) {
+        dvZ.setUint16(off, rx, false);
+        dvZ.setUint16(off + 2, ry, false);
+        dvZ.setUint16(off + 4, 1, false);
+        dvZ.setUint16(off + 6, 1, false);
+        dvZ.setInt32(off + 8, 6, false);
+        dvZ.setUint32(off + 12, zc.length, false);
+        fbuZ.set(zc, off + 16);
+        off += 16 + zc.length;
+      }
+      ws.triggerMessage(fbuZ);
+      await new Promise((r) => setTimeout(r, 40));
+
+      const putOps = ops.filter((o) => o.type === "putImageData");
+      assert.equal(putOps.length, 3);
+      assert.equal(putOps[1].x, 1);
+      assert.equal(putOps[1].data[0], 99);
+      assert.equal(putOps[1].data[3], 255);
+      assert.equal(putOps[2].x, 2);
+      assert.equal(putOps[2].data[0], 200);
+
+      // DesktopSize (-223) + ExtendedDesktopSize (-308)
+      const fbuResize = new Uint8Array(4 + 12);
+      const dvR = new DataView(fbuResize.buffer);
+      fbuResize[0] = 0;
+      dvR.setUint16(2, 1, false);
+      dvR.setUint16(8, 800, false);
+      dvR.setUint16(10, 600, false);
+      dvR.setInt32(12, -223, false);
+      ws.triggerMessage(fbuResize);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(canvas.width, 800);
+      assert.equal(canvas.height, 600);
+      assert.deepEqual(resizes.at(-1), [800, 600]);
+
+      const fbuExtResize = new Uint8Array(4 + 12 + 4 + 16);
+      const dvER = new DataView(fbuExtResize.buffer);
+      fbuExtResize[0] = 0;
+      dvER.setUint16(2, 1, false);
+      dvER.setUint16(8, 1280, false);
+      dvER.setUint16(10, 800, false);
+      dvER.setInt32(12, -308, false);
+      fbuExtResize[16] = 1; // 1 screen struct
+      ws.triggerMessage(fbuExtResize);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(canvas.width, 1280);
+      assert.equal(canvas.height, 800);
+
+      // Pause/Resume requests full non-incremental FBU
+      ws.sent.length = 0;
+      client.setPaused(true);
+      client.setPaused(false);
+      assert.ok(ws.sent.some((m) => m[0] === 3 && m[1] === 0), "Unpausing must request full FBU");
+
+      // Clipboard CutText
+      ws.sent.length = 0;
+      client.sendClientCutText("abc");
+      assert.equal(ws.sent.length, 1);
+      assert.equal(ws.sent[0][0], 6);
+      assert.equal(new DataView(ws.sent[0].buffer).getUint32(4, false), 3);
+      assert.equal(new TextDecoder().decode(ws.sent[0].subarray(8)), "abc");
+
+      // Keysym mapping including Cyrillic + Ctrl-Russian fallback
+      assert.equal(domEventToKeysym({ key: "Enter", code: "Enter" }), 0xff0d);
+      assert.equal(domEventToKeysym({ key: "ArrowLeft", code: "ArrowLeft" }), 0xff51);
+      assert.equal(domEventToKeysym({ key: "A", code: "KeyA" }), 0x41);
+      assert.equal(domEventToKeysym({ key: "я", code: "KeyZ" }), 0x01000000 | "я".codePointAt(0));
+      assert.equal(
+        domEventToKeysym({ key: "с", code: "KeyC", ctrlKey: true, altKey: false }),
+        "c".codePointAt(0)
+      );
+
+      // Disconnect mid-stream after Zlib frames must NOT throw or reject with Z_BUF_ERROR
+      client.disconnect();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(errors, []);
+      assert.deepEqual(unhandled, []);
+      deflater.destroy();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      globalThis.WebSocket = origWS;
+    }
+  });
+});
+
+describe("Embedded browser layout, state, and takeover banner (Task C7)", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetModalStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+    refreshEls();
+  });
+
+  afterEach(() => {
+    resetModalStateForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
+  it("normalizes browser_enabled, browser_takeover, and active_tool in DEFAULT_STATE and store", () => {
+    assert.equal(DEFAULT_STATE.session.browser_enabled, false);
+    assert.equal(DEFAULT_STATE.session.browser_takeover, false);
+    assert.equal(DEFAULT_STATE.session.active_tool, null);
+
+    applyState({
+      state_seq: 1,
+      session: {
+        status: "running",
+        phase: "waiting_takeover",
+        browser_enabled: true,
+        browser_takeover: true,
+        active_tool: { name: "browser_navigate", target: "https://example.com" },
+        flags: {},
+      },
+    });
+    assert.equal(store.state.session.browser_enabled, true);
+    assert.equal(store.state.session.browser_takeover, true);
+    assert.equal(store.state.session.active_tool.name, "browser_navigate");
+  });
+
+  it("renderHeader and renderPhaseBanner surface waiting_takeover and hide #phase-return-browser-btn when idle", () => {
+    store.state.session.status = "running";
+    store.state.session.phase = "waiting_takeover";
+    store.state.session.browser_enabled = true;
+    store.state.session.browser_takeover = true;
+
+    renderHeader();
+    renderPhaseBanner();
+
+    assert.equal(els.headerPhasePill.hidden, false);
+    assert.equal(els.headerPhasePill.classList.contains("phase-waiting"), true);
+    assert.equal(els.phaseBanner.hidden, false);
+    assert.equal(els.phaseBanner.classList.contains("phase-waiting"), true);
+    assert.equal(els.cancelTurnBtn.hidden, false);
+    assert.equal(els.phaseReturnBrowserBtn.hidden, false);
+
+    // Transition back to idle: must clear both banner and #phase-return-browser-btn
+    store.state.session.phase = "idle";
+    renderHeader();
+    renderPhaseBanner();
+    assert.equal(els.phaseBanner.hidden, true);
+    assert.equal(els.phaseReturnBrowserBtn.hidden, true);
+    assert.equal(els.cancelTurnBtn.hidden, true);
+  });
+
+  it("syncBackgroundInertness marks #browser-pane inert when mobile sidebar is open", () => {
+    const origMatchMedia = domEnv.win.matchMedia;
+    domEnv.win.matchMedia = () => ({ matches: true, addEventListener() {} });
+    try {
+      initSidebarResponsiveness();
+      openMobileSidebar();
+      assert.equal(els.topbar.inert, true);
+      assert.equal(els.mainPane.inert, true);
+      assert.equal(els.browserPane.inert, true);
+
+      closeMobileSidebar({ restoreFocus: false });
+      assert.equal(els.browserPane.inert, false);
+    } finally {
+      domEnv.win.matchMedia = origMatchMedia;
+      initSidebarResponsiveness();
+    }
+  });
+});
+
+describe("Browser pane integration, canvas key guards, takeover, and WS lifecycle (Task C8)", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+    refreshEls();
+  });
+
+  afterEach(async () => {
+    try {
+      const mod = await import("../web/modules/browser_pane.js");
+      mod.resetBrowserPaneForTest();
+    } catch {
+      // Module may not exist during TDD Red phase
+    }
+    resetTransportStateForTest();
+    resetModalStateForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
+  it("isBrowserViewportTarget detects #browser-canvas and handleGlobalKeydown skips y/n/Escape when canvas is focused", async () => {
+    const { isBrowserViewportTarget } = await import("../web/modules/utils.js");
+    assert.equal(typeof isBrowserViewportTarget, "function");
+    assert.equal(isBrowserViewportTarget(els.browserCanvas), true);
+    assert.equal(isBrowserViewportTarget(domEnv.doc.body), false);
+    assert.equal(isBrowserViewportTarget(els.composerInput), false);
+
+    const submitted = [];
+    setMemoryAuthToken("tok-apr");
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-gd" }), { status: 200 });
+      }
+      if (url === "/api/chat/approve") {
+        submitted.push(JSON.parse(init.body || "{}"));
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    store.state.session.status = "running";
+    store.state.session.phase = "waiting_approval";
+    store.state.pending_approval = { id: "apr-vnc-guard", tool: "bash", args: { cmd: "id" } };
+    store.approvalAppearedAt = Date.now() - 5000;
+
+    // Pressing y, n, Cyrillic н/т, or Escape while #browser-canvas is focused must NOT resolve approval
+    for (const key of ["y", "n", "н", "т", "Escape"]) {
+      handleGlobalKeydown({
+        key,
+        target: els.browserCanvas,
+        preventDefault() {},
+      });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(submitted.length, 0);
+
+    // Same key on document.body still resolves approval
+    handleGlobalKeydown({
+      key: "y",
+      target: domEnv.doc.body,
+      preventDefault() {},
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(submitted.length, 1);
+    assert.deepEqual(submitted[0], { id: "apr-vnc-guard", allow: true });
+  });
+
+  it("browser_pane connects via single-use ticket (no token in WS URL), enforces takeover/modal/privacy/focus/auth/pagehide guards", async () => {
+    const {
+      initBrowserPane,
+      renderBrowserPane,
+      toggleBrowserPane,
+      toggleBrowserTakeover,
+      setBrowserMasked,
+      handleBrowserAuthFailure,
+      handleBrowserPageHide,
+    } = await import("../web/modules/browser_pane.js");
+
+    els.browserCanvas.getContext = () => ({
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+
+    const wsInstances = [];
+    class FakeWS {
+      static OPEN = 1;
+      constructor(url) {
+        this.url = url;
+        this.binaryType = "blob";
+        this.readyState = 1;
+        this.sent = [];
+        this.closed = false;
+        wsInstances.push(this);
+        queueMicrotask(() => this.onopen?.({}));
+      }
+      send(data) {
+        this.sent.push(new Uint8Array(data));
+      }
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = 3;
+        this.onclose?.({ code: 1000, reason: "closed" });
+      }
+    }
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = FakeWS;
+
+    const apiCalls = [];
+    setMemoryAuthToken("secret-session-tok");
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      apiCalls.push({ url, body });
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-bp" }), { status: 200 });
+      }
+      if (url === "/api/browser/ws-ticket") {
+        return new Response(JSON.stringify({ ok: true, ticket: "ws-tick-1", ttl_seconds: 30 }), { status: 200 });
+      }
+      if (url === "/api/browser/takeover") {
+        return new Response(
+          JSON.stringify({
+            state_seq: 99,
+            session: {
+              ...store.state.session,
+              browser_takeover: Boolean(body?.enabled),
+              phase: body?.enabled ? "waiting_takeover" : "running_tool",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      initBrowserPane();
+
+      // 1) Stopped/seccomp session: opening pane shows offline overlay and does NOT request ws-ticket
+      store.state.session.status = "running";
+      store.state.session.browser_enabled = false;
+      await toggleBrowserPane();
+      assert.equal(els.browserPane.hidden, false);
+      assert.equal(els.appShell.classList.contains("browser-open"), true);
+      assert.equal(els.browserOfflineOverlay.hidden, false);
+      assert.equal(apiCalls.filter((c) => c.url === "/api/browser/ws-ticket").length, 0);
+
+      // 2) Enable browser: requests single-use ticket and connects WS without auth token in URL
+      store.state.session.browser_enabled = true;
+      await renderBrowserPane();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(apiCalls.filter((c) => c.url === "/api/browser/ws-ticket").length, 1);
+      assert.equal(wsInstances.length, 1);
+      assert.match(wsInstances[0].url, /\/api\/browser\/ws\?ticket=ws-tick-1$/);
+      assert.equal(wsInstances[0].url.includes("secret-session-tok"), false);
+
+      // Drive RFB handshake to connected (800x600 canvas)
+      const ws = wsInstances[0];
+      ws.onmessage?.({ data: new TextEncoder().encode("RFB 003.008\n").buffer });
+      await new Promise((r) => setTimeout(r, 10));
+      ws.onmessage?.({ data: new Uint8Array([1, 1]).buffer });
+      await new Promise((r) => setTimeout(r, 10));
+      ws.onmessage?.({ data: new Uint8Array([0, 0, 0, 0]).buffer });
+      await new Promise((r) => setTimeout(r, 10));
+      const si = new Uint8Array(24);
+      const dv = new DataView(si.buffer);
+      dv.setUint16(0, 800, false);
+      dv.setUint16(2, 600, false);
+      si[4] = 32; si[5] = 24; si[7] = 1;
+      dv.setUint16(8, 255, false); dv.setUint16(10, 255, false); dv.setUint16(12, 255, false);
+      ws.onmessage?.({ data: si.buffer });
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(els.browserOfflineOverlay.hidden, true);
+      assert.equal(els.browserPaneResolution.textContent, "800×600");
+
+      // 3) Read-only observation mode ignores keyboard/pointer events on canvas
+      ws.sent.length = 0;
+      els.browserCanvas.dispatchEvent({ type: "keydown", key: "a", code: "KeyA", preventDefault() {}, stopPropagation() {} });
+      assert.equal(ws.sent.length, 0);
+
+      // 4) Toggle takeover -> enables keyboard/pointer input forwarding with scaled coordinates
+      await toggleBrowserTakeover(true);
+      assert.equal(store.state.session.browser_takeover, true);
+      assert.equal(els.browserTakeoverBtn.getAttribute("aria-pressed"), "true");
+
+      els.browserCanvas.getBoundingClientRect = () => ({ left: 100, top: 50, width: 400, height: 300 });
+      let preventCalled = false;
+      els.browserCanvas.dispatchEvent({
+        type: "mousedown",
+        button: 0,
+        clientX: 300,
+        clientY: 200,
+        preventDefault() { preventCalled = true; },
+        stopPropagation() {},
+      });
+      assert.equal(preventCalled, true);
+      const ptrPkt = ws.sent.find((b) => b[0] === 5);
+      assert.ok(ptrPkt, "Expected RFB PointerEvent");
+      const pdv = new DataView(ptrPkt.buffer);
+      assert.equal(pdv.getUint16(2, false), 400); // half of 800
+      assert.equal(pdv.getUint16(4, false), 300); // half of 600
+
+      ws.sent.length = 0;
+      els.browserCanvas.dispatchEvent({ type: "keydown", key: "Shift", code: "ShiftLeft", location: 1, preventDefault() {}, stopPropagation() {} });
+      assert.ok(ws.sent.some((b) => b[0] === 4 && b[1] === 1));
+
+      // Modal gating: opening logsModal suppresses canvas input
+      ws.sent.length = 0;
+      els.logsModal.hidden = false;
+      els.browserCanvas.dispatchEvent({ type: "keydown", key: "x", code: "KeyX", preventDefault() {}, stopPropagation() {} });
+      assert.equal(ws.sent.length, 0);
+      els.logsModal.hidden = true;
+
+      // Blur releases held Shift key
+      ws.sent.length = 0;
+      els.browserCanvas.dispatchEvent({ type: "blur" });
+      assert.ok(ws.sent.some((b) => b[0] === 4 && b[1] === 0));
+
+      // Privacy mask shows overlay and pauses stream
+      setBrowserMasked(true);
+      assert.equal(els.browserPrivacyOverlay.hidden, false);
+      ws.sent.length = 0;
+      els.browserCanvas.dispatchEvent({ type: "keydown", key: "z", code: "KeyZ", preventDefault() {}, stopPropagation() {} });
+      assert.equal(ws.sent.length, 0);
+      setBrowserMasked(false);
+      assert.equal(els.browserPrivacyOverlay.hidden, true);
+
+      // Ctrl+Shift+Escape releases focus cleanly
+      els.browserCanvas.focus();
+      els.browserCanvas.dispatchEvent({
+        type: "keydown",
+        key: "Escape",
+        code: "Escape",
+        ctrlKey: true,
+        shiftKey: true,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      assert.notEqual(domEnv.doc.activeElement, els.browserCanvas);
+
+      handleBrowserPageHide();
+      assert.equal(ws.closed, true);
+
+      // Auth failure disconnects and prevents reconnect even when toggle/open is triggered
+      handleBrowserAuthFailure();
+      els.browserPane.hidden = true;
+      store.browserPaneOpen = false;
+      await toggleBrowserPane();
+      assert.equal(wsInstances.length, 1);
+    } finally {
+      globalThis.WebSocket = origWS;
+    }
+  });
+});
+
+
+

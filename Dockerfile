@@ -35,8 +35,12 @@ ENTRYPOINT ["/bin/bash", "/app/start"]
 FROM base AS client
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        chromium fonts-liberation \
+        chromium fonts-liberation tigervnc-standalone-server matchbox-window-manager \
     && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /vnc /etc/chromium/policies/managed \
+    && chown 10001:10001 /vnc \
+    && printf '{"URLBlocklist": ["file://*"]}\n' > /etc/chromium/policies/managed/qwen.json \
+    && chmod 0644 /etc/chromium/policies/managed/qwen.json \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} + || true
 COPY requirements-shell.txt requirements.txt ./
 RUN python3 -m venv /venv \

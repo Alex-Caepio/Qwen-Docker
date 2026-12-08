@@ -16,9 +16,10 @@ from qwen_client.ssrf_guard import (
     check_single_url_value,
     hosts_match,
     parse_valid_http_url,
+    split_http_url,
 )
 
-_URL_GUARDED_TOOLS = frozenset({"browser_navigate", "assessment_run"})
+_URL_GUARDED_TOOLS = frozenset({"browser_navigate", "browser_tabs", "assessment_run"})
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READ_ONLY_RAW_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MUTATING_ASSESSMENT_CHECKS = frozenset({"nosql_operator", "mass_assignment"})
@@ -494,20 +495,41 @@ def validate_tool_target_url(
     if tool_name == "assessment_run":
         return validate_assessment_target_urls(tool_name, args, scope_text=scope_text)
 
-    allow_blank = tool_name == "browser_navigate"
+    allow_blank = tool_name in ("browser_navigate", "browser_tabs")
+    has_active_targets = scope_has_active_targets(scope_text)
     for key in ("url", "uri", "target", "endpoint"):
         if key not in args:
             continue
         val = args.get(key)
+        if tool_name == "browser_tabs" and (
+            val is None or (isinstance(val, str) and not val.strip())
+        ):
+            continue
         if val is None or isinstance(val, str):
+            raw_val = val or ""
             err = check_single_url_value(
                 tool_name,
-                val or "",
+                raw_val,
                 scope_text=scope_text,
                 allow_about_blank=allow_blank,
             )
             if err is not None:
                 return err
+            if has_active_targets:
+                parsed, _parse_err, is_blank = split_http_url(
+                    tool_name,
+                    raw_val,
+                    allow_about_blank=allow_blank,
+                    require_safe_path=False,
+                )
+                if (
+                    not is_blank
+                    and parsed is not None
+                    and not assessment_url_in_scope_targets(parsed, scope_text)
+                ):
+                    return (
+                        "Ошибка безопасности: URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+                    )
 
     return None
 

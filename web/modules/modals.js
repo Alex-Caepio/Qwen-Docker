@@ -97,6 +97,11 @@ export function syncBackgroundInertness() {
   if (mainPane) {
     mainPane.inert = !modalOpen && sidebarOpen;
   }
+  const browserPane =
+    els.browserPane || (typeof document !== "undefined" ? document.querySelector(".browser-pane") : null);
+  if (browserPane) {
+    browserPane.inert = !modalOpen && sidebarOpen;
+  }
 }
 
 export function isScopeModalDirty() {

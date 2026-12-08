@@ -42,6 +42,9 @@ MAX_LOGS = 4000
 MAX_MESSAGES = 2000
 MAX_TOOL_OUTPUT_CHARS = 65536
 MAX_SSE_SUBSCRIBERS = 32
+MAX_BROWSER_WS_CLIENTS = 4
+MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+WS_TICKET_TTL_SECONDS = 30.0
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 MAX_OPENAPI_SPEC_BYTES = 512 * 1024
@@ -71,6 +74,7 @@ CLIENT_WATCH_FILES = (
     "qwen_client/assessment_bounds.py",
     "qwen_client/assessment_public.py",
     "qwen_client/assessment_tools.py",
+    "qwen_client/browser_proxy.py",
     "qwen_client/config.py",
     "qwen_client/history.py",
     "qwen_client/http_transport.py",
