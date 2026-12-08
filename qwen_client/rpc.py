@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import copy
 import inspect
 import json
+import math
 import re
 import sys
 import threading
@@ -241,6 +244,8 @@ def _prepare_turn_scope(
         h = [dict(role="system", content=system_prompt)]
     elif isinstance(h[0], dict) and h[0].get("role") == "system":
         h[0]["content"] = system_prompt
+    else:
+        h.insert(0, dict(role="system", content=system_prompt))
     h.append(dict(role="user", content=text))
     return h, raw_scope
 
@@ -740,6 +745,7 @@ async def _run_turn(
     cancel_event: threading.Event | None = None,
     redact_secrets=(),
     turn_state: dict | None = None,
+    emit_idle: bool = True,
 ):
     """Run one conversation turn (up to max_steps iterations) for CLI or RPC."""
     if bypass_state is None:
@@ -751,9 +757,14 @@ async def _run_turn(
         if token_limit is not None
         else parse_optional_positive_int_env("LLM_TOKEN_LIMIT")
     )
+    had_system_prefix = bool(
+        h and isinstance(h[0], dict) and h[0].get("role") == "system"
+    )
     prev_len = len(h)
 
     h, _ = _prepare_turn_scope(h, text, history_limit, is_rpc=is_rpc)
+    if prev_len > 0 and not had_system_prefix:
+        prev_len += 1
     active_turn_state = turn_state if turn_state is not None else {}
     active_turn_state["assessment_runs"] = 0
     active_turn_state["learned_token_limit"] = active_token_limit
@@ -1050,7 +1061,7 @@ async def _run_turn(
         else:
             show(notice)
 
-    if is_rpc:
+    if is_rpc and emit_idle:
         _emit({"event": "status", "state": "idle"})
     return h, False
 
@@ -1191,6 +1202,238 @@ async def _run_cli(
             _sync_session_token_state(session_state, turn_state)
 
 
+def _normalize_redacted_content(
+    raw_content: object, secrets: tuple[str, ...]
+) -> str:
+    """Coerce message content to string and scrub secrets."""
+    if raw_content is None:
+        text = ""
+    elif isinstance(raw_content, str):
+        text = raw_content
+    else:
+        text = str(raw_content)
+    return redact_secret(text, extra_secrets=secrets)
+
+
+def _redact_rpc_tool_call_args(
+    fn_name: object, raw_args: object, secrets: tuple[str, ...]
+):
+    """Redact tool_call arguments including extracted assessment_run credentials."""
+    tc_secrets = secrets
+    if fn_name == "assessment_run":
+        extra = extract_assessment_secrets(raw_args)
+        if extra:
+            tc_secrets = _build_redaction_secrets((*secrets, *extra))
+    return _redact_tool_call_arguments(raw_args, tc_secrets)
+
+
+def _sanitize_rpc_tool_calls(
+    raw_calls: object,
+    msg_idx: int,
+    secrets: tuple[str, ...],
+) -> list[dict]:
+    """Validate and redact assistant tool_calls entries for RPC history restore."""
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return []
+    sanitized_calls: list[dict] = []
+    used_ids: set[str] = set()
+    for tc_idx, tc in enumerate(raw_calls):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            continue
+        raw_name = fn.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        fn_name = raw_name.strip()
+
+        raw_id = tc.get("id")
+        tc_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else ""
+        if not tc_id or tc_id in used_ids:
+            candidate = f"call_{msg_idx}_{tc_idx}"
+            suffix = 0
+            while candidate in used_ids:
+                suffix += 1
+                candidate = f"call_{msg_idx}_{tc_idx}_{suffix}"
+            tc_id = candidate
+        used_ids.add(tc_id)
+
+        raw_args = fn.get("arguments")
+        if raw_args is None:
+            norm_args: object = {}
+        elif isinstance(raw_args, (dict, str)):
+            norm_args = raw_args
+        else:
+            norm_args = str(raw_args)
+
+        sanitized_calls.append(
+            {
+                "id": tc_id,
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": _redact_rpc_tool_call_args(
+                        fn_name, norm_args, secrets
+                    ),
+                },
+            }
+        )
+    return sanitized_calls
+
+
+def _sanitize_rpc_history(raw_history: list, secrets=()) -> list[dict]:
+    """Validate, redact, and repair restored RPC conversation history messages."""
+    if not isinstance(raw_history, list):
+        return []
+    norm_secrets = _build_redaction_secrets(secrets)
+    sanitized: list[dict] = []
+    pending_tool_call_ids: deque[str] = deque()
+
+    for msg_idx, msg in enumerate(raw_history):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+
+        content = _normalize_redacted_content(msg.get("content"), norm_secrets)
+
+        if role == "user":
+            pending_tool_call_ids.clear()
+            sanitized.append({"role": "user", "content": content})
+            continue
+
+        if role == "assistant":
+            pending_tool_call_ids.clear()
+            entry: dict = {"role": "assistant", "content": content}
+            tool_calls = _sanitize_rpc_tool_calls(
+                msg.get("tool_calls"), msg_idx, norm_secrets
+            )
+            if tool_calls:
+                entry["tool_calls"] = tool_calls
+                for tc in tool_calls:
+                    pending_tool_call_ids.append(tc["id"])
+            sanitized.append(entry)
+            continue
+
+        if not pending_tool_call_ids:
+            continue
+        raw_tc_id = msg.get("tool_call_id")
+        tc_id = (
+            raw_tc_id.strip()
+            if isinstance(raw_tc_id, str) and raw_tc_id.strip()
+            else ""
+        )
+        if tc_id:
+            if tc_id not in pending_tool_call_ids:
+                continue
+            pending_tool_call_ids.remove(tc_id)
+        else:
+            tc_id = pending_tool_call_ids.popleft()
+
+        tool_entry: dict = {"role": "tool"}
+        raw_tool_name = msg.get("tool_name")
+        if isinstance(raw_tool_name, str) and raw_tool_name.strip():
+            tool_entry["tool_name"] = redact_secret(
+                raw_tool_name.strip(), extra_secrets=norm_secrets
+            )
+        tool_entry["tool_call_id"] = tc_id
+        tool_entry["content"] = content
+        sanitized.append(tool_entry)
+
+    ensure_valid_history_tail(sanitized, "[Сессия восстановлена]")
+    return sanitized
+
+
+def _export_rpc_history(h: list, secrets=()) -> list[dict]:
+    """Return deep-copied, secret-redacted non-system conversation history for RPC sync."""
+    if not isinstance(h, list):
+        return []
+    norm_secrets = _build_redaction_secrets(secrets)
+    exported: list[dict] = []
+    for msg in h:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "system" or not isinstance(role, str) or not role:
+            continue
+        entry = copy.deepcopy(msg)
+        entry["content"] = _normalize_redacted_content(
+            entry.get("content"), norm_secrets
+        )
+        raw_tcs = entry.get("tool_calls")
+        if isinstance(raw_tcs, list):
+            for tc in raw_tcs:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                if "arguments" in fn:
+                    fn["arguments"] = _redact_rpc_tool_call_args(
+                        fn.get("name"), fn.get("arguments"), norm_secrets
+                    )
+        if role == "tool" and isinstance(entry.get("tool_name"), str):
+            entry["tool_name"] = redact_secret(
+                entry["tool_name"], extra_secrets=norm_secrets
+            )
+        exported.append(entry)
+    return exported
+
+
+def _restore_rpc_session_state(
+    session_state: dict,
+    raw_state: object,
+    *,
+    default_token_limit: int | None = None,
+) -> None:
+    """Safely validate and apply restored session_state token calibration fields."""
+    if not isinstance(raw_state, dict):
+        return
+    if "learned_token_limit" in raw_state:
+        raw_limit = raw_state.get("learned_token_limit")
+        if raw_limit is None:
+            session_state["learned_token_limit"] = default_token_limit
+        elif (
+            isinstance(raw_limit, int)
+            and not isinstance(raw_limit, bool)
+            and raw_limit > 0
+        ):
+            session_state["learned_token_limit"] = raw_limit
+
+    for scale_key in ("token_scale", "calibration_warned_scale"):
+        if scale_key not in raw_state:
+            continue
+        raw_val = raw_state.get(scale_key)
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        if not isinstance(raw_val, (int, float)):
+            continue
+        val = float(raw_val)
+        if not math.isfinite(val):
+            continue
+        session_state[scale_key] = val if val >= 1.0 else 1.0
+
+
+def _emit_history_state(
+    h: list,
+    secrets,
+    active_history_limit: int,
+    session_state: dict,
+) -> None:
+    """Emit history_state event containing redacted non-system messages and session state."""
+    _emit(
+        {
+            "event": "history_state",
+            "history": _export_rpc_history(h, secrets),
+            "history_bytes": _history_bytes(h),
+            "history_limit": active_history_limit,
+            "session_state": dict(session_state),
+        }
+    )
+
+
 def _apply_set_api_key(msg: dict, cfg: dict, active_secrets: set[str]) -> bool:
     """Update cfg['api_key'] when provider matches active provider, without echoing key."""
     req_prov = str(msg.get("provider") or "").strip().lower()
@@ -1248,6 +1491,8 @@ def _emit_cancelled_turn_events(
     h: list,
     active_history_limit: int,
     turn_state: dict,
+    *,
+    emit_idle: bool = True,
 ) -> list:
     """Repair cancelled history, finalize any open assistant message, and emit idle."""
     h = turn_state.get("history", h)
@@ -1287,7 +1532,8 @@ def _emit_cancelled_turn_events(
             "history_limit": active_history_limit,
         }
     )
-    _emit({"event": "status", "state": "idle"})
+    if emit_idle:
+        _emit({"event": "status", "state": "idle"})
     return h
 
 
@@ -1305,6 +1551,7 @@ async def _run_rpc_prompt(
     active_secrets: set[str],
     *,
     session_state: dict | None = None,
+    emit_idle: bool = True,
 ) -> tuple[list, bool]:
     """Execute one RPC prompt command and return (updated_history, should_quit)."""
     if dispatcher.consume_prompt_cancelled(msg):
@@ -1318,7 +1565,8 @@ async def _run_rpc_prompt(
                 "history_limit": active_history_limit,
             }
         )
-        _emit({"event": "status", "state": "idle"})
+        if emit_idle:
+            _emit({"event": "status", "state": "idle"})
         return h, False
 
     dispatcher.cancel_event.clear()
@@ -1337,7 +1585,8 @@ async def _run_rpc_prompt(
                 "history_limit": active_history_limit,
             }
         )
-        _emit({"event": "status", "state": "idle"})
+        if emit_idle:
+            _emit({"event": "status", "state": "idle"})
         return h, False
 
     cancel_ev = threading.Event()
@@ -1372,6 +1621,7 @@ async def _run_rpc_prompt(
             cancel_event=cancel_ev,
             redact_secrets=active_secrets,
             turn_state=turn_state,
+            emit_idle=emit_idle,
         )
     )
     dispatcher.set_active_turn(turn_task, cancel_ev)
@@ -1382,10 +1632,14 @@ async def _run_rpc_prompt(
         turn_state["cancelled"] = True
         cancel_ev.set()
         if dispatcher.quit_event.is_set() or dispatcher.eof_event.is_set():
-            return h, True
+            updated_h = turn_state.get("history", h)
+            ensure_valid_history_tail(updated_h, "[Сессия завершена]")
+            return updated_h, True
         if was_user_cancel:
             dispatcher.cancel_event.clear()
-            return _emit_cancelled_turn_events(h, active_history_limit, turn_state), False
+            return _emit_cancelled_turn_events(
+                h, active_history_limit, turn_state, emit_idle=emit_idle
+            ), False
         raise
     finally:
         dispatcher.set_active_turn(None, None)
@@ -1464,6 +1718,35 @@ async def _run_rpc(
                     }
                 )
                 continue
+            if cmd == "set_history":
+                raw_history = msg.get("history")
+                if not isinstance(raw_history, list):
+                    _emit(
+                        {
+                            "event": "error",
+                            "message": "Invalid set_history: expected list",
+                            "history_bytes": _history_bytes(h),
+                            "history_limit": active_history_limit,
+                        }
+                    )
+                    continue
+                h = _sanitize_rpc_history(raw_history, active_secrets)
+                _restore_rpc_session_state(
+                    session_state,
+                    msg.get("session_state"),
+                    default_token_limit=cfg.get("token_limit"),
+                )
+                _emit(
+                    {
+                        "event": "history_synced",
+                        "history_bytes": _history_bytes(h),
+                        "history_limit": active_history_limit,
+                    }
+                )
+                _emit_history_state(
+                    h, active_secrets, active_history_limit, session_state
+                )
+                continue
             if cmd == "prompt":
                 h, should_quit = await _run_rpc_prompt(
                     msg,
@@ -1478,9 +1761,18 @@ async def _run_rpc(
                     cfg,
                     active_secrets,
                     session_state=session_state,
+                    emit_idle=False,
                 )
+                if not should_quit or (
+                    not dispatcher.eof_event.is_set()
+                    and not dispatcher.quit_event.is_set()
+                ):
+                    _emit_history_state(
+                        h, active_secrets, active_history_limit, session_state
+                    )
                 if should_quit:
                     return
+                _emit({"event": "status", "state": "idle"})
                 continue
             _emit(
                 {
@@ -1503,6 +1795,7 @@ __all__ = [
     "_apply_set_bypass",
     "_build_redaction_secrets",
     "_call_chat_fn",
+    "_export_rpc_history",
     "_get_read_scope_fn",
     "_handle_tool_call",
     "_invoke_call_fn",
@@ -1510,6 +1803,7 @@ __all__ = [
     "_run_cli",
     "_run_rpc",
     "_run_turn",
+    "_sanitize_rpc_history",
     "_tool_start_args",
     "_validate_tool_args",
     "_validate_tool_target_url",
