@@ -22,6 +22,7 @@ import {
   renderLogsBadge,
   renderLogsModal,
 } from "./modules/modals.js";
+import { renderSessionsModal } from "./modules/sessions.js";
 import {
   renderAll,
   renderApprovalDock,
@@ -84,6 +85,7 @@ function init() {
     onRenderLogsModal: renderLogsModal,
     onRenderLogs: appendLogToLogsModal,
     onRenderLogsBadge: renderLogsBadge,
+    onRenderSessionsModal: renderSessionsModal,
     onUpdateTimers: renderPhaseTimersOnly,
     onInitialModels: () => handleRefreshModels({ quiet: true }),
     onCancelStreamFlush: cancelScheduledStreamingFlush,
@@ -99,6 +101,7 @@ function init() {
       renderBrowserPane();
     },
     isLogsModalOpen: () => Boolean(els.logsModal && !els.logsModal.hidden),
+    isSessionsModalOpen: () => Boolean(els.sessionsModal && !els.sessionsModal.hidden),
   });
 
   registerTransportCallbacks({
@@ -110,6 +113,7 @@ function init() {
     onRenderMessages: renderMessages,
     onRenderScopeCard: renderScopeCard,
     onRenderComposer: renderComposer,
+    onRenderSessions: renderSessionAndBudget,
     onCancelStreamingFlush: cancelScheduledStreamingFlush,
     onAuthFailure: handleBrowserAuthFailure,
     onPageHide: handleBrowserPageHide,

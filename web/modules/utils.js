@@ -96,6 +96,22 @@ export function formatTimestamp(ts) {
   });
 }
 
+export function formatDateTime(ts) {
+  if (!ts) return "";
+  const raw = String(ts).trim();
+  if (!raw) return "";
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(raw)) return raw;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function formatElapsed(ms) {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const hrs = Math.floor(totalSec / 3600);

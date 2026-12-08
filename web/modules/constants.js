@@ -135,6 +135,8 @@ export const DEFAULT_STATE = {
     history_bytes: 0,
     history_limit: 768000,
     last_error: null,
+    active_session_id: "",
+    active_session_title: "",
   },
   health: {
     llm: {
@@ -168,6 +170,7 @@ export const DEFAULT_STATE = {
     dirty_since_session: false,
   },
   messages: [],
+  sessions: [],
   pending_approval: null,
   logs: [],
 };
