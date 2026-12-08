@@ -26,7 +26,9 @@ from qwen_common import (
     validate_base_url,
 )
 from qwen_client.config import (
+    CONTEXT_OVERFLOW_RE,
     OPENAI_TIMEOUT,
+    RETRYABLE_HTTP_STATUSES,
     RuntimeConfig,
 )
 from qwen_client.history import _format_openai_messages
@@ -423,27 +425,70 @@ def _extract_text_parts(val) -> str:
     return "".join(parts)
 
 
-def _extract_error_status(err) -> int | None:
+_RETRYABLE_STATUS_IN_TEXT_RE = re.compile(
+    rf"\b({'|'.join(str(code) for code in sorted(RETRYABLE_HTTP_STATUSES))})\b"
+    r"(?!\s*(?:tokens?|bytes?|chars?|characters?)\b)"
+)
+_ERROR_PHRASE_STATUS_RULES = (
+    (("rate_limit", "rate limit", "too many requests"), 429),
+    (("gateway timeout", "gateway time-out", "origin timeout"), 504),
+    (("bad gateway",), 502),
+    (
+        (
+            "overloaded",
+            "unavailable",
+            "server_error",
+            "internal server error",
+            "internal_server_error",
+        ),
+        503,
+    ),
+    (("timeout", "timed out"), 408),
+)
+
+
+def _extract_error_status(err, *, _depth: int = 0) -> int | None:
     """Infer an HTTP-like status code from a JSON error payload for retry decisions."""
     if isinstance(err, dict):
-        for key in ("status", "status_code", "code"):
+        for key in ("status", "status_code", "statusCode", "code"):
             raw = err.get(key)
-            if isinstance(raw, int) and 100 <= raw <= 599:
+            if isinstance(raw, int) and not isinstance(raw, bool) and 100 <= raw <= 599:
                 return raw
             if isinstance(raw, str) and raw.strip().isdigit():
                 code = int(raw.strip())
                 if 100 <= code <= 599:
                     return code
-        hint = f"{err.get('type', '')} {err.get('code', '')} {err.get('message', '')}".lower()
+        if _depth == 0 and isinstance(err.get("error"), (dict, str)):
+            nested = _extract_error_status(err["error"], _depth=1)
+            if nested is not None:
+                return nested
+        hint = " ".join(
+            str(err.get(k) or "")
+            for k in ("type", "code", "message", "detail", "msg")
+        ).lower()
     else:
         hint = str(err or "").lower()
-    if any(k in hint for k in ("rate_limit", "rate limit", "too many requests", "429")):
-        return 429
-    if any(k in hint for k in ("overloaded", "unavailable", "server_error", "bad gateway", "503", "502", "504")):
-        return 503
-    if "timeout" in hint:
-        return 408
+    if CONTEXT_OVERFLOW_RE.search(hint):
+        return None
+    status_m = _RETRYABLE_STATUS_IN_TEXT_RE.search(hint)
+    if status_m is not None:
+        return int(status_m.group(1))
+    for phrases, status_code in _ERROR_PHRASE_STATUS_RULES:
+        if any(phrase in hint for phrase in phrases):
+            return status_code
     return None
+
+
+def _is_unwrapped_error_payload(data: dict) -> bool:
+    """Return True if a choices-less response dict is a top-level API error object."""
+    if data.get("object") == "error":
+        return True
+    err_type = data.get("type")
+    return (
+        isinstance(err_type, str)
+        and "error" in err_type.lower()
+        and bool(data.get("message"))
+    )
 
 
 class _RetryableStreamError(httpx.HTTPStatusError):
@@ -503,6 +548,10 @@ def _consume_openai_chunk(
     if data.get("error") and not data.get("choices"):
         _raise_stream_payload_error(
             r, data["error"], label=provider_label, api_key=api_key
+        )
+    if not data.get("choices") and _is_unwrapped_error_payload(data):
+        _raise_stream_payload_error(
+            r, data, label=provider_label, api_key=api_key
         )
     usage = data.get("usage")
     if isinstance(usage, dict) and usage:
@@ -869,6 +918,7 @@ def _process_openai_sse_line(
             if isinstance(single, dict) and (
                 isinstance(single.get("choices"), list)
                 or "error" in single
+                or _is_unwrapped_error_payload(single)
                 or single.get("object") in ("chat.completion.chunk", "chat.completion")
             ):
                 sse_data_buf.clear()
