@@ -48,6 +48,7 @@ from qwen_client.history import (
     _strip_think_blocks,
     ensure_valid_history_tail,
 )
+from qwen_client.loop_guard import ToolLoopGuard
 from qwen_client.redaction import extract_assessment_secrets
 from qwen_client.rpc_protocol import (
     _AsyncLineReader,
@@ -679,6 +680,47 @@ def _emit_step_assistant_output(
             show(trunc_msg)
 
 
+def _handle_loop_guard_stop(
+    m: dict,
+    content: str,
+    stop_notice: str,
+    stream_id: str,
+    streamed: list[bool],
+    h: list,
+    history_limit: int,
+    *,
+    is_rpc: bool,
+    active_turn_state: dict,
+) -> None:
+    """Finalize turn cleanly when ToolLoopGuard aborts a repetitive/stagnant loop."""
+    stripped_text = _strip_think_blocks(content, has_tool_calls=False)
+    combined_notice = (
+        f"{stripped_text.rstrip()}\n\n{stop_notice}"
+        if stripped_text and stripped_text != "[thinking omitted]"
+        else stop_notice
+    )
+    h.append({"role": m.get("role") or "assistant", "content": combined_notice})
+    active_turn_state["stream_id"] = None
+    if is_rpc:
+        _emit({"event": "warning", "message": stop_notice})
+        _emit_step_assistant_output(
+            m,
+            combined_notice,
+            [],
+            stream_id,
+            streamed,
+            h,
+            history_limit,
+            is_rpc=True,
+        )
+        return
+    if streamed[0]:
+        _write_stream_end()
+        show(stop_notice)
+    else:
+        show(combined_notice)
+
+
 def _rollback_tool_cancel(
     h: list,
     hist_msg: dict,
@@ -781,6 +823,7 @@ async def _run_turn(
     last_step_had_tools = False
     last_step_truncated_at_limit = False
     completed_all_steps = True
+    loop_guard = ToolLoopGuard()
 
     for step in range(active_max_steps):
         last_step_had_tools = False
@@ -934,6 +977,32 @@ async def _run_turn(
 
         content = m.get("content") or ""
         tool_calls = m.get("tool_calls") or []
+        if tool_calls:
+            is_truncated_step = bool(
+                m.get("truncated")
+                or m.get("finish_reason") in ("length", "max_tokens")
+            )
+            should_stop_loop, _loop_kind, stop_notice = loop_guard.check_before_tools(
+                tool_calls,
+                step=step,
+                active_max_steps=active_max_steps,
+                truncated=is_truncated_step,
+            )
+            if should_stop_loop and stop_notice:
+                _handle_loop_guard_stop(
+                    m,
+                    content,
+                    stop_notice,
+                    stream_id,
+                    streamed,
+                    h,
+                    history_limit,
+                    is_rpc=is_rpc,
+                    active_turn_state=active_turn_state,
+                )
+                completed_all_steps = False
+                break
+
         visible_tool_calls, history_tool_calls = _collect_and_prepare_step_tools(
             tool_calls, step, turn_secrets
         )
@@ -987,8 +1056,10 @@ async def _run_turn(
             completed_all_steps = False
             break
 
+        step_tool_results: list[tuple[str, bool]] = []
         try:
             for idx, c in enumerate(tool_calls):
+                active_turn_state["last_tool_is_error"] = False
                 tool_msg, should_quit = await _handle_tool_call(
                     c,
                     step,
@@ -1008,6 +1079,12 @@ async def _run_turn(
                     ensure_valid_history_tail(h, "[Сессия завершена]")
                     return h, True
                 h.append(tool_msg)
+                step_tool_results.append(
+                    (
+                        str(tool_msg.get("content") or ""),
+                        bool(active_turn_state.get("last_tool_is_error")),
+                    )
+                )
         except asyncio.CancelledError:
             _rollback_tool_cancel(
                 h,
@@ -1024,6 +1101,16 @@ async def _run_turn(
                 turn_state=turn_state,
             )
             raise
+        _nudge_kind, nudge_text = loop_guard.record_after_tools(
+            tool_calls,
+            step_tool_results,
+            step=step,
+            active_max_steps=active_max_steps,
+        )
+        if nudge_text and h and isinstance(h[-1], dict) and h[-1].get("role") == "tool":
+            h[-1]["content"] = f"{h[-1].get('content') or ''}{nudge_text}"
+            if is_rpc:
+                _emit({"event": "warning", "message": nudge_text.strip("[]\n ")})
         last_step_had_tools = True
 
     if (

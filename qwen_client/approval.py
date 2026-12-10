@@ -451,6 +451,9 @@ async def handle_tool_call(
                     out = "Отказано"
                 out = redact_secret(out, extra_secrets=secrets)
 
+    if turn_state is not None:
+        turn_state["last_tool_is_error"] = bool(is_error)
+
     if is_rpc:
         _emit_rpc(
             {
