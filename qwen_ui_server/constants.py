@@ -79,6 +79,7 @@ CLIENT_WATCH_FILES = (
     "qwen_client/config.py",
     "qwen_client/history.py",
     "qwen_client/http_transport.py",
+    "qwen_client/loop_guard.py",
     "qwen_client/mcp_tools.py",
     "qwen_client/providers.py",
     "qwen_client/raw_http_guard.py",
