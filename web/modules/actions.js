@@ -1,3 +1,6 @@
+import { bindCommands } from "./chat_commands.js";
+import { bindAttachments } from "./attachments.js";
+import { bindChatData, previewExport } from "./chat_data.js";
 import {
   APPROVAL_SHORTCUT_DEBOUNCE_MS,
   LLM_PROVIDER_META,
@@ -8,6 +11,7 @@ import {
 } from "./constants.js";
 import { els } from "./dom.js";
 import {
+  canRememberLlmKey,
   clearCloudModelsCache,
   dedupeModelList,
   getBaseUrlConfirmationState,
@@ -22,7 +26,7 @@ import {
   showToast,
   toggleTheme,
 } from "./utils.js";
-import { normalizeSessionsList, store } from "./state.js";
+import { normalizeSessionsList, store, updateActiveSessionId } from "./state.js";
 import {
   apiGet,
   apiPost,
@@ -171,19 +175,21 @@ export async function handleLlmKeySave() {
   if (store.inFlight.llmKey || !els.llmApiKeyInput) return;
   const raw = els.llmApiKeyInput.value;
   const key = String(raw || "").trim();
-  els.llmApiKeyInput.value = "";
   if (!key) {
     showToast("Введите API-ключ или нажмите «Сбросить».", "amber");
     return;
   }
 
   const provider = normalizeProvider(store.draftFlags.provider);
+  const remember = canRememberLlmKey() && Boolean(els.llmKeyRemember?.checked);
+  const baseUrl = String(store.draftFlags.base_url || "").trim();
   store.inFlight.llmKey = true;
   renderFlags();
   try {
-    await apiPost("/api/llm/key", { provider, api_key: key });
+    await apiPost("/api/llm/key", { provider, api_key: key, remember, base_url: baseUrl });
+    els.llmApiKeyInput.value = "";
     clearCloudModelsCache();
-    showToast("API-ключ сохранён в памяти сервера.", "ok");
+    showToast(remember ? "API-ключ сохранён в хранилище ОС." : "API-ключ применён до остановки сервера.", "ok");
     handleRefreshModels({ quiet: true });
   } catch (err) {
     showToast(`Ошибка сохранения API-ключа: ${err.message}`, "error");
@@ -201,10 +207,11 @@ export async function handleLlmKeyClear() {
   store.inFlight.llmKey = true;
   renderFlags();
   try {
-    await apiPost("/api/llm/key", { provider, api_key: "" });
+    const remember = canRememberLlmKey();
+    await apiPost("/api/llm/key", { provider, api_key: "", remember });
     clearCloudModelsCache();
     renderModelDatalist();
-    showToast("API-ключ сессии сброшен.", "ok");
+    showToast(remember ? "Ключ провайдера сброшен, сохранённая копия удалена." : "API-ключ сессии сброшен.", "ok");
   } catch (err) {
     showToast(`Ошибка сброса API-ключа: ${err.message}`, "error");
   } finally {
@@ -361,17 +368,18 @@ export async function handleSessionStop() {
 }
 
 export async function handleNewChat() {
-  if (store.inFlight.newChat) return false;
+  if (store.inFlight.newChat || store.inFlight.prompt || store.state.session.attachment_busy) return false;
   store.inFlight.newChat = true;
   renderSessionAndBudget();
   renderComposer();
   try {
     await apiPost("/api/chat/new", {});
+    store.composerFiles = [];
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
     store.sessionsRenamingId = "";
     renderMessages();
-    showToast("История чата очищена.", "ok");
+    showToast("Открыт новый чат.", "ok");
     return true;
   } catch (err) {
     showToast(`Ошибка сброса чата: ${err.message}`, "error");
@@ -393,7 +401,7 @@ export async function handleRefreshSessions({ quiet = true } = {}) {
         store.state.sessions = normalizeSessionsList(data.sessions);
       }
       if (typeof data.active_session_id === "string") {
-        store.state.session.active_session_id = data.active_session_id;
+        updateActiveSessionId(data.active_session_id);
       }
       if (typeof data.active_session_title === "string") {
         store.state.session.active_session_title = data.active_session_title;
@@ -425,7 +433,7 @@ export async function handleOpenSessionsModal() {
 
 export async function handleSaveCurrentSession(title = undefined) {
   if (store.inFlight.sessionSave) return false;
-  if (!Array.isArray(store.state.messages) || store.state.messages.length === 0) {
+  if (!store.state.messages?.length && store.state.session.save_status !== "error") {
     showToast("Нет сообщений для сохранения.", "amber");
     return false;
   }
@@ -436,6 +444,10 @@ export async function handleSaveCurrentSession(title = undefined) {
     const payload =
       typeof title === "string" && title.trim() ? { title: title.trim() } : {};
     const data = await apiPost("/api/sessions/save", payload);
+    if (data?.persisted === false) {
+      showToast("История отключена. Диалог доступен только в памяти.", "amber");
+      return false;
+    }
     const savedTitle = String(
       data?.session?.title || store.state.session?.active_session_title || ""
     ).trim();
@@ -606,18 +618,13 @@ async function exportSessionFromEndpoint(path, payload, format = "md") {
       data?.exported_at,
       normalizedFormat
     );
-    if (normalizedFormat === "json") {
-      downloadTextFile(
-        JSON.stringify(data, null, 2),
-        "application/json;charset=utf-8",
-        filename
-      );
-      showToast("Сессия экспортирована в JSON.", "ok");
-    } else {
-      const mdText = typeof data?.markdown === "string" ? data.markdown : "";
-      downloadTextFile(mdText, "text/markdown;charset=utf-8", filename);
-      showToast("Сессия экспортирована в Markdown (.md).", "ok");
+    const text = await previewExport(data, normalizedFormat);
+    if (text === null) return false;
+    const type = normalizedFormat === "json" ? "application/json" : "text/markdown";
+    if (!downloadTextFile(text, type + ";charset=utf-8", filename)) {
+      throw new Error("Скачивание недоступно в этом браузере.");
     }
+    showToast("Файл подготовлен к скачиванию.", "ok");
     return true;
   } catch (err) {
     showToast(`Не удалось экспортировать сессию: ${err.message}`, "error");
@@ -732,7 +739,9 @@ export function autoResizeComposer() {
 
 export async function sendChatPrompt(rawText, { clearComposer = false } = {}) {
   const raw = String(rawText ?? "");
-  if (!raw.trim()) return false;
+  const files = clearComposer ? store.composerFiles : [];
+  if ((!raw.trim() && !files.length) || files.some((file) => !file.data)) return false;
+  if (store.state.session.attachment_busy || store.inFlight.newChat) return false;
 
   if (store.state.session.status !== "running") {
     showToast("Сначала запустите сессию.", "error");
@@ -763,8 +772,17 @@ export async function sendChatPrompt(rawText, { clearComposer = false } = {}) {
   store.lastPromptSentAt = Date.now();
   renderComposer();
   try {
-    await apiPost("/api/chat/prompt", { text: raw });
-    if (clearComposer && els.composerInput) {
+    if (files.length) {
+      await apiPost("/api/chat/attachments", {
+        session_id: store.state.session.active_session_id,
+        text: raw,
+        files: files.map(({ name, data }) => ({ name, data })),
+      });
+      if (store.composerFiles === files) store.composerFiles = [];
+    } else {
+      await apiPost("/api/chat/prompt", { text: raw });
+    }
+    if (clearComposer && els.composerInput?.value === raw) {
       els.composerInput.value = "";
       autoResizeComposer();
     }
@@ -792,9 +810,13 @@ export async function handleComposerSubmit() {
   if (!els.composerInput) return;
   const raw = els.composerInput.value;
   const trimmed = raw.trim();
-  if (!trimmed) return;
+  if (!trimmed && !store.composerFiles.length) return;
 
   if (trimmed === "/new") {
+    if (store.composerFiles.length) {
+      showToast("Перед командой /new уберите вложения.", "amber");
+      return;
+    }
     els.composerInput.value = "";
     autoResizeComposer();
     renderComposer();
@@ -842,7 +864,14 @@ export function switchDraftProvider(nextProviderRaw) {
 }
 
 export function handleGlobalKeydown(ev) {
-  if (ev.isComposing) return;
+  if (ev.isComposing || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && !ev.repeat &&
+      (ev.code === "KeyK" || ev.key?.toLowerCase() === "k") && !hasOpenModal() &&
+      !isBrowserViewportTarget(ev.target) && !store.state.pending_approval) {
+    ev.preventDefault();
+    document.getElementById("open-commands")?.click();
+    return;
+  }
 
   const hasPendingApproval = Boolean(store.state.pending_approval);
 
@@ -939,6 +968,9 @@ export function handleGlobalKeydown(ev) {
 }
 
 export function bindEvents() {
+  bindAttachments(renderComposer);
+  bindChatData();
+  bindCommands(handleOpenSessionsModal, handleRefreshSessions);
   els.themeToggleBtn?.addEventListener("click", toggleTheme);
   els.sseIndicator?.addEventListener("click", handleSseIndicatorClick);
   els.reauthForm?.addEventListener("submit", (ev) => {
@@ -1011,6 +1043,7 @@ export function bindEvents() {
   };
 
   els.flagProvider?.addEventListener("change", () => {
+    if (els.llmApiKeyInput) els.llmApiKeyInput.value = "";
     switchDraftProvider(els.flagProvider.value);
     renderFlags();
     handleRefreshModels({ quiet: true });
@@ -1032,6 +1065,7 @@ export function bindEvents() {
     handleLlmKeySave();
   });
   els.llmKeyClearBtn?.addEventListener("click", handleLlmKeyClear);
+  els.llmKeyRemember?.addEventListener("change", renderFlags);
 
   els.flagNetwork?.addEventListener("change", onFlagChange);
   els.flagLogin?.addEventListener("change", onFlagChange);
@@ -1054,6 +1088,14 @@ export function bindEvents() {
     onRetryPrompt: handleRetryPrompt,
   });
   registerSessionCallbacks({
+    onOrganizeSession: async (id, patch) => {
+      try {
+        await apiPost("/api/sessions/organize", { id, ...patch });
+        renderSessionsModal({ force: true });
+      } catch (error) {
+        showToast(error.message, "error");
+      }
+    },
     onLoadSession: handleLoadSession,
     onRenameSession: handleRenameSession,
     onDeleteSession: (id, title) => handleDeleteSession(id, { title }),
@@ -1128,12 +1170,41 @@ export function bindEvents() {
     const ok = await handleNewChat();
     if (ok) closeModal(els.sessionsModal);
   });
-  els.sessionsSearchInput?.addEventListener("input", () => {
-    store.sessionsSearchQuery = els.sessionsSearchInput.value || "";
+  function setHistoryPage(index) {
+    store.sessionsPage = index;
+    if (els.sessionsBody) els.sessionsBody.scrollTop = 0;
     renderSessionsModal({ force: true });
+  }
+  els.sessionsPrev?.addEventListener("click", () => setHistoryPage(store.sessionsPage - 1));
+  els.sessionsNext?.addEventListener("click", () => setHistoryPage(store.sessionsPage + 1));
+  els.sessionsFilter?.addEventListener("change", () => {
+    store.sessionsFilter = els.sessionsFilter.value;
+    setHistoryPage(0);
+  });
+  let searchTimer;
+  els.sessionsSearchInput?.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    const query = els.sessionsSearchInput.value || "";
+    store.sessionsSearchQuery = query;
+    store.sessionsMatches = new Set();
+    setHistoryPage(0);
+    if (!query.trim() || store.state.session.history_backend !== "sqlite") return;
+    searchTimer = setTimeout(async () => {
+      try {
+        const data = await apiPost("/api/sessions/search", { query });
+        if (store.sessionsSearchQuery !== query) return;
+        store.sessionsMatches = new Set(data.ids || []);
+        setHistoryPage(0);
+      } catch (error) {
+        if (store.sessionsSearchQuery === query) showToast(error.message, "error");
+      }
+    }, 200);
   });
   els.sessionsSearchClearBtn?.addEventListener("click", () => {
+    clearTimeout(searchTimer);
     store.sessionsSearchQuery = "";
+    store.sessionsMatches = new Set();
+    store.sessionsPage = 0;
     if (els.sessionsSearchInput) {
       els.sessionsSearchInput.value = "";
       els.sessionsSearchInput.focus();
@@ -1187,7 +1258,14 @@ export function bindEvents() {
     renderComposer();
   });
   els.composerInput?.addEventListener("keydown", (ev) => {
-    if (ev.isComposing) return;
+    if (ev.isComposing || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && !ev.repeat &&
+      (ev.code === "KeyK" || ev.key?.toLowerCase() === "k") && !hasOpenModal() &&
+      !isBrowserViewportTarget(ev.target) && !store.state.pending_approval) {
+    ev.preventDefault();
+    document.getElementById("open-commands")?.click();
+    return;
+  }
     if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
       ev.preventDefault();
       handleComposerSubmit();

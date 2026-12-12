@@ -342,7 +342,7 @@ def build_llm_history_from_ui_messages(
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
-        if msg.get("streaming") is True:
+        if msg.get("streaming") is True or msg.get("attachment_turn"):
             continue
         role = msg.get("role")
         if role not in _VALID_LLM_ROLES:
@@ -526,7 +526,7 @@ def build_session_summary(
     }
 
 
-def _normalize_loaded_record(
+def normalize_loaded_record(
     sid: str,
     data: dict,
     *,
@@ -607,7 +607,7 @@ def load_session_record(
         return None
     if not isinstance(data, dict):
         return None
-    return _normalize_loaded_record(target.stem, data, extra_secrets=extra_secrets)
+    return normalize_loaded_record(target.stem, data, extra_secrets=extra_secrets)
 
 
 def save_session_record(
@@ -736,7 +736,7 @@ def list_session_records(
             continue
         if not isinstance(data, dict):
             continue
-        rec = _normalize_loaded_record(sid, data, extra_secrets=extra_secrets)
+        rec = normalize_loaded_record(sid, data, extra_secrets=extra_secrets)
         if rec is not None:
             records.append(rec)
 
@@ -814,6 +814,7 @@ __all__ = [
     "list_session_summaries",
     "load_session_record",
     "normalize_persisted_logs",
+    "normalize_loaded_record",
     "normalize_persisted_messages",
     "prune_old_sessions",
     "redact_recursive",

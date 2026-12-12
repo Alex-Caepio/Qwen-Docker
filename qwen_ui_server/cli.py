@@ -22,10 +22,12 @@ from .constants import (
     validate_base_url,
     validate_model_name,
 )
+from .chat_history import HistoryError
 from .controller import AppController
 from .docker_ops import resolve_client_network
 from .host_probe import validate_xauth_env
 from .http_server import create_http_server
+from .key_store import system_key_store
 from .session_supervisor import (
     FLOAT_TUNING_BOUNDS,
     INT_TUNING_BOUNDS,
@@ -62,7 +64,7 @@ def resolve_ui_state_file() -> Path | None:
     """Resolve UI state persistence path from QWEN_UI_STATE_FILE (empty disables)."""
     raw = os.environ.get("QWEN_UI_STATE_FILE")
     if raw is None:
-        return Path.home() / ".local" / "state" / "qwen-docker" / "ui_state.json"
+        return Path.home() / ".local" / "state" / "qwen-docker" / "ui_state.sqlite3"
     cleaned = raw.strip()
     if not cleaned:
         return None
@@ -75,6 +77,9 @@ def build_arg_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentPar
 
     parser = argparse.ArgumentParser(
         description="Локальный Web UI сервер для Qwen Docker"
+    )
+    parser.add_argument(
+        "--temporary", action="store_true", default=_d(False), help="Не загружать и не сохранять историю чата"
     )
     parser.add_argument(
         "--network", action="store_true", default=_d(False), help="Включить сеть Bash"
@@ -277,12 +282,17 @@ def main(argv: list[str] | None = None) -> int:
         k: explicit_ns[k] for k in flag_keys if k in explicit_ns and explicit_ns[k] is not None
     }
 
-    state_file = resolve_ui_state_file()
-    controller = AppController(
-        base_dir=BASE_DIR,
-        initial_flags=initial_flags,
-        state_file=state_file,
-    )
+    state_file = None if args.temporary else resolve_ui_state_file()
+    try:
+        controller = AppController(
+            base_dir=BASE_DIR,
+            initial_flags=initial_flags,
+            state_file=state_file,
+            key_store=system_key_store() if state_file is not None else None,
+        )
+    except HistoryError as exc:
+        print(f"Ошибка открытия истории: {exc}", file=sys.stderr)
+        return 1
 
     try:
         httpd = create_http_server(controller, args.port)

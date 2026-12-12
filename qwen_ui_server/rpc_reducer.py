@@ -8,6 +8,7 @@ import subprocess
 from typing import TYPE_CHECKING, Callable
 import uuid
 
+from .chat_usage import model_key
 from .constants import (
     MAX_MESSAGES,
     MAX_TOOL_OUTPUT_CHARS,
@@ -203,11 +204,8 @@ class RpcEventReducer:
             if gen != self._ctrl._session_gen:
                 return
             handoff_result = handler(gen, ev)
-        if handoff_result is not None:
-            if etype_str == "ready":
-                self._complete_ready_handoff(gen, ev, *handoff_result)
-            elif etype_str == "history_cleared" and isinstance(handoff_result, dict):
-                self._ctrl._archive_session_record_to_disk(handoff_result)
+        if handoff_result is not None and etype_str == "ready":
+            self._complete_ready_handoff(gen, ev, *handoff_result)
         if etype_str not in (
             "assistant_delta",
             "reasoning_delta",
@@ -755,6 +753,8 @@ class RpcEventReducer:
                 step_limit=is_step_limit,
             )
             trimmed = self.append_message_unlocked(final_msg)
+        final_msg["usage_date"] = now_utc_iso()[:10]
+        final_msg["usage_model"] = model_key(ctrl._session["flags"])
         ctrl._dirty = True
         ctrl._state_seq += 1
         ctrl._emit_domain_unlocked("state" if trimmed else "message", msg=final_msg)
@@ -893,10 +893,10 @@ class RpcEventReducer:
         ctrl._state_seq += 1
         ctrl._emit_domain_unlocked("session_status")
 
-    def _on_history_cleared(self, _gen: int, ev: dict) -> dict | None:
+    def _on_history_cleared(self, _gen: int, ev: dict) -> None:
         ctrl = self._ctrl
         archive_record: dict | None = None
-        if (ctrl._messages or ctrl._llm_history) and ctrl._sessions_dir is not None:
+        if (ctrl._messages or ctrl._llm_history) and ctrl._history is not None:
             secrets_tuple = ctrl._all_persisted_redact_secrets_unlocked()
             archive_record = ctrl._build_active_session_record_unlocked(secrets_tuple)
         new_id = str(uuid.uuid4())
@@ -906,6 +906,7 @@ class RpcEventReducer:
                 active_session_id=new_id,
                 extra_secrets=secrets_tuple,
             )
+            ctrl._queue_archive_unlocked(archive_record)
         ctrl._reset_active_session_unlocked(new_id=new_id)
         sync_history_bytes_unlocked(ctrl._session, ev, default_zero=True)
         sync_history_limit_unlocked(ctrl._session, ev)
@@ -913,7 +914,6 @@ class RpcEventReducer:
         ctrl._state_seq += 1
         ctrl._append_log_unlocked("session", "История чата очищена (/new).")
         ctrl._emit_domain_unlocked("state")
-        return archive_record
 
     def _cleanup_trailing_unresolved_tool_calls_unlocked(self) -> bool:
         """Drop trailing unresolved assistant.tool_calls (and empty tail placeholder) on cancel."""

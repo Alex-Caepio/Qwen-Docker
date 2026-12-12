@@ -17,6 +17,7 @@ import {
   normalizeHealth,
   normalizeSessionsList,
   store,
+  updateActiveSessionId,
 } from "./state.js";
 
 const TAB_SYNC_CHANNEL_NAME = "qwen-ui-tab-sync";
@@ -640,7 +641,7 @@ export async function apiPost(path, body = {}) {
         store.state.sessions = normalizeSessionsList(data.sessions);
         if (data.session && typeof data.session === "object") {
           if (typeof data.session.id === "string" && data.session.is_active) {
-            store.state.session.active_session_id = data.session.id;
+            updateActiveSessionId(data.session.id);
           }
           if (
             typeof data.session.title === "string" &&

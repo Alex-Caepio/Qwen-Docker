@@ -129,6 +129,7 @@
             </button>
           </div>
 
+          <div id="session-save-status" class="save-status" role="status" hidden></div>
           <div id="session-last-error" class="inline-alert inline-alert-red" hidden></div>
 
           <div class="budget-box">
@@ -144,6 +145,58 @@
         </section>
 
         <div class="sidebar-scroll">
+          <button type="button" class="btn btn-secondary btn-sm" aria-keyshortcuts="Control+k Meta+k" id="open-commands">Команды · Ctrl+K</button>
+          <details id="chat-data" class="panel chat-data">
+            <summary class="panel-title">Расходы и данные</summary>
+            <div class="chat-data-content">
+              <div id="chat-usage-model" class="chat-note mono"></div>
+              <dl class="chat-metrics">
+                <dt>Вход / выход</dt><dd id="chat-tokens">—</dd>
+                <dt>Из кэша</dt><dd id="chat-cached">—</dd>
+                <dt>Ответов с данными</dt><dd id="chat-requests">—</dd>
+                <dt>Этот диалог</dt><dd id="chat-cost">—</dd>
+                <dt>Сегодня · UTC</dt><dd id="chat-daily">—</dd>
+                <dt>За месяц · UTC</dt><dd id="chat-monthly">—</dd>
+              </dl>
+              <div class="chat-note" id="chat-usage-note"></div>
+              <details>
+                <summary>По моделям за всю историю</summary>
+                <div id="chat-models" class="chat-note"></div>
+              </details>
+              <form id="chat-rates" hidden>
+                <fieldset class="chat-fields">
+                  <legend>USD за миллион токенов</legend>
+                  <label>Вход <input name="input" type="number" step="any" min="0" max="1000000" class="text-input" /></label>
+                  <label>Выход <input name="output" type="number" step="any" min="0" max="1000000" class="text-input" /></label>
+                  <label>Кэш <input name="cached" type="number" step="any" min="0" max="1000000" class="text-input" placeholder="Как вход" /></label>
+                </fieldset>
+                <fieldset class="chat-fields">
+                  <legend>Общий бюджет в USD</legend>
+                  <label>На день <input name="daily" type="number" step="any" min="0" max="1000000" class="text-input" /></label>
+                  <label>На месяц <input name="monthly" type="number" step="any" min="0" max="1000000" class="text-input" /></label>
+                </fieldset>
+                <p class="chat-note">При 80% появится предупреждение. При 100% новые сообщения будут приостановлены. Ноль или пустой бюджет снимает ограничение.</p>
+                <button class="btn btn-primary btn-xs" type="submit">Сохранить тариф и бюджет</button>
+              </form>
+              <div id="chat-data-privacy" hidden>
+                <h3 class="panel-title">Хранение диалогов</h3>
+                <p class="chat-note" id="chat-db-size"></p>
+                <label>Удалять неактивные диалоги
+                  <select class="text-input" id="chat-retention">
+                    <option value="0">Только при заполнении</option>
+                    <option value="7">Через 7 дней</option>
+                    <option value="30">Через 30 дней</option>
+                    <option value="90">Через 90 дней</option>
+                    <option value="365">Через год</option>
+                  </select>
+                </label>
+                <p class="chat-note">До 100 диалогов, из них до 99 закреплённых. Закреплённые и текущий защищены от автоудаления. Удаление уменьшает учтённые расходы.</p>
+                <button id="chat-clear-all" class="btn btn-danger-outline btn-xs" type="button">Очистить историю SQLite</button>
+              </div>
+              <div class="chat-note">Временный режим запускается командой <code>qwen-ui --temporary</code>. Провайдер по-прежнему получает содержимое запросов.</div>
+            </div>
+          </details>
+          <div class="inline-alert" id="chat-budget-warning" role="status" hidden></div>
           <!-- SCOPE.md Preview -->
           <section class="panel" aria-labelledby="sec-scope-title">
             <div class="panel-head">
@@ -304,15 +357,18 @@
                     spellcheck="false"
                     placeholder="Введите API-ключ (AIMLAPI_API_KEY)..."
                   />
+                  <label id="llm-key-remember-row" class="checkbox-inline" hidden>
+                    <input type="checkbox" id="llm-key-remember" aria-describedby="llm-key-storage-hint" checked />
+                    Запомнить на этом устройстве
+                  </label>
                   <div class="llm-key-actions">
                     <button type="submit" id="llm-key-save-btn" class="btn btn-primary btn-xs">Применить</button>
                     <button type="button" id="llm-key-clear-btn" class="btn btn-secondary btn-xs">Сбросить</button>
                   </div>
                 </form>
                 <div id="llm-key-required-hint" class="inline-alert inline-alert-amber" hidden></div>
-                <p class="llm-privacy-hint">
-                  Ключ хранится только в памяти сервера (не пишется на диск и в образ). В API провайдера отправляются промпты, SCOPE.md и выводы инструментов.
-                </p>
+                <p class="llm-privacy-hint" id="llm-key-storage-hint" role="status"></p>
+                <p class="llm-privacy-hint">Провайдер получает ваши запросы, вложения, SCOPE.md и выводы инструментов в зависимости от типа запроса.</p>
               </div>
 
               <div id="llm-restart-hint" class="inline-alert inline-alert-amber" hidden>
@@ -669,7 +725,18 @@
             <span>Режим Bypass активен: инструменты запускаются автоматически без подтверждения [y/N].</span>
             <button type="button" id="composer-bypass-disable-btn" class="link-btn">Выключить</button>
           </div>
+          <div id="composer-files" class="composer-files" hidden>
+            <div id="composer-file-list" class="composer-file-list" role="group" aria-label="Прикреплённые файлы"></div>
+            <div id="composer-file-note" class="composer-file-note" role="status"></div>
+          </div>
           <form id="composer-form" class="composer-form">
+            <input id="composer-file-input" type="file" multiple hidden aria-label="Выбрать файлы"
+              accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.txt,.md,.csv,.json,.log">
+            <button type="button" class="icon-btn" id="composer-attach-btn"
+              aria-label="Прикрепить изображения или документы"
+              title="Прикрепить файлы или вставить из буфера (Ctrl+V / ⌘V). До 4 файлов, всего 8 МиБ">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11 11 20a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8l8.4-8.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
             <textarea
               id="composer-input"
               class="composer-textarea"
@@ -691,7 +758,7 @@
               </button>
               <button type="button" id="composer-new-btn" class="btn btn-secondary btn-sm" title="Очистить историю чата (/new)">/new</button>
               <button type="submit" id="composer-send-btn" class="btn btn-primary btn-sm" disabled>
-                <span>Отправить</span>
+                <span id="composer-send-label">Отправить</span>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
             </div>
@@ -831,6 +898,7 @@
           <input
             type="text"
             id="sessions-search-input"
+            maxlength="256"
             class="text-input"
             autocomplete="off"
             spellcheck="false"
@@ -852,13 +920,89 @@
         </div>
       </div>
 
-      <div class="sessions-body">
+      <div class="history-filters">
+        <select id="sessions-filter" class="text-input" aria-label="Раздел истории" hidden>
+          <option value="recent">Диалоги</option>
+          <option value="pinned">Закреплённые</option>
+          <option value="archived">Архив</option>
+          <option value="all">Все</option>
+        </select>
+        <span id="sessions-page-label" class="budget-meta" role="status"></span>
+        <button id="sessions-prev" type="button" class="btn btn-ghost btn-xs" hidden>Назад</button>
+        <button id="sessions-next" type="button" class="btn btn-ghost btn-xs" hidden>Далее</button>
+      </div>
+      <div class="sessions-body" id="sessions-body">
         <div id="sessions-empty" class="sessions-empty muted-empty" hidden></div>
         <div id="sessions-list" class="sessions-list" role="list" aria-label="Сохранённые сессии"></div>
       </div>
     </div>
   </div>
 
+  <dialog id="chat-commands" aria-labelledby="commands-title">
+    <div class="modal-header">
+      <h3 id="commands-title">Команды чата</h3>
+      <button id="commands-close" type="button" class="btn btn-ghost btn-xs">Esc</button>
+    </div>
+    <div class="chat-export-body">
+      <div class="command-actions">
+        <button id="command-history" class="btn btn-secondary btn-sm" type="button">История</button>
+        <button id="command-cost" class="btn btn-secondary btn-sm" type="button">Расходы</button>
+        <button id="command-copy" class="btn btn-secondary btn-sm" type="button">Изменить копию</button>
+        <button id="command-compare" class="btn btn-secondary btn-sm" type="button">Сравнить ответы</button>
+      </div>
+      <div class="command-options">
+        <label><span id="font-label">Шрифт чата</span>
+          <select id="chat-size" class="text-input">
+            <option value="14">14 px</option>
+            <option value="16">16 px</option>
+            <option value="18">18 px</option>
+          </select>
+        </label>
+        <label>Язык меню / Menu language
+          <select id="commands-language" class="text-input">
+            <option value="ru">Русский</option>
+            <option value="en">English</option>
+          </select>
+        </label>
+      </div>
+      <section id="chat-copy" hidden>
+        <label><span id="copy-label">Сообщение в текущем диалоге</span>
+          <select id="copy-turn" class="text-input"></select>
+        </label>
+        <textarea id="copy-text" class="text-input" rows="6" maxlength="32000" aria-labelledby="copy-label"></textarea>
+        <p id="copy-note" class="chat-note">В историю попадёт копия текстовой переписки до выбранного сообщения включительно. Запрос модели не отправляется.</p>
+        <button id="copy-submit" class="btn btn-primary btn-sm" type="button">Сохранить копию</button>
+      </section>
+      <section id="chat-compare" hidden>
+        <p id="compare-note" class="chat-note">Выберите два готовых ответа из истории. Новых запросов к моделям не будет.</p>
+        <div class="compare-columns">
+          <div>
+            <select id="compare-session-a" class="text-input" aria-label="Диалог A"></select>
+            <select id="compare-turn-a" class="text-input" aria-label="Ответ A"></select>
+            <pre id="compare-answer-a" tabindex="0"></pre>
+          </div>
+          <div>
+            <select id="compare-session-b" class="text-input" aria-label="Диалог B"></select>
+            <select id="compare-turn-b" class="text-input" aria-label="Ответ B"></select>
+            <pre id="compare-answer-b" tabindex="0"></pre>
+          </div>
+        </div>
+      </section>
+      <p class="chat-note" role="status" id="command-status"></p>
+    </div>
+  </dialog>
+  <dialog id="chat-export-preview" aria-labelledby="export-heading">
+    <div class="modal-header">
+      <h3 id="export-heading">Проверить перед скачиванием</h3>
+      <button id="export-close" class="btn btn-ghost btn-xs" type="button">Отмена</button>
+    </div>
+    <div class="chat-export-body">
+      <label id="export-log-label"><input id="export-logs" type="checkbox" /> Добавить журнал событий в JSON</label>
+      <p class="chat-note">Проверьте сообщения и вложенные данные перед передачей файла другим людям.</p>
+      <pre id="export-text" class="mono" tabindex="0"></pre>
+      <button id="export-confirm" class="btn btn-primary btn-sm" type="button">Скачать</button>
+    </div>
+  </dialog>
   <!-- Toast Notifications -->
   <div id="toast-container" class="toast-container">
     <div id="toast-polite" class="toast-region" role="status" aria-live="polite" aria-relevant="additions"></div>

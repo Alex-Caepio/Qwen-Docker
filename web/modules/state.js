@@ -60,10 +60,14 @@ export const store = {
   browserAutoOpenedKey: "",
   browserUserDismissedKey: "",
 
+  sessionsPage: 0,
+  sessionsFilter: "recent",
+  sessionsMatches: new Set(),
   sessionsSearchQuery: "",
   sessionsRenamingId: "",
   sessionsPersistenceEnabled: true,
   sessionsFetchSeq: 0,
+  composerFiles: [],
 
   toolOpenState: new Map(),
   thinkingOpenState: new Map(),
@@ -135,6 +139,7 @@ export function resetStateStoreForTest() {
     store.timerIntervalId = null;
   }
   store.state = structuredClone(DEFAULT_STATE);
+  store.composerFiles = [];
   store.draftFlags = structuredClone(DEFAULT_STATE.session.flags);
   store.providerDrafts = {
     aimlapi: { model: "", base_url: "" },
@@ -187,6 +192,9 @@ export function resetStateStoreForTest() {
   store.browserMasked = false;
   store.browserAutoOpenedKey = "";
   store.browserUserDismissedKey = "";
+  store.sessionsPage = 0;
+  store.sessionsFilter = "recent";
+  store.sessionsMatches = new Set();
   store.sessionsSearchQuery = "";
   store.sessionsRenamingId = "";
   store.sessionsPersistenceEnabled = true;
@@ -322,6 +330,10 @@ export function normalizeSessionSummary(rawItem) {
         : DEFAULT_STATE.session.history_limit,
     preview: String(item.preview ?? ""),
     is_active: Boolean(item.is_active),
+    pinned: Boolean(item.pinned),
+    archived: Boolean(item.archived),
+    tags: String(item.tags ?? ""),
+    folder: String(item.folder ?? ""),
   };
 }
 
@@ -460,6 +472,15 @@ function rebuildLogSourcesFromLogs(logs) {
   store.logSources = sources;
 }
 
+export function updateActiveSessionId(id) {
+  const previous = store.state.session.active_session_id;
+  store.state.session.active_session_id = id;
+  if (previous && previous !== id && store.composerFiles.length) {
+    store.composerFiles = [];
+    callbacks.onRenderComposer();
+  }
+}
+
 function applySessionAndApproval(rawSession, rawPendingApproval) {
   const prevFlags = store.state.session.flags;
   const prevPhase = store.state.session.phase;
@@ -474,6 +495,7 @@ function applySessionAndApproval(rawSession, rawPendingApproval) {
     mergedRawSession.active_session_title = store.state.session.active_session_title || "";
   }
   const nextSession = normalizeSession(mergedRawSession);
+  updateActiveSessionId(nextSession.active_session_id);
   store.state.session = nextSession;
   if (rawPendingApproval !== undefined) {
     store.state.pending_approval = rawPendingApproval || null;
@@ -593,6 +615,7 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
   const switchedSession = Boolean(prevSessionId && nextSessionId && prevSessionId !== nextSessionId);
 
   if ((prevMessages.length > 0 && nextState.messages.length === 0) || switchedSession) {
+    store.composerFiles = [];
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
   }
@@ -719,7 +742,7 @@ export function applyIncrementalEvent(eventName, raw) {
       store.state.sessions = normalizeSessionsList(raw.sessions);
     }
     if (typeof raw.active_session_id === "string") {
-      store.state.session.active_session_id = raw.active_session_id;
+      updateActiveSessionId(raw.active_session_id);
     }
     if (typeof raw.active_session_title === "string") {
       store.state.session.active_session_title = raw.active_session_title;

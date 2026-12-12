@@ -53,7 +53,7 @@ export function canTriggerNewChat(curState = store.state) {
   return (
     ((isRunning && curState.session.phase === "idle" && !curState.pending_approval) ||
       (!isRunning && st !== "starting" && curState.messages.length > 0)) &&
-    !store.inFlight.newChat
+    !store.inFlight.newChat && !store.inFlight.prompt && !curState.session.attachment_busy
   );
 }
 
@@ -161,6 +161,10 @@ export function reconcileSubmittedFlags(submittedFlags) {
   }
 }
 
+export function canRememberLlmKey() {
+  return ["available", "locked"].includes(store.state.health.llm?.key_storage);
+}
+
 export function getLlmKeyMeta(llm, provider) {
   const normProv = normalizeProvider(provider);
   const hasPerProviderSources = Boolean(
@@ -188,19 +192,28 @@ export function getLlmKeyMeta(llm, provider) {
   const apiKeySet = hasPerProviderSet
     ? Boolean(llm.api_keys_set[normProv])
     : activeMatchesProvider && Boolean(llm && llm.api_key_set);
+  if (rawSource === "other_url") {
+    return {
+      keySource: rawSource,
+      isSet: false,
+      label: "Ключ для другого URL",
+      badgeCls: "badge badge-amber",
+      pillCls: "mini-pill is-warn",
+    };
+  }
   const keySource =
-    rawSource === "session" || rawSource === "env" || rawSource === "none"
+    ["session", "saved", "env", "none"].includes(rawSource)
       ? rawSource
       : apiKeySet
         ? "env"
         : "none";
   const isSet = keySource === "session" || keySource === "env" || apiKeySet;
 
-  if (keySource === "session") {
+  if (keySource === "session" || keySource === "saved") {
     return {
-      keySource: "session",
+      keySource,
       isSet: true,
-      label: "Ключ: в памяти",
+      label: keySource === "saved" ? "Ключ: сохранён" : "Ключ: в памяти",
       badgeCls: "badge badge-ok",
       pillCls: "mini-pill is-ok",
     };

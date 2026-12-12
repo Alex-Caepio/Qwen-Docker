@@ -560,6 +560,10 @@ def _consume_openai_chunk(
             for k in ("prompt_tokens", "completion_tokens", "total_tokens")
             if isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool)
         }
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else usage.get("cached_tokens")
+        if cleaned_usage and type(cached) is int and cached >= 0:
+            cleaned_usage["cached_tokens"] = cached
         state["usage"] = cleaned_usage or dict(usage)
 
     choices = data.get("choices")

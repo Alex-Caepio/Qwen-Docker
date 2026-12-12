@@ -20,3 +20,7 @@ venv/
 .Xauthority
 .pytest_cache/
 .ruff_cache/
+.coverage
+.coverage.*
+ui_state.json
+ui_state.sqlite3*

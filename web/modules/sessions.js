@@ -5,6 +5,7 @@ import { store } from "./state.js";
 import { formatBytes, formatDateTime, formatRuPlural } from "./utils.js";
 
 const DEFAULT_SESSION_CALLBACKS = {
+  onOrganizeSession: () => {},
   onLoadSession: () => {},
   onRenameSession: () => {},
   onDeleteSession: () => {},
@@ -26,12 +27,13 @@ export function isSessionTurnBusy(curState = store.state) {
   const ph = curState?.session?.phase;
   return (
     st === "starting" ||
+    Boolean(curState?.session?.attachment_busy) ||
     (st === "running" && ph !== "idle") ||
     Boolean(curState?.pending_approval)
   );
 }
 
-export function filterSessions(sessions, rawQuery = "") {
+export function filterSessions(sessions, rawQuery = "", matches = new Set()) {
   const list = Array.isArray(sessions) ? sessions : [];
   const q = String(rawQuery || "").trim().toLowerCase();
   if (!q) return list;
@@ -45,6 +47,9 @@ export function filterSessions(sessions, rawQuery = "") {
       LLM_PROVIDER_META[normalizeProvider(item.provider)]?.title || ""
     ).toLowerCase();
     return (
+      matches.has(item.id) ||
+      String(item.folder || "").toLowerCase().includes(q) ||
+      String(item.tags || "").toLowerCase().includes(q) ||
       title.includes(q) ||
       preview.includes(q) ||
       model.includes(q) ||
@@ -107,6 +112,39 @@ function createMetaSpan(text, extraClass = "") {
   span.className = `session-card-meta-item ${extraClass}`.trim();
   span.textContent = text;
   return span;
+}
+
+export function historyPage(list, { filter, query, matches, page }) {
+  const size = 10;
+  const items = filterSessions(list, query, matches).filter((item) => {
+    if (filter === "archived") return item.archived;
+    if (filter === "pinned") return item.pinned;
+    return filter === "all" || !item.archived;
+  });
+  items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const pages = Math.ceil(items.length / size);
+  const index = Math.max(0, Math.min(page || 0, pages - 1));
+  return { items: items.slice(index * size, (index + 1) * size), index, pages, total: items.length };
+}
+
+function addOrganizationControls(actions, session) {
+  function add(label, onClick) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-ghost btn-xs";
+    button.textContent = label;
+    button.addEventListener("click", onClick);
+    actions.appendChild(button);
+  }
+  const change = (patch) => sessionCallbacks.onOrganizeSession(session.id, patch);
+  add(session.pinned ? "Открепить" : "Закрепить", () => change({ pinned: !session.pinned }));
+  add(session.archived ? "Из архива" : "В архив", () => change({ archived: !session.archived }));
+  add("Папка и теги", () => {
+    const folder = window.prompt("Название папки (до 120 символов)", session.folder);
+    if (folder === null) return;
+    const tags = window.prompt("Теги через запятую (до 120 символов)", session.tags);
+    if (tags !== null) change({ folder, tags });
+  });
 }
 
 function buildSessionCard(session, { activeId, isTurnBusy }) {
@@ -210,6 +248,10 @@ function buildSessionCard(session, { activeId, isTurnBusy }) {
     createMetaSpan(`${formatBytes(session.history_bytes || 0)} байт`, "mono")
   );
 
+  if (session.pinned) meta.appendChild(createMetaSpan("Закреплено"));
+  if (session.archived) meta.appendChild(createMetaSpan("Архив"));
+  if (session.folder) meta.appendChild(createMetaSpan(session.folder));
+  if (session.tags) meta.appendChild(createMetaSpan(session.tags));
   card.append(head, meta);
 
   const previewText = String(session.preview || "").trim();
@@ -274,7 +316,9 @@ function buildSessionCard(session, { activeId, isTurnBusy }) {
     sessionCallbacks.onDeleteSession(session.id, displayTitle);
   });
 
-  actions.append(openBtn, exportMdBtn, exportJsonBtn, renameBtn, deleteBtn);
+  actions.append(openBtn, exportMdBtn, exportJsonBtn, renameBtn);
+  if (store.state.session.history_backend === "sqlite") addOrganizationControls(actions, session);
+  actions.appendChild(deleteBtn);
   card.appendChild(actions);
 
   return { card, renameInput };
@@ -299,10 +343,11 @@ export function renderSessionsModal({
   }
 
   const hasMessages = Array.isArray(store.state.messages) && store.state.messages.length > 0;
-  const persistenceDisabled = store.sessionsPersistenceEnabled === false;
+  const persistenceDisabled = store.sessionsPersistenceEnabled === false || store.state.session.save_status === "disabled";
   if (els.sessionsSaveCurrentBtn) {
     els.sessionsSaveCurrentBtn.disabled =
-      !hasMessages || persistenceDisabled || Boolean(store.inFlight.sessionSave);
+      (!hasMessages && store.state.session.save_status !== "error") ||
+      persistenceDisabled || Boolean(store.inFlight.sessionSave);
   }
   if (els.sessionsNewChatBtn) {
     els.sessionsNewChatBtn.disabled = !canTriggerNewChat();
@@ -313,21 +358,36 @@ export function renderSessionsModal({
   if (persistenceDisabled) {
     els.sessionsEmpty.hidden = false;
     els.sessionsEmpty.textContent =
-      "Сохранение истории отключено на сервере (не задан QWEN_UI_STATE_FILE).";
+      "Сохранение истории отключено на сервере.";
     els.sessionsList.hidden = true;
     els.sessionsList.replaceChildren();
     return;
   }
 
   const allSessions = Array.isArray(store.state.sessions) ? store.state.sessions : [];
-  const filtered = filterSessions(allSessions, query);
+  const result = historyPage(allSessions, {
+    query, matches: store.sessionsMatches, filter: store.sessionsFilter, page: store.sessionsPage,
+  });
+  store.sessionsPage = result.index;
+  const filtered = result.items;
+  if (els.sessionsFilter) {
+    els.sessionsFilter.hidden = store.state.session.history_backend !== "sqlite";
+    els.sessionsFilter.value = store.sessionsFilter;
+  }
+  if (els.sessionsPageLabel) {
+    els.sessionsPageLabel.textContent = result.pages > 1
+      ? `Стр. ${result.index + 1} из ${result.pages} · Всего ${result.total}`
+      : `Диалогов: ${result.total}`;
+  }
+  if (els.sessionsPrev) els.sessionsPrev.hidden = result.index === 0;
+  if (els.sessionsNext) els.sessionsNext.hidden = result.index + 1 >= result.pages;
 
   if (filtered.length === 0) {
     els.sessionsEmpty.hidden = false;
     els.sessionsEmpty.textContent =
       allSessions.length === 0
         ? "Сохранённых сессий пока нет. Отправьте сообщение или нажмите «Сохранить текущую»."
-        : `По запросу «${query.trim()}» сессии не найдены.`;
+        : query.trim() ? `По запросу «${query.trim()}» сессии не найдены.` : "В этом разделе пока нет диалогов.";
     els.sessionsList.hidden = true;
     els.sessionsList.replaceChildren();
     return;
