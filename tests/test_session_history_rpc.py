@@ -288,14 +288,15 @@ class TestRpcSetHistoryAndHistoryState:
         emitted: list[dict] = []
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
-        stdin_lines = [
-            json.dumps({"cmd": "prompt", "text": "hello"}),
-            json.dumps({"cmd": "set_history", "history": {"not": "a-list"}}),
-            json.dumps({"cmd": "set_history"}),
-            json.dumps({"cmd": "prompt", "text": "follow up"}),
-            json.dumps({"cmd": "quit"}),
-        ]
-        monkeypatch.setattr(qrpc.sys, "stdin", io.StringIO("\n".join(stdin_lines) + "\n"))
+        pipe = _PipeReader(
+            [
+                {"cmd": "prompt", "text": "hello"},
+                {"cmd": "set_history", "history": {"not": "a-list"}},
+                {"cmd": "set_history"},
+                {"cmd": "prompt", "text": "follow up"},
+            ]
+        )
+        monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
 
         seen_histories: list[list[dict]] = []
 
@@ -303,15 +304,26 @@ class TestRpcSetHistoryAndHistoryState:
             seen_histories.append(copy.deepcopy(h))
             return {"role": "assistant", "content": f"reply {len(seen_histories)}"}
 
-        asyncio.run(
-            qrpc._run_rpc(
-                client.build_parser().parse_args(["--rpc"]),
-                {},
-                chat_fn,
-                lambda n, a: ("", False),
-                llm_config=_base_cfg(),
+        async def _scenario():
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    client.build_parser().parse_args(["--rpc"]),
+                    {},
+                    chat_fn,
+                    lambda n, a: ("", False),
+                    llm_config=_base_cfg(),
+                )
             )
-        )
+            try:
+                # The dispatcher cancels an active turn immediately on quit.
+                await _wait_for_event(
+                    emitted, lambda events: sum(e.get("event") == "history_state" for e in events) == 2
+                )
+            finally:
+                pipe.push({"cmd": "quit"})
+                await asyncio.wait_for(rpc_task, timeout=1.5)
+
+        asyncio.run(_scenario())
 
         err_evs = [
             e
@@ -328,6 +340,7 @@ class TestRpcSetHistoryAndHistoryState:
         assert [m["role"] for m in seen_histories[1]] == ["system", "user", "assistant", "user"]
         assert seen_histories[1][1]["content"] == "hello"
         assert seen_histories[1][2]["content"] == "reply 1"
+        assert seen_histories[1][3]["content"] == "follow up"
 
     def test_set_history_restores_turns_session_state_scope_and_continues(self, monkeypatch, tmp_path: Path):
         scope_file = tmp_path / "SCOPE.md"
