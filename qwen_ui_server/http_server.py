@@ -18,6 +18,8 @@ import time
 import traceback
 import urllib.parse
 
+from .chat_attachments import MAX_UPLOAD_BODY, submit_attachments
+from .chat_history import HistoryError
 from .constants import (
     ALLOWED_MODULE_RE,
     ALLOWED_STYLE_RE,
@@ -357,7 +359,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
         self._send_json(code, {"error": str(message or shortmsg)})
 
-    def _read_json_body(self) -> tuple[dict | None, str | None, int]:
+    def _read_json_body(self, *, limit: int = MAX_REQUEST_BODY_BYTES) -> tuple[dict | None, str | None, int]:
         if self.headers.get("Transfer-Encoding"):
             return (
                 None,
@@ -375,7 +377,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         if not raw_len.isascii() or not raw_len.isdigit():
             return None, "Некорректный заголовок Content-Length", 400
         length = int(raw_len)
-        if length > MAX_REQUEST_BODY_BYTES:
+        if length > limit:
             return None, "Размер тела запроса превышает лимит", 413
         if length == 0:
             return {}, None, 200
@@ -448,6 +450,8 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self._handle_get()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
+        except HistoryError as exc:
+            self._send_json(500, {"error": str(exc)})
         except Exception as exc:
             self._handle_unexpected_error("GET", exc)
 
@@ -616,6 +620,9 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/scope":
                 self._send_json(200, self.controller.get_scope())
+                return
+            if path == "/api/chat/usage":
+                self._send_json(200, self.controller.chat_settings.usage_report())
                 return
             if path == "/api/sessions":
                 self._send_json(200, self.controller.list_sessions())
@@ -1035,6 +1042,8 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self._handle_post()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
+        except HistoryError as exc:
+            self._send_json(500, {"error": str(exc)})
         except Exception as exc:
             self._handle_unexpected_error("POST", exc)
 
@@ -1071,9 +1080,14 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": auth_err})
             return
 
-        body, err, body_status = self._read_json_body()
+        limit = MAX_UPLOAD_BODY if path == "/api/chat/attachments" else MAX_REQUEST_BODY_BYTES
+        body, err, body_status = self._read_json_body(limit=limit)
         if err is not None or body is None:
             self._send_json(body_status, {"error": err or "Bad request"})
+            return
+
+        if path == "/api/chat/attachments":
+            self._send_json(*submit_attachments(self.controller, body))
             return
 
         if path == "/api/session/start":
@@ -1128,8 +1142,10 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/llm/key":
             status, payload = self.controller.set_api_key(
-                body.get("api_key", ""),
+                body.get("api_key"),
                 provider=body.get("provider"),
+                remember=body.get("remember", False),
+                base_url=body.get("base_url"),
             )
             self._send_json(status, payload)
             return
@@ -1168,6 +1184,30 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/chat/export":
             self._send_json(200, self.controller.export_chat())
+            return
+
+        if path == "/api/sessions/retention":
+            self._send_json(*self.controller.chat_settings.set_retention(body.get("days")))
+            return
+
+        if path == "/api/sessions/clear":
+            self._send_json(*self.controller.chat_settings.clear_chat_history(body.get("confirm")))
+            return
+
+        if path == "/api/chat/rates":
+            self._send_json(*self.controller.chat_settings.set_rates(body))
+            return
+
+        if path == "/api/sessions/branch":
+            self._send_json(*self.controller.chat_settings.branch_text(body))
+            return
+
+        if path == "/api/sessions/search":
+            self._send_json(*self.controller.chat_settings.search_sessions(body.get("query")))
+            return
+
+        if path == "/api/sessions/organize":
+            self._send_json(*self.controller.chat_settings.organize_session(body))
             return
 
         if path == "/api/sessions/save":

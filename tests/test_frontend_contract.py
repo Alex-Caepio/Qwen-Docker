@@ -15,6 +15,7 @@ from tests.conftest import REPO_ROOT
 
 WEB_DIR = REPO_ROOT / "web"
 EXPECTED_MODULES = (
+    "attachments.js",
     "constants.js",
     "dom.js",
     "utils.js",
@@ -144,6 +145,8 @@ class TestIndexHtmlCspAndA11y:
             "health-llm-model",
             "health-llm-detail",
             "llm-key-form",
+            "llm-key-remember",
+            "llm-key-storage-hint",
             "llm-key-required-hint",
             "composer-key-warning",
             "toast-polite",
@@ -519,8 +522,8 @@ class TestEsModuleGraphAndJsContracts:
         """Check JS syntax via node --check and unit tests via node --test (fail if CI=true and node missing)."""
         js_files = sorted(WEB_DIR.rglob("*.js"))
         assert js_files, "No JS files found under web/"
-        unit_test_file = REPO_ROOT / "tests" / "test_web_unit.mjs"
-        assert unit_test_file.is_file(), "Missing tests/test_web_unit.mjs"
+        unit_test_files = sorted((REPO_ROOT / "tests").glob("test_*.mjs"))
+        assert unit_test_files, "Missing frontend unit tests"
 
         node = shutil.which("node")
         if not node:
@@ -528,9 +531,12 @@ class TestEsModuleGraphAndJsContracts:
                 pytest.fail("node is required in CI to run JS syntax and unit tests")
             pytest.skip("node not found in PATH; skipping JS syntax and unit tests")
 
-        for js_file in [*js_files, unit_test_file]:
+        already_checked = os.environ.get("QWEN_JS_CHECKS_DONE") == "1"
+        for js_file in [*js_files, *unit_test_files]:
             text = js_file.read_text(encoding="utf-8")
             assert text.strip(), f"Empty JS file: {js_file}"
+            if already_checked:
+                continue
             proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
             assert proc.returncode == 0, f"node --check failed on {js_file}: {proc.stderr}"
 
@@ -546,9 +552,11 @@ class TestEsModuleGraphAndJsContracts:
         if probe.returncode != 0 and "document is not defined" not in probe.stderr:
             pytest.fail(f"Unexpected error importing markdown.js in node: {probe.stderr}")
 
-        unit_proc = subprocess.run([node, "--test", str(unit_test_file)], capture_output=True, text=True, check=False)
+        if already_checked:
+            return
+        unit_proc = subprocess.run([node, "--test", *map(str, unit_test_files)], capture_output=True, text=True, check=False)
         assert unit_proc.returncode == 0, (
-            f"node --test {unit_test_file} failed:\n{unit_proc.stdout}\n{unit_proc.stderr}"
+            f"node --test failed:\n{unit_proc.stdout}\n{unit_proc.stderr}"
         )
 
 

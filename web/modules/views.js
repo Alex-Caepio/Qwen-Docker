@@ -1,3 +1,5 @@
+import { refreshUsageIfChanged } from "./chat_data.js";
+import { renderAttachments } from "./attachments.js";
 import {
   LLM_PROVIDER_META,
   normalizeNullableNumber,
@@ -6,6 +8,7 @@ import {
 } from "./constants.js";
 import { els } from "./dom.js";
 import {
+  canRememberLlmKey,
   canTriggerNewChat,
   computeFlagsDiffState,
   getBaseUrlConfirmationState,
@@ -91,6 +94,23 @@ export function renderHeader() {
 
 export function renderLlmKeyControls() {
   const busy = Boolean(store.inFlight.llmKey);
+  const canSave = canRememberLlmKey();
+  if (els.llmKeyRememberRow) els.llmKeyRememberRow.hidden = !canSave;
+  if (els.llmKeyRemember) els.llmKeyRemember.disabled = busy || !canSave;
+  if (els.llmKeyStorageHint) {
+    const storage = store.state.health.llm?.key_storage;
+    let hint = "Ключ действует до остановки сервера. Ранее сохранённый ключ останется до сброса.";
+    if (storage === "temporary") {
+      hint = "Временный режим. Ключ действует до остановки сервера.";
+    } else if (!canSave) {
+      hint = "Системное хранилище недоступно. Ключ действует до остановки сервера.";
+    } else if (els.llmKeyRemember?.checked) {
+      hint = storage === "locked"
+        ? "Не удалось прочитать хранилище ОС. Разблокируйте его или снимите отметку для разового входа."
+        : "В хранилище ОС сохраняется один ключ на провайдера для указанного адреса API. «Сбросить» удалит его.";
+    }
+    if (els.llmKeyStorageHint.textContent !== hint) els.llmKeyStorageHint.textContent = hint;
+  }
   if (els.llmKeySaveBtn) els.llmKeySaveBtn.disabled = busy;
   if (els.llmKeyClearBtn) els.llmKeyClearBtn.disabled = busy;
   if (els.llmApiKeyInput) els.llmApiKeyInput.disabled = busy;
@@ -450,9 +470,9 @@ export function renderFlags() {
     els.llmKeyStatus.textContent = keyMeta.label;
   }
   if (els.llmApiKeyInput) {
-    els.llmApiKeyInput.placeholder = meta.envVar
-      ? `Введите API-ключ (${meta.envVar})...`
-      : "Введите API-ключ...";
+    els.llmApiKeyInput.placeholder = keyMeta.keySource === "saved"
+      ? "Введите новый ключ для замены…"
+      : `Введите API-ключ (${meta.envVar})...`;
   }
   if (els.llmKeyRequiredHint) {
     els.llmKeyRequiredHint.hidden = true;
@@ -516,6 +536,7 @@ export function renderEmptyErrorBanner() {
 }
 
 export function renderSessionAndBudget() {
+  refreshUsageIfChanged();
   const st = store.state.session.status;
   const isRunning = st === "running";
   const isStarting = st === "starting";
@@ -546,10 +567,24 @@ export function renderSessionAndBudget() {
 
   const hasMessages =
     Array.isArray(store.state.messages) && store.state.messages.length > 0;
-  const persistenceDisabled = store.sessionsPersistenceEnabled === false;
+  const saveStatus = store.inFlight.sessionSave ? "saving" : store.state.session.save_status;
+  const persistenceDisabled = saveStatus === "disabled" || store.sessionsPersistenceEnabled === false;
+  if (els.sessionSaveStatus) {
+    const status = persistenceDisabled ? "disabled" : saveStatus;
+    const label = {
+      saving: "Сохранение…",
+      saved: hasMessages ? "Последняя запись на диск успешна" : "",
+      pending: "Есть несохранённые изменения",
+      error: "Ошибка записи на диск. Повторите сохранение.",
+      disabled: "История не записывается на диск",
+    }[status] || "";
+    els.sessionSaveStatus.hidden = !label;
+    els.sessionSaveStatus.textContent = label;
+    els.sessionSaveStatus.dataset.status = status || "idle";
+  }
   if (els.sessionSaveBtn) {
     els.sessionSaveBtn.disabled =
-      !hasMessages || persistenceDisabled || Boolean(store.inFlight.sessionSave);
+      (!hasMessages && saveStatus !== "error") || persistenceDisabled || Boolean(store.inFlight.sessionSave);
   }
   if (els.chatExportBtn) {
     els.chatExportBtn.disabled =
@@ -1021,19 +1056,24 @@ export function renderComposer() {
   const trimmed = String(els.composerInput?.value || "").trim();
   const isSlashNew = trimmed === "/new";
   const hasText = Boolean(trimmed);
+  const hasFiles = store.composerFiles.length > 0;
   const hasApiKey = hasActiveLlmApiKey();
   const activeProvider = normalizeProvider(
     store.state.session?.flags?.provider || store.state.health?.llm?.provider
   );
   const activeMeta = LLM_PROVIDER_META[activeProvider] || LLM_PROVIDER_META.aimlapi;
 
+  renderAttachments(renderComposer, store.state.session.flags.model || activeMeta.defaultModel);
   const canSend = isSlashNew
-    ? canNewChat
+    ? canNewChat && !hasFiles
     : st === "running" &&
       ph === "idle" &&
       !store.state.pending_approval &&
+      !store.state.session.attachment_busy &&
+      !store.inFlight.newChat &&
       !store.inFlight.prompt &&
-      hasText &&
+      (hasText || hasFiles) &&
+      store.composerFiles.every((file) => file.data) &&
       hasApiKey;
 
   if (els.composerSendBtn) els.composerSendBtn.disabled = !canSend;
@@ -1061,6 +1101,8 @@ export function renderComposer() {
       els.composerInput.placeholder = "Qwen выполняет задачу... Можно подготовить следующий запрос";
     } else if (!hasApiKey) {
       els.composerInput.placeholder = `Укажите API-ключ (${activeMeta.envVar}) в панели слева...`;
+    } else if (hasFiles) {
+      els.composerInput.placeholder = "Задайте вопрос или отправьте файлы для краткого описания…";
     } else {
       els.composerInput.placeholder = "Введите задачу для Qwen...";
     }

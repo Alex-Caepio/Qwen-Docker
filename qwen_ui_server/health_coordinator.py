@@ -39,7 +39,9 @@ class HealthCoordinator:
                 prov = str(cur_flags.get("provider") or "aimlapi").strip().lower()
                 if prov not in VALID_PROVIDERS:
                     prov = "aimlapi"
-            eff_key, key_source = ctrl._effective_api_key_unlocked(prov)
+            eff_key, key_source = ctrl._effective_api_key_unlocked(
+                prov, base_url=base_url if base_url is not None else cur_flags.get("base_url")
+            )
             extra_secrets = ctrl._all_known_secrets_unlocked()
 
         if prov not in VALID_PROVIDERS:
@@ -102,6 +104,7 @@ class HealthCoordinator:
             str(cur_flags.get("base_url") or ""),
             str(cur_flags.get("model") or ""),
             tuple(sorted(ctrl._api_key_overrides.items())),
+            tuple(sorted(ctrl._saved_key_targets.items())),
         )
 
     def refresh_health(self) -> dict:
@@ -157,6 +160,7 @@ class HealthCoordinator:
                         keys_set, key_sources = ctrl._llm_key_maps_unlocked()
                         llm["api_keys_set"] = keys_set
                         llm["key_sources"] = key_sources
+                        llm["key_storage"] = ctrl._key_storage
                         ctrl._health["llm"] = llm
                     ctrl._state_seq += 1
                     ctrl._emit_domain_unlocked("health")

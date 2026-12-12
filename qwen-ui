@@ -45,6 +45,7 @@ usage() {
                         Провайдер LLM (по умолчанию aimlapi или LLM_PROVIDER)
   --model <id>          Модель LLM (по умолчанию зависит от провайдера)
   --base-url <url>      Base URL OpenAI-compatible API
+  --temporary           Временный чат без загрузки и записи истории UI
   --no-open             Не открывать браузер автоматически
   --no-start            Запустить Web UI без автозапуска контейнеров сессии
   --rebuild             Принудительно пересобрать образы qwen-caido-shell:1 и qwen-caido-client:1 (--no-cache)
@@ -164,7 +165,7 @@ while [[ $i -lt $# ]]; do
         --host-network)
             client_net="host"
             ;;
-        --network|--login|--no-bypass|--bypass-permissions|--no-open|--no-start)
+        --network|--login|--no-bypass|--bypass-permissions|--no-open|--no-start|--temporary)
             forward_args+=("$arg")
             ;;
         --rebuild)

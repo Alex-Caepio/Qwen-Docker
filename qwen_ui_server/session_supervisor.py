@@ -486,7 +486,7 @@ class SessionSupervisor:
                         else compute_history_bytes(eff_history)
                     )
                 else:
-                    if (ctrl._messages or ctrl._llm_history) and ctrl._sessions_dir is not None:
+                    if (ctrl._messages or ctrl._llm_history) and ctrl._history is not None:
                         secrets_tuple = ctrl._all_persisted_redact_secrets_unlocked()
                         archive_record = ctrl._build_active_session_record_unlocked(
                             secrets_tuple
@@ -498,6 +498,7 @@ class SessionSupervisor:
                             active_session_id=new_id,
                             extra_secrets=secrets_tuple,
                         )
+                        ctrl._queue_archive_unlocked(archive_record)
                     ctrl._reset_active_session_unlocked(new_id=new_id)
                 ctrl._sync_active_session_meta_unlocked()
                 ctrl._pending_approval = None
@@ -516,8 +517,6 @@ class SessionSupervisor:
                 ctrl._session_threads[gen] = t
                 ctrl._emit_domain_unlocked("state")
 
-            if archive_record is not None:
-                ctrl._archive_session_record_to_disk(archive_record)
             ctrl.persist_state()
             t.start()
             return 200, None
@@ -754,11 +753,8 @@ class SessionSupervisor:
                 # Re-read live flags right before spawning client (captures bypass toggle while starting).
                 live_flags = dict(ctrl._session["flags"])
                 ctrl._pending_bypass_override = None
-                key_override = (
-                    ctrl._api_key_overrides.get(provider, "")
-                    if provider in ("aimlapi", "openai")
-                    else ""
-                )
+                key_value, source = ctrl._effective_api_key_unlocked(provider)
+                key_override = key_value if source in ("session", "saved") else ""
                 extra_secrets = ctrl._all_known_secrets_unlocked()
 
             apparmor_loaded = bool(docker_probe.get("apparmor_loaded"))

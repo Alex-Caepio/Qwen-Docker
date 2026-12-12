@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tomllib
@@ -236,7 +237,12 @@ class TestRepoMetadataAndDockerfile:
         assert "@playwright/mcp" in data.get("dependencies", {})
         scripts = data.get("scripts") or {}
         assert "node --check" in scripts.get("check", "")
-        assert "tests/test_web_unit.mjs" in scripts.get("test", "")
+        command = shlex.split(scripts.get("test", ""))
+        assert command[:2] == ["node", "--test"]
+        selected = {path for pattern in command[2:] for path in REPO_ROOT.glob(pattern)}
+        expected = set((REPO_ROOT / "tests").glob("test_*.mjs"))
+        assert REPO_ROOT / "tests/test_web_unit.mjs" in expected
+        assert selected == expected
 
     def test_dockerfile_basic_hardening_and_copies(self):
         """Dockerfile pins Python/image deps, builds shell/client/full stages without Caido, and runs as UID 10001."""

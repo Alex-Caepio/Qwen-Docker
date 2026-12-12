@@ -312,7 +312,7 @@ def probe_llm(
         safe_err = redact_secret(str(exc), cleaned_key, extra_secrets=extra_secrets)
         return _cloud_result(ok=False, detail=f"Недоступен ({safe_err})")
 
-    src_label = "в памяти сессии" if key_source == "session" else "из env"
+    src_label = {"session": "в памяти сессии", "saved": "из системного хранилища"}.get(key_source, "из env")
     return _cloud_result(ok=True, detail=f"Доступен (ключ {src_label})")
 
 

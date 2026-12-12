@@ -1,4 +1,5 @@
 import { els } from "./dom.js";
+import { fileSize } from "./attachments.js";
 import {
   ACTIVE_SCENARIOS,
   SEVERITIES,
@@ -130,6 +131,8 @@ function buildMessageFingerprint(msg, { isLastAssistant = false, retryPrompt = "
     isLastAssistant && store.state.session.step_limit_reached ? "1" : "0",
     retryPrompt ? hashTextSampled(retryPrompt) : "",
     msg.finish_reason || "",
+    msg.attachment_turn ? "1" : "0",
+    fastValueKey(msg.attachments),
     fastValueKey(msg.usage),
     fastValueKey(msg.arguments),
     fastValueKey(msg.tool_calls),
@@ -139,6 +142,7 @@ function buildMessageFingerprint(msg, { isLastAssistant = false, retryPrompt = "
 function canTriggerMessagePromptAction() {
   return (
     store.state.session.status === "running" &&
+    !store.state.session.attachment_busy &&
     store.state.session.phase === "idle" &&
     !store.state.pending_approval &&
     !store.inFlight.prompt
@@ -150,6 +154,7 @@ function findUserPromptForError(msgIndex = -1) {
   const start = msgIndex >= 0 ? Math.min(msgIndex - 1, msgs.length - 1) : msgs.length - 1;
   for (let i = start; i >= 0; i -= 1) {
     const candidate = msgs[i];
+    if (candidate?.attachment_turn) return "";
     if (candidate && candidate.role === "user" && String(candidate.content || "").trim()) {
       return String(candidate.content);
     }
@@ -769,7 +774,7 @@ function renderAssistantActions(entry, msg, isStreaming, isLastAssistant) {
   const isStepLimit =
     Boolean(msg.step_limit) ||
     (isLastAssistant && Boolean(store.state.session.step_limit_reached));
-  const showContinue = !isStreaming && (isTruncated || isStepLimit);
+  const showContinue = !msg.attachment_turn && !isStreaming && (isTruncated || isStepLimit);
 
   if (!showContinue) {
     entry.actionsContainer.hidden = true;
@@ -920,6 +925,15 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
   if (role === "user") {
     const bubble = document.createElement("div");
     bubble.className = "msg-bubble-user";
+    if (Array.isArray(msg.attachments)) {
+      for (const file of msg.attachments) {
+        if (!file?.name) continue;
+        const label = document.createElement("div");
+        label.className = "msg-attachment";
+        label.textContent = `${file.name} · ${fileSize(file.size)}`;
+        bubble.append(label);
+      }
+    }
     const textDiv = document.createElement("div");
     textDiv.className = "msg-user-text";
     textDiv.textContent = msg.content || "";
@@ -1167,7 +1181,7 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
 
   const roleTag = document.createElement("span");
   roleTag.className = "msg-role-tag";
-  roleTag.textContent = "Qwen";
+  roleTag.textContent = msg.attachment_turn ? "Qwen · Вложения" : "Qwen";
   headLeft.appendChild(roleTag);
 
   const headRight = document.createElement("div");

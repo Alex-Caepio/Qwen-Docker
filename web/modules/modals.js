@@ -300,7 +300,7 @@ export function closeMobileSidebar({ restoreFocus = true } = {}) {
 }
 
 export function handleOverlayFocusTrap(ev) {
-  if (ev.key !== "Tab") return;
+  if (ev.key !== "Tab" || document.querySelector("dialog[open]")) return;
   const openModalEl = getTopOpenModal();
   if (openModalEl) {
     const panel = openModalEl.querySelector(".modal-dialog, .drawer-panel") || openModalEl;
