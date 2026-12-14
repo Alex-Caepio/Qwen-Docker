@@ -1,7 +1,7 @@
 import { $ } from "./dom.js";
 import { store } from "./state.js";
 import { apiGet, apiPost } from "./transport.js";
-import { showToast } from "./utils.js";
+import { bindDialogBackdropClose, formatHumanBytes, showToast } from "./utils.js";
 
 const count = new Intl.NumberFormat("ru-RU");
 const dollars = new Intl.NumberFormat("ru-RU", {
@@ -47,9 +47,20 @@ function renderReport(data, edit) {
       form.elements.namedItem(key).value = (["daily", "monthly"].includes(key) ? data[key] : data.rate[key]) ?? "";
     }
   }
-  $("chat-db-size").textContent = `Файл SQLite · ${count.format(data.storage_bytes)} байт`;
+  const dbSizeEl = $("chat-db-size");
+  const storageBytes = Number(data.storage_bytes) || 0;
+  dbSizeEl.textContent = `Файл SQLite · ${formatHumanBytes(storageBytes)}`;
+  dbSizeEl.title = `${count.format(storageBytes)} байт`;
   lastRetention = data.retention;
   $("chat-retention").value = String(lastRetention);
+}
+
+export function resetChatDataForTest() {
+  generation = 0;
+  lastSignature = "";
+  lastRetention = 0;
+  clearTimeout(pendingRefresh);
+  pendingRefresh = undefined;
 }
 
 async function refreshReport(edit = false) {
@@ -66,8 +77,18 @@ export function refreshUsageIfChanged() {
   if (!$("chat-data") || !store.initialStateLoaded) return;
   const { session, messages } = store.state;
   if (session.phase !== "idle") return;
-  const signature = [session.active_session_id, session.flags?.model, session.flags?.provider,
-    messages.length, messages.at(-1)?.id, store.state.sessions.length].join("|");
+  const lastMsg = messages.at(-1);
+  const signature = [
+    session.active_session_id,
+    session.flags?.model,
+    session.flags?.provider,
+    messages.length,
+    lastMsg?.id,
+    lastMsg?.streaming ? "1" : "0",
+    lastMsg?.finish_reason || "",
+    lastMsg?.usage ? "1" : "0",
+    store.state.sessions.length,
+  ].join("|");
   if (signature === lastSignature) return;
   lastSignature = signature;
   clearTimeout(pendingRefresh);
@@ -130,6 +151,7 @@ export function exportText(data, format, logs = false) {
 export function previewExport(data, format) {
   const dialog = $("chat-export-preview");
   if (!dialog?.showModal) return Promise.resolve(exportText(data, format));
+  bindDialogBackdropClose(dialog, "cancel");
   const preview = $("export-text");
   const logs = $("export-logs");
   logs.checked = false;

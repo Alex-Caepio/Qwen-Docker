@@ -335,7 +335,10 @@ def test_build_llm_history_fallback_and_derive_title():
 
 
 def test_pruning_oldest_inactive_sessions_beyond_max(tmp_path):
-    assert MAX_SAVED_SESSIONS == 100
+    from qwen_ui_server.chat_history import JsonHistory
+    from qwen_ui_server.sqlite_history import SQLiteHistory
+
+    assert MAX_SAVED_SESSIONS == 0
     sdir = tmp_path / "sessions"
     active_id = "active_00000000"
     for i in range(5):
@@ -350,11 +353,72 @@ def test_pruning_oldest_inactive_sessions_beyond_max(tmp_path):
                 "messages": [{"id": f"m{i}", "role": "user", "content": f"q{i}"}],
             },
         )
+    # Default max_sessions=0 keeps all sessions without pruning
+    assert prune_old_sessions(sdir, active_session_id=active_id) == []
+    assert len(list_session_records(sdir)) == 5
+
+    # Explicit positive max_sessions still prunes oldest inactive sessions
     removed = prune_old_sessions(sdir, active_session_id=active_id, max_sessions=3)
     # Active session (i=0) is oldest timestamp, so it must survive and i=1, i=2 get pruned!
     assert set(removed) == {"sess_00000001", "sess_00000002"}
     remaining_ids = {r["id"] for r in list_session_records(sdir)}
     assert remaining_ids == {active_id, "sess_00000003", "sess_00000004"}
+
+    # Verify >105 sessions survive without pruning in JsonHistory
+    json_hist = JsonHistory(tmp_path / "json_unlimited" / "ui_state.json")
+    for i in range(106):
+        json_hist.put(
+            {
+                "id": f"jsess_{i:05d}",
+                "title": f"JSON {i}",
+                "updated_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}.000Z",
+                "messages": [{"id": f"m{i}", "role": "user", "content": f"json q{i}"}],
+            },
+            (),
+        )
+    json_pruned = json_hist.commit(
+        {"version": 1, "active_session_id": "jsess_00105"},
+        [
+            {
+                "id": "jsess_00106",
+                "title": "JSON 106",
+                "updated_at": "2026-12-01T02:00:00.000Z",
+                "messages": [{"id": "m106", "role": "user", "content": "json q106"}],
+            }
+        ],
+        (),
+        set(),
+    )
+    assert json_pruned == []
+    assert len(json_hist.summaries()) == 107
+
+    # Verify >105 sessions survive without pruning in SQLiteHistory when retention=0
+    sqlite_hist = SQLiteHistory(tmp_path / "sqlite_unlimited" / "ui_state.sqlite3")
+    for i in range(106):
+        sqlite_hist.put(
+            {
+                "id": f"ssess_{i:05d}",
+                "title": f"SQLite {i}",
+                "updated_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}.000Z",
+                "messages": [{"id": f"m{i}", "role": "user", "content": f"sqlite q{i}"}],
+            },
+            (),
+        )
+    sqlite_pruned = sqlite_hist.commit(
+        {"version": 1, "active_session_id": "ssess_00106"},
+        [
+            {
+                "id": "ssess_00106",
+                "title": "SQLite 106",
+                "updated_at": "2026-12-01T02:00:00.000Z",
+                "messages": [{"id": "m106", "role": "user", "content": "sqlite q106"}],
+            }
+        ],
+        (),
+        set(),
+    )
+    assert sqlite_pruned == []
+    assert len(sqlite_hist.summaries()) == 107
 
 
 # ----------------------------------------------------------------------

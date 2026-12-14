@@ -84,6 +84,25 @@ export function formatBytes(n) {
   return num.toLocaleString("ru-RU");
 }
 
+/**
+ * Format a byte size into compact human-readable Russian units.
+ * @param {number} n
+ * @returns {string}
+ */
+export function formatHumanBytes(n) {
+  const num = Math.max(0, Number(n) || 0);
+  if (num < 1024) return `${Math.round(num)} Б`;
+  const units = ["КБ", "МБ", "ГБ", "ТБ"];
+  let val = num / 1024;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  const fixed = val >= 100 ? val.toFixed(0) : val.toFixed(1).replace(/\.0$/, "");
+  return `${fixed} ${units[idx]}`;
+}
+
 export function formatTimestamp(ts) {
   if (!ts) return "";
   if (/^\d{2}:\d{2}(:\d{2})?$/.test(ts)) return ts;
@@ -110,6 +129,96 @@ export function formatDateTime(ts) {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+/**
+ * Return local YYYY-MM-DD calendar day key for a timestamp, or "" if date-less/invalid.
+ * @param {string|number} ts
+ * @returns {string}
+ */
+export function getDayKey(ts) {
+  if (!ts) return "";
+  const raw = String(ts).trim();
+  if (!raw || /^\d{2}:\d{2}(:\d{2})?$/.test(raw)) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function isSameCalendarDay(a, b) {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+/**
+ * Format a timestamp relative to today/yesterday when possible, falling back to DD.MM.YYYY, HH:MM.
+ * @param {string|number} ts
+ * @param {Date} [now]
+ * @returns {string}
+ */
+export function formatRelativeDateTime(ts, now = new Date()) {
+  if (!ts) return "";
+  const raw = String(ts).trim();
+  if (!raw) return "";
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(raw)) return raw;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const hm = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  if (isSameCalendarDay(d, now)) return `Сегодня, ${hm}`;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (isSameCalendarDay(d, yesterday)) return `Вчера, ${hm}`;
+  return formatDateTime(raw);
+}
+
+/**
+ * Format a message timestamp: time-only today, date+time on earlier days.
+ * @param {string|number} ts
+ * @param {Date} [now]
+ * @returns {string}
+ */
+export function formatMessageTimestamp(ts, now = new Date()) {
+  if (!ts) return "";
+  const raw = String(ts).trim();
+  if (!raw) return "";
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(raw)) return raw;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const timePart = formatTimestamp(raw);
+  if (isSameCalendarDay(d, now)) return timePart;
+  const datePart = d.toLocaleDateString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  });
+  return `${datePart} ${timePart}`;
+}
+
+/**
+ * Format a day separator pill label (Сегодня / Вчера / DD month [YYYY]).
+ * @param {string|number} ts
+ * @param {Date} [now]
+ * @returns {string}
+ */
+export function formatDayDividerLabel(ts, now = new Date()) {
+  if (!ts) return "";
+  const raw = String(ts).trim();
+  if (!raw || /^\d{2}:\d{2}(:\d{2})?$/.test(raw)) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return "";
+  if (isSameCalendarDay(d, now)) return "Сегодня";
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (isSameCalendarDay(d, yesterday)) return "Вчера";
+  const opts =
+    d.getFullYear() === now.getFullYear()
+      ? { day: "numeric", month: "long" }
+      : { day: "numeric", month: "long", year: "numeric" };
+  return d.toLocaleDateString("ru-RU", opts);
 }
 
 export function formatElapsed(ms) {
@@ -292,4 +401,44 @@ export function formatRuPlural(count, one, few, many) {
   if (mod10 === 1) return one;
   if (mod10 >= 2 && mod10 <= 4) return few;
   return many;
+}
+
+const boundBackdropDialogs = new WeakSet();
+
+/**
+ * Close a modal <dialog> when clicking on its backdrop area outside the dialog box.
+ * @param {HTMLDialogElement|null} dialog
+ * @param {string} [returnValue]
+ */
+export function bindDialogBackdropClose(dialog, returnValue = "cancel") {
+  if (!dialog || typeof dialog.addEventListener !== "function" || boundBackdropDialogs.has(dialog)) {
+    return;
+  }
+  boundBackdropDialogs.add(dialog);
+  let pointerDownOnBackdrop = false;
+  const isOutsideDialog = (ev) => {
+    if (ev?.target !== dialog) return false;
+    if (typeof dialog.getBoundingClientRect === "function" && typeof ev.clientX === "number") {
+      const rect = dialog.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        return (
+          ev.clientX < rect.left ||
+          ev.clientX > rect.right ||
+          ev.clientY < rect.top ||
+          ev.clientY > rect.bottom
+        );
+      }
+    }
+    return true;
+  };
+  dialog.addEventListener("pointerdown", (ev) => {
+    pointerDownOnBackdrop = isOutsideDialog(ev);
+  });
+  dialog.addEventListener("click", (ev) => {
+    const shouldClose = pointerDownOnBackdrop && isOutsideDialog(ev);
+    pointerDownOnBackdrop = false;
+    if (shouldClose && dialog.open && typeof dialog.close === "function") {
+      dialog.close(returnValue);
+    }
+  });
 }

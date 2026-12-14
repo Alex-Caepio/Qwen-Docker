@@ -773,10 +773,10 @@ def prune_old_sessions(
     sessions_dir: Path | None,
     *,
     active_session_id: str,
-    max_sessions: int = MAX_SAVED_SESSIONS,
+    max_sessions: int | None = MAX_SAVED_SESSIONS,
 ) -> list[str]:
     """Prune oldest inactive saved sessions beyond max_sessions; return deleted IDs."""
-    if sessions_dir is None or max_sessions < 0:
+    if sessions_dir is None or max_sessions is None or max_sessions <= 0:
         return []
     records = list_session_records(sessions_dir)
     if len(records) <= max_sessions:

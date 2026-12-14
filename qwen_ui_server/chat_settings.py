@@ -8,7 +8,7 @@ import uuid
 from . import chat_usage
 from .chat_history import HistoryError
 from .constants import MAX_SAVED_SESSIONS, now_utc_iso
-from .session_store import clean_single_line, validate_session_id
+from .session_store import build_session_summary, clean_single_line, validate_session_id
 from .sqlite_history import PinLimitReached, SQLiteHistory
 
 if TYPE_CHECKING:
@@ -62,14 +62,24 @@ class ChatSettings:
             return 400, {"error": "Некорректный срок хранения"}
         try:
             with ctrl._persist_lock:
+                pre_rev = ctrl._history.revision()
                 with ctrl._lock:
-                    removed = ctrl._history.set_retention(days, ctrl._active_session_id)
-                    for sid in removed:
-                        ctrl._sessions_cache.pop(sid, None)
-                        ctrl._labels.pop(sid, None)
-                    ctrl._state_seq += 1
-                    ctrl._emit_domain_unlocked("sessions")
-                    return 200, {"ok": True, "removed": len(removed), "sessions": ctrl._build_sessions_snapshot_unlocked()}
+                    active_sid = ctrl._active_session_id
+                removed = ctrl._history.set_retention(days, active_sid)
+                post_rev = ctrl._history.revision()
+            with ctrl._lock:
+                rev_synced = ctrl._history_revision == pre_rev
+                for sid in removed:
+                    ctrl._sessions_cache.pop(sid, None)
+                    ctrl._labels.pop(sid, None)
+                if rev_synced:
+                    ctrl._history_revision = post_rev
+            if not rev_synced:
+                ctrl._sync_sessions_cache_from_disk()
+            with ctrl._lock:
+                ctrl._state_seq += 1
+                ctrl._emit_domain_unlocked("sessions")
+                return 200, {"ok": True, "removed": len(removed), "sessions": ctrl._build_sessions_snapshot_unlocked()}
         except HistoryError as exc:
             return 500, {"error": str(exc)}
 
@@ -86,6 +96,7 @@ class ChatSettings:
                 ctrl._history.clear_history()
             except HistoryError as exc:
                 return 500, {"error": str(exc)}
+            ctrl._history_revision = ctrl._history.revision()
             ctrl._reset_active_session_unlocked()
             ctrl._sessions_cache.clear()
             ctrl._labels.clear()
@@ -98,14 +109,21 @@ class ChatSettings:
             ctrl._emit_domain_unlocked("state")
             return 200, {"ok": True, "state": ctrl._snapshot_unlocked()}
 
-    def search_sessions(self, query: object) -> tuple[int, dict]:
+    def search_sessions(self, query: object, *, include_snippets: object = False) -> tuple[int, dict]:
         ctrl = self._controller
         if not isinstance(query, str) or not query.strip() or len(query) > 256:
             return 400, {"error": "Укажите строку поиска от 1 до 256 символов"}
+        want_snippets = bool(include_snippets)
         if not isinstance(ctrl._history, SQLiteHistory):
-            return 200, {"ids": []}
+            return 200, ({"ids": [], "snippets": {}} if want_snippets else {"ids": []})
+        cleaned = query.strip()
         try:
-            return 200, {"ids": ctrl._history.search(query.strip())}
+            if not want_snippets:
+                return 200, {"ids": ctrl._history.search(cleaned)}
+            with ctrl._lock:
+                secrets = ctrl._all_persisted_redact_secrets_unlocked()
+            ids, snippets = ctrl._history.search_with_snippets(cleaned, secrets=secrets)
+            return 200, {"ids": ids, "snippets": snippets}
         except HistoryError as exc:
             return 500, {"error": str(exc)}
 
@@ -126,6 +144,7 @@ class ChatSettings:
             else:
                 fields[k] = ctrl.redact_text(clean_single_line(v, max_len=120))
         with ctrl._persist_lock:
+            pre_rev = ctrl._history.revision()
             try:
                 if not ctrl._history.organize(sid, fields):
                     return 404, {"error": "Сохранённый диалог не найден"}
@@ -133,11 +152,18 @@ class ChatSettings:
                 return 409, {"error": str(exc)}
             except HistoryError as exc:
                 return 500, {"error": str(exc)}
-            with ctrl._lock:
-                ctrl._labels.setdefault(sid, {}).update(fields)
-                ctrl._state_seq += 1
-                ctrl._emit_domain_unlocked("sessions")
-                return 200, {"ok": True, "sessions": ctrl._build_sessions_snapshot_unlocked()}
+            post_rev = ctrl._history.revision()
+        with ctrl._lock:
+            rev_synced = ctrl._history_revision == pre_rev
+            ctrl._labels.setdefault(sid, {}).update(fields)
+            if rev_synced:
+                ctrl._history_revision = post_rev
+        if not rev_synced:
+            ctrl._sync_sessions_cache_from_disk()
+        with ctrl._lock:
+            ctrl._state_seq += 1
+            ctrl._emit_domain_unlocked("sessions")
+            return 200, {"ok": True, "sessions": ctrl._build_sessions_snapshot_unlocked()}
 
     def branch_text(self, body: dict) -> tuple[int, dict]:
         """Save an edited transcript as a separate local chat, without sending a prompt."""
@@ -149,6 +175,7 @@ class ChatSettings:
         if not isinstance(text, str) or not text.strip() or len(text) > 32000 or type(index) is not int:
             return 400, {"error": "Укажите текст сообщения до 32 000 символов"}
         with ctrl._persist_lock:
+            pre_rev = ctrl._history.revision()
             with ctrl._lock:
                 if body.get("id") != ctrl._active_session_id or not 0 <= index < len(ctrl._messages):
                     return 409, {"error": "Диалог изменился. Откройте редактор заново."}
@@ -157,7 +184,11 @@ class ChatSettings:
                         or any(m.get("role") not in {"user", "assistant"} or m.get("tool_calls")
                                or m.get("streaming") or m.get("attachment_turn") for m in source)):
                     return 400, {"error": "Копирование доступно для обычной текстовой переписки."}
-                if len(ctrl._build_sessions_snapshot_unlocked()) >= MAX_SAVED_SESSIONS:
+                if (
+                    MAX_SAVED_SESSIONS
+                    and MAX_SAVED_SESSIONS > 0
+                    and len(ctrl._build_sessions_snapshot_unlocked()) >= MAX_SAVED_SESSIONS
+                ):
                     return 409, {"error": "Освободите место в истории перед созданием копии."}
                 secrets = ctrl._all_persisted_redact_secrets_unlocked()
                 flags = ctrl._safe_flags_snapshot_unlocked(extra_secrets=secrets)
@@ -170,11 +201,22 @@ class ChatSettings:
                     "messages": messages, "updated_at": now_utc_iso(),
                     "flags": {k: flags[k] for k in ("model", "provider") if k in flags},
                 }
+                summary = build_session_summary(
+                    record, active_session_id=ctrl._active_session_id, extra_secrets=secrets
+                )
             try:
                 ctrl._history.put(record, secrets)
             except HistoryError as exc:
                 return 500, {"error": str(exc)}
-        ctrl._sync_sessions_cache_from_disk(force=True)
+            post_rev = ctrl._history.revision()
+        with ctrl._lock:
+            rev_synced = ctrl._history_revision == pre_rev
+            if rev_synced:
+                ctrl._sessions_cache[sid] = summary
+                ctrl._labels.setdefault(sid, {"pinned": False, "archived": False, "folder": "", "tags": ""})
+                ctrl._history_revision = post_rev
+        if not rev_synced:
+            ctrl._sync_sessions_cache_from_disk()
         with ctrl._lock:
             ctrl._state_seq += 1
             ctrl._emit_domain_unlocked("sessions")

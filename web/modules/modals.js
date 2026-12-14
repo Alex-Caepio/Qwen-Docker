@@ -57,11 +57,11 @@ function trapTabKey(ev, container) {
   const active = document.activeElement;
 
   if (ev.shiftKey) {
-    if (active === first || !container.contains(active)) {
+    if (active === first || !container.contains(active) || !isElementVisibleForFocus(active)) {
       ev.preventDefault();
       last.focus();
     }
-  } else if (active === last || !container.contains(active)) {
+  } else if (active === last || !container.contains(active) || !isElementVisibleForFocus(active)) {
     ev.preventDefault();
     first.focus();
   }
@@ -130,6 +130,7 @@ export function openModal(modalEl) {
     renderLogsModal({ forceFull: true });
   } else if (modalEl === els.sessionsModal) {
     store.sessionsRenamingId = "";
+    store.sessionsOrganizingId = "";
     renderSessionsModal({ force: true });
   }
 
@@ -175,6 +176,7 @@ export function closeModal(modalEl, { force = false } = {}) {
   modalEl.hidden = true;
   if (modalEl === els.sessionsModal) {
     store.sessionsRenamingId = "";
+    store.sessionsOrganizingId = "";
   }
   syncBackgroundInertness();
   const prev = modalPrevFocus.get(modalEl);

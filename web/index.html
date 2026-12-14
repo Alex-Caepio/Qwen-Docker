@@ -183,14 +183,14 @@
                 <p class="chat-note" id="chat-db-size"></p>
                 <label>Удалять неактивные диалоги
                   <select class="text-input" id="chat-retention">
-                    <option value="0">Только при заполнении</option>
+                    <option value="0">Бессрочно (хранить всегда)</option>
                     <option value="7">Через 7 дней</option>
                     <option value="30">Через 30 дней</option>
                     <option value="90">Через 90 дней</option>
                     <option value="365">Через год</option>
                   </select>
                 </label>
-                <p class="chat-note">До 100 диалогов, из них до 99 закреплённых. Закреплённые и текущий защищены от автоудаления. Удаление уменьшает учтённые расходы.</p>
+                <p class="chat-note">Количество сохранённых и закреплённых диалогов не ограничено. Закреплённые и текущий диалог защищены от удаления по сроку. Удаление уменьшает учтённые расходы.</p>
                 <button id="chat-clear-all" class="btn btn-danger-outline btn-xs" type="button">Очистить историю SQLite</button>
               </div>
               <div class="chat-note">Временный режим запускается командой <code>qwen-ui --temporary</code>. Провайдер по-прежнему получает содержимое запросов.</div>
@@ -927,13 +927,35 @@
           <option value="archived">Архив</option>
           <option value="all">Все</option>
         </select>
+        <select id="sessions-sort" class="text-input" aria-label="Сортировка диалогов">
+          <option value="updated">Сначала новые</option>
+          <option value="oldest">Сначала старые</option>
+          <option value="messages">Больше сообщений</option>
+          <option value="size">Больше размер</option>
+        </select>
+        <select id="sessions-page-size" class="text-input" aria-label="Диалогов на странице">
+          <option value="10">По 10</option>
+          <option value="25">По 25</option>
+          <option value="50">По 50</option>
+        </select>
+        <span id="sessions-search-status" class="sessions-search-status" role="status" hidden>Поиск...</span>
         <span id="sessions-page-label" class="budget-meta" role="status"></span>
         <button id="sessions-prev" type="button" class="btn btn-ghost btn-xs" hidden>Назад</button>
         <button id="sessions-next" type="button" class="btn btn-ghost btn-xs" hidden>Далее</button>
       </div>
+      <div id="sessions-active-chip" class="sessions-active-chip" hidden>
+        <span id="sessions-active-chip-label" class="sessions-active-chip-label"></span>
+        <button type="button" id="sessions-active-chip-clear" class="btn btn-ghost btn-xs">Сбросить</button>
+      </div>
+      <datalist id="sessions-folder-list"></datalist>
       <div class="sessions-body" id="sessions-body">
         <div id="sessions-empty" class="sessions-empty muted-empty" hidden></div>
         <div id="sessions-list" class="sessions-list" role="list" aria-label="Сохранённые сессии"></div>
+        <div id="sessions-pagination-bottom" class="sessions-pagination-bottom" hidden>
+          <button id="sessions-prev-bottom" type="button" class="btn btn-ghost btn-xs">Назад</button>
+          <span id="sessions-page-label-bottom" class="budget-meta"></span>
+          <button id="sessions-next-bottom" type="button" class="btn btn-ghost btn-xs">Далее</button>
+        </div>
       </div>
     </div>
   </div>

@@ -151,11 +151,12 @@ class AppController:
             else:
                 self._history = JsonHistory(self._state_file)
         self.chat_settings = ChatSettings(self)
-        self._history_revision: int | None = None
+        self._history_revision: int | tuple[int, int, int] | None = None
         self._pending_archives: dict[str, dict] = {}
         self._pending_deletes: set[str] = set()
         self._sessions_cache: dict[str, dict] = {}
         self._labels: dict[str, dict] = {}
+        self._sessions_cache_secrets: tuple[str, ...] | None = None
         self._active_session_id: str = str(uuid.uuid4())
         self._active_session_title: str = ""
         self._active_session_created_at: str = now_utc_iso()
@@ -1020,21 +1021,42 @@ class AppController:
         if self._state_file is None:
             return []
         secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-        by_id: dict[str, dict] = {
-            sid: self._redact_summary_unlocked(summary, secrets_tuple)
-            for sid, summary in self._sessions_cache.items()
-        }
+        if self._sessions_cache_secrets != secrets_tuple:
+            self._sessions_cache = {
+                sid: self._redact_summary_unlocked(summary, secrets_tuple)
+                for sid, summary in self._sessions_cache.items()
+            }
+            self._labels = {
+                sid: {
+                    key: redact_secret(value, extra_secrets=secrets_tuple)
+                    if isinstance(value, str)
+                    else value
+                    for key, value in lbl.items()
+                }
+                for sid, lbl in self._labels.items()
+            }
+            self._sessions_cache_secrets = secrets_tuple
+        by_id: dict[str, dict] = {}
+        for sid, summary in self._sessions_cache.items():
+            item = dict(summary)
+            item["is_active"] = sid == self._active_session_id
+            lbl = self._labels.get(sid)
+            if lbl:
+                item.update(lbl)
+            by_id[sid] = item
         if self._messages or self._llm_history:
             active_rec = self._build_active_session_record_unlocked(
                 secrets_tuple, include_logs=False
             )
-            by_id[self._active_session_id] = build_session_summary(
+            active_summary = build_session_summary(
                 active_rec,
                 active_session_id=self._active_session_id,
                 extra_secrets=secrets_tuple,
             )
-        for sid, item in by_id.items():
-            item.update(self._labels.get(sid, {}))
+            lbl = self._labels.get(self._active_session_id)
+            if lbl:
+                active_summary.update(lbl)
+            by_id[self._active_session_id] = active_summary
         items = list(by_id.values())
         items.sort(
             key=lambda s: (
@@ -1051,7 +1073,7 @@ class AppController:
             return
         with self._persist_lock:
             revision = self._history.revision()
-            if not force and revision == self._history_revision:
+            if not force and self._history_revision is not None and revision == self._history_revision:
                 return
             try:
                 summaries = self._history.summaries()
@@ -1072,6 +1094,7 @@ class AppController:
                     item["id"]: self._redact_summary_unlocked(item, secrets_tuple)
                     for item in summaries if item["id"] not in self._pending_deletes
                 }
+                self._sessions_cache_secrets = secrets_tuple
 
     def _queue_archive_unlocked(self, record: dict) -> None:
         self._pending_archives[record["id"]] = record
@@ -1260,6 +1283,7 @@ class AppController:
                 records = list(pending.values())
                 if record is not None:
                     records.append(record)
+            pre_rev = self._history.revision()
             try:
                 pruned = self._history.commit(state, records, secrets_tuple, deleted)
             except (HistoryError, OSError, TypeError, ValueError):
@@ -1267,8 +1291,10 @@ class AppController:
                     self._dirty = True
                     self._set_save_status_unlocked("error")
                 return False
-            self._history_revision = self._history.revision()
+            post_rev = self._history.revision()
             with self._lock:
+                if self._history_revision == pre_rev:
+                    self._history_revision = post_rev
                 self._persisted_seq = seq
                 if record and record["id"] == self._active_session_id and not self._dirty:
                     self._active_session_updated_at = record["updated_at"]
@@ -1342,18 +1368,36 @@ class AppController:
 
         return 200, export_archived(rec, secrets_tuple, self._resolve_host_max_steps())
 
-    def list_sessions(self) -> dict:
+    def list_sessions(
+        self, *, limit: int | None = None, offset: int = 0
+    ) -> dict:
         """Return list of saved sessions and active session metadata."""
         if self._history is not None:
-            self._sync_sessions_cache_from_disk(force=True)
+            self._sync_sessions_cache_from_disk(
+                force=not isinstance(self._history, SQLiteHistory)
+            )
         with self._lock:
             self._sync_active_session_meta_unlocked()
+            all_sessions = self._build_sessions_snapshot_unlocked()
+            if limit is not None or offset > 0:
+                start = max(0, offset)
+                end = start + limit if limit is not None else None
+                return {
+                    "ok": True,
+                    "active_session_id": self._active_session_id,
+                    "active_session_title": self._session["active_session_title"],
+                    "persistence_enabled": self._state_file is not None,
+                    "sessions": all_sessions[start:end],
+                    "total": len(all_sessions),
+                    "limit": limit,
+                    "offset": start,
+                }
             return {
                 "ok": True,
                 "active_session_id": self._active_session_id,
                 "active_session_title": self._session["active_session_title"],
                 "persistence_enabled": self._state_file is not None,
-                "sessions": self._build_sessions_snapshot_unlocked(),
+                "sessions": all_sessions,
             }
 
     def save_current_session(self, title: str | None = None) -> tuple[int, dict]:
@@ -1661,6 +1705,7 @@ class AppController:
             if self._history is None:
                 return 404, {"error": "Сессия не найдена"}
             with self._persist_lock:
+                pre_rev = self._history.revision()
                 rec = self._history.get(sid, secrets_tuple)
                 if rec is None:
                     return 404, {"error": "Сессия не найдена"}
@@ -1669,13 +1714,15 @@ class AppController:
                     self._history.put(rec, secrets_tuple)
                 except HistoryError:
                     return 500, {"error": SAVE_ERROR}
-                self._history_revision = self._history.revision()
+                post_rev = self._history.revision()
                 summary = build_session_summary(
                     rec,
                     active_session_id=active_id_snap,
                     extra_secrets=secrets_tuple,
                 )
             with self._lock:
+                if self._history_revision == pre_rev:
+                    self._history_revision = post_rev
                 self._sessions_cache[sid] = summary
                 self._state_seq += 1
                 self._emit_domain_unlocked("sessions")
@@ -1726,15 +1773,19 @@ class AppController:
             if self._history is None:
                 return 404, {"error": "Сессия не найдена"}
             with self._persist_lock:
+                pre_rev = self._history.revision()
                 try:
                     deleted = self._history.delete(sid)
                 except HistoryError as exc:
                     return 500, {"error": str(exc)}
-                self._history_revision = self._history.revision()
+                post_rev = self._history.revision()
             if not deleted:
                 return 404, {"error": "Сессия не найдена"}
             with self._lock:
+                if self._history_revision == pre_rev:
+                    self._history_revision = post_rev
                 self._sessions_cache.pop(sid, None)
+                self._labels.pop(sid, None)
                 self._state_seq += 1
                 self._emit_domain_unlocked("sessions")
             state = self.get_state()

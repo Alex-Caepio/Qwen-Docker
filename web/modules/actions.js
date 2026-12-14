@@ -377,7 +377,9 @@ export async function handleNewChat() {
     store.composerFiles = [];
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
+    store.messagesVisibleLimit = 100;
     store.sessionsRenamingId = "";
+    store.sessionsOrganizingId = "";
     renderMessages();
     showToast("Открыт новый чат.", "ok");
     return true;
@@ -388,6 +390,46 @@ export async function handleNewChat() {
     store.inFlight.newChat = false;
     renderSessionAndBudget();
     renderComposer();
+  }
+}
+
+function setHistoryPage(index) {
+  store.sessionsPage = index;
+  if (els.sessionsBody) els.sessionsBody.scrollTop = 0;
+  renderSessionsModal({ force: true });
+}
+
+async function runSessionSearch(query, { resetPage = true } = {}) {
+  const reqSeq = ++store.sessionsSearchSeq;
+  const trimmed = String(query || "").trim();
+  if (!trimmed || store.state.session.history_backend !== "sqlite") {
+    store.sessionsSearching = false;
+    return;
+  }
+  store.sessionsSearching = true;
+  if (els.sessionsModal && !els.sessionsModal.hidden) {
+    renderSessionsModal({ force: true });
+  }
+  try {
+    const data = await apiPost("/api/sessions/search", { query, include_snippets: true });
+    if (reqSeq !== store.sessionsSearchSeq || store.sessionsSearchQuery !== query) return;
+    store.sessionsMatches = new Set(Array.isArray(data?.ids) ? data.ids : []);
+    const rawSnippets = data?.snippets && typeof data.snippets === "object" ? data.snippets : {};
+    store.sessionsSnippets = new Map(
+      Object.entries(rawSnippets).map(([k, v]) => [String(k), String(v || "")])
+    );
+  } catch (error) {
+    if (reqSeq === store.sessionsSearchSeq && store.sessionsSearchQuery === query) {
+      showToast(error.message, "error");
+    }
+  } finally {
+    if (reqSeq === store.sessionsSearchSeq) {
+      store.sessionsSearching = false;
+      if (els.sessionsModal && !els.sessionsModal.hidden) {
+        if (resetPage) setHistoryPage(0);
+        else renderSessionsModal({ force: true });
+      }
+    }
   }
 }
 
@@ -412,6 +454,12 @@ export async function handleRefreshSessions({ quiet = true } = {}) {
       renderSessionAndBudget();
       if (els.sessionsModal && !els.sessionsModal.hidden) {
         renderSessionsModal({ force: true });
+      }
+      if (
+        String(store.sessionsSearchQuery || "").trim() &&
+        store.state.session.history_backend === "sqlite"
+      ) {
+        await runSessionSearch(store.sessionsSearchQuery, { resetPage: false });
       }
     }
     return true;
@@ -484,6 +532,8 @@ export async function handleLoadSession(sessionId) {
   try {
     const data = await apiPost("/api/sessions/load", { id });
     store.sessionsRenamingId = "";
+    store.sessionsOrganizingId = "";
+    store.messagesVisibleLimit = 100;
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
     closeModal(els.sessionsModal);
@@ -534,12 +584,15 @@ export async function handleRenameSession(sessionId, rawTitle) {
     return false;
   }
 
+  const wasRenaming = store.sessionsRenamingId === id;
+  let renamedOk = false;
   store.inFlight.sessionRename = true;
   if (els.sessionsModal && !els.sessionsModal.hidden) {
     renderSessionsModal();
   }
   try {
     await apiPost("/api/sessions/rename", { id, title });
+    renamedOk = true;
     store.sessionsRenamingId = "";
     showToast(`Сессия переименована: «${title}»`, "ok");
     return true;
@@ -549,8 +602,11 @@ export async function handleRenameSession(sessionId, rawTitle) {
   } finally {
     store.inFlight.sessionRename = false;
     renderSessionAndBudget();
-    if (els.sessionsModal && !els.sessionsModal.hidden && !store.sessionsRenamingId) {
-      renderSessionsModal({ force: true });
+    if (els.sessionsModal && !els.sessionsModal.hidden) {
+      renderSessionsModal({
+        force: true,
+        ...(renamedOk && wasRenaming ? { restoreRenameFocusId: id } : {}),
+      });
     }
   }
 }
@@ -585,6 +641,9 @@ export async function handleDeleteSession(
     await apiPost("/api/sessions/delete", { id });
     if (store.sessionsRenamingId === id) {
       store.sessionsRenamingId = "";
+    }
+    if (store.sessionsOrganizingId === id) {
+      store.sessionsOrganizingId = "";
     }
     renderMessages();
     showToast("Сессия удалена.", "ok");
@@ -884,6 +943,12 @@ export function handleGlobalKeydown(ev) {
         renderSessionsModal({ force: true, restoreRenameFocusId: prevId });
         return;
       }
+      if (store.sessionsOrganizingId) {
+        const prevId = store.sessionsOrganizingId;
+        store.sessionsOrganizingId = "";
+        renderSessionsModal({ force: true, restoreOrganizeFocusId: prevId });
+        return;
+      }
       closeModal(els.sessionsModal);
       return;
     }
@@ -1089,11 +1154,27 @@ export function bindEvents() {
   });
   registerSessionCallbacks({
     onOrganizeSession: async (id, patch) => {
+      if (store.inFlight.sessionOrganize) return;
+      const wasOrganizing = store.sessionsOrganizingId === id;
+      let organizedOk = false;
+      store.inFlight.sessionOrganize = true;
+      if (els.sessionsModal && !els.sessionsModal.hidden) {
+        renderSessionsModal();
+      }
       try {
         await apiPost("/api/sessions/organize", { id, ...patch });
-        renderSessionsModal({ force: true });
+        organizedOk = true;
+        if (wasOrganizing) store.sessionsOrganizingId = "";
       } catch (error) {
         showToast(error.message, "error");
+      } finally {
+        store.inFlight.sessionOrganize = false;
+        if (els.sessionsModal && !els.sessionsModal.hidden) {
+          renderSessionsModal({
+            force: true,
+            ...(organizedOk && wasOrganizing ? { restoreOrganizeFocusId: id } : {}),
+          });
+        }
       }
     },
     onLoadSession: handleLoadSession,
@@ -1170,40 +1251,67 @@ export function bindEvents() {
     const ok = await handleNewChat();
     if (ok) closeModal(els.sessionsModal);
   });
-  function setHistoryPage(index) {
-    store.sessionsPage = index;
-    if (els.sessionsBody) els.sessionsBody.scrollTop = 0;
-    renderSessionsModal({ force: true });
-  }
   els.sessionsPrev?.addEventListener("click", () => setHistoryPage(store.sessionsPage - 1));
   els.sessionsNext?.addEventListener("click", () => setHistoryPage(store.sessionsPage + 1));
+  els.sessionsPrevBottom?.addEventListener("click", () => setHistoryPage(store.sessionsPage - 1));
+  els.sessionsNextBottom?.addEventListener("click", () => setHistoryPage(store.sessionsPage + 1));
   els.sessionsFilter?.addEventListener("change", () => {
     store.sessionsFilter = els.sessionsFilter.value;
+    setHistoryPage(0);
+  });
+  els.sessionsSort?.addEventListener("change", () => {
+    store.sessionsSort = els.sessionsSort.value || "updated";
+    setHistoryPage(0);
+  });
+  els.sessionsPageSize?.addEventListener("change", () => {
+    const nextSize = Number(els.sessionsPageSize.value);
+    store.sessionsPageSize = [10, 25, 50].includes(nextSize) ? nextSize : 10;
+    setHistoryPage(0);
+  });
+  els.sessionsActiveChipClear?.addEventListener("click", () => {
+    store.sessionsActiveChip = null;
     setHistoryPage(0);
   });
   let searchTimer;
   els.sessionsSearchInput?.addEventListener("input", () => {
     clearTimeout(searchTimer);
+    const prevQuery = String(store.sessionsSearchQuery || "");
     const query = els.sessionsSearchInput.value || "";
+    const trimmed = query.trim();
     store.sessionsSearchQuery = query;
-    store.sessionsMatches = new Set();
-    setHistoryPage(0);
-    if (!query.trim() || store.state.session.history_backend !== "sqlite") return;
-    searchTimer = setTimeout(async () => {
-      try {
-        const data = await apiPost("/api/sessions/search", { query });
-        if (store.sessionsSearchQuery !== query) return;
-        store.sessionsMatches = new Set(data.ids || []);
-        setHistoryPage(0);
-      } catch (error) {
-        if (store.sessionsSearchQuery === query) showToast(error.message, "error");
+    if (!trimmed) {
+      store.sessionsSearchSeq += 1;
+      store.sessionsSearching = false;
+      store.sessionsMatches = new Set();
+      store.sessionsSnippets = new Map();
+      setHistoryPage(0);
+      return;
+    }
+    if (store.state.session.history_backend === "sqlite") {
+      const prevTrimmed = prevQuery.trim().toLowerCase();
+      if (!prevTrimmed || !trimmed.toLowerCase().startsWith(prevTrimmed)) {
+        store.sessionsMatches = new Set();
+        store.sessionsSnippets = new Map();
       }
-    }, 200);
+      store.sessionsSearching = true;
+      setHistoryPage(0);
+      searchTimer = setTimeout(() => {
+        runSessionSearch(query, { resetPage: true });
+      }, 200);
+      return;
+    }
+    store.sessionsSearching = false;
+    store.sessionsMatches = new Set();
+    store.sessionsSnippets = new Map();
+    setHistoryPage(0);
   });
   els.sessionsSearchClearBtn?.addEventListener("click", () => {
     clearTimeout(searchTimer);
+    store.sessionsSearchSeq += 1;
+    store.sessionsSearching = false;
     store.sessionsSearchQuery = "";
     store.sessionsMatches = new Set();
+    store.sessionsSnippets = new Map();
     store.sessionsPage = 0;
     if (els.sessionsSearchInput) {
       els.sessionsSearchInput.value = "";

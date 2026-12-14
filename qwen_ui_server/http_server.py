@@ -625,7 +625,30 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.controller.chat_settings.usage_report())
                 return
             if path == "/api/sessions":
-                self._send_json(200, self.controller.list_sessions())
+                raw_limit = (params.get("limit") or [""])[0].strip()
+                raw_offset = (params.get("offset") or [""])[0].strip()
+                limit_val: int | None = None
+                offset_val = 0
+                if raw_limit:
+                    if not raw_limit.isascii() or not raw_limit.isdigit():
+                        self._send_json(400, {"error": "Некорректный параметр limit"})
+                        return
+                    limit_val = int(raw_limit)
+                    if limit_val <= 0:
+                        self._send_json(400, {"error": "Параметр limit должен быть больше 0"})
+                        return
+                if raw_offset:
+                    if not raw_offset.isascii() or not raw_offset.isdigit():
+                        self._send_json(400, {"error": "Некорректный параметр offset"})
+                        return
+                    offset_val = int(raw_offset)
+                if limit_val is None and offset_val == 0:
+                    self._send_json(200, self.controller.list_sessions())
+                else:
+                    self._send_json(
+                        200,
+                        self.controller.list_sessions(limit=limit_val, offset=offset_val),
+                    )
                 return
             if path == "/api/assessment/catalog":
                 self._send_json(200, self.controller.get_assessment_catalog())
@@ -1203,7 +1226,12 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sessions/search":
-            self._send_json(*self.controller.chat_settings.search_sessions(body.get("query")))
+            self._send_json(
+                *self.controller.chat_settings.search_sessions(
+                    body.get("query"),
+                    include_snippets=bool(body.get("include_snippets")),
+                )
+            )
             return
 
         if path == "/api/sessions/organize":

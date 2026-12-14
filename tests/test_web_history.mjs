@@ -13,8 +13,15 @@ import {
 } from "../web/modules/state.js";
 import { connectSSE, resetTransportStateForTest } from "../web/modules/transport.js";
 import { handleOverlayFocusTrap, openModal, resetModalStateForTest } from "../web/modules/modals.js";
-import { filterSessions, renderSessionsModal, resetSessionCallbacksForTest } from "../web/modules/sessions.js";
-import { formatBytes } from "../web/modules/utils.js";
+import {
+  filterSessions,
+  getSessionGroupLabel,
+  historyPage,
+  renderSessionsBadge,
+  renderSessionsModal,
+  resetSessionCallbacksForTest,
+} from "../web/modules/sessions.js";
+import { formatBytes, formatHumanBytes } from "../web/modules/utils.js";
 import { renderSessionAndBudget } from "../web/modules/views.js";
 import {
   bindEvents,
@@ -24,9 +31,32 @@ import {
   handleGlobalKeydown,
   handleLoadSession,
   handleOpenSessionsModal,
+  handleRefreshSessions,
   handleSaveCurrentSession,
   handleSessionStart,
 } from "../web/modules/actions.js";
+
+function installExtraSessionElements(env) {
+  const modal = env.byId.get("sessions-modal");
+  const list = env.byId.get("sessions-list");
+  for (const el of [
+    env.registerEl("sessions-sort", "select", modal, { value: "updated" }),
+    env.registerEl("sessions-page-size", "select", modal, { value: "10" }),
+    env.registerEl("sessions-search-status", "span", modal, { hidden: true }),
+    env.registerEl("sessions-active-chip", "div", modal, { hidden: true }),
+    env.registerEl("sessions-folder-list", "datalist", modal),
+  ]) {
+    modal.insertBefore(el, list);
+  }
+  const chip = env.byId.get("sessions-active-chip");
+  env.registerEl("sessions-active-chip-label", "span", chip);
+  env.registerEl("sessions-active-chip-clear", "button", chip);
+  const bottom = env.registerEl("sessions-pagination-bottom", "div", modal, { hidden: true });
+  env.registerEl("sessions-prev-bottom", "button", bottom);
+  env.registerEl("sessions-page-label-bottom", "span", bottom);
+  env.registerEl("sessions-next-bottom", "button", bottom);
+  refreshEls();
+}
 
 describe("Session history, persistence, drawer UI, and export actions", () => {
   let domEnv;
@@ -39,6 +69,7 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     resetTransportStateForTest();
     domEnv = installMockDom();
     installWorkbenchElements(domEnv);
+    installExtraSessionElements(domEnv);
   });
 
   afterEach(() => {
@@ -261,7 +292,12 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     assert.ok(cards[0].classList.contains("is-active"));
     assert.match(cards[0].textContent, /Текущая/);
     assert.match(cards[0].textContent, /4 сообщения/);
-    assert.ok(cards[0].textContent.includes(formatBytes(2048)));
+    assert.ok(cards[0].textContent.includes(formatHumanBytes(2048)));
+    assert.ok(
+      cards[0]
+        .querySelectorAll(".session-card-meta-item")
+        .some((el) => el.title.includes(formatBytes(2048)))
+    );
     assert.match(cards[0].textContent, /Проверка JWT и куки сессии/);
     assert.equal(cards[0].querySelector(".session-open-btn").disabled, false);
 
@@ -482,10 +518,10 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
       assert.ok(calls.some((c) => c.method === "GET" && c.url === "/api/sessions"));
 
       // 3) Inline rename without window.prompt; first Escape cancels rename, second closes modal
-      const firstCard = els.sessionsList.children[0];
+      const firstCard = els.sessionsList.querySelector(".session-card");
       firstCard.querySelector(".session-rename-btn").click();
       assert.equal(promptCalled, false);
-      const renameForm = els.sessionsList.children[0].querySelector(".session-rename-form");
+      const renameForm = els.sessionsList.querySelector(".session-card").querySelector(".session-rename-form");
       assert.ok(renameForm, "Inline rename form must appear inside card");
       const renameInput = renameForm.querySelector(".session-rename-input");
       assert.equal(domEnv.doc.activeElement, renameInput);
@@ -493,11 +529,11 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
       // Escape cancels active inline rename while keeping modal open
       handleGlobalKeydown({ key: "Escape", target: renameInput, preventDefault() {} });
       assert.equal(els.sessionsModal.hidden, false);
-      assert.equal(els.sessionsList.children[0].querySelector(".session-rename-form"), null);
+      assert.equal(els.sessionsList.querySelector(".session-card").querySelector(".session-rename-form"), null);
 
       // Trigger inline rename again and submit new title
-      els.sessionsList.children[0].querySelector(".session-rename-btn").click();
-      const form2 = els.sessionsList.children[0].querySelector(".session-rename-form");
+      els.sessionsList.querySelector(".session-card").querySelector(".session-rename-btn").click();
+      const form2 = els.sessionsList.querySelector(".session-card").querySelector(".session-rename-form");
       form2.querySelector(".session-rename-input").value = "Новое имя";
       form2.dispatchEvent({ type: "submit" });
       await new Promise((r) => setTimeout(r, 10));
@@ -510,6 +546,10 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
         )
       );
       assert.equal(els.sessionActiveTitle.textContent, "Новое имя");
+      assert.equal(
+        domEnv.doc.activeElement,
+        els.sessionsList.querySelector(".session-card").querySelector(".session-rename-btn")
+      );
 
       // 4) Export .md and .json from session card + quick #chat-export-btn
       await handleExportSession("sess-2000", "md");
@@ -546,9 +586,9 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
 
       // 7) Focus trap wraps Tab within #sessions-modal and Escape closes it restoring focus
       openModal(els.sessionsModal);
-      const modalFocusables = els.sessionsModal.querySelectorAll(
-        "button:not([disabled]), input:not([disabled])"
-      );
+      const modalFocusables = els.sessionsModal
+        .querySelectorAll("button:not([disabled]), input:not([disabled])")
+        .filter((el) => !el.hidden && !el.closest("[hidden]"));
       const lastFocusable = modalFocusables[modalFocusables.length - 1];
       assert.ok(lastFocusable);
       lastFocusable.focus();
@@ -585,20 +625,335 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     assert.match(els.sessionSaveStatus.textContent, /не записывается/);
   });
 
-  it("shows ten recent chats and navigates to the next page", () => {
+  it("shows ten recent chats and navigates to the next page (top & bottom pagination)", () => {
     bindEvents();
     store.state.session.history_backend = "sqlite";
     store.state.sessions = Array.from({ length: 11 }, (_, i) => ({
       id: String(i), title: "Chat " + i, provider: "openai", pinned: false,
     }));
     openModal(els.sessionsModal);
-    assert.equal(els.sessionsList.children.length, 10);
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 10);
     assert.equal(els.sessionsNext.hidden, false);
-    els.sessionsNext.click();
-    assert.equal(els.sessionsList.children.length, 1);
+    assert.equal(els.sessionsPaginationBottom.hidden, false);
+    assert.equal(els.sessionsNextBottom.hidden, false);
+    els.sessionsNextBottom.click();
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 1);
     assert.equal(els.sessionsPrev.hidden, false);
     assert.equal(els.sessionsNext.hidden, true);
+    assert.equal(els.sessionsPrevBottom.hidden, false);
+    assert.equal(els.sessionsNextBottom.hidden, true);
     els.sessionsPrev.click();
-    assert.equal(els.sessionsList.children.length, 10);
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 10);
+  });
+
+  it("supports >999 badge cap, date grouping, sorting, page-size selector, and persistenceDisabled hiding", () => {
+    bindEvents();
+    store.state.session.history_backend = "sqlite";
+    const now = new Date();
+    const todayIso = now.toISOString();
+    const yesterdayIso = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12, 0, 0).toISOString();
+    const oldIso = new Date(now.getFullYear() - 1, 2, 10, 9, 0, 0).toISOString();
+
+    assert.equal(getSessionGroupLabel({ pinned: true, updated_at: oldIso }, now), "Закреплённые");
+    assert.equal(getSessionGroupLabel({ pinned: false, updated_at: todayIso }, now), "Сегодня");
+    assert.equal(getSessionGroupLabel({ pinned: false, updated_at: yesterdayIso }, now), "Вчера");
+    assert.match(getSessionGroupLabel({ pinned: false, updated_at: oldIso }, now), new RegExp(String(now.getFullYear() - 1)));
+
+    store.state.sessions = Array.from({ length: 1005 }, (_, i) => ({
+      id: `s-${i}`,
+      title: `Session ${i}`,
+      updated_at: i === 0 ? oldIso : i === 1 ? yesterdayIso : todayIso,
+      provider: "openai",
+      message_count: i + 1,
+      user_message_count: 1,
+      history_bytes: (1005 - i) * 512,
+      pinned: i === 50,
+    }));
+    renderSessionsBadge();
+    assert.equal(els.sessionsBadge.textContent, "999+");
+    assert.match(els.sessionsBadge.title, /1005/);
+
+    openModal(els.sessionsModal);
+    const headings = els.sessionsList.querySelectorAll(".session-group-heading").map((el) => el.textContent);
+    assert.equal(headings[0], "Закреплённые");
+    assert.ok(headings.includes("Сегодня"));
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 10);
+
+    // Page size 25
+    els.sessionsPageSize.value = "25";
+    els.sessionsPageSize.dispatchEvent({ type: "change" });
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 25);
+
+    // Sort by messages removes date group headings and orders descending
+    els.sessionsSort.value = "messages";
+    els.sessionsSort.dispatchEvent({ type: "change" });
+    assert.equal(els.sessionsList.querySelectorAll(".session-group-heading").length, 0);
+    assert.equal(els.sessionsList.querySelector(".session-card").dataset.sessionId, "s-1004");
+
+    // Sort by size puts largest first
+    els.sessionsSort.value = "size";
+    els.sessionsSort.dispatchEvent({ type: "change" });
+    assert.equal(els.sessionsList.querySelector(".session-card").dataset.sessionId, "s-0");
+
+    // Sort by oldest puts pinned first then oldest unpinned first
+    els.sessionsSort.value = "oldest";
+    els.sessionsSort.dispatchEvent({ type: "change" });
+    const oldestCards = els.sessionsList.querySelectorAll(".session-card");
+    assert.equal(oldestCards[0].dataset.sessionId, "s-50");
+    assert.equal(oldestCards[1].dataset.sessionId, "s-0");
+    assert.ok(els.sessionsList.querySelectorAll(".session-group-heading").length >= 2);
+
+    // persistenceDisabled hides all filter/sort/pagination/chip controls
+    store.sessionsPersistenceEnabled = false;
+    renderSessionsModal({ force: true });
+    assert.equal(els.sessionsFilter.hidden, true);
+    assert.equal(els.sessionsSort.hidden, true);
+    assert.equal(els.sessionsPageSize.hidden, true);
+    assert.equal(els.sessionsPrev.hidden, true);
+    assert.equal(els.sessionsNext.hidden, true);
+    assert.equal(els.sessionsPaginationBottom.hidden, true);
+    assert.equal(els.sessionsSearchInput.disabled, true);
+    assert.equal(els.sessionsEmpty.hidden, false);
+  });
+
+  it("edits folder/tags inline without prompt, populates folder datalist, and filters by clickable chips", async () => {
+    let promptCalled = false;
+    domEnv.win.prompt = () => {
+      promptCalled = true;
+      return "unexpected";
+    };
+    const organizeCalls = [];
+    let failNextOrganize = true;
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-org" }), { status: 200 });
+      }
+      if (url === "/api/sessions/organize") {
+        organizeCalls.push(body);
+        if (failNextOrganize) {
+          failNextOrganize = false;
+          return new Response(JSON.stringify({ error: "DB locked" }), { status: 500 });
+        }
+        const updated = store.state.sessions.map((s) =>
+          s.id === body.id ? { ...s, ...body } : s
+        );
+        return new Response(
+          JSON.stringify({ ok: true, sessions: updated }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    bindEvents();
+    applyState({
+      state_seq: 1,
+      session: { status: "stopped", history_backend: "sqlite" },
+      sessions: [
+        { id: "c1", title: "Alpha", folder: "Backend", tags: "api, idor", provider: "openai" },
+        { id: "c2", title: "Beta", folder: "Frontend", tags: "xss", provider: "openai" },
+      ],
+    });
+    openModal(els.sessionsModal);
+
+    // Datalist populated with unique folders
+    assert.deepEqual(
+      els.sessionsFolderList.querySelectorAll("option").map((o) => o.value),
+      ["Backend", "Frontend"]
+    );
+
+    // Click chip to filter by tag #xss
+    const tagBtn = els.sessionsList.querySelectorAll(".session-chip-tag").find((b) => b.textContent === "#xss");
+    assert.ok(tagBtn);
+    tagBtn.click();
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 1);
+    assert.equal(els.sessionsList.querySelector(".session-card").dataset.sessionId, "c2");
+    assert.equal(els.sessionsActiveChip.hidden, false);
+    assert.match(els.sessionsActiveChipLabel.textContent, /#xss/);
+
+    // Reset chip filter
+    els.sessionsActiveChipClear.click();
+    assert.equal(els.sessionsActiveChip.hidden, true);
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 2);
+
+    // Open inline organize form (no window.prompt), Escape cancels restoring focus
+    const firstCard = els.sessionsList.querySelector(".session-card");
+    firstCard.querySelector(".session-organize-btn").click();
+    assert.equal(promptCalled, false);
+    const orgForm = els.sessionsList.querySelector(".session-organize-form");
+    assert.ok(orgForm);
+    const folderInput = orgForm.querySelector(".session-folder-input");
+    assert.equal(folderInput.value, "Backend");
+    assert.equal(domEnv.doc.activeElement, folderInput);
+
+    handleGlobalKeydown({ key: "Escape", target: folderInput, preventDefault() {} });
+    assert.equal(els.sessionsModal.hidden, false);
+    assert.equal(els.sessionsList.querySelector(".session-organize-form"), null);
+
+    // Re-open, edit and submit: first attempt fails (500) -> controls stay enabled
+    els.sessionsList.querySelector(".session-card").querySelector(".session-organize-btn").click();
+    const orgForm2 = els.sessionsList.querySelector(".session-organize-form");
+    orgForm2.querySelector(".session-folder-input").value = "Auth";
+    orgForm2.querySelector(".session-tags-input").value = "jwt, oauth";
+    orgForm2.dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const retryForm = els.sessionsList.querySelector(".session-organize-form");
+    assert.ok(retryForm, "Failed organize keeps inline form open");
+    assert.equal(store.inFlight.sessionOrganize, false);
+    assert.equal(retryForm.querySelector(".session-folder-input").disabled, false);
+    assert.equal(retryForm.querySelector(".session-tags-input").disabled, false);
+    assert.equal(retryForm.querySelector(".session-organize-save-btn").disabled, false);
+    assert.equal(retryForm.querySelector(".session-organize-cancel-btn").disabled, false);
+    assert.equal(domEnv.doc.activeElement, retryForm.querySelector(".session-folder-input"));
+
+    // Retry submit succeeds -> closes form and restores focus to .session-organize-btn
+    retryForm.dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(organizeCalls.length, 2);
+    assert.deepEqual(organizeCalls[1], { id: "c1", folder: "Auth", tags: "jwt, oauth" });
+    assert.equal(els.sessionsList.querySelector(".session-organize-form"), null);
+    assert.equal(store.state.sessions[0].folder, "Auth");
+    assert.equal(
+      domEnv.doc.activeElement,
+      els.sessionsList.querySelector(".session-card").querySelector(".session-organize-btn")
+    );
+  });
+
+  it("re-enables inline rename form controls on API failure and restores focus on success", async () => {
+    let failNextRename = true;
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-ren" }), { status: 200 });
+      }
+      if (url === "/api/sessions/rename") {
+        if (failNextRename) {
+          failNextRename = false;
+          return new Response(JSON.stringify({ error: "Rename failed" }), { status: 500 });
+        }
+        const updated = store.state.sessions.map((s) =>
+          s.id === body.id ? { ...s, title: body.title } : s
+        );
+        return new Response(
+          JSON.stringify({ ok: true, sessions: updated }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    bindEvents();
+    applyState({
+      state_seq: 1,
+      session: { status: "stopped", history_backend: "sqlite" },
+      sessions: [{ id: "r1", title: "Original", provider: "openai" }],
+    });
+    openModal(els.sessionsModal);
+
+    els.sessionsList.querySelector(".session-card").querySelector(".session-rename-btn").click();
+    const form = els.sessionsList.querySelector(".session-rename-form");
+    form.querySelector(".session-rename-input").value = "Updated Title";
+    form.dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const retryForm = els.sessionsList.querySelector(".session-rename-form");
+    assert.ok(retryForm, "Failed rename keeps inline form open");
+    assert.equal(store.inFlight.sessionRename, false);
+    assert.equal(retryForm.querySelector(".session-rename-input").disabled, false);
+    assert.equal(retryForm.querySelector(".session-rename-save-btn").disabled, false);
+    assert.equal(retryForm.querySelector(".session-rename-cancel-btn").disabled, false);
+    assert.equal(domEnv.doc.activeElement, retryForm.querySelector(".session-rename-input"));
+
+    retryForm.dispatchEvent({ type: "submit" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(els.sessionsList.querySelector(".session-rename-form"), null);
+    assert.equal(store.state.sessions[0].title, "Updated Title");
+    assert.equal(
+      domEnv.doc.activeElement,
+      els.sessionsList.querySelector(".session-card").querySelector(".session-rename-btn")
+    );
+  });
+
+  it("handles non-flashing search, include_snippets XSS-safe <mark> highlights, and refresh re-search", async () => {
+    const searchCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-srch" }), { status: 200 });
+      }
+      if (url === "/api/sessions") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            persistence_enabled: true,
+            sessions: store.state.sessions,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/sessions/search") {
+        searchCalls.push(body);
+        return new Response(
+          JSON.stringify({
+            ids: ["s-match"],
+            snippets: {
+              "s-match": "Found <img src=x onerror=alert(1)> needle inside body",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    bindEvents();
+    applyState({
+      state_seq: 1,
+      session: { status: "stopped", history_backend: "sqlite" },
+      sessions: [
+        { id: "s-match", title: "Deep chat", preview: "First line", provider: "openai" },
+        { id: "s-other", title: "Other chat", preview: "Unrelated", provider: "openai" },
+      ],
+    });
+    openModal(els.sessionsModal);
+
+    els.sessionsSearchInput.value = "needle";
+    els.sessionsSearchInput.dispatchEvent({ type: "input" });
+    // Before 200ms debounce finishes: shows searching state, NOT "не найдены"
+    assert.equal(store.sessionsSearching, true);
+    assert.equal(els.sessionsSearchStatus.hidden, false);
+    assert.doesNotMatch(els.sessionsEmpty.textContent, /не найдены/);
+    assert.match(els.sessionsEmpty.textContent, /Поиск/);
+
+    await new Promise((r) => setTimeout(r, 240));
+    assert.equal(searchCalls.length, 1);
+    assert.deepEqual(searchCalls[0], { query: "needle", include_snippets: true });
+    assert.equal(store.sessionsSearching, false);
+    assert.equal(els.sessionsSearchStatus.hidden, true);
+
+    const cards = els.sessionsList.querySelectorAll(".session-card");
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].dataset.sessionId, "s-match");
+    const snippetEl = cards[0].querySelector(".session-card-snippet");
+    assert.ok(snippetEl);
+    assert.equal(snippetEl.querySelectorAll("img").length, 0);
+    const marks = snippetEl.querySelectorAll("mark");
+    assert.equal(marks.length, 1);
+    assert.equal(marks[0].textContent, "needle");
+
+    // Narrowing query keeps existing match visible without flashing empty
+    els.sessionsSearchInput.value = "needle inside";
+    els.sessionsSearchInput.dispatchEvent({ type: "input" });
+    assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 1);
+    await new Promise((r) => setTimeout(r, 240));
+    assert.equal(searchCalls.length, 2);
+
+    // Refresh sessions re-runs active search
+    await handleRefreshSessions({ quiet: true });
+    assert.equal(searchCalls.length, 3);
   });
 });

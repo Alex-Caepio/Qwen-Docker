@@ -1,10 +1,28 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { plainTurns } from "../web/modules/chat_commands.js";
-import { exportText, previewExport } from "../web/modules/chat_data.js";
+import { installMockDom, installWorkbenchElements } from "./web_dom.mjs";
+import { bindCommands, compareTurns, plainTurns } from "../web/modules/chat_commands.js";
+import { els } from "../web/modules/dom.js";
+import { initSidebarResponsiveness, resetModalStateForTest } from "../web/modules/modals.js";
+import {
+  bindChatData,
+  exportText,
+  previewExport,
+  refreshUsageIfChanged,
+  resetChatDataForTest,
+} from "../web/modules/chat_data.js";
 import { historyPage } from "../web/modules/sessions.js";
-import { normalizeSessionSummary } from "../web/modules/state.js";
+import { applyState, normalizeSessionSummary, resetStateStoreForTest, store } from "../web/modules/state.js";
+import { captureCsrfToken, resetTransportStateForTest } from "../web/modules/transport.js";
+import {
+  formatBytes,
+  formatDayDividerLabel,
+  formatHumanBytes,
+  formatMessageTimestamp,
+  formatRelativeDateTime,
+  getDayKey,
+} from "../web/modules/utils.js";
 
 test("history pagination and labels survive normalization", () => {
   const list = Array.from({ length: 14 }, (_, id) => normalizeSessionSummary({
@@ -66,7 +84,275 @@ test("text copies and comparisons only include the plain-text prefix", () => {
     { role: "assistant", id: "two", content: "Reply" },
     { role: "assistant", content: "More", tool_calls: [{}] },
     { role: "user", content: "Later" },
+    { role: "tool", name: "bash", content: "exit=0" },
+    { role: "assistant", id: "three", content: "Final answer after tools" },
   ];
   assert.deepEqual(plainTurns(messages, "user"), [{ index: 0, text: "Question", id: "one" }]);
   assert.deepEqual(plainTurns(messages, "assistant"), [{ index: 1, text: "Reply", id: "two" }]);
+  assert.deepEqual(compareTurns(messages, "assistant"), [
+    { index: 1, text: "Reply", id: "two" },
+    { index: 5, text: "Final answer after tools", id: "three" },
+  ]);
+});
+
+test("formatHumanBytes, formatRelativeDateTime, and message day/time formatters work cleanly", () => {
+  assert.equal(formatHumanBytes(0), "0 Б");
+  assert.equal(formatHumanBytes(840), "840 Б");
+  assert.equal(formatHumanBytes(2048), "2 КБ");
+  assert.equal(formatHumanBytes(12698), "12.4 КБ");
+  assert.equal(formatHumanBytes(1887437), "1.8 МБ");
+
+  const now = new Date(2026, 11, 14, 15, 30, 0);
+  const todayIso = new Date(2026, 11, 14, 9, 5, 0).toISOString();
+  const yesterdayIso = new Date(2026, 11, 13, 18, 45, 0).toISOString();
+  const olderIso = new Date(2026, 10, 5, 11, 20, 0).toISOString();
+
+  assert.match(formatRelativeDateTime(todayIso, now), /^Сегодня, /);
+  assert.match(formatRelativeDateTime(yesterdayIso, now), /^Вчера, /);
+  assert.doesNotMatch(formatRelativeDateTime(olderIso, now), /^Сегодня|^Вчера/);
+
+  assert.equal(formatMessageTimestamp("12:00:00", now), "12:00:00");
+  assert.doesNotMatch(formatMessageTimestamp(todayIso, now), /\d{2}\.\d{2}\.\d{4}/);
+  assert.match(formatMessageTimestamp(yesterdayIso, now), /^\d{2}\.\d{2}\.\d{4} /);
+  assert.equal(formatDayDividerLabel(todayIso, now), "Сегодня");
+  assert.equal(formatDayDividerLabel(yesterdayIso, now), "Вчера");
+  assert.ok(getDayKey(todayIso) !== getDayKey(yesterdayIso));
+  assert.equal(getDayKey("12:00:00"), "");
+});
+
+test("chat_data renders human DB size, refreshes usage when streaming finishes, and saves retention 0", async (t) => {
+  resetStateStoreForTest();
+  resetTransportStateForTest();
+  resetChatDataForTest();
+  const env = installMockDom();
+  installWorkbenchElements(env);
+  captureCsrfToken({ csrf_token: "csrf-usage" });
+  const sidebar = env.byId.get("sidebar");
+
+  const chatData = env.registerEl("chat-data", "details", sidebar);
+  const form = env.registerEl("chat-rates", "form", chatData);
+  const rateInputs = {};
+  for (const key of ["input", "output", "cached", "daily", "monthly"]) {
+    rateInputs[key] = env.registerEl(`rate-${key}`, "input", form, { name: key });
+  }
+  form.elements = { namedItem: (k) => rateInputs[k] };
+  for (const id of [
+    "chat-usage-model", "chat-tokens", "chat-cached", "chat-requests",
+    "chat-cost", "chat-daily", "chat-monthly", "chat-usage-note",
+    "chat-models", "chat-budget-warning", "chat-data-privacy", "chat-db-size",
+  ]) {
+    env.registerEl(id, "div", chatData);
+  }
+  const retention = env.registerEl("chat-retention", "select", chatData, { value: "7" });
+  env.registerEl("chat-clear-all", "button", chatData);
+
+  let usageCalls = 0;
+  let retentionPayload = null;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/chat/usage") {
+      usageCalls += 1;
+      return Response.json({
+        model: "gpt-4o-mini",
+        input: 100,
+        output: 250,
+        cached: 0,
+        cache_reports: 0,
+        requests: usageCalls,
+        costs: { session: 0.01, daily: 0.02, monthly: 0.05 },
+        daily: null,
+        monthly: null,
+        models: {},
+        warnings: [],
+        incomplete: false,
+        editable: true,
+        rate: { input: 0.15, output: 0.6, cached: null },
+        storage_bytes: 1887437,
+        retention: 0,
+      });
+    }
+    if (url === "/api/sessions/retention") {
+      retentionPayload = JSON.parse(init.body);
+      return Response.json({ ok: true, removed: 0 });
+    }
+    return Response.json({ ok: true });
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    resetChatDataForTest();
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    env.restore();
+  });
+
+  bindChatData();
+  chatData.open = true;
+  chatData.dispatchEvent({ type: "toggle" });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(usageCalls, 1);
+  assert.equal(env.byId.get("chat-db-size").textContent, `Файл SQLite · ${formatHumanBytes(1887437)}`);
+  assert.match(env.byId.get("chat-db-size").title, new RegExp(formatBytes(1887437)));
+
+  // refreshUsageIfChanged triggers again when streaming finishes on same message id
+  applyState({
+    state_seq: 1,
+    session: { status: "running", phase: "idle", active_session_id: "s1", flags: { provider: "openai", model: "gpt-4o-mini" } },
+    messages: [{ id: "m1", role: "assistant", content: "hi", streaming: true }],
+    sessions: [],
+  });
+  refreshUsageIfChanged();
+  await new Promise((r) => setTimeout(r, 290));
+  const callsAfterStreamingStart = usageCalls;
+  assert.ok(callsAfterStreamingStart >= 2);
+
+  store.state.messages = [{
+    id: "m1",
+    role: "assistant",
+    content: "hi there",
+    streaming: false,
+    finish_reason: "stop",
+    usage: { total_tokens: 15 },
+  }];
+  refreshUsageIfChanged();
+  await new Promise((r) => setTimeout(r, 290));
+  assert.equal(usageCalls, callsAfterStreamingStart + 1);
+
+  // Retention 0 ("Бессрочно") saves without window.confirm
+  let confirmed = false;
+  env.win.confirm = () => { confirmed = true; return true; };
+  retention.value = "0";
+  retention.dispatchEvent({ type: "change" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(confirmed, false);
+  assert.deepEqual(retentionPayload, { days: 0 });
+});
+
+test("chat_commands compares replies across tool calls with export caching and backdrop close", async (t) => {
+  resetStateStoreForTest();
+  resetTransportStateForTest();
+  const env = installMockDom();
+  installWorkbenchElements(env);
+  captureCsrfToken({ csrf_token: "csrf-cmd" });
+
+  const dialog = env.registerEl("chat-commands", "dialog");
+  dialog.open = false;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = (val) => {
+    dialog.returnValue = val;
+    dialog.open = false;
+    dialog.dispatchEvent({ type: "close" });
+  };
+  dialog.getBoundingClientRect = () => ({ left: 100, right: 500, top: 100, bottom: 400, width: 400, height: 300 });
+
+  for (const [id, tag] of [
+    ["open-commands", "button"],
+    ["commands-title", "h3"],
+    ["commands-close", "button"],
+    ["command-history", "button"],
+    ["command-cost", "button"],
+    ["command-copy", "button"],
+    ["command-compare", "button"],
+    ["font-label", "span"],
+    ["chat-size", "select"],
+    ["commands-language", "select"],
+    ["chat-copy", "section"],
+    ["copy-label", "span"],
+    ["copy-turn", "select"],
+    ["copy-text", "textarea"],
+    ["copy-note", "p"],
+    ["copy-submit", "button"],
+    ["chat-compare", "section"],
+    ["compare-note", "p"],
+    ["compare-session-a", "select"],
+    ["compare-turn-a", "select"],
+    ["compare-answer-a", "pre"],
+    ["compare-session-b", "select"],
+    ["compare-turn-b", "select"],
+    ["compare-answer-b", "pre"],
+    ["command-status", "p"],
+    ["export-heading", "h3"],
+    ["export-close", "button"],
+    ["export-confirm", "button"],
+  ]) {
+    env.registerEl(id, tag, dialog);
+  }
+  env.byId.get("chat-size").value = "14";
+  env.byId.get("commands-language").value = "ru";
+
+  const exportCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/sessions/export") {
+      const body = JSON.parse(init.body);
+      exportCalls.push(body.id);
+      return Response.json({
+        messages: [
+          { role: "user", content: "Scan" },
+          { role: "assistant", content: "", tool_calls: [{ function: { name: "bash" } }] },
+          { role: "tool", name: "bash", content: "exit=0" },
+          { role: "assistant", content: `Final result for ${body.id}` },
+        ],
+      });
+    }
+    return Response.json({ ok: true });
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    env.restore();
+  });
+
+  store.state.session.history_backend = "sqlite";
+  store.state.sessions = [
+    { id: "s1", title: "Session One", model: "gpt-4o" },
+    { id: "s2", title: "Session Two", model: "qwen4" },
+  ];
+
+  bindCommands(() => {}, async () => {});
+  env.byId.get("open-commands").click();
+  assert.equal(dialog.open, true);
+
+  env.byId.get("command-compare").click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(exportCalls, ["s1", "s2"]);
+  assert.equal(env.byId.get("compare-answer-a").textContent, "Final result for s1");
+  assert.equal(env.byId.get("compare-answer-b").textContent, "Final result for s2");
+
+  // Switch side B to s1: served from cache without extra fetch
+  env.byId.get("compare-session-b").value = "s1";
+  env.byId.get("compare-session-b").onchange();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(exportCalls, ["s1", "s2"]);
+  assert.equal(env.byId.get("compare-answer-b").textContent, "Final result for s1");
+
+  // Backdrop click closes dialog
+  dialog.dispatchEvent({ type: "pointerdown", target: dialog, clientX: 10, clientY: 10 });
+  dialog.dispatchEvent({ type: "click", target: dialog, clientX: 10, clientY: 10 });
+  assert.equal(dialog.open, false);
+
+  // #command-cost honors 960px mobile breakpoint (opens sidebar so it is not inert before focusing #chat-data)
+  env.win.matchMedia = (q) => ({
+    matches: q === "(max-width: 960px)",
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  initSidebarResponsiveness();
+  assert.equal(els.sidebar.inert, true);
+  const chatDataEl = env.registerEl("chat-data", "details", els.sidebar);
+  chatDataEl.open = false;
+  chatDataEl.scrollIntoView = () => {};
+  const chatDataSummary = env.doc.createElement("summary");
+  chatDataEl.appendChild(chatDataSummary);
+
+  env.byId.get("open-commands").click();
+  assert.equal(dialog.open, true);
+  env.byId.get("command-cost").click();
+  assert.equal(dialog.open, false);
+  assert.equal(els.sidebar.classList.contains("is-open"), true);
+  assert.equal(els.sidebar.inert, false);
+  assert.equal(chatDataEl.open, true);
+  assert.equal(env.doc.activeElement, chatDataSummary);
 });

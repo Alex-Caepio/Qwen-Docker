@@ -61,12 +61,20 @@ export const store = {
   browserUserDismissedKey: "",
 
   sessionsPage: 0,
+  sessionsPageSize: 10,
   sessionsFilter: "recent",
+  sessionsSort: "updated",
+  sessionsActiveChip: null,
   sessionsMatches: new Set(),
+  sessionsSnippets: new Map(),
+  sessionsSearching: false,
   sessionsSearchQuery: "",
+  sessionsSearchSeq: 0,
   sessionsRenamingId: "",
+  sessionsOrganizingId: "",
   sessionsPersistenceEnabled: true,
   sessionsFetchSeq: 0,
+  messagesVisibleLimit: 100,
   composerFiles: [],
 
   toolOpenState: new Map(),
@@ -92,6 +100,7 @@ export const store = {
     sessionSave: false,
     sessionLoad: false,
     sessionRename: false,
+    sessionOrganize: false,
     sessionDelete: false,
     sessionExport: false,
   },
@@ -193,12 +202,20 @@ export function resetStateStoreForTest() {
   store.browserAutoOpenedKey = "";
   store.browserUserDismissedKey = "";
   store.sessionsPage = 0;
+  store.sessionsPageSize = 10;
   store.sessionsFilter = "recent";
+  store.sessionsSort = "updated";
+  store.sessionsActiveChip = null;
   store.sessionsMatches = new Set();
+  store.sessionsSnippets = new Map();
+  store.sessionsSearching = false;
   store.sessionsSearchQuery = "";
+  store.sessionsSearchSeq = 0;
   store.sessionsRenamingId = "";
+  store.sessionsOrganizingId = "";
   store.sessionsPersistenceEnabled = true;
   store.sessionsFetchSeq = 0;
+  store.messagesVisibleLimit = 100;
   for (const key of Object.keys(store.inFlight)) {
     store.inFlight[key] = false;
   }
@@ -475,9 +492,12 @@ function rebuildLogSourcesFromLogs(logs) {
 export function updateActiveSessionId(id) {
   const previous = store.state.session.active_session_id;
   store.state.session.active_session_id = id;
-  if (previous && previous !== id && store.composerFiles.length) {
-    store.composerFiles = [];
-    callbacks.onRenderComposer();
+  if (previous && previous !== id) {
+    store.messagesVisibleLimit = 100;
+    if (store.composerFiles.length) {
+      store.composerFiles = [];
+      callbacks.onRenderComposer();
+    }
   }
 }
 
@@ -618,9 +638,11 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
     store.composerFiles = [];
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
+    store.messagesVisibleLimit = 100;
   }
   if (switchedSession) {
     store.sessionsRenamingId = "";
+    store.sessionsOrganizingId = "";
   }
 
   const preservedStreams = switchedSession
