@@ -21,8 +21,11 @@ import {
 import {
   cancelFrame,
   copyText,
+  formatDateTime,
+  formatDayDividerLabel,
+  formatMessageTimestamp,
   formatRuPlural,
-  formatTimestamp,
+  getDayKey,
   getToolCategory,
   parseArguments,
   scheduleFrame,
@@ -72,29 +75,16 @@ const HAS_PLAIN_TEXT_SPECIAL_RE = /[\\`*_\[\]~<>]/;
 function hashTextSampled(text) {
   const s = String(text ?? "");
   const len = s.length;
-  let h = 2166136261 >>> 0;
-  if (len <= 4096) {
-    for (let i = 0; i < len; i += 1) {
-      h ^= s.charCodeAt(i);
-      h = Math.imul(h, 16777619) >>> 0;
-    }
-    return `${len}:${h.toString(36)}`;
+  let h1 = 2166136261 >>> 0;
+  let h2 = 33554467 >>> 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = s.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 16777619) >>> 0;
+    h2 ^= code + (i & 0xff);
+    h2 = Math.imul(h2, 16777619) >>> 0;
   }
-  for (let i = 0; i < 1024; i += 1) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  const midEnd = len - 1024;
-  const step = Math.max(1, Math.floor((midEnd - 1024) / 1024));
-  for (let i = 1024; i < midEnd; i += step) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  for (let i = midEnd; i < len; i += 1) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return `${len}:${h.toString(36)}`;
+  return `${len}:${h1.toString(36)}:${h2.toString(36)}`;
 }
 
 function fastValueKey(val, depth = 0) {
@@ -864,7 +854,7 @@ function updateAssistantCardNode(
 
   if (!bodyOnly) {
     const metaParts = [];
-    const tsText = formatTimestamp(msg.ts);
+    const tsText = formatMessageTimestamp(msg.ts);
     if (tsText) metaParts.push(tsText);
     if (!isStreaming && msg.usage && typeof msg.usage === "object") {
       const total = Number(msg.usage.total_tokens);
@@ -881,6 +871,7 @@ function updateAssistantCardNode(
       metaParts.push("сокращено");
     }
     entry.meta.textContent = metaParts.join(" • ");
+    if (msg.ts && getDayKey(msg.ts)) entry.meta.title = formatDateTime(msg.ts);
     renderAssistantToolCalls(entry.toolCallsContainer, msg.tool_calls);
   }
 
@@ -941,7 +932,8 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
 
     const meta = document.createElement("div");
     meta.className = "msg-meta";
-    meta.textContent = `Вы • ${formatTimestamp(msg.ts)}`;
+    meta.textContent = `Вы • ${formatMessageTimestamp(msg.ts)}`;
+    if (msg.ts && getDayKey(msg.ts)) meta.title = formatDateTime(msg.ts);
     row.append(bubble, meta);
     return { node: row };
   }
@@ -955,7 +947,8 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
     title.textContent = "Ошибка выполнения";
     const ts = document.createElement("span");
     ts.className = "mono";
-    ts.textContent = formatTimestamp(msg.ts);
+    ts.textContent = formatMessageTimestamp(msg.ts);
+    if (msg.ts && getDayKey(msg.ts)) ts.title = formatDateTime(msg.ts);
     head.append(title, ts);
 
     const body = document.createElement("pre");
@@ -1085,7 +1078,8 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
     if (msg.ts) {
       const tsEl = document.createElement("span");
       tsEl.className = "msg-meta mono";
-      tsEl.textContent = formatTimestamp(msg.ts);
+      tsEl.textContent = formatMessageTimestamp(msg.ts);
+      if (getDayKey(msg.ts)) tsEl.title = formatDateTime(msg.ts);
       rightGroup.appendChild(tsEl);
     }
 
@@ -1327,7 +1321,16 @@ export function flushStreamingUpdates() {
       if (existing && existing.node.isConnected) {
         existing.node.replaceWith(entry.node);
       } else {
-        const anchor = els.messagesList.children[idx] || null;
+        let anchor = null;
+        for (let j = idx + 1; j < store.state.messages.length; j += 1) {
+          const nextMsg = store.state.messages[j];
+          const nextId = nextMsg?.id != null && nextMsg.id !== "" ? String(nextMsg.id) : `idx_${j}`;
+          const nextEntry = store.renderedMessageCache.get(nextId);
+          if (nextEntry?.node && nextEntry.node.parentNode === els.messagesList) {
+            anchor = nextEntry.node;
+            break;
+          }
+        }
         els.messagesList.insertBefore(entry.node, anchor);
       }
       entry.fp = fp;
@@ -1515,9 +1518,84 @@ export function renderPreFlightReadiness() {
   }
 }
 
+let suppressNextAutoScroll = false;
+let windowBannerState = null;
+const dayDividerCache = new Map();
+
+function getOrCreateWindowBanner(visibleCount, totalCount) {
+  if (!windowBannerState) {
+    const node = document.createElement("div");
+    node.className = "msg-history-banner";
+    node.setAttribute("role", "status");
+
+    const textEl = document.createElement("span");
+    textEl.className = "msg-history-banner-text";
+
+    const actions = document.createElement("div");
+    actions.className = "msg-history-banner-actions";
+
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs msg-window-more-btn";
+    moreBtn.textContent = "Показать ещё 100";
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = "btn btn-ghost btn-xs msg-window-all-btn";
+    allBtn.textContent = "Показать все";
+
+    const expandBy = (nextLimit) => {
+      const scrollEl = els.chatScroll;
+      const prevHeight = scrollEl ? scrollEl.scrollHeight : 0;
+      const prevTop = scrollEl ? scrollEl.scrollTop : 0;
+      store.messagesVisibleLimit = nextLimit;
+      suppressNextAutoScroll = true;
+      renderMessages();
+      if (scrollEl) {
+        const delta = scrollEl.scrollHeight - prevHeight;
+        if (delta > 0) scrollEl.scrollTop = prevTop + delta;
+      }
+      updateJumpToBottomVisibility();
+    };
+
+    moreBtn.addEventListener("click", () => {
+      const total = store.state.messages.length;
+      const curLimit = Math.max(100, Number(store.messagesVisibleLimit) || 100);
+      expandBy(Math.min(total, curLimit + 100));
+    });
+    allBtn.addEventListener("click", () => {
+      expandBy(store.state.messages.length);
+    });
+
+    actions.append(moreBtn, allBtn);
+    node.append(textEl, actions);
+    windowBannerState = { node, textEl, moreBtn, allBtn };
+  }
+  windowBannerState.textEl.textContent = `Показаны последние ${visibleCount} из ${totalCount} сообщений`;
+  return windowBannerState.node;
+}
+
+function getOrCreateDayDivider(key, ts) {
+  let entry = dayDividerCache.get(key);
+  if (!entry) {
+    const node = document.createElement("div");
+    node.className = "msg-day-divider";
+    node.setAttribute("role", "separator");
+    const pill = document.createElement("span");
+    pill.className = "msg-day-divider-pill";
+    node.appendChild(pill);
+    entry = { node, pill };
+    dayDividerCache.set(key, entry);
+  }
+  entry.pill.textContent = formatDayDividerLabel(ts);
+  return entry.node;
+}
+
 export function renderMessages() {
   const msgs = store.state.messages;
   const hasMessages = msgs.length > 0;
+  const suppressScroll = suppressNextAutoScroll;
+  suppressNextAutoScroll = false;
 
   if (els.messagesList) {
     els.messagesList.setAttribute(
@@ -1575,6 +1653,7 @@ export function renderMessages() {
       els.messagesList.replaceChildren();
       store.renderedMessageCache.clear();
     }
+    dayDividerCache.clear();
     store.toolOpenState.clear();
     store.thinkingOpenState.clear();
     updateJumpToBottomVisibility();
@@ -1582,14 +1661,18 @@ export function renderMessages() {
   }
 
   const wasNearBottom = isScrolledNearBottom(els.chatScroll);
+  const visibleLimit = Math.max(100, Number(store.messagesVisibleLimit) || 100);
+  const startIdx = msgs.length > 120 ? Math.max(0, msgs.length - visibleLimit) : 0;
   const seenIds = new Set();
+  const usedDividerKeys = new Set();
   const lastAssistantIdx = findLastAssistantIndex(msgs);
   let changedOrAdded = false;
 
-  // Remove deleted entries first so positional insertion aligns cleanly by index
-  const activeIds = new Set(
-    msgs.map((msg, index) => (msg.id != null && msg.id !== "" ? String(msg.id) : `idx_${index}`))
-  );
+  const activeIds = new Set();
+  for (let index = startIdx; index < msgs.length; index += 1) {
+    const msg = msgs[index];
+    activeIds.add(msg.id != null && msg.id !== "" ? String(msg.id) : `idx_${index}`);
+  }
   for (const [id, entry] of store.renderedMessageCache.entries()) {
     if (!activeIds.has(id)) {
       if (entry.node.isConnected) entry.node.remove();
@@ -1597,9 +1680,26 @@ export function renderMessages() {
     }
   }
 
-  msgs.forEach((msg, index) => {
+  const desiredNodes = [];
+  if (startIdx > 0) {
+    desiredNodes.push(getOrCreateWindowBanner(msgs.length - startIdx, msgs.length));
+  }
+
+  let prevDayKey = "";
+  for (let index = startIdx; index < msgs.length; index += 1) {
+    const msg = msgs[index];
     const id = msg.id != null && msg.id !== "" ? String(msg.id) : `idx_${index}`;
     seenIds.add(id);
+
+    const dayKey = getDayKey(msg.ts);
+    if (prevDayKey && dayKey && prevDayKey !== dayKey) {
+      const dividerKey = `${prevDayKey}->${dayKey}`;
+      usedDividerKeys.add(dividerKey);
+      desiredNodes.push(getOrCreateDayDivider(dividerKey, msg.ts));
+    }
+    if (dayKey) {
+      prevDayKey = dayKey;
+    }
 
     const role = msg.role || "assistant";
     const isLastAssistant = role === "assistant" && index === lastAssistantIdx;
@@ -1643,9 +1743,6 @@ export function renderMessages() {
           entry.msgRef = msg;
           if (existing && existing.node.isConnected) {
             existing.node.replaceWith(entry.node);
-          } else {
-            const anchor = els.messagesList.children[index] || null;
-            els.messagesList.insertBefore(entry.node, anchor);
           }
           store.renderedMessageCache.set(id, entry);
           entryNode = entry.node;
@@ -1656,12 +1753,10 @@ export function renderMessages() {
       }
     }
 
-    // Reconcile DOM order by index
-    if (entryNode && els.messagesList.children[index] !== entryNode) {
-      const anchor = els.messagesList.children[index] || null;
-      els.messagesList.insertBefore(entryNode, anchor);
+    if (entryNode) {
+      desiredNodes.push(entryNode);
     }
-  });
+  }
 
   for (const [id, entry] of store.renderedMessageCache.entries()) {
     if (!seenIds.has(id)) {
@@ -1669,14 +1764,34 @@ export function renderMessages() {
       store.renderedMessageCache.delete(id);
     }
   }
+  for (const [key, entry] of dayDividerCache.entries()) {
+    if (!usedDividerKeys.has(key)) {
+      if (entry.node.isConnected) entry.node.remove();
+      dayDividerCache.delete(key);
+    }
+  }
 
-  while (els.messagesList && els.messagesList.children.length > msgs.length) {
-    els.messagesList.lastElementChild?.remove();
+  if (els.messagesList) {
+    const desiredSet = new Set(desiredNodes);
+    for (const child of Array.from(els.messagesList.children || [])) {
+      if (!desiredSet.has(child)) {
+        child.remove();
+      }
+    }
+    desiredNodes.forEach((node, pos) => {
+      if (els.messagesList.children[pos] !== node) {
+        const anchor = els.messagesList.children[pos] || null;
+        els.messagesList.insertBefore(node, anchor);
+      }
+    });
+    while (els.messagesList.children.length > desiredNodes.length) {
+      els.messagesList.lastElementChild?.remove();
+    }
   }
 
   syncMessageActionButtons();
 
-  if (changedOrAdded && wasNearBottom) {
+  if (!suppressScroll && changedOrAdded && wasNearBottom) {
     scrollChatToBottom();
   } else {
     updateJumpToBottomVisibility();

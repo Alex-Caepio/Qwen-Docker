@@ -1885,6 +1885,84 @@ describe("messages.js", () => {
     assert.equal(els.messagesList.children[2].querySelector(".msg-retry-btn").disabled, true);
     assert.equal(els.messagesList.children[3].querySelector(".msg-continue-btn").disabled, true);
   });
+
+  it("windows long chats (>120 messages), renders day dividers & date-aware timestamps, and detects long middle edits", () => {
+    // 1. <= 120 messages render all immediately without window banner, with day dividers across days
+    const day1 = new Date(2026, 10, 10, 14, 0, 0).toISOString();
+    const day2 = new Date(2026, 10, 11, 9, 30, 0).toISOString();
+    store.state.messages = [
+      { id: "d1", role: "user", content: "Day one question", ts: day1 },
+      { id: "d2", role: "assistant", content: "Day two reply", ts: day2, streaming: false },
+    ];
+    renderMessages();
+    assert.equal(els.messagesList.querySelector(".msg-history-banner"), null);
+    const dividers = els.messagesList.querySelectorAll(".msg-day-divider");
+    assert.equal(dividers.length, 1);
+    assert.match(els.messagesList.children[0].textContent, /\d{2}\.\d{2}\.\d{4}/);
+
+    // 2. Editing the middle of a >4 KiB message still updates DOM
+    const prefix = "A".repeat(2000);
+    const suffix = "Z".repeat(2000);
+    store.state.messages = [
+      { id: "long-1", role: "assistant", content: `${prefix}OLD_MID${suffix}`, streaming: false },
+    ];
+    renderMessages();
+    assert.ok(els.messagesList.children[0].textContent.includes("OLD_MID"));
+    store.state.messages = [
+      { id: "long-1", role: "assistant", content: `${prefix}NEW_MID${suffix}`, streaming: false },
+    ];
+    renderMessages();
+    assert.ok(els.messagesList.children[0].textContent.includes("NEW_MID"));
+
+    // 3. >120 messages window to latest 100 with "Показать ещё 100" / "Показать все" and reset on session switch
+    store.state.session.active_session_id = "sess-long-1";
+    store.state.messages = Array.from({ length: 135 }, (_, i) => ({
+      id: `m-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `Turn ${i}`,
+      streaming: false,
+    }));
+    renderMessages();
+    const banner = els.messagesList.querySelector(".msg-history-banner");
+    assert.ok(banner);
+    assert.match(banner.textContent, /Показаны последние 100 из 135 сообщений/);
+    assert.equal(els.messagesList.querySelectorAll(".msg-row").length, 100);
+    assert.equal(els.messagesList.querySelector(".msg-row").dataset.msgId, "m-35");
+
+    banner.querySelector(".msg-window-more-btn").click();
+    assert.equal(els.messagesList.querySelector(".msg-history-banner"), null);
+    assert.equal(els.messagesList.querySelectorAll(".msg-row").length, 135);
+
+    // Reset back to 240 messages and verify "Показать ещё 100" increments by 100, then "Показать все" shows all
+    store.messagesVisibleLimit = 100;
+    store.state.messages = Array.from({ length: 240 }, (_, i) => ({
+      id: `n-${i}`,
+      role: "user",
+      content: `Msg ${i}`,
+    }));
+    renderMessages();
+    assert.equal(els.messagesList.querySelectorAll(".msg-row").length, 100);
+    els.messagesList.querySelector(".msg-window-more-btn").click();
+    assert.equal(els.messagesList.querySelectorAll(".msg-row").length, 200);
+    assert.match(els.messagesList.querySelector(".msg-history-banner").textContent, /Показаны последние 200 из 240/);
+    els.messagesList.querySelector(".msg-window-all-btn").click();
+    assert.equal(els.messagesList.querySelectorAll(".msg-row").length, 240);
+    assert.equal(els.messagesList.querySelector(".msg-history-banner"), null);
+
+    // Switching session via applyState resets messagesVisibleLimit back to 100
+    registerStateCallbacks({ onRenderAll: renderMessages, onRenderMessages: renderMessages });
+    applyState({
+      state_seq: 99,
+      session: { status: "stopped", active_session_id: "sess-long-2" },
+      messages: Array.from({ length: 150 }, (_, i) => ({
+        id: `p-${i}`,
+        role: "user",
+        content: `Other ${i}`,
+      })),
+    });
+    assert.equal(store.messagesVisibleLimit, 100);
+    assert.equal(els.messagesList.querySelectorAll(".msg-row").length, 100);
+  });
 });
 
 describe("modals.js", () => {

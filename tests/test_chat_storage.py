@@ -329,3 +329,329 @@ def test_sqlite_uses_only_redacted_chat_text_and_metadata(tmp_path):
     code, data = ctrl.export_session(sid)
     assert code == 200
     assert marker not in str(data) and "hello" in data["markdown"]
+
+
+def test_unlimited_sessions_pins_branching_and_cache_skip(tmp_path, monkeypatch):
+    from io import BytesIO
+    import json
+    from types import SimpleNamespace
+    from qwen_ui_server.http_server import QwenUIHandler
+
+    path = tmp_path / "unlimited.db"
+    ctrl = make_chat(path)
+    for i in range(106):
+        sid = f"unlim_{i:05d}"
+        ctrl._history.put(
+            {
+                "id": sid,
+                "title": f"Unlimited {i}",
+                "updated_at": f"2026-12-01T{i // 60:02d}:{i % 60:02d}:00.000Z",
+                "messages": [{"id": f"m{i}", "role": "user", "content": f"msg {i}"}],
+            },
+            (),
+        )
+    # Pin > 100 sessions (exceeds old 99-pin limit)
+    for i in range(102):
+        assert ctrl.chat_settings.organize_session({"id": f"unlim_{i:05d}", "pinned": True})[0] == 200
+
+    ctrl._messages = [
+        {"id": "u1", "role": "user", "content": "Branch source"},
+        {"id": "a1", "role": "assistant", "content": "Reply"},
+    ]
+    active_sid = ctrl._active_session_id
+    assert ctrl.save_current_session("Active beyond 100")[0] == 200
+    # Branching works even with > 100 saved sessions
+    st_branch, branch_res = ctrl.chat_settings.branch_text(
+        {"id": active_sid, "index": 0, "message_id": "u1", "text": "Branched copy"}
+    )
+    assert st_branch == 200
+    assert branch_res["id"] != active_sid
+
+    listed = ctrl.list_sessions()
+    assert len(listed["sessions"]) == 108
+    pinned_count = sum(1 for s in listed["sessions"] if s.get("pinned"))
+    assert pinned_count == 102
+
+    # Unchanged DB revision skips full summaries() reload in list_sessions()
+    orig_summaries = ctrl._history.summaries
+    calls = {"n": 0}
+
+    def counted_summaries():
+        calls["n"] += 1
+        return orig_summaries()
+
+    monkeypatch.setattr(ctrl._history, "summaries", counted_summaries)
+    assert len(ctrl.list_sessions()["sessions"]) == 108
+    assert calls["n"] == 0
+
+    # HTTP GET /api/sessions supports optional limit/offset while remaining backward compatible
+    def get_req(query_str=""):
+        target = f"/api/sessions{query_str}"
+        head = (
+            f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{ctrl.port}\r\n"
+            f"X-Qwen-Token: {ctrl.token}\r\nConnection: close\r\n\r\n"
+        )
+        response = BytesIO()
+        handler = QwenUIHandler.__new__(QwenUIHandler)
+        handler.server = SimpleNamespace(controller=ctrl, server_port=ctrl.port)
+        handler.client_address = ("127.0.0.1", 1)
+        handler.rfile = BytesIO(head.encode())
+        handler.wfile = response
+        handler.handle_one_request()
+        header, payload = response.getvalue().split(b"\r\n\r\n", 1)
+        return int(header.split()[1]), json.loads(payload)
+
+    st_all, body_all = get_req()
+    assert st_all == 200 and len(body_all["sessions"]) == 108
+    assert "total" not in body_all
+
+    st_page, body_page = get_req("?limit=10&offset=5")
+    assert st_page == 200
+    assert len(body_page["sessions"]) == 10
+    assert body_page["total"] == 108
+    assert body_page["limit"] == 10 and body_page["offset"] == 5
+    assert body_page["sessions"] == body_all["sessions"][5:15]
+    assert get_req("?limit=0")[0] == 400
+    assert get_req("?offset=bad")[0] == 400
+
+
+def test_retention_utc_z_vs_offset_cutoff_and_clear_vacuum(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    path = tmp_path / "retention.sqlite3"
+    ctrl = make_chat(path)
+    now = datetime.now(timezone.utc)
+
+    # Just inside 7-day retention window with different ISO formats (Z, +00:00, -05:00)
+    keep_z = (now - timedelta(days=6, hours=23)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    keep_off = (now - timedelta(days=6, hours=22)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    keep_tz = (now - timedelta(days=6, hours=21)).astimezone(timezone(timedelta(hours=-5))).isoformat()
+
+    # Just outside 7-day retention window with Z, +00:00 (no micros), and +05:00
+    drop_z = (now - timedelta(days=7, minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    drop_off = (now - timedelta(days=7, minutes=10)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    drop_tz = (now - timedelta(days=7, minutes=15)).astimezone(timezone(timedelta(hours=5))).isoformat()
+
+    # Pinned old session must survive even with old +00:00 timestamp
+    pinned_old = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+    ctrl._messages = [{"id": "a1", "role": "user", "content": "Active"}]
+    assert ctrl.save_current_session("Active")[0] == 200
+    for sid, ts in (
+        ("keep_z001", keep_z),
+        ("keep_off1", keep_off),
+        ("keep_tz01", keep_tz),
+        ("drop_z001", drop_z),
+        ("drop_off1", drop_off),
+        ("drop_tz01", drop_tz),
+        ("pin_old01", pinned_old),
+    ):
+        ctrl._history.put({"id": sid, "updated_at": ts, "messages": [{"role": "user", "content": "x" * 2048}]}, ())
+    assert ctrl.chat_settings.organize_session({"id": "pin_old01", "pinned": True})[0] == 200
+
+    status, res = ctrl.chat_settings.set_retention(7)
+    assert status == 200 and res["removed"] == 3
+    surviving = {s["id"] for s in ctrl.list_sessions()["sessions"]}
+    assert surviving == {ctrl._active_session_id, "keep_z001", "keep_off1", "keep_tz01", "pin_old01"}
+
+    # Add substantial data and verify clear_chat_history() VACUUMs so file size shrinks
+    for i in range(25):
+        ctrl._history.put(
+            {"id": f"bulk_{i:04d}", "messages": [{"role": "user", "content": f"bulk-{i}-" + ("Z" * 8000)}]},
+            (),
+        )
+    size_before = path.stat().st_size
+    assert size_before > 100_000
+    assert ctrl.chat_settings.clear_chat_history(True)[0] == 200
+    size_after = path.stat().st_size
+    assert size_after < size_before
+
+
+def test_search_snippets_default_compat_ordering_cap_and_redaction(tmp_path):
+    from io import BytesIO
+    import json
+    from types import SimpleNamespace
+    from qwen_ui_server.http_server import QwenUIHandler
+
+    ctrl = make_chat(tmp_path / "search.db")
+    secret_val = "sk-snippet-secret-must-not-leak"
+    ctrl._retired_secrets.append(secret_val)
+
+    long_prefix = "Introductory words " * 15
+    long_suffix = " trailing context words" * 15
+    # Create 155 matching sessions ordered chronologically to verify ordering + 150 snippet cap
+    for i in range(155):
+        sid = f"srch_{i:04d}"
+        content = f"{long_prefix} NeedleToken_{i} with {secret_val} {long_suffix}"
+        ctrl._history.put(
+            {
+                "id": sid,
+                "updated_at": f"2026-12-01T{i // 60:02d}:{i % 60:02d}:00.000Z",
+                "messages": [
+                    {"role": "user", "content": f"Header\n\n{content}"},
+                    {"role": "assistant", "content": "Ack"},
+                ],
+            },
+            (secret_val,),
+        )
+
+    def post_search(payload):
+        raw = json.dumps(payload).encode()
+        head = (
+            f"POST /api/sessions/search HTTP/1.1\r\nHost: 127.0.0.1:{ctrl.port}\r\n"
+            f"X-Qwen-Token: {ctrl.token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+        )
+        response = BytesIO()
+        handler = QwenUIHandler.__new__(QwenUIHandler)
+        handler.server = SimpleNamespace(controller=ctrl, server_port=ctrl.port)
+        handler.client_address = ("127.0.0.1", 1)
+        handler.rfile = BytesIO(head.encode() + raw)
+        handler.wfile = response
+        handler.handle_one_request()
+        header, body_bytes = response.getvalue().split(b"\r\n\r\n", 1)
+        return int(header.split()[1]), json.loads(body_bytes)
+
+    # Default search (without include_snippets) returns exact {"ids": [...]} shape
+    st_plain, res_plain = post_search({"query": "needletoken_"})
+    assert st_plain == 200
+    assert set(res_plain.keys()) == {"ids"}
+    assert len(res_plain["ids"]) == 155
+    assert res_plain["ids"][0] == "srch_0154"
+    assert res_plain["ids"][-1] == "srch_0000"
+
+    # With include_snippets=True returns ids + snippets for top 150 most recent matches
+    st_snip, res_snip = post_search({"query": "needletoken_", "include_snippets": True})
+    assert st_snip == 200
+    assert res_snip["ids"] == res_plain["ids"]
+    snippets = res_snip["snippets"]
+    assert len(snippets) == 150
+    assert "srch_0154" in snippets
+    assert "srch_0005" in snippets
+    assert "srch_0000" not in snippets
+
+    sample = snippets["srch_0154"]
+    assert "\n" not in sample
+    assert len(sample) <= 155
+    assert "NeedleToken_154" in sample  # preserves original case
+    assert secret_val not in sample
+
+    # Secret itself is not matched and never leaks
+    st_sec, res_sec = post_search({"query": secret_val, "include_snippets": True})
+    assert st_sec == 200
+    assert res_sec == {"ids": [], "snippets": {}}
+
+
+def test_sqlite_usage_cache_hit_and_invalidation(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    import threading
+    from qwen_ui_server.constants import now_utc_iso
+
+    path = tmp_path / "usage_cache.db"
+    ctrl = make_chat(path)
+    today = now_utc_iso()[:10]
+    ctrl._history.put(
+        {
+            "id": "u_sess_01",
+            "flags": {"provider": "openai", "model": "gpt-4o-mini"},
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "usage_date": today,
+                    "usage_model": "openai/gpt-4o-mini",
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                }
+            ],
+        },
+        (),
+    )
+
+    # First read populates cache
+    prior1, settings1 = ctrl._history.usage(ctrl._active_session_id)
+    assert len(prior1) == 1 and prior1[0]["input"] == 100
+
+    # Subsequent reads hit cache without parsing JSON or querying SQLite
+    orig_loads = json.loads
+    loads_calls = {"n": 0}
+
+    def tracked_loads(*args, **kwargs):
+        loads_calls["n"] += 1
+        return orig_loads(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(json, "loads", tracked_loads)
+        prior2, settings2 = ctrl._history.usage(ctrl._active_session_id)
+        assert prior2 == prior1 and settings2 == settings1
+        assert loads_calls["n"] == 0
+
+    # Invalidate on put()
+    ctrl._history.put(
+        {
+            "id": "u_sess_02",
+            "flags": {"provider": "openai", "model": "gpt-4o-mini"},
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": "hi2",
+                    "usage_date": today,
+                    "usage_model": "openai/gpt-4o-mini",
+                    "usage": {"prompt_tokens": 250, "completion_tokens": 25},
+                }
+            ],
+        },
+        (),
+    )
+    prior3, _ = ctrl._history.usage(ctrl._active_session_id)
+    assert sum(r["input"] for r in prior3) == 350
+
+    # Invalidate on save_rates()
+    ctrl._history.save_rates("openai/gpt-4o-mini", {"input": 1.0, "output": 2.0, "cached": None, "daily": 10, "monthly": 50})
+    _, settings3 = ctrl._history.usage(ctrl._active_session_id)
+    assert settings3["daily"] == 10 and "openai/gpt-4o-mini" in settings3["rates"]
+
+    # Invalidate on external direct sqlite3 update (even same-length JSON within same ms)
+    new_usage_json = json.dumps(
+        [{"model": "openai/gpt-4o-mini", "day": today, "requests": 1, "missing": 0, "input": 999, "output": 50, "cached": 0, "cache_reports": 0}],
+        separators=(",", ":"),
+    )
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE sessions SET usage = ? WHERE id = ?", (new_usage_json, "u_sess_01"))
+    prior4, _ = ctrl._history.usage(ctrl._active_session_id)
+    assert sum(r["input"] for r in prior4) == 999 + 250
+
+    # Invalidate on delete()
+    assert ctrl._history.delete("u_sess_02") is True
+    prior5, _ = ctrl._history.usage(ctrl._active_session_id)
+    assert sum(r["input"] for r in prior5) == 999
+
+    # Concurrent put/usage reads stay safe and consistent
+    errors = []
+
+    def reader():
+        try:
+            for _ in range(25):
+                p, _ = ctrl._history.usage(ctrl._active_session_id)
+                assert isinstance(p, list)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def writer():
+        try:
+            for i in range(10):
+                ctrl._history.put({"id": f"conc_{i:04d}", "messages": []}, ())
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader), threading.Thread(target=writer), threading.Thread(target=reader)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert not errors
+
+    # Invalidate on clear_history()
+    ctrl._history.clear_history()
+    prior6, _ = ctrl._history.usage(ctrl._active_session_id)
+    assert prior6 == []
