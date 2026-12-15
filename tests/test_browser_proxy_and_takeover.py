@@ -611,7 +611,6 @@ def test_browser_filter_proxy_enforces_scope_targets_connect_and_host_consistenc
     """BrowserFilterProxy enforces active SCOPE.md allowlist on HTTP/CONNECT, fails closed on bad SCOPE.md, and validates Host headers."""
     import urllib.error
     import urllib.request
-    import pytest
     from qwen_client.browser_proxy import BrowserFilterProxy
 
     async def _run():
