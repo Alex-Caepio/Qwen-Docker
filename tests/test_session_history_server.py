@@ -1169,3 +1169,228 @@ def test_shutdown_auto_archives_and_set_history_pipe_failure(tmp_path, monkeypat
         assert st_err["session"]["last_error"]
     finally:
         ctrl2.shutdown()
+
+
+def test_bypass_permissions_never_persisted_or_auto_restored(tmp_path, monkeypatch):
+    """bypass_permissions defaults to False and is never auto-restored on restart or session load."""
+    from qwen_ui_server.constants import SAFE_PERSISTED_FLAG_KEYS
+    from qwen_ui_server.session_store import sanitize_saved_flags
+
+    assert "bypass_permissions" not in SAFE_PERSISTED_FLAG_KEYS
+    assert sanitize_saved_flags({"bypass_permissions": True, "security": "seccomp"}) == {
+        "security": "seccomp"
+    }
+
+    state_path = tmp_path / "ui_state.json"
+    ctrl1 = _make_controller(tmp_path, state_file=state_path, monkeypatch=monkeypatch)
+    try:
+        pipe = _RecordingPipe()
+        with ctrl1._lock:
+            ctrl1._session_gen = 1
+            ctrl1._session["status"] = "running"
+            ctrl1._client_proc = types.SimpleNamespace(stdin=pipe)
+        st_byp, _ = ctrl1.set_bypass_permissions(True)
+        assert st_byp == 200
+        assert ctrl1.get_state()["session"]["flags"]["bypass_permissions"] is True
+        assert ctrl1.persist_state(force=True) is True
+    finally:
+        ctrl1.shutdown()
+
+    # Verify bypass_permissions is also not auto-restored in SQLite mode across restarts
+    db_path = tmp_path / "chat_state.db"
+    ctrl_db = _make_controller(tmp_path, state_file=db_path, monkeypatch=monkeypatch)
+    try:
+        pipe_db = _RecordingPipe()
+        with ctrl_db._lock:
+            ctrl_db._session_gen = 1
+            ctrl_db._session["status"] = "running"
+            ctrl_db._client_proc = types.SimpleNamespace(stdin=pipe_db)
+        assert ctrl_db.set_bypass_permissions(True)[0] == 200
+        assert ctrl_db.persist_state(force=True) is True
+    finally:
+        ctrl_db.shutdown()
+    ctrl_db_restart = _make_controller(tmp_path, state_file=db_path, monkeypatch=monkeypatch)
+    try:
+        assert ctrl_db_restart.get_state()["session"]["flags"]["bypass_permissions"] is False
+    finally:
+        ctrl_db_restart.shutdown()
+
+    # Poison saved session record explicitly with bypass_permissions=True (simulates legacy DB)
+    save_session_record(
+        state_path.parent / "sessions",
+        {
+            "id": "legacy_bypass_sess",
+            "title": "Legacy bypass",
+            "flags": {"bypass_permissions": True, "temperature": 0.4},
+            "messages": [{"id": "u1", "role": "user", "content": "Hi"}],
+        },
+    )
+
+    ctrl2 = _make_controller(tmp_path, state_file=state_path, monkeypatch=monkeypatch)
+    try:
+        assert ctrl2.get_state()["session"]["flags"]["bypass_permissions"] is False
+        st_load, load_res = ctrl2.load_session("legacy_bypass_sess")
+        assert st_load == 200
+        loaded_flags = load_res["state"]["session"]["flags"]
+        assert loaded_flags["bypass_permissions"] is False
+        assert loaded_flags["temperature"] == 0.4
+    finally:
+        ctrl2.shutdown()
+
+    # Explicit opt-in via initial_flags (e.g. CLI --bypass-permissions) continues to work
+    ctrl3 = AppController(
+        base_dir=tmp_path,
+        token="explicit-bypass-tok",
+        state_file=state_path,
+        initial_flags={"bypass_permissions": True},
+    )
+    try:
+        assert ctrl3.get_state()["session"]["flags"]["bypass_permissions"] is True
+    finally:
+        ctrl3.shutdown()
+
+
+def test_debounced_persist_state_and_atomic_session_transitions(tmp_path, monkeypatch):
+    """append_log/deltas debounce commits while load/delete/new_chat persist before mutating or emitting SSE."""
+    from qwen_ui_server.chat_history import HistoryError
+
+    db_path = tmp_path / "atomic_state.db"
+    ctrl = _make_controller(tmp_path, state_file=db_path, monkeypatch=monkeypatch)
+    try:
+        ctrl._persist_debounce_seconds = 5.0
+        assert ctrl.set_api_key("sk-atomic-test-key", "aimlapi", remember=False)[0] == 200
+        _seed_turn(ctrl, gen=1, user_text="Turn 1", assistant_text="Reply 1")
+        assert ctrl.persist_state(force=True) is True
+        sid1 = ctrl.get_state()["session"]["active_session_id"]
+
+        commit_calls = 0
+        orig_commit = ctrl._history.commit
+
+        def counting_commit(*args, **kwargs):
+            nonlocal commit_calls
+            commit_calls += 1
+            return orig_commit(*args, **kwargs)
+
+        monkeypatch.setattr(ctrl._history, "commit", counting_commit)
+        for idx in range(5):
+            ctrl.append_log("session", f"burst line {idx}")
+        for idx in range(5):
+            ctrl._handle_rpc_event(1, {"event": "assistant_delta", "id": "m-stream", "delta": f"c{idx}"})
+        assert commit_calls == 0
+
+        # Explicit flush / assistant turn end commits cleanly and cancels timer
+        ctrl._handle_rpc_event(1, {"event": "assistant", "id": "m-stream", "content": "c0c1c2c3c4"})
+        assert commit_calls == 1
+        assert ctrl.new_chat()[0] == 200
+        _seed_turn(ctrl, gen=1, user_text="Turn 2", assistant_text="Reply 2")
+        assert ctrl.persist_state(force=True) is True
+        sid2 = ctrl.get_state()["session"]["active_session_id"]
+
+        # Failing disk commit must abort load_session, new_chat, and active delete_session atomically
+        q, _ = ctrl.subscribe_with_snapshot()
+        try:
+            _drain_sse_events(q)
+
+            def failing_commit(*_a, **_kw):
+                raise HistoryError("Simulated disk write failure")
+
+            monkeypatch.setattr(ctrl._history, "commit", failing_commit)
+
+            st_load, _ = ctrl.load_session(sid1)
+            assert st_load == 500
+            assert ctrl.get_state()["session"]["active_session_id"] == sid2
+            assert ctrl.get_state()["session"]["save_status"] == "error"
+            assert [ev for ev in _drain_sse_events(q) if ev[0] == "state"] == []
+
+            st_new, _ = ctrl.new_chat()
+            assert st_new == 500
+            assert ctrl.get_state()["session"]["active_session_id"] == sid2
+            assert [ev for ev in _drain_sse_events(q) if ev[0] == "state"] == []
+
+            st_del, _ = ctrl.delete_session(sid2)
+            assert st_del == 500
+            assert ctrl.get_state()["session"]["active_session_id"] == sid2
+            assert [ev for ev in _drain_sse_events(q) if ev[0] == "state"] == []
+        finally:
+            ctrl.remove_subscriber(q)
+    finally:
+        ctrl.shutdown()
+
+
+def test_live_secret_redaction_across_sse_send_prompt_and_persisted_load(tmp_path, monkeypatch):
+    """Live SSE events, send_prompt, tool_result, and _load_persisted_state scrub active secrets immediately."""
+    state_path = tmp_path / "live_secrets.json"
+    ui_tok = "ui-live-secret-token-999"
+    api_secret = "sk-live-secret-api-key-888"
+    env_secret = "sk-env-secret-must-scrub-777"
+    monkeypatch.setenv("OPENAI_API_KEY", env_secret)
+
+    # Seed pre-existing unredacted state file to test _load_persisted_state redaction
+    atomic_write_json(
+        state_path,
+        {
+            "version": 1,
+            "active_session_id": "seed_sess_1",
+            "flags": {"provider": "openai"},
+            "messages": [{"id": "u0", "role": "user", "content": f"old {env_secret} {ui_tok}"}],
+            "logs": [{"seq": 1, "ts": "00:00:00", "source": "session", "text": f"log {env_secret} {ui_tok}"}],
+        },
+    )
+
+    ctrl = AppController(
+        base_dir=tmp_path,
+        token=ui_tok,
+        state_file=state_path,
+        initial_flags={"provider": "openai"},
+    )
+    try:
+        st_boot = ctrl.get_state()
+        assert env_secret not in json.dumps(st_boot)
+        assert ui_tok not in json.dumps(st_boot)
+
+        assert ctrl.set_api_key(api_secret, "openai", remember=False)[0] == 200
+        pipe = _RecordingPipe()
+        with ctrl._lock:
+            ctrl._session_gen = 1
+            ctrl._session["status"] = "running"
+            ctrl._session["phase"] = "idle"
+            ctrl._client_proc = types.SimpleNamespace(stdin=pipe)
+
+        q, _ = ctrl.subscribe_with_snapshot()
+        try:
+            _drain_sse_events(q)
+            st_prompt, _ = ctrl.send_prompt(f"prompt with {api_secret} and {ui_tok}")
+            assert st_prompt == 200
+            ctrl._handle_rpc_event(1, {"event": "assistant_delta", "id": "a1", "delta": f"d {api_secret} "})
+            ctrl._handle_rpc_event(1, {"event": "reasoning_delta", "id": "a1", "delta": f"r {ui_tok} "})
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "assistant",
+                    "id": "a1",
+                    "content": f"reply {api_secret} {ui_tok}",
+                    "reasoning": f"thought {api_secret} {ui_tok}",
+                    "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "bash", "arguments": {"command": f"echo {api_secret}"}}}],
+                },
+            )
+            ctrl._handle_rpc_event(
+                1,
+                {
+                    "event": "tool_result",
+                    "id": "t1",
+                    "name": "bash",
+                    "approved": True,
+                    "output": f"out {api_secret} {ui_tok}",
+                },
+            )
+            sse_dump = json.dumps(_drain_sse_events(q), ensure_ascii=False)
+            assert api_secret not in sse_dump
+            assert ui_tok not in sse_dump
+
+            live_msgs = json.dumps(ctrl.get_state()["messages"], ensure_ascii=False)
+            assert api_secret not in live_msgs
+            assert ui_tok not in live_msgs
+        finally:
+            ctrl.remove_subscriber(q)
+    finally:
+        ctrl.shutdown()

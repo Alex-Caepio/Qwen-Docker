@@ -196,7 +196,9 @@ def _start_target_server() -> tuple[ThreadingHTTPServer, threading.Thread, _Reco
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
     srv.daemon_threads = True
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     t.start()
     return srv, t, state, srv.server_address[1]
 
@@ -315,7 +317,9 @@ def test_http_sse_real_api_assessment_e2e(tmp_path):
     # Empty SCOPE.md still permits loopback target and PATCH checks without ## Разрешённые изменения
     ctrl.scope_path.write_text("", encoding="utf-8")
     ui_srv = create_http_server(ctrl, 0)
-    ui_thread = threading.Thread(target=ui_srv.serve_forever, daemon=True)
+    ui_thread = threading.Thread(
+        target=ui_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     ui_thread.start()
     sse = _SseStreamReader(ctrl.port, ctrl.token)
     try:
@@ -379,6 +383,19 @@ def test_http_sse_real_api_assessment_e2e(tmp_path):
                 and ev[1].get("run_id") == run_id
             )
         )
+        progress_evs = [
+            ev[1]
+            for ev in sse.events
+            if ev[0] == "assessment_progress"
+            and isinstance(ev[1], dict)
+            and ev[1].get("run_id") == run_id
+        ]
+        assert len(progress_evs) == 3
+        assert [(p["completed"], p["total"], p["check"]) for p in progress_evs] == [
+            (1, 3, "json_exposure"),
+            (2, 3, "nosql_operator"),
+            (3, 3, "mass_assignment"),
+        ]
         assert finished["status"] == "completed"
         assert finished["method"] == "PATCH"
         assert finished["field"] == "q"
@@ -408,11 +425,11 @@ def test_http_sse_real_api_assessment_e2e(tmp_path):
             assert secret not in raw_sse
             assert secret not in raw_http
     finally:
+        ctrl.shutdown()
         sse.close()
         ui_srv.shutdown()
         ui_srv.server_close()
         ui_thread.join(timeout=2.0)
-        ctrl.shutdown()
         target_srv.shutdown()
         target_srv.server_close()
         target_thread.join(timeout=2.0)
@@ -428,7 +445,9 @@ def test_http_sse_real_access_comparison_e2e(tmp_path):
         encoding="utf-8",
     )
     ui_srv = create_http_server(ctrl, 0)
-    ui_thread = threading.Thread(target=ui_srv.serve_forever, daemon=True)
+    ui_thread = threading.Thread(
+        target=ui_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     ui_thread.start()
     sse = _SseStreamReader(ctrl.port, ctrl.token)
     try:
@@ -494,11 +513,11 @@ def test_http_sse_real_access_comparison_e2e(tmp_path):
             assert secret not in raw_sse
             assert secret not in raw_http
     finally:
+        ctrl.shutdown()
         sse.close()
         ui_srv.shutdown()
         ui_srv.server_close()
         ui_thread.join(timeout=2.0)
-        ctrl.shutdown()
         target_srv.shutdown()
         target_srv.server_close()
         target_thread.join(timeout=2.0)
@@ -597,7 +616,9 @@ def test_subprocess_os_pipe_rpc_assessment_and_cancel_e2e(tmp_path):
     ctrl = AppController(base_dir=tmp_path, token="e2e-pipe-tok", chat_assessment_rpm=20)
     # Missing SCOPE.md file on disk still permits local loopback target via OS pipes
     ui_srv = create_http_server(ctrl, 0)
-    ui_thread = threading.Thread(target=ui_srv.serve_forever, daemon=True)
+    ui_thread = threading.Thread(
+        target=ui_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     ui_thread.start()
     sse = _SseStreamReader(ctrl.port, ctrl.token)
 
@@ -796,11 +817,102 @@ def test_subprocess_os_pipe_rpc_assessment_and_cancel_e2e(tmp_path):
             proc.wait(timeout=2.0)
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
+        ctrl.shutdown()
         sse.close()
         ui_srv.shutdown()
         ui_srv.server_close()
         ui_thread.join(timeout=2.0)
+        target_srv.shutdown()
+        target_srv.server_close()
+        target_thread.join(timeout=2.0)
+
+
+def test_wave4_cancel_turn_does_not_abort_concurrent_ui_assessment(tmp_path):
+    """Real HTTP POST /api/chat/cancel cancels a running chat turn without aborting a live UI assessment."""
+    import io
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = io.StringIO()
+
+        def poll(self):
+            return None
+
+    target_srv, target_thread, target_state, target_port = _start_target_server()
+    ctrl = AppController(base_dir=tmp_path, token="e2e-cancel-ui-tok")
+    ctrl.scope_path.write_text("", encoding="utf-8")
+    ui_srv = create_http_server(ctrl, 0)
+    ui_thread = threading.Thread(
+        target=ui_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    ui_thread.start()
+    sse = _SseStreamReader(ctrl.port, ctrl.token)
+    ui_results: list[tuple[int, dict]] = []
+    fake_proc = _FakeProc()
+
+    try:
+        sse.wait_for(lambda ev: ev[0] == "snapshot")
+        run_thread = threading.Thread(
+            target=lambda: ui_results.append(
+                _http_post_json(
+                    ctrl.port,
+                    ctrl.token,
+                    ctrl.csrf_token,
+                    "/api/assessment/run",
+                    {
+                        "mode": "api",
+                        "url": f"http://127.0.0.1:{target_port}/api/slow/orders",
+                        "checks": ["json_exposure"],
+                        "delay_ms": 0,
+                    },
+                )
+            ),
+            daemon=True,
+        )
+        run_thread.start()
+        assert target_state.slow_entered.wait(timeout=3.0)
+        sse.wait_for(lambda ev: ev[0] == "assessment_started" and ev[1].get("source") == "ui")
+
+        with ctrl._lock:
+            ctrl._session.update(status="running", phase="streaming")
+            ctrl._session_gen += 1
+            ctrl._client_proc = fake_proc
+            # Keep _send_rpc_cmd working without spawning docker
+            gen = ctrl._session_gen
+
+        cancel_st, _ = _http_post_json(
+            ctrl.port, ctrl.token, ctrl.csrf_token, "/api/chat/cancel", {}
+        )
+        assert cancel_st == 200
+        assert '"cmd": "cancel"' in fake_proc.stdin.getvalue()
+        with ctrl._lock:
+            active = ctrl._assessment_coordinator.active_assessment
+            assert active is not None and active["source"] == "ui"
+            assert not active["cancel_event"].is_set()
+            assert not ctrl._assessment_cancel_event.is_set()
+            assert ctrl._session_gen == gen
+
+        target_state.slow_release.set()
+        run_thread.join(timeout=5.0)
+        assert ui_results and ui_results[0][0] == 200
+        _, finished_ev, _ = sse.wait_for(
+            lambda ev: (
+                ev[0] == "assessment_finished"
+                and isinstance(ev[1], dict)
+                and ev[1].get("source") == "ui"
+                and ev[1].get("status") == "completed"
+            )
+        )
+        assert finished_ev["error"] is None
+    finally:
+        target_state.slow_release.set()
+        with ctrl._lock:
+            ctrl._client_proc = None
         ctrl.shutdown()
+        sse.close()
+        ui_srv.shutdown()
+        ui_srv.server_close()
+        ui_thread.join(timeout=2.0)
         target_srv.shutdown()
         target_srv.server_close()
         target_thread.join(timeout=2.0)

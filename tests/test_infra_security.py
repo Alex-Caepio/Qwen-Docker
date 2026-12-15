@@ -1065,30 +1065,39 @@ class TestStage3PortabilityAndExecution:
     """Stage 3 tests for launcher portability, start execution, policy delta, and AppArmor syntax."""
 
     def test_browser_seccomp_policy_delta_against_seccomp(self):
-        """browser-seccomp.json differs from seccomp.json ONLY by minimal Chromium sandbox clone/unshare/chroot rules."""
-        base_rules = {
-            json.dumps(r, sort_keys=True)
-            for r in _iter_allowed_rules(_load_json(REPO_ROOT / "seccomp.json"))
-        }
-        browser_rules = {
-            json.dumps(r, sort_keys=True)
-            for r in _iter_allowed_rules(_load_json(REPO_ROOT / "browser-seccomp.json"))
-        }
+        """browser-seccomp.json differs from seccomp.json ONLY by Chromium sandbox clone/unshare/chroot and shell-denied memfd_create/execveat."""
+        def _expand_rules(profile: dict) -> set[str]:
+            expanded: set[str] = set()
+            for r in _iter_allowed_rules(profile):
+                meta = {
+                    "action": r.get("action"),
+                    "args": r.get("args") or [],
+                    "includes": r.get("includes") or {},
+                    "excludes": r.get("excludes") or {},
+                }
+                for name in r.get("names", []):
+                    expanded.add(json.dumps({"name": name, **meta}, sort_keys=True))
+            return expanded
+
+        base_rules = _expand_rules(_load_json(REPO_ROOT / "seccomp.json"))
+        browser_rules = _expand_rules(_load_json(REPO_ROOT / "browser-seccomp.json"))
         added = [json.loads(s) for s in (browser_rules - base_rules)]
         removed = [json.loads(s) for s in (base_rules - browser_rules)]
 
-        assert {tuple(sorted(r.get("names", []))) for r in added} == {
-            ("clone",),
-            ("unshare",),
-            ("chroot",),
+        assert {r["name"] for r in added} == {
+            "clone",
+            "unshare",
+            "chroot",
+            "memfd_create",
+            "execveat",
         }
-        assert {tuple(sorted(r.get("names", []))) for r in removed} == {("chroot",)}
+        assert {r["name"] for r in removed} == {"chroot"}
 
         # Verify added clone and unshare rules disallow mount/ipc/uts/cgroup (and time on unshare) namespaces
         disallowed_clone_bits = 0x04000000 | 0x08000000 | 0x02000000 | 0x00020000
         disallowed_unshare_bits = disallowed_clone_bits | 0x00000080
-        clone_rules = [r for r in added if r.get("names") == ["clone"]]
-        unshare_rules = [r for r in added if r.get("names") == ["unshare"]]
+        clone_rules = [r for r in added if r.get("name") == "clone"]
+        unshare_rules = [r for r in added if r.get("name") == "unshare"]
         assert len(clone_rules) == 2
         assert len(unshare_rules) == 1
         for cr in clone_rules:
@@ -1416,6 +1425,10 @@ class TestStage4DevExAndTooling:
         assert "caido-check.py" not in ci_text
         assert "caido-mcp-server" not in ci_text
         assert "chromium --version >/dev/null" in ci_text
+        assert "Xvnc" in ci_text
+        assert "matchbox-window-manager" in ci_text
+        assert "socat" in ci_text
+        assert "-rs" in ci_text
         assert "jq empty seccomp.json browser-seccomp.json" in ci_text
         assert "shellcheck is required in CI" in ci_text
         assert "node is required in CI" in ci_text
@@ -1425,10 +1438,18 @@ class TestStage4DevExAndTooling:
         assert "docker build --target client" in ci_text
         assert "type=gha" in ci_text
         assert "import shell, qwen_common, mcp, httpx" in ci_text
-        assert (
-            "import client, qwen_common, qwen_client.app, qwen_client.assessment_tools, qwen_client.tool_guardrails, qwen_client.rpc_protocol, qwen_client.redaction, mcp, httpx"
-            in ci_text
-        )
+        for required_import in (
+            "client",
+            "qwen_common",
+            "qwen_client.app",
+            "qwen_client.assessment_tools",
+            "qwen_client.tool_guardrails",
+            "qwen_client.rpc_protocol",
+            "qwen_client.redaction",
+            "mcp",
+            "httpx",
+        ):
+            assert required_import in ci_text
         assert "shell_helpers.sh" in ci_text
 
     def test_qwen_ui_force_rebuild_and_no_build_env_sync(self, tmp_path):
@@ -2275,3 +2296,1000 @@ class TestWave1InfraLifecycleAndBridgeHelpers:
             )
             assert res_priv_ssl.returncode == 1
             assert "SSL_CERT_FILE" in res_priv_ssl.stderr
+
+    def test_wave1_dockerfile_chromium_policies_qwen_ui_bash32_and_run_security_env(
+        self, tmp_path
+    ):
+        """Dockerfile sets Chromium URLBlocklist/WebRTC/DoH policies, qwen-ui avoids mapfile, and run forwards QWEN_SECURITY."""
+        import json as _json
+        import re as _re
+
+        dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        m_policy = _re.search(
+            r"printf '([^']+)' > /etc/chromium/policies/managed/qwen\.json",
+            dockerfile_text,
+        )
+        assert m_policy is not None
+        policy_json = _json.loads(m_policy.group(1).replace("\\n", ""))
+        assert set(policy_json["URLBlocklist"]) >= {
+            "file://*",
+            "view-source:*",
+            "chrome://*",
+            "devtools://*",
+        }
+        assert policy_json["WebRtcIPHandling"] == "disable_non_proxied_udp"
+        assert policy_json["DnsOverHttpsMode"] == "off"
+
+        # qwen-ui uses Bash 3.2-compatible read loop instead of Bash 4+ mapfile/readarray
+        qwen_ui_text = (REPO_ROOT / "qwen-ui").read_text(encoding="utf-8")
+        assert "mapfile" not in qwen_ui_text
+        assert "readarray" not in qwen_ui_text
+        (tmp_path / "qwen_client").mkdir()
+        (tmp_path / "qwen_client" / "a b.py").write_text("", encoding="utf-8")
+        (tmp_path / "qwen_client" / "__pycache__").mkdir()
+        (tmp_path / "qwen_client" / "__pycache__" / "x.pyc").write_text("", encoding="utf-8")
+        loop_res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "cd \"$1\" && qwen_client_files=() && "
+                "while IFS= read -r _f; do qwen_client_files+=(\"$_f\"); done "
+                "< <(find qwen_client -type f ! -path '*/__pycache__/*' ! -name '*.py[cod]' 2>/dev/null | sort) && "
+                "printf '%s\\n' \"${qwen_client_files[@]}\"",
+                "_",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert loop_res.returncode == 0, loop_res.stderr
+        assert loop_res.stdout.splitlines() == ["qwen_client/a b.py"]
+
+        # run passes effective QWEN_SECURITY into client container (including seccomp fallback)
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=seccomp,profile=builtin\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"create\" ]]; then echo 'mock-ipc'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"-d\" ]]; then echo 'mock-cid'; exit 0; fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        docker_log = tmp_path / "docker.log"
+        base_env = {**os.environ, "PATH": f"{bin_dir}:/bin:/usr/bin", "DOCKER_LOG": str(docker_log)}
+
+        res_sec = subprocess.run(
+            ["bash", str(app_dir / "run"), "--check"],
+            env={**base_env, "QWEN_SECURITY": "seccomp"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_sec.returncode == 0, res_sec.stderr
+        client_sec = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l][-1]
+        assert "QWEN_SECURITY=seccomp" in client_sec
+
+        # Auto mode with missing browser-seccomp.json falls back to seccomp.json and sets QWEN_SECURITY=seccomp
+        (app_dir / "browser-seccomp.json").unlink()
+        res_fb = subprocess.run(
+            ["bash", str(app_dir / "run"), "--check"],
+            env={**base_env, "QWEN_SECURITY": "auto"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_fb.returncode == 0, res_fb.stderr
+        client_fb = [l for l in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in l][-1]
+        assert "QWEN_SECURITY=seccomp" in client_fb
+
+        # qwen-ui: kernel.unprivileged_userns_clone=0 warns accurately on auto seccomp fallback without aborting
+        ui_dir = tmp_path / "ui_test"
+        ui_dir.mkdir()
+        fake_userns = ui_dir / "unprivileged_userns_clone"
+        fake_userns.write_text("0\n", encoding="utf-8")
+        for helper in ("shell_helpers.sh", "seccomp.json", "browser-seccomp.json"):
+            src = REPO_ROOT / helper
+            if src.exists():
+                (ui_dir / helper).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+        (ui_dir / "ui_server.py").write_text("import sys; print('UI_STARTED', *sys.argv[1:])\n", encoding="utf-8")
+        ui_copy = ui_dir / "qwen-ui"
+        ui_copy.write_text(
+            qwen_ui_text.replace("/proc/sys/kernel/unprivileged_userns_clone", str(fake_userns)),
+            encoding="utf-8",
+        )
+        ui_env = {**base_env, "PATH": f"{bin_dir}:/bin:/usr/bin"}
+        res_ui_auto = subprocess.run(
+            ["bash", str(ui_copy), "--no-build", "--port", "0"],
+            env=ui_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ui_auto.returncode == 0, res_ui_auto.stderr
+        assert "UI_STARTED" in res_ui_auto.stdout
+        assert "seccomp.json" in res_ui_auto.stderr and "--no-sandbox" in res_ui_auto.stderr
+
+        res_ui_aa = subprocess.run(
+            ["bash", str(ui_copy), "--no-build", "--security", "apparmor", "--port", "0"],
+            env=ui_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ui_aa.returncode == 1
+        assert "kernel.unprivileged_userns_clone=0" in res_ui_aa.stderr
+
+    def test_wave2_run_loopback_empty_api_key_and_qwen_ui_aa_loaded_order(self, tmp_path):
+        """run allows empty API key only for loopback base_url, and qwen-ui checks aa_loaded before userns fallback."""
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then\n"
+            "  if [[ \"${MOCK_AA_ENABLED:-0}\" == \"1\" ]]; then echo '[\"name=apparmor\",\"name=seccomp\"]'; else echo '[\"name=seccomp,profile=builtin\"]'; fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"create\" ]]; then echo 'mock-ipc'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"-d\" ]]; then echo 'mock-cid'; exit 0; fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        docker_log = tmp_path / "docker.log"
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_BASE_URL", "OPENAI_BASE_URL", "AIMLAPI_BASE_URL")
+        }
+        base_env = {**clean_env, "PATH": f"{bin_dir}:/bin:/usr/bin", "DOCKER_LOG": str(docker_log)}
+
+        # Loopback --base-url or LLM_BASE_URL allows empty API key in run; remote base_url fails exit 2
+        res_ok_flag = subprocess.run(
+            ["bash", str(app_dir / "run"), "--provider", "openai", "--base-url", "http://127.0.0.1:11434/v1"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ok_flag.returncode == 0, res_ok_flag.stderr
+
+        res_ok_env = subprocess.run(
+            ["bash", str(app_dir / "run"), "--provider", "openai"],
+            env={**base_env, "LLM_BASE_URL": "http://localhost:8000/v1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ok_env.returncode == 0, res_ok_env.stderr
+
+        res_bad_remote = subprocess.run(
+            ["bash", str(app_dir / "run"), "--provider", "openai", "--base-url", "https://remote.example/v1"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad_remote.returncode == 2
+        assert "OPENAI_API_KEY" in res_bad_remote.stderr
+
+        # qwen-ui: aa_loaded=1 takes precedence over kernel.unprivileged_userns_clone=0 in auto mode
+        ui_dir = tmp_path / "ui_order"
+        ui_dir.mkdir()
+        fake_userns = ui_dir / "unprivileged_userns_clone"
+        fake_userns.write_text("0\n", encoding="utf-8")
+        fake_aa_profiles = ui_dir / "aa_profiles"
+        fake_aa_profiles.write_text("qwen-browser (enforce)\n", encoding="utf-8")
+        for helper in ("seccomp.json", "browser-seccomp.json"):
+            (ui_dir / helper).write_text((REPO_ROOT / helper).read_text(encoding="utf-8"), encoding="utf-8")
+        (ui_dir / "shell_helpers.sh").write_text(
+            (REPO_ROOT / "shell_helpers.sh")
+            .read_text(encoding="utf-8")
+            .replace("/sys/kernel/security/apparmor/profiles", str(fake_aa_profiles)),
+            encoding="utf-8",
+        )
+        (ui_dir / "ui_server.py").write_text("import sys; print('UI_AA_ORDER_OK')\n", encoding="utf-8")
+        ui_copy = ui_dir / "qwen-ui"
+        ui_copy.write_text(
+            (REPO_ROOT / "qwen-ui")
+            .read_text(encoding="utf-8")
+            .replace("/proc/sys/kernel/unprivileged_userns_clone", str(fake_userns)),
+            encoding="utf-8",
+        )
+        res_aa_first = subprocess.run(
+            ["bash", str(ui_copy), "--no-build", "--port", "0"],
+            env={**base_env, "MOCK_AA_ENABLED": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        res_aa_first = subprocess.run(
+            ["bash", str(ui_copy), "--no-build", "--port", "0"],
+            env={**base_env, "MOCK_AA_ENABLED": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_aa_first.returncode == 0, res_aa_first.stderr
+        assert "UI_AA_ORDER_OK" in res_aa_first.stdout
+        assert "seccomp.json" not in res_aa_first.stderr
+
+    def test_wave3_qwen_ui_cli_parity_and_client_watch_files(self, tmp_path):
+        """qwen-ui supports every CLI flag accepted by qwen_ui_server.cli and CLIENT_WATCH_FILES covers qwen_client."""
+        from qwen_ui_server import cli as ui_cli
+        from qwen_ui_server.constants import CLIENT_WATCH_FILES
+
+        # 1) CLIENT_WATCH_FILES must include all Python modules under qwen_client/
+        qwen_client_py = sorted(
+            p.relative_to(REPO_ROOT).as_posix()
+            for p in (REPO_ROOT / "qwen_client").rglob("*.py")
+            if "__pycache__" not in p.parts
+        )
+        assert qwen_client_py
+        missing_watch = [p for p in qwen_client_py if p not in CLIENT_WATCH_FILES]
+        assert not missing_watch, f"CLIENT_WATCH_FILES missing modules: {missing_watch}"
+
+        # 2) Parity between qwen_ui_server.cli flags and qwen-ui help + forwarding
+        parser = ui_cli.build_arg_parser()
+        cli_long_flags = {
+            opt
+            for action in parser._actions
+            for opt in action.option_strings
+            if opt.startswith("--")
+        }
+        qwen_ui_text = (REPO_ROOT / "qwen-ui").read_text(encoding="utf-8")
+        missing_flags = [f for f in sorted(cli_long_flags) if f not in qwen_ui_text]
+        assert not missing_flags, f"qwen-ui missing CLI flags: {missing_flags}"
+
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=seccomp,profile=builtin\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        (app_dir / "ui_server.py").write_text(
+            "import json, sys; print('PARSED_ARGS=' + json.dumps(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        env = {**os.environ, "PATH": f"{bin_dir}:/bin:/usr/bin"}
+
+        res = subprocess.run(
+            [
+                "bash",
+                str(app_dir / "qwen-ui"),
+                "--no-build",
+                "--local-llm-uds",
+                "--max-steps",
+                "42",
+                "--read-timeout",
+                "90.5",
+                "--max-tokens=2048",
+                "--history-limit",
+                "65536",
+                "--token-limit=32768",
+                "--temperature",
+                "0.3",
+                "--port",
+                "0",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "PARSED_ARGS=" in res.stdout
+        import json as _json
+
+        forwarded = _json.loads(res.stdout.split("PARSED_ARGS=", 1)[1].splitlines()[0])
+        assert "--local-llm-uds" in forwarded
+        assert forwarded[forwarded.index("--max-steps") + 1] == "42"
+        assert forwarded[forwarded.index("--read-timeout") + 1] == "90.5"
+        assert "--max-tokens=2048" in forwarded
+        assert forwarded[forwarded.index("--history-limit") + 1] == "65536"
+        assert "--token-limit=32768" in forwarded
+        assert forwarded[forwarded.index("--temperature") + 1] == "0.3"
+
+    def test_wave3_run_security_flag_node_ca_uds_outer_dir_and_volume_prune(self, tmp_path):
+        """run parses --security, forwards NODE_EXTRA_CA_CERTS, wraps UDS in 0700 outer dir, and prunes stale IPC volumes."""
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=seccomp,profile=builtin\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"ls\" ]]; then printf 'qwen-ipc-999-100\\nqwen-ipc-active-100\\n'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"ps\" ]]; then\n"
+            "  if [[ \"$*\" == *\"volume=qwen-ipc-active-100\"* ]]; then echo 'cid-alive'; fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"create\" ]]; then echo 'mock-ipc'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" ]]; then\n"
+            "  for a in \"$@\"; do\n"
+            "    if [[ \"$a\" == *\":/llm-uds\"* ]]; then\n"
+            "      sdir=\"${a%%:/llm-uds*}\"\n"
+            "      odir=\"$(dirname \"$sdir\")\"\n"
+            "      printf 'OUTER=%s INNER=%s\\n' \"$(stat -c '%a' \"$odir\" 2>/dev/null || stat -f '%Lp' \"$odir\")\" \"$(stat -c '%a' \"$sdir\" 2>/dev/null || stat -f '%Lp' \"$sdir\")\" >> \"$UDS_AUDIT\"\n"
+            "    fi\n"
+            "  done\n"
+            "  if [[ \"${2:-}\" == \"-d\" ]]; then echo 'mock-cid'; fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        # Force chmod fallback for UDS by shadowing setfacl with a no-op failing binary in mock bin_dir
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        fake_setfacl = bin_dir / "setfacl"
+        fake_setfacl.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        os.chmod(fake_setfacl, 0o755)
+        fake_socat = bin_dir / "socat"
+        fake_socat.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, socket, sys, time\n"
+            "spec = sys.argv[1]\n"
+            "sock_path = spec.split('UNIX-LISTEN:', 1)[1].split(',', 1)[0]\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(sock_path)\n"
+            "os.chmod(sock_path, 0o600)\n"
+            "s.listen(1)\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_socat, 0o755)
+
+        docker_log = tmp_path / "docker.log"
+        uds_audit = tmp_path / "uds_audit.log"
+        ssl_ca = tmp_path / "custom-ca.pem"
+        ssl_ca.write_text("-----BEGIN CERTIFICATE-----\nMII=\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        os.chmod(ssl_ca, 0o644)
+        node_ca = tmp_path / "node-ca.pem"
+        node_ca.write_text("-----BEGIN CERTIFICATE-----\nMII=\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        os.chmod(node_ca, 0o644)
+
+        base_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:/bin:/usr/bin",
+            "DOCKER_LOG": str(docker_log),
+            "UDS_AUDIT": str(uds_audit),
+        }
+
+        # 1) --security seccomp + automatic NODE_EXTRA_CA_CERTS from SSL_CERT_FILE + stale volume prune
+        res = subprocess.run(
+            ["bash", str(app_dir / "run"), "--security", "seccomp", "--check"],
+            env={**base_env, "SSL_CERT_FILE": str(ssl_ca)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        log_lines = docker_log.read_text(encoding="utf-8").splitlines()
+        assert "volume rm qwen-ipc-999-100" in log_lines
+        assert "volume rm qwen-ipc-active-100" not in log_lines
+        client_cmd = [l for l in log_lines if "qwen-caido-client:1" in l][-1]
+        assert "QWEN_SECURITY=seccomp" in client_cmd
+        assert "SSL_CERT_FILE=/etc/ssl/certs/qwen-custom-ca.pem" in client_cmd
+        assert "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/qwen-custom-ca.pem" in client_cmd
+
+        # 2) Explicit NODE_EXTRA_CA_CERTS + --security=seccomp + UDS 0700 outer dir
+        docker_log.unlink()
+        res_uds = subprocess.run(
+            [
+                "bash",
+                str(app_dir / "run"),
+                "--security=seccomp",
+                "--provider",
+                "openai",
+                "--base-url",
+                "http://127.0.0.1:8080/v1",
+                "--check",
+            ],
+            env={
+                **base_env,
+                "SSL_CERT_FILE": str(ssl_ca),
+                "NODE_EXTRA_CA_CERTS": str(node_ca),
+                "QWEN_LOCAL_LLM_UDS": "1",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_uds.returncode == 0, res_uds.stderr
+        uds_lines = docker_log.read_text(encoding="utf-8").splitlines()
+        uds_client = [l for l in uds_lines if "qwen-caido-client:1" in l][-1]
+        assert "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/qwen-node-extra-ca.pem" in uds_client
+        assert "QWEN_LLM_UDS_SOCKET=/llm-uds/llm.sock" in uds_client
+        audit_text = uds_audit.read_text(encoding="utf-8")
+        assert "OUTER=700 INNER=711" in audit_text
+
+        # 3) Invalid --security rejects cleanly with exit 2
+        res_bad = subprocess.run(
+            ["bash", str(app_dir / "run"), "--security", "bogus"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode == 2
+
+    def test_wave4_start_strips_api_keys_for_uds_socat_and_checks_xvnc_after_wm(self, tmp_path):
+        """Wave 4: start strips LLM keys from UDS socat and detects Xvnc dying during WM startup."""
+        sandbox = tmp_path / "root"
+        bin_dir = tmp_path / "bin"
+        vnc_dir = sandbox / "vnc"
+        x11_dir = sandbox / "x11"
+        state_dir = sandbox / "state"
+        snaps_dir = sandbox / "snaps"
+        for d in (sandbox, bin_dir, vnc_dir, x11_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        stub_client = sandbox / "client.py"
+        stub_client.write_text("# stub\n", encoding="utf-8")
+
+        uds_dir = sandbox / "llm-uds"
+        uds_dir.mkdir(exist_ok=True)
+        sock_path = uds_dir / "llm.sock"
+        import socket as _sock
+
+        srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(1)
+
+        probe_port_sock = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        probe_port_sock.bind(("127.0.0.1", 0))
+        uds_port = probe_port_sock.getsockname()[1]
+        probe_port_sock.close()
+
+        socat_env_log = tmp_path / "socat_env.log"
+        xvnc_pid_file = tmp_path / "xvnc.pid"
+        socat_pid_file = tmp_path / "socat.pid"
+        wm_pid_file = tmp_path / "wm.pid"
+        (bin_dir / "socat").write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo $$ > {socat_pid_file}\n"
+            f"env > {socat_env_log}\n"
+            "exec >/dev/null 2>&1\n"
+            f"exec python3 -c \"import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',{uds_port})); s.listen(1); time.sleep(5)\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "socat", 0o755)
+        (bin_dir / "Xvnc").write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo $$ > {xvnc_pid_file}\n"
+            f"python3 -c \"import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('{vnc_dir}/vnc.sock'); time.sleep(5)\" &\n"
+            f"python3 -c \"import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('{x11_dir}/X99'); time.sleep(5)\" &\n"
+            "wait\n",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "Xvnc", 0o755)
+        (bin_dir / "matchbox-window-manager").write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo $$ > {wm_pid_file}\n"
+            "exec >/dev/null 2>&1\n"
+            f"if [[ -f {xvnc_pid_file} ]]; then kill -9 \"$(cat {xvnc_pid_file})\" 2>/dev/null || true; fi\n"
+            "sleep 5\n",
+            encoding="utf-8",
+        )
+        os.chmod(bin_dir / "matchbox-window-manager", 0o755)
+        (bin_dir / "mock_python").write_text("#!/usr/bin/env bash\nprintf 'CLIENT_RAN\\n'\n", encoding="utf-8")
+        os.chmod(bin_dir / "mock_python", 0o755)
+
+        start_src = (REPO_ROOT / "start").read_text(encoding="utf-8")
+        remapped = (
+            start_src.replace("/state", str(state_dir))
+            .replace("/tmp/snapshots", str(snaps_dir))
+            .replace("/tmp/.X11-unix", str(x11_dir))
+            .replace("/tmp/.X99-lock", str(sandbox / "X99-lock"))
+            .replace("/tmp/xvnc.log", str(sandbox / "xvnc.log"))
+            .replace("/tmp/matchbox.log", str(sandbox / "matchbox.log"))
+            .replace("/vnc", str(vnc_dir))
+            .replace("/venv/bin/python", str(bin_dir / "mock_python"))
+            .replace("/app/client.py", str(stub_client))
+        )
+        start_copy = tmp_path / "start_wave4"
+        start_copy.write_text(remapped, encoding="utf-8")
+        os.chmod(start_copy, 0o755)
+
+        try:
+            # 1) UDS socat runs without leaking API keys while Xvnc early exit is caught before exec
+            res = subprocess.run(
+                ["bash", str(start_copy), "--rpc"],
+                env={
+                    **os.environ,
+                    "PATH": f"{bin_dir}:/bin:/usr/bin",
+                    "HOME": str(tmp_path / "home"),
+                    "QWEN_LLM_UDS_SOCKET": str(sock_path),
+                    "QWEN_LLM_UDS_PORT": str(uds_port),
+                    "QWEN_VNC_SOCKET": f"{vnc_dir}/vnc.sock",
+                    "AIMLAPI_API_KEY": "sk-top-secret-key",
+                    "OPENAI_API_KEY": "sk-openai-secret",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 1
+            assert "Xvnc" in res.stderr
+            assert "CLIENT_RAN" not in res.stdout
+            assert socat_env_log.is_file()
+            env_txt = socat_env_log.read_text(encoding="utf-8")
+            assert "sk-top-secret-key" not in env_txt
+            assert "sk-openai-secret" not in env_txt
+        finally:
+            import signal as _sig
+
+            for pfile in (xvnc_pid_file, socat_pid_file, wm_pid_file):
+                if pfile.is_file():
+                    try:
+                        os.kill(int(pfile.read_text(encoding="utf-8").strip()), _sig.SIGKILL)
+                    except OSError:
+                        pass
+            srv.close()
+
+    def test_wave4_app_reconnect_timeout_prevents_lock_deadlock(self, monkeypatch):
+        """app.py reconnect_for_tool does not hang indefinitely when stuck server shutdown times out."""
+        import asyncio
+        import types
+        from tests.conftest import ensure_mcp_available
+
+        ensure_mcp_available()
+        import client
+        from qwen_client import app as qapp
+
+        monkeypatch.setenv("QWEN_VNC_SOCKET", "/tmp/fake-vnc.sock")
+        monkeypatch.setattr(qapp, "prepare_ephemeral_profile", lambda *_a, **_kw: None)
+
+        hang_aclose = {"enter_count": 0}
+
+        class _HangingTransport:
+            def __init__(self, label):
+                self.label = label
+                hang_aclose["enter_count"] += 1
+                self.idx = hang_aclose["enter_count"]
+
+            async def __aenter__(self):
+                return (self.label, self.idx)
+
+            async def __aexit__(self, *_a):
+                # First Playwright session hangs forever during shutdown teardown; second closes cleanly
+                if self.label == "Playwright" and self.idx <= 2:
+                    await asyncio.sleep(30)
+                return False
+
+        class _FakeSession:
+            def __init__(self, label, idx):
+                self.label = label
+                self.idx = idx
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def initialize(self):
+                return None
+
+            async def list_tools(self):
+                if self.label == "Shell":
+                    return types.SimpleNamespace(tools=[types.SimpleNamespace(name="bash", description="sh", inputSchema={})])
+                return types.SimpleNamespace(tools=[types.SimpleNamespace(name="browser_snapshot", description="snap", inputSchema={})])
+
+            async def call_tool(self, _name, _args):
+                # Trigger reconnect once cleanly on first failure or run on second session
+                return types.SimpleNamespace(isError=False, content=[types.SimpleNamespace(text=f"ok-session-{self.idx}")])
+
+        monkeypatch.setattr(client, "stdio_client", lambda p: _HangingTransport("Shell" if p.command == "socat" else "Playwright"))
+        monkeypatch.setattr(client, "ClientSession", _FakeSession)
+
+        # Capture call_detailed & run reconnect twice quickly by lowering asyncio.wait_for timeout inside app closure?
+        # Even cleaner: verify full main() exits promptly when a hanging transport times out cleanly.
+        orig_wait_for = qapp.asyncio.wait_for
+
+        async def fast_wait_for(aw, timeout=None):
+            eff = min(float(timeout), 0.1) if timeout is not None and float(timeout) >= 5.0 else timeout
+            return await orig_wait_for(aw, timeout=eff)
+
+        monkeypatch.setattr(qapp.asyncio, "wait_for", fast_wait_for)
+
+        async def fake_run_rpc(_cur, registry, _chat_fn, call_fn, **_kw):
+            registry["browser_snapshot"] = (None, registry["browser_snapshot"][1])
+            out, is_err = await call_fn("browser_snapshot", {})
+            assert is_err is False and "ok-session-" in out
+
+        monkeypatch.setattr(qapp, "_run_rpc", fake_run_rpc)
+        monkeypatch.setattr(qapp, "_ORIG_RUN_RPC", object())
+
+        rc = asyncio.run(asyncio.wait_for(qapp.main(client.build_parser().parse_args(["--rpc"])), timeout=2.0))
+        assert rc == 0
+
+    def test_wave5_ci_workflow_smoke_imports_and_chat_storage_matrix(self):
+        """ci.yml covers all core qwen_client security/runtime modules and session_history tests."""
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for test_path in (
+            "tests/test_chat_*.py",
+            "tests/test_session_history_server.py",
+            "tests/test_session_history_rpc.py",
+        ):
+            assert test_path in ci_text
+        assert "httpx==" in ci_text
+        for mod_name in (
+            "qwen_client.app",
+            "qwen_client.approval",
+            "qwen_client.assessment_bounds",
+            "qwen_client.assessment_public",
+            "qwen_client.assessment_tools",
+            "qwen_client.browser_proxy",
+            "qwen_client.loop_guard",
+            "qwen_client.mcp_tools",
+            "qwen_client.providers",
+            "qwen_client.raw_http_guard",
+            "qwen_client.redaction",
+            "qwen_client.rpc_protocol",
+            "qwen_client.scope_policy",
+            "qwen_client.ssrf_guard",
+            "qwen_client.tool_guardrails",
+        ):
+            assert mod_name in ci_text
+
+    def test_wave5_raw_http_guard_origin_form_exclusions_without_expected_origin(self):
+        """raw_http_guard.validate_raw_http_request enforces Out-of-Scope on origin-form paths with expected_origin=None."""
+        from qwen_client import raw_http_guard as qraw
+
+        excl_scope = (
+            "## Исключённые цели\n"
+            "- https://app.example/logout\n"
+            "- https://app.example/admin?action=delete\n"
+        )
+        # Matching Host + excluded path -> blocked
+        err_logout = qraw.validate_raw_http_request(
+            "assessment_run",
+            "POST /logout HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            scope_text=excl_scope,
+            expected_origin=None,
+        )
+        assert err_logout is not None and "исключён" in err_logout.lower()
+
+        # Matching Host + excluded query -> blocked
+        err_query = qraw.validate_raw_http_request(
+            "assessment_run",
+            "POST /admin?action=delete HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            scope_text=excl_scope,
+            expected_origin=None,
+        )
+        assert err_query is not None and "исключён" in err_query.lower()
+
+        # Matching Host + allowed path -> permitted
+        assert (
+            qraw.validate_raw_http_request(
+                "assessment_run",
+                "GET /dashboard HTTP/1.1\r\nHost: app.example\r\n\r\n",
+                scope_text=excl_scope,
+                expected_origin=None,
+            )
+            is None
+        )
+
+        # Non-matching Host + same path -> permitted; missing Host + excluded path -> blocked
+        assert (
+            qraw.validate_raw_http_request(
+                "assessment_run",
+                "POST /logout HTTP/1.1\r\nHost: other.example\r\n\r\n",
+                scope_text=excl_scope,
+                expected_origin=None,
+            )
+            is None
+        )
+        err_no_host = qraw.validate_raw_http_request(
+            "assessment_run",
+            "POST /logout HTTP/1.1\r\nX-Test: 1\r\n\r\n",
+            scope_text=excl_scope,
+            expected_origin=None,
+        )
+        assert err_no_host is not None and "исключён" in err_no_host.lower()
+
+        # Malformed exclusion section fails closed even with expected_origin=None
+        err_malformed = qraw.validate_raw_http_request(
+            "assessment_run",
+            "GET /anything HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            scope_text="## Out of Scope\n- bare-invalid-entry\n",
+            expected_origin=None,
+        )
+        assert err_malformed is not None and "исключён" in err_malformed.lower()
+
+    def test_wave6_seccomp_apparmor_hardening_and_restrict_userns_auto_fallback(self, tmp_path):
+        """Wave 6: seccomp denies memfd_create/execveat, AppArmor profiles deny kernel leaks, and run --security auto falls back cleanly on restrict_userns=1."""
+        sec = json.loads((REPO_ROOT / "seccomp.json").read_text(encoding="utf-8"))
+        shell_allow = set(sec["syscalls"][0]["names"])
+        assert "memfd_create" not in shell_allow
+        assert "execveat" not in shell_allow
+
+        bsec = json.loads((REPO_ROOT / "browser-seccomp.json").read_text(encoding="utf-8"))
+        assert any("chroot" in entry.get("names", []) for entry in bsec["syscalls"])
+
+        for profile_name in ("qwen-browser.apparmor", "qwen-browser-aa3.apparmor"):
+            prof = (REPO_ROOT / profile_name).read_text(encoding="utf-8")
+            for required in (
+                "deny @{PROC}/kallsyms r,",
+                "deny @{PROC}/keys r,",
+                "deny @{PROC}/kmsg rwklx,",
+                "deny /sys/kernel/debug/** rwklx,",
+                "deny /sys/kernel/tracing/** rwklx,",
+                "deny /dev/mem rwklx,",
+            ):
+                assert required in prof, (profile_name, required)
+
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=apparmor\",\"name=seccomp\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"volume\" && \"${2:-}\" == \"create\" ]]; then echo 'mock-ipc'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"-d\" ]]; then echo 'mock-cid'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"run\" && \"$*\" == *\"apparmor=qwen-browser --entrypoint true\"* ]]; then exit 1; fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        mock_aa = bin_dir / "aa-status"
+        mock_aa.write_text("#!/usr/bin/env bash\nprintf '0 profiles are in enforce mode.\\n'\n", encoding="utf-8")
+        os.chmod(mock_aa, 0o755)
+        mock_py = bin_dir / "python3"
+        mock_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(mock_py, 0o755)
+
+        fake_restrict = tmp_path / "apparmor_restrict_unprivileged_userns"
+        fake_restrict.write_text("1\n", encoding="utf-8")
+        (app_dir / "shell_helpers.sh").write_text(
+            (REPO_ROOT / "shell_helpers.sh")
+            .read_text(encoding="utf-8")
+            .replace(
+                "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+                str(fake_restrict),
+            )
+            .replace("/sys/kernel/security/apparmor/profiles", str(tmp_path / "missing_profiles")),
+            encoding="utf-8",
+        )
+        docker_log = tmp_path / "docker.log"
+        res = subprocess.run(
+            ["bash", str(app_dir / "run"), "--security", "auto", "--check"],
+            env={**os.environ, "PATH": f"{bin_dir}:/bin:/usr/bin", "DOCKER_LOG": str(docker_log)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        client_line = [
+            ln for ln in docker_log.read_text(encoding="utf-8").splitlines() if "qwen-caido-client:1" in ln
+        ][-1]
+        assert "QWEN_SECURITY=seccomp" in client_line
+        assert "apparmor=unconfined" not in client_line
+        assert "apparmor_restrict_unprivileged_userns=1" in res.stderr
+
+    def test_wave7_qwen_ui_restrict_userns_auto_fallback_warning(self, tmp_path):
+        """qwen-ui --security auto matches run's seccomp.json --no-sandbox warning under restrict_userns=1."""
+        docker_script = (
+            "if [ \"$1\" = \"info\" ]; then\n"
+            "    if echo \"$*\" | grep -q 'SecurityOptions'; then\n"
+            "        printf '[\"name=apparmor\"]\\n'\n"
+            "    fi\n"
+            "    exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then\n"
+            "    exit 0\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        (app_dir / "ui_server.py").write_text("ui\n", encoding="utf-8")
+        mock_aa = bin_dir / "aa-status"
+        mock_aa.write_text(
+            "#!/usr/bin/env bash\nprintf '0 profiles are in enforce mode.\\n'\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_aa, 0o755)
+        mock_py = bin_dir / "python3"
+        mock_py.write_text("#!/usr/bin/env bash\nprintf 'UI_STARTED %s\\n' \"$*\"\n", encoding="utf-8")
+        os.chmod(mock_py, 0o755)
+
+        fake_restrict = tmp_path / "apparmor_restrict_unprivileged_userns"
+        fake_restrict.write_text("1\n", encoding="utf-8")
+        (app_dir / "shell_helpers.sh").write_text(
+            (REPO_ROOT / "shell_helpers.sh")
+            .read_text(encoding="utf-8")
+            .replace(
+                "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+                str(fake_restrict),
+            )
+            .replace(
+                "/sys/kernel/security/apparmor/profiles",
+                str(tmp_path / "missing_profiles"),
+            ),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--no-build", "--security", "auto", "--port", "0"],
+            env={**os.environ, "PATH": f"{bin_dir}:/bin:/usr/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "UI_STARTED" in res.stdout
+        assert "apparmor_restrict_unprivileged_userns=1" in res.stderr
+        assert "seccomp.json" in res.stderr and "--no-sandbox" in res.stderr
+
+    def test_wave8_qwen_ui_sha256_image_label_freshness_and_legacy_fallback(self, tmp_path):
+        """qwen-ui checks qwen.watch_sha256 labels before falling back to mtime and stamps builds with SHA-256."""
+        import hashlib
+
+        docker_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            "if [[ \"${1:-}\" == \"info\" ]]; then echo '[\"name=seccomp,profile=builtin\"]'; exit 0; fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" && \"${3:-}\" == \"-f\" ]]; then\n"
+            "  fmt=\"${4:-}\"\n"
+            "  img=\"${5:-}\"\n"
+            "  if [[ \"$fmt\" == *\"qwen.watch_sha256\"* ]]; then\n"
+            "    if [[ \"$img\" == \"qwen-caido-shell:1\" ]]; then printf '%s\\n' \"${MOCK_SHELL_LABEL:-}\"; exit 0; fi\n"
+            "    if [[ \"$img\" == \"qwen-caido-client:1\" ]]; then printf '%s\\n' \"${MOCK_CLIENT_LABEL:-}\"; exit 0; fi\n"
+            "    exit 1\n"
+            "  fi\n"
+            "  if [[ \"$img\" == \"qwen-caido-shell:1\" || \"$img\" == \"qwen-caido-client:1\" ]]; then\n"
+            "    echo \"${MOCK_IMG_TS:-2025-01-01T00:00:00Z}\"\n"
+            "    exit 0\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n"
+            "if [[ \"${1:-}\" == \"image\" && \"${2:-}\" == \"inspect\" ]]; then\n"
+            "  img=\"${3:-}\"\n"
+            "  [[ \"$img\" == \"qwen-caido-shell:1\" || \"$img\" == \"qwen-caido-client:1\" ]] && exit 0\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        app_dir, bin_dir = _setup_mock_launcher_env(tmp_path, docker_script=docker_script)
+        (app_dir / "qwen_client").mkdir(exist_ok=True)
+        (app_dir / "package.json").write_text("{}\n", encoding="utf-8")
+        (app_dir / "requirements.txt").write_text("httpx==0.28.1\n", encoding="utf-8")
+        (app_dir / "qwen_client" / "__init__.py").write_text("# init\n", encoding="utf-8")
+        (app_dir / "qwen_client" / "app.py").write_text("# client v1\n", encoding="utf-8")
+        (app_dir / "qwen_client" / "rpc_protocol.py").write_text("# rpc\n", encoding="utf-8")
+        for rel in (
+            "Dockerfile",
+            "requirements-shell.txt",
+            "qwen_common.py",
+            "shell.py",
+            "start",
+            "client.py",
+        ):
+            (app_dir / rel).write_text(f"# {rel}\n", encoding="utf-8")
+
+        shell_files = [
+            "Dockerfile",
+            "requirements-shell.txt",
+            "qwen_common.py",
+            "shell.py",
+            "start",
+        ]
+        client_files = [
+            "Dockerfile",
+            "requirements-shell.txt",
+            "requirements.txt",
+            "qwen_common.py",
+            "client.py",
+            "start",
+            "package.json",
+            "qwen_client/__init__.py",
+            "qwen_client/app.py",
+            "qwen_client/rpc_protocol.py",
+        ]
+
+        def _expected_sha(files: list[str]) -> str:
+            manifest = "".join(
+                f"{hashlib.sha256((app_dir / rel).read_bytes()).hexdigest()} {rel}\n"
+                for rel in files
+                if (app_dir / rel).is_file()
+            )
+            return hashlib.sha256(manifest.encode("utf-8")).hexdigest()
+
+        shell_sha = _expected_sha(shell_files)
+        client_sha = _expected_sha(client_files)
+
+        real_py = shutil.which("python3") or "/usr/bin/python3"
+        mock_py = bin_dir / "python3"
+        mock_py.write_text(
+            "#!/usr/bin/env bash\n"
+            f"if [[ \"${{1:-}}\" == \"-c\" ]]; then exec {real_py} \"$@\"; fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_py, 0o755)
+        docker_log = tmp_path / "docker.log"
+        base_env = {
+            **os.environ,
+            "LC_ALL": "en_US.UTF-8",
+            "LANG": "en_US.UTF-8",
+            "PATH": f"{bin_dir}:/bin:/usr/bin",
+            "DOCKER_LOG": str(docker_log),
+            "MOCK_IMG_TS": "2025-01-01T00:00:00Z",
+        }
+
+        # 1) Label match skips rebuild even when watched files have newer mtime than image.Created
+        for rel in set(shell_files + client_files):
+            os.utime(app_dir / rel, (1890000000, 1890000000))
+        res_match = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--port", "0"],
+            env={
+                **base_env,
+                "MOCK_SHELL_LABEL": shell_sha,
+                "MOCK_CLIENT_LABEL": client_sha,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_match.returncode == 0, res_match.stderr
+        builds_match = [
+            l for l in docker_log.read_text(encoding="utf-8").splitlines() if l.startswith("build ")
+        ]
+        assert builds_match == []
+
+        # 2) Label mismatch rebuilds only client stage even when edited file mtime is backdated
+        docker_log.unlink()
+        edited = app_dir / "qwen_client" / "app.py"
+        edited.write_text("# client v2\n", encoding="utf-8")
+        new_client_sha = _expected_sha(client_files)
+        assert new_client_sha != client_sha
+        for rel in set(shell_files + client_files):
+            os.utime(app_dir / rel, (1600000000, 1600000000))
+        res_mismatch = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--port", "0"],
+            env={
+                **base_env,
+                "MOCK_SHELL_LABEL": shell_sha,
+                "MOCK_CLIENT_LABEL": client_sha,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_mismatch.returncode == 0, res_mismatch.stderr
+        builds_mismatch = [
+            l for l in docker_log.read_text(encoding="utf-8").splitlines() if l.startswith("build ")
+        ]
+        assert len(builds_mismatch) == 1
+        assert f"--label qwen.watch_sha256={new_client_sha} --target client" in builds_mismatch[0]
+
+        # 3) Legacy unlabeled image falls back to mtime: old files skip, newer file rebuilds with label
+        docker_log.unlink()
+        res_legacy_clean = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--port", "0"],
+            env={**base_env, "MOCK_SHELL_LABEL": "", "MOCK_CLIENT_LABEL": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_legacy_clean.returncode == 0, res_legacy_clean.stderr
+        assert [
+            l for l in docker_log.read_text(encoding="utf-8").splitlines() if l.startswith("build ")
+        ] == []
+
+        docker_log.unlink()
+        os.utime(app_dir / "shell.py", (1890000000, 1890000000))
+        res_legacy_stale = subprocess.run(
+            ["bash", str(app_dir / "qwen-ui"), "--port", "0"],
+            env={**base_env, "MOCK_SHELL_LABEL": "", "MOCK_CLIENT_LABEL": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_legacy_stale.returncode == 0, res_legacy_stale.stderr
+        builds_legacy = [
+            l for l in docker_log.read_text(encoding="utf-8").splitlines() if l.startswith("build ")
+        ]
+        assert len(builds_legacy) == 1
+        assert f"--label qwen.watch_sha256={shell_sha} --target shell" in builds_legacy[0]

@@ -68,7 +68,7 @@ jobs:
       - name: Run pytest test suite
         env:
           QWEN_JS_CHECKS_DONE: "1"
-        run: pytest -W error::pytest.PytestUnhandledThreadExceptionWarning -v
+        run: pytest -W error::pytest.PytestUnhandledThreadExceptionWarning -v -rs
 
   chat-storage:
     runs-on: ubuntu-latest
@@ -83,8 +83,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Check local chat storage, migration, privacy and budgets
         run: |
-          python -m pip install 'pytest>=8,<10' 'coverage>=7,<8'
-          python -m coverage run --source=qwen_ui_server.chat_history,qwen_ui_server.sqlite_history,qwen_ui_server.chat_usage,qwen_ui_server.chat_settings,qwen_ui_server.chat_export -m pytest -q tests/test_chat_*.py
+          python -m pip install 'pytest>=8,<10' 'coverage>=7,<8' 'httpx==0.29.0'
+          python -m coverage run --source=qwen_ui_server.chat_history,qwen_ui_server.sqlite_history,qwen_ui_server.chat_usage,qwen_ui_server.chat_settings,qwen_ui_server.chat_export,qwen_ui_server.session_store -m pytest -q tests/test_chat_*.py tests/test_session_history_server.py tests/test_session_history_rpc.py
           python -m coverage report -m
 
   docker-build:
@@ -112,5 +112,5 @@ jobs:
             --cache-from type=gha,scope=client \
             --cache-to type=gha,mode=max,scope=client \
             -t qwen-caido-client:ci .
-          docker run --rm --entrypoint /venv/bin/python qwen-caido-client:ci -c "import client, qwen_common, qwen_client.app, qwen_client.assessment_tools, qwen_client.tool_guardrails, qwen_client.rpc_protocol, qwen_client.redaction, mcp, httpx"
-          docker run --rm --entrypoint /bin/bash qwen-caido-client:ci -c "chromium --version >/dev/null"
+          docker run --rm --entrypoint /venv/bin/python qwen-caido-client:ci -c "import client, qwen_common, qwen_client.app, qwen_client.assessment_bounds, qwen_client.assessment_public, qwen_client.assessment_tools, qwen_client.tool_guardrails, qwen_client.rpc_protocol, qwen_client.redaction, qwen_client.browser_proxy, qwen_client.raw_http_guard, qwen_client.ssrf_guard, qwen_client.scope_policy, qwen_client.mcp_tools, qwen_client.approval, qwen_client.loop_guard, qwen_client.providers, mcp, httpx"
+          docker run --rm --entrypoint /bin/bash qwen-caido-client:ci -c "chromium --version >/dev/null && command -v Xvnc >/dev/null && command -v matchbox-window-manager >/dev/null && command -v socat >/dev/null && (Xvnc -help 2>&1 || true) | grep -qi 'use:' && socat -V >/dev/null"

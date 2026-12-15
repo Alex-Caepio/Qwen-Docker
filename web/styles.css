@@ -2,4 +2,6 @@
 @import url("/styles/tokens.css");
 @import url("/styles/base.css");
 @import url("/styles/workbench.css");
+@import url("/styles/browser_pane.css");
+@import url("/styles/modals.css");
 @import url("/styles/assessment.css");

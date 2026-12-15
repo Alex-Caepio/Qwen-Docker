@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from http.server import BaseHTTPRequestHandler
 import json
 import socket as _socket
 import threading
@@ -11,6 +12,7 @@ import types
 import httpx
 import pytest
 
+from tests.assessment_test_helpers import local_http_server
 from tests.conftest import REPO_ROOT, ensure_mcp_available
 
 ensure_mcp_available()
@@ -249,23 +251,49 @@ def test_catalog_and_runtime_registration(monkeypatch, tmp_path):
     assert not any("QWEN_ASSESSMENT_RPC" in item for item in cmd_disabled)
 
 
+class _DummyTargetHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002
+        pass
+
+
 def test_capability_is_restricted_to_assessment_and_scope(assessment_server):
     ctrl, base = assessment_server
     runtime = (ctrl._assessment_tool_token, ctrl.port)
     payload = {"mode": "http", "url": "http://example.invalid/private", "scenarios": ["headers"]}
 
-    async def run():
-        catalog, failed = await assessment_tools.call_assessment_tool("assessment_catalog", {}, runtime)
-        assert not failed and "mass_assignment" in catalog
-        result, failed = await assessment_tools.call_assessment_tool("assessment_run", payload, runtime)
-        assert failed and "SCOPE.md" in json.loads(result)["error"]
-        ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
-        result, failed = await assessment_tools.call_assessment_tool(
-            "assessment_run", {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]}, runtime,
-        )
-        assert not failed and json.loads(result)["requests"] == 1
+    with local_http_server(_DummyTargetHandler) as (_target_srv, target_base, _target_port):
+        async def run():
+            catalog, failed = await assessment_tools.call_assessment_tool("assessment_catalog", {}, runtime)
+            assert not failed and "mass_assignment" in catalog
+            result, failed = await assessment_tools.call_assessment_tool("assessment_run", payload, runtime)
+            assert failed and "SCOPE.md" in json.loads(result)["error"]
+            ctrl.scope_path.write_text(
+                f"## Разрешённые цели\n- {target_base}\n- {base}\n", encoding="utf-8"
+            )
+            result, failed = await assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "http", "url": f"{target_base}/", "scenarios": ["headers"]},
+                runtime,
+            )
+            assert not failed and json.loads(result)["requests"] == 1
 
-    asyncio.run(run())
+            # Targeting the UI's own loopback port is still rejected even when listed in SCOPE.md.
+            self_res, self_failed = await assessment_tools.call_assessment_tool(
+                "assessment_run",
+                {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]},
+                runtime,
+            )
+            assert self_failed and "порту UI" in json.loads(self_res)["error"]
+
+        asyncio.run(run())
     with httpx.Client(trust_env=False) as client:
         url = f"{base}/api/assessment/tool-run"
         assert client.post(url, json=payload).status_code == 403
@@ -523,10 +551,14 @@ def test_rpc_pipe_assessment_cancellation_on_cancel_and_eof(monkeypatch):
         await events.wait_for(lambda evs: any(e.get("event") == "assessment_request" for e in evs))
         req_id = next(e["request_id"] for e in events if e.get("event") == "assessment_request")
 
-        # Cancel mid-assessment -> cancels pending future & turn, ignores late result
+        # Cancel mid-assessment -> emits assessment_cancel, cancels pending future & turn, ignores late result
         pipe.push({"cmd": "cancel"})
         await events.wait_for(lambda evs: any(e.get("event") == "cancelled" for e in evs))
         assert any(e.get("event") == "cancelled" for e in events)
+        assert any(
+            e.get("event") == "assessment_cancel" and e.get("request_id") == req_id
+            for e in events
+        )
 
         pipe.push({"cmd": "assessment_result", "request_id": req_id, "status": 200, "payload": {"results": []}})
         pipe.push({"cmd": "prompt", "text": "after"})
@@ -968,54 +1000,67 @@ def test_assessment_run_redacts_target_credentials_in_downstream_outputs(monkeyp
 def test_pipe_rpc_end_to_end_with_app_controller(assessment_server):
     """End-to-end pipe RPC: call_assessment_tool -> AppController._handle_rpc_event -> _AsyncStdinDispatcher."""
     ctrl, base = assessment_server
-    ctrl.scope_path.write_text(f"## Разрешённые цели\n- {base}\n", encoding="utf-8")
 
-    async def _scenario():
-        pipe = _TestPipeReader()
+    with local_http_server(_DummyTargetHandler) as (_target_srv, target_base, _target_port):
+        ctrl.scope_path.write_text(
+            f"## Разрешённые цели\n- {target_base}\n- {base}\n", encoding="utf-8"
+        )
 
-        with ctrl._lock:
-            ctrl._session_gen = 1
-            ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin(pipe))
+        async def _scenario():
+            pipe = _TestPipeReader()
 
-        disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
-        disp.start()
+            with ctrl._lock:
+                ctrl._session_gen = 1
+                ctrl._client_proc = types.SimpleNamespace(stdin=_ControllerStdin(pipe))
 
-        orig_emit = rpc_protocol._rpc_emit
+            disp = rpc_protocol._AsyncStdinDispatcher(pipe, {"enabled": True})
+            disp.start()
 
-        def bridge_emit(ev: dict) -> None:
-            if ev.get("event") in ("assessment_request", "assessment_catalog_request"):
-                ctrl._handle_rpc_event(1, ev)
-            else:
-                orig_emit(ev)
+            orig_emit = rpc_protocol._rpc_emit
 
-        try:
-            # Temporarily bridge _rpc_emit -> AppController._handle_rpc_event
-            old_fn = assessment_tools._rpc_emit
-            assessment_tools._rpc_emit = bridge_emit
+            def bridge_emit(ev: dict) -> None:
+                if ev.get("event") in ("assessment_request", "assessment_catalog_request"):
+                    ctrl._handle_rpc_event(1, ev)
+                else:
+                    orig_emit(ev)
+
             try:
-                cat_out, cat_failed = await assessment_tools.call_assessment_tool(
-                    "assessment_catalog",
-                    {},
-                    ("rpc", 0),
-                    dispatcher=disp,
-                )
-                assert not cat_failed
-                assert json.loads(cat_out)["api"]["checks"] == list(API_CHECKS)
+                # Temporarily bridge _rpc_emit -> AppController._handle_rpc_event
+                old_fn = assessment_tools._rpc_emit
+                assessment_tools._rpc_emit = bridge_emit
+                try:
+                    cat_out, cat_failed = await assessment_tools.call_assessment_tool(
+                        "assessment_catalog",
+                        {},
+                        ("rpc", 0),
+                        dispatcher=disp,
+                    )
+                    assert not cat_failed
+                    assert json.loads(cat_out)["api"]["checks"] == list(API_CHECKS)
 
-                out, failed = await assessment_tools.call_assessment_tool(
-                    "assessment_run",
-                    {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]},
-                    ("rpc", 0),
-                    dispatcher=disp,
-                )
+                    out, failed = await assessment_tools.call_assessment_tool(
+                        "assessment_run",
+                        {"mode": "http", "url": f"{target_base}/", "scenarios": ["headers"]},
+                        ("rpc", 0),
+                        dispatcher=disp,
+                    )
+                    assert not failed
+                    assert json.loads(out)["requests"] == 1
+
+                    self_out, self_failed = await assessment_tools.call_assessment_tool(
+                        "assessment_run",
+                        {"mode": "http", "url": f"{base}/", "scenarios": ["headers"]},
+                        ("rpc", 0),
+                        dispatcher=disp,
+                    )
+                    assert self_failed
+                    assert "порту UI" in json.loads(self_out)["error"]
+                finally:
+                    assessment_tools._rpc_emit = old_fn
             finally:
-                assessment_tools._rpc_emit = old_fn
-            assert not failed
-            assert json.loads(out)["requests"] == 1
-        finally:
-            await disp.close()
+                await disp.close()
 
-    asyncio.run(_scenario())
+        asyncio.run(_scenario())
 
 
 def test_public_assessment_args_transparency_and_strict_bool():
@@ -1507,7 +1552,7 @@ def test_bounded_assessment_output_and_non_json_http_error(monkeypatch):
         "spec_summary": {"server_urls": [f"https://example.org/v{i}" for i in range(20)]},
     }
 
-    captured = []
+    captured = _AsyncEventList()
     monkeypatch.setattr(assessment_tools, "_rpc_emit", captured.append)
 
     async def _test_rpc_bound():
@@ -1522,10 +1567,7 @@ def test_bounded_assessment_output_and_non_json_http_error(monkeypatch):
                     dispatcher=disp,
                 )
             )
-            for _ in range(50):
-                if captured:
-                    break
-                await asyncio.sleep(0.01)
+            await captured.wait_for(bool, timeout=1.0)
             req_id = captured[0]["request_id"]
             fut = disp._pending_assessments.pop(req_id)
             fut.set_result((200, huge_payload))
@@ -1629,8 +1671,9 @@ def test_schema_sync_live_catalog_fallback_and_p1_guardrails(monkeypatch):
     asyncio.run(_test_catalog_fallback())
 
     # P1 guardrail validation for custom_headers, other_url, openapi_url, setup_request, mass_assignment without readback_url
-    events = []
+    events = _AsyncEventList()
     monkeypatch.setattr(tool_guardrails, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc_protocol, "_rpc_emit", events.append)
     scope_txt = "## Разрешённые цели\n- https://example.org\n"
     registry = {"assessment_run": (None, assessment_tools.TOOL_DEFINITIONS["assessment_run"])}
 
@@ -1687,14 +1730,17 @@ def test_schema_sync_live_catalog_fallback_and_p1_guardrails(monkeypatch):
                     is_rpc=True,
                     reader=disp,
                     history_bytes=10,
-                    bypass_state={"enabled": True},
+                    bypass_state={"enabled": False},
                     scope_text=scope_txt,
                 )
             )
-            for _ in range(50):
-                if any(e.get("event") == "approval_request" and e.get("id") == "ma_auto_rb" for e in events):
-                    break
-                await asyncio.sleep(0.01)
+            await events.wait_for(
+                lambda evs: any(
+                    e.get("event") == "approval_request" and e.get("id") == "ma_auto_rb"
+                    for e in evs
+                ),
+                timeout=1.0,
+            )
             pipe.push({"cmd": "approval", "id": "ma_auto_rb", "allow": True})
             ok_msg, _ = await asyncio.wait_for(task, timeout=1.0)
             assert '"results"' in ok_msg["content"]
@@ -2540,7 +2586,10 @@ def test_p1_timeout_emits_assessment_cancel_schema_sync_and_cred_helpers(monkeyp
     params = assessment_tools.TOOL_DEFINITIONS["assessment_run"]["function"]["parameters"]
     props = params["properties"]
     assert props["mode"]["enum"] == ["http", "assessment", "access", "api"]
-    assert props["delay_ms"] == {"type": "integer", "minimum": 0, "maximum": 2000}
+    assert props["delay_ms"]["type"] == "integer"
+    assert props["delay_ms"]["minimum"] == 0
+    assert props["delay_ms"]["maximum"] == 2000
+    assert isinstance(props["delay_ms"].get("description"), str) and props["delay_ms"]["description"]
     setup_props = props["setup_request"]["properties"]
     for key in ("method", "request_method", "headers", "custom_headers", "json_body", "body", "extract"):
         assert key in setup_props
@@ -2629,5 +2678,112 @@ def test_bounded_assessment_json_preserves_higher_severity_findings(monkeypatch)
     assert "info" not in tight_sevs
 
 
+def test_chat_assessment_400_validation_error_does_not_burn_rpm_quota(tmp_path):
+    """Failed 400 validation calls from chat do not consume chat_assessment_rpm slots."""
+    ctrl = AppController(
+        base_dir=tmp_path,
+        state_file=None,
+        chat_assessment_rpm=1,
+    )
+    try:
+        for _ in range(3):
+            st_bad, body_bad = ctrl.run_http_assessment(
+                {"mode": "http", "url": "not-a-valid-url", "scenarios": ["headers"]},
+                source="chat",
+            )
+            assert st_bad == 400
+            assert "error" in body_bad
+        with ctrl._lock:
+            assert len(ctrl._chat_assessment_timestamps) == 0
 
+        # Subsequent valid-shape request (which only checks scope before network) is not blocked with 429
+        ctrl.scope_path.write_text("## Разрешённые цели\n- https://allowed.example.org/\n", encoding="utf-8")
+        st_scope, _ = ctrl.run_http_assessment(
+            {"mode": "http", "url": "https://other.example.org/", "scenarios": ["headers"]},
+            source="chat",
+        )
+        assert st_scope == 400
+        with ctrl._lock:
+            assert len(ctrl._chat_assessment_timestamps) == 0
+    finally:
+        ctrl.shutdown()
+
+
+def test_wave6_rpc_cancel_on_cancelled_error_catalog_fallback_and_schema_descriptions(monkeypatch):
+    """Wave 6: CancelledError & dispatcher abort emit assessment_cancel once; catalog fallback reports reason; schema props documented."""
+    events = _AsyncEventList()
+    monkeypatch.setattr(assessment_tools, "_rpc_emit", events.append)
+    monkeypatch.setattr(rpc_protocol, "_rpc_emit", events.append)
+
+    async def _run_cancel_checks():
+        disp = rpc_protocol._AsyncStdinDispatcher(_TestPipeReader(), {"enabled": True})
+        disp.start()
+        try:
+            task = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    {"mode": "http", "url": "https://example.org/cancel", "scenarios": ["headers"]},
+                    ("rpc", 0),
+                    dispatcher=disp,
+                    timeout=5.0,
+                )
+            )
+            await events.wait_for(
+                lambda evs: any(e.get("event") == "assessment_request" for e in evs),
+                timeout=1.0,
+            )
+            assert len(events) == 1 and events[0]["event"] == "assessment_request"
+            req_id = events[0]["request_id"]
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancel_evs = [
+                e for e in events if e.get("event") == "assessment_cancel" and e.get("request_id") == req_id
+            ]
+            assert len(cancel_evs) == 1
+
+            # Catalog fallback includes explicit fallback_reason and catalog_source
+            events.clear()
+            out_to, err_to = await assessment_tools.call_assessment_tool(
+                "assessment_catalog", {}, ("rpc", 0), dispatcher=disp, timeout=0.02
+            )
+            assert err_to is False
+            cat_parsed = json.loads(out_to)
+            assert cat_parsed["catalog_source"] == "local_fallback"
+            assert cat_parsed["fallback_reason"] == "timeout"
+
+            # Direct dispatcher close/cancel emits assessment_cancel once even if task also cancels
+            events.clear()
+            task2 = asyncio.create_task(
+                assessment_tools.call_assessment_tool(
+                    "assessment_run",
+                    {"mode": "http", "url": "https://example.org/eof", "scenarios": ["headers"]},
+                    ("rpc", 0),
+                    dispatcher=disp,
+                    timeout=5.0,
+                )
+            )
+            await events.wait_for(
+                lambda evs: any(e.get("event") == "assessment_request" for e in evs),
+                timeout=1.0,
+            )
+            req_id2 = next(e["request_id"] for e in events if e.get("event") == "assessment_request")
+            disp._cancel_pending_assessments()
+            with pytest.raises(asyncio.CancelledError):
+                await task2
+            cancel_evs2 = [
+                e for e in events if e.get("event") == "assessment_cancel" and e.get("request_id") == req_id2
+            ]
+            assert len(cancel_evs2) == 1
+        finally:
+            await disp.close()
+
+    asyncio.run(_run_cancel_checks())
+
+    props = assessment_tools.TOOL_DEFINITIONS["assessment_run"]["function"]["parameters"]["properties"]
+    for pname, pspec in props.items():
+        assert isinstance(pspec.get("description"), str) and pspec["description"].strip(), pname
+    assert props["extra_fields"]["type"] == ["boolean", "object"]
+    assert "anyOf" not in props["extra_fields"]
+    assert not hasattr(assessment_tools, "_is_secret_query_param")
 

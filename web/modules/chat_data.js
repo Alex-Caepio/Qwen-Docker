@@ -1,7 +1,9 @@
 import { $ } from "./dom.js";
 import { store } from "./state.js";
-import { apiGet, apiPost } from "./transport.js";
-import { bindDialogBackdropClose, formatHumanBytes, showToast } from "./utils.js";
+import { apiDownloadBlob, apiGet, apiPost } from "./transport.js";
+import { downloadBlobFile } from "./sessions.js";
+import { bindDialogBackdropClose, formatHumanBytes, openConfirmDialog, showToast } from "./utils.js";
+import { syncBackgroundInertness } from "./modals.js";
 
 const count = new Intl.NumberFormat("ru-RU");
 const dollars = new Intl.NumberFormat("ru-RU", {
@@ -11,7 +13,23 @@ const dollars = new Intl.NumberFormat("ru-RU", {
 let generation = 0;
 let lastSignature = "";
 let lastRetention = 0;
+let lastUsageEditable = false;
+let backupInFlight = false;
 let pendingRefresh;
+
+function isSqliteBackupAvailable() {
+  const backend = String(store.state.session?.history_backend || "").trim();
+  const persistenceOff = store.sessionsPersistenceEnabled === false;
+  return lastUsageEditable && !persistenceOff && (!backend || backend === "sqlite");
+}
+
+function syncBackupButtonState() {
+  const backupBtn = $("chat-db-backup-btn");
+  if (!backupBtn) return;
+  const available = isSqliteBackupAvailable();
+  backupBtn.hidden = !available;
+  backupBtn.disabled = !available || backupInFlight;
+}
 
 function renderReport(data, edit) {
   const panel = $("chat-data");
@@ -39,26 +57,36 @@ function renderReport(data, edit) {
   const warning = $("chat-budget-warning");
   warning.hidden = !data.warnings.length;
   warning.textContent = data.warnings.join(" ");
+  lastUsageEditable = Boolean(data.editable);
   $("chat-data-privacy").hidden = form.hidden = !data.editable;
+  syncBackupButtonState();
   if (!data.editable) return;
   if (edit || form.dataset.model !== data.model) {
     form.dataset.model = data.model;
     for (const key of ["input", "output", "cached", "daily", "monthly"]) {
-      form.elements.namedItem(key).value = (["daily", "monthly"].includes(key) ? data[key] : data.rate[key]) ?? "";
+      const inputEl = form.elements?.namedItem?.(key);
+      if (inputEl) {
+        inputEl.value = (["daily", "monthly"].includes(key) ? data[key] : data.rate?.[key]) ?? "";
+      }
     }
   }
   const dbSizeEl = $("chat-db-size");
   const storageBytes = Number(data.storage_bytes) || 0;
-  dbSizeEl.textContent = `Файл SQLite · ${formatHumanBytes(storageBytes)}`;
-  dbSizeEl.title = `${count.format(storageBytes)} байт`;
+  if (dbSizeEl) {
+    dbSizeEl.textContent = `Файл SQLite · ${formatHumanBytes(storageBytes)}`;
+    dbSizeEl.title = `${count.format(storageBytes)} байт`;
+  }
   lastRetention = data.retention;
-  $("chat-retention").value = String(lastRetention);
+  const retentionEl = $("chat-retention");
+  if (retentionEl) retentionEl.value = String(lastRetention);
 }
 
 export function resetChatDataForTest() {
   generation = 0;
   lastSignature = "";
   lastRetention = 0;
+  lastUsageEditable = false;
+  backupInFlight = false;
   clearTimeout(pendingRefresh);
   pendingRefresh = undefined;
 }
@@ -74,7 +102,8 @@ async function refreshReport(edit = false) {
 }
 
 export function refreshUsageIfChanged() {
-  if (!$("chat-data") || !store.initialStateLoaded) return;
+  const panel = $("chat-data");
+  if (!panel?.open || !store.initialStateLoaded) return;
   const { session, messages } = store.state;
   if (session.phase !== "idle") return;
   const lastMsg = messages.at(-1);
@@ -116,12 +145,21 @@ export function bindChatData() {
   const retention = $("chat-retention");
   retention.addEventListener("change", async () => {
     const days = Number(retention.value);
-    if (days && !window.confirm("Старые незакреплённые диалоги будут удалены сразу. Продолжить?")) {
-      retention.value = String(lastRetention);
-      return;
+    if (days) {
+      const ok = await openConfirmDialog({
+        title: "Срок хранения диалогов",
+        message: "Старые незакреплённые диалоги будут удалены сразу. Продолжить?",
+        confirmLabel: "Удалить старые",
+        danger: true,
+      });
+      if (!ok) {
+        retention.value = String(lastRetention);
+        return;
+      }
     }
     try {
       const result = await apiPost("/api/sessions/retention", { days });
+      lastRetention = days;
       showToast(`Срок хранения изменён. Удалено диалогов: ${result.removed}.`, "ok");
       await refreshReport();
     } catch (error) {
@@ -129,8 +167,34 @@ export function bindChatData() {
       showToast(error.message, "error");
     }
   });
+  $("chat-db-backup-btn")?.addEventListener("click", async () => {
+    if (backupInFlight || !isSqliteBackupAvailable()) return;
+    backupInFlight = true;
+    syncBackupButtonState();
+    try {
+      const { blob, filename } = await apiDownloadBlob("/api/chat/db-backup", {
+        defaultFilename: "qwen-history-backup.sqlite3",
+      });
+      if (!downloadBlobFile(blob, filename)) {
+        throw new Error("Скачивание недоступно в этом браузере.");
+      }
+      showToast("Резервная копия SQLite скачана.", "ok");
+    } catch (error) {
+      showToast(error?.message || "Не удалось скачать резервную копию SQLite.", "error");
+    } finally {
+      backupInFlight = false;
+      syncBackupButtonState();
+    }
+  });
   $("chat-clear-all").addEventListener("click", async () => {
-    if (!window.confirm("Удалить все диалоги SQLite, включая закреплённые, и журнал? Исходные JSON и выгруженные файлы останутся. Отменить удаление нельзя.")) return;
+    const ok = await openConfirmDialog({
+      title: "Очистить историю SQLite?",
+      message:
+        "Удалить все диалоги SQLite, включая закреплённые, и журнал? Исходные JSON и выгруженные файлы останутся. Отменить удаление нельзя.",
+      confirmLabel: "Очистить всё",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await apiPost("/api/sessions/clear", { confirm: true });
       showToast("История SQLite очищена.", "ok");
@@ -167,8 +231,10 @@ export function previewExport(data, format) {
       const text = dialog.returnValue === "download" ? preview.textContent : null;
       preview.textContent = "";
       logs.onchange = null;
+      syncBackgroundInertness();
       resolve(text);
     }, { once: true });
     dialog.showModal();
+    syncBackgroundInertness();
   });
 }

@@ -47,7 +47,7 @@ def fake_http(monkeypatch):
 
     class FakeOpener:
         def open(self, request, timeout):
-            assert timeout == 5.0
+            assert timeout == 10.0
             calls.append(request)
             parsed = urlsplit(request.full_url)
             value = parse_qs(parsed.query, keep_blank_values=True).get("q", [""])[0]
@@ -651,7 +651,14 @@ def test_wave2_multi_csp_redirect_host_prefix_and_200_sql_error(monkeypatch):
         def open(self, request, timeout):
             url = request.full_url
             if "/multi-csp" in url:
-                resp = FakeResponse(200, {"X-Content-Type-Options": "nosniff"}, b"ok")
+                resp = FakeResponse(
+                    200,
+                    {
+                        "X-Content-Type-Options": "nosniff",
+                        "Strict-Transport-Security": "max-age=31536000",
+                    },
+                    b"ok",
+                )
                 resp.headers["Content-Security-Policy"] = "default-src 'self'"
                 resp.headers["content-security-policy"] = "frame-ancestors 'self'"
                 return resp
@@ -909,6 +916,7 @@ def test_ssrf_literal_blocking_dns_pinning_and_local_private_defaults(monkeypatc
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: text/html\r\n"
                 b"Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n"
+                b"Referrer-Policy: strict-origin-when-cross-origin\r\n"
                 b"X-Content-Type-Options: nosniff\r\n"
                 b"Content-Length: 2\r\n"
                 b"Connection: close\r\n\r\nok"
@@ -1167,14 +1175,16 @@ def test_custom_headers_and_widened_replay_headers_enforce_smuggling_and_https(m
         },
         scope,
     )
-    assert res["requests"] == len(calls) == 3
+    assert res["requests"] == len(calls) == 7
     get_hdrs = {k.lower(): v for k, v in calls[0].header_items()}
     assert get_hdrs["x-tenant-id"] == "tenant-a"
     assert get_hdrs["x-api-key"] == "secret-api-key"
     assert get_hdrs["x-auth-token"] == "tok-123"
     assert get_hdrs["accept"] == "application/json"
     assert "x-untrusted" not in get_hdrs
-    for non_get in calls[1:]:
+    non_get_calls = [c for c in calls if c.get_method() in ("OPTIONS", "TRACE")]
+    assert len(non_get_calls) == 2
+    for non_get in non_get_calls:
         hdrs = {k.lower(): v for k, v in non_get.header_items()}
         assert "x-api-key" not in hdrs
         assert "x-auth-token" not in hdrs
@@ -1682,6 +1692,7 @@ def test_live_threading_server_multi_csp_and_mutating_methods():
                         ("Content-Security-Policy", "default-src 'self'"),
                         ("Content-Security-Policy", "frame-ancestors 'self'"),
                         ("X-Content-Type-Options", "nosniff"),
+                        ("Referrer-Policy", "strict-origin-when-cross-origin"),
                     ],
                 )
                 return
@@ -1902,9 +1913,9 @@ def test_p1_fetch_10s_deadline_converts_5s_timeout_to_assessment_timed_out(monke
 
     class TimeoutClient:
         def open(self, request, timeout):
-            assert timeout == 5.0
+            assert timeout == 10.0
             open_calls.append(request)
-            raise URLError(TimeoutError("5s socket connect/read timed out"))
+            raise URLError(TimeoutError("10s socket connect/read timed out"))
 
     @contextmanager
     def opener():
@@ -2393,6 +2404,511 @@ def test_p2_run_access_comparison_step_budget_and_mid_run_cancel(monkeypatch):
     assert res_cancelled["requests"] == 2
     assert res_cancelled["results"][0]["status"] == "error"
     assert "отменена" in res_cancelled["results"][0]["detail"].lower()
+
+
+def test_custom_headers_reject_x_qwen_prefix_and_internal_headers():
+    """custom_headers rejects all x-qwen-* headers including token/CSRF headers before network."""
+    from qwen_ui_server.http_client import DISALLOWED_CUSTOM_HEADERS, validate_custom_headers
+
+    assert "x-qwen-token" in DISALLOWED_CUSTOM_HEADERS
+    assert "x-qwen-csrf" in DISALLOWED_CUSTOM_HEADERS
+    assert "x-qwen-assessment-token" in DISALLOWED_CUSTOM_HEADERS
+
+    for hdr_name in (
+        "X-Qwen-Token",
+        "x-qwen-csrf",
+        "X-Qwen-Assessment-Token",
+        "X-Qwen-Custom",
+    ):
+        with pytest.raises(ValueError, match="запрещён"):
+            validate_custom_headers({hdr_name: "secret-val"})
+        with pytest.raises(AssessmentInputError, match="запрещён"):
+            run_assessment(
+                {
+                    "url": "https://staging.example.org/items",
+                    "scenarios": ["headers"],
+                    "custom_headers": {hdr_name: "secret-val"},
+                },
+                "## Разрешённые цели\n- https://staging.example.org/\n",
+            )
+
+
+def test_assessment_and_http_client_block_ui_self_port(tmp_path, monkeypatch):
+    """Assessment pre-flight and pinned DNS resolution block requests to the UI loopback port."""
+    import socket
+    from qwen_ui_server.http_client import (
+        SSRFBlockedError,
+        resolve_and_validate_host,
+        scoped_blocked_loopback_ports,
+    )
+
+    for target_url in (
+        "http://127.0.0.1:8765/api/state",
+        "http://localhost:8765/api/state",
+        "http://[::1]:8765/api/state",
+        "http://[::ffff:127.0.0.1]:8765/api/state",
+    ):
+        with pytest.raises(AssessmentInputError, match="порту UI"):
+            run_assessment({"url": target_url, "scenarios": ["headers"]}, "")
+
+    # DNS alias resolving to loopback on a custom UI port is rejected in resolve_and_validate_host
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, **_kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+        ],
+    )
+    with scoped_blocked_loopback_ports(9876):
+        with pytest.raises(SSRFBlockedError, match="порту UI"):
+            resolve_and_validate_host("ui-alias.invalid", 9876)
+
+        ctrl = AppController(base_dir=tmp_path, state_file=None)
+        try:
+            ctrl.port = 9876
+            st, res = ctrl.run_http_assessment(
+                {"url": "http://ui-alias.invalid:9876/api/state", "scenarios": ["headers"]}
+            )
+            assert st == 200
+            assert len(res["results"]) == 1
+            assert res["results"][0]["status"] == "error"
+            assert "порту UI" in res["results"][0]["detail"]
+
+            # Loopback literal targeting custom ctrl.port is blocked in pre-flight (400)
+            st_lit, res_lit = ctrl.run_http_assessment(
+                {"url": "http://127.0.0.1:9876/api/state", "scenarios": ["headers"]}
+            )
+            assert st_lit == 400
+            assert "порту UI" in res_lit["error"]
+        finally:
+            ctrl.shutdown()
+
+
+def test_p1_setup_vars_openapi_url_placeholder_and_dns_pool_cap(monkeypatch):
+    """setup_vars validates openapi_url placeholders; _fetch keeps 8s chunk timeout; DNS pool is bounded."""
+    import socket
+    import threading
+    from qwen_ui_server import http_client as hc
+    from qwen_ui_server.setup_vars import validate_setup_request
+
+    with pytest.raises(AssessmentInputError, match="missing_spec_var"):
+        validate_setup_request(
+            {
+                "url": "https://staging.example.org/items",
+                "openapi_url": "https://staging.example.org/specs/{{missing_spec_var}}/openapi.json",
+                "setup_request": {
+                    "url": "https://staging.example.org/auth",
+                    "extract": {"tok": "token"},
+                },
+            },
+            urlsplit("https://staging.example.org/items"),
+            "",
+            request_template_fn=assessment_runner.validate_request_template,
+        )
+
+    # Bounded chunk_timeout / sock_timeout honors request_deadline > 5s cleanly
+    seen_timeouts: list[float] = []
+
+    class SlowSock:
+        def settimeout(self, t):
+            seen_timeouts.append(t)
+
+    class SlowResp(FakeResponse):
+        def __init__(self):
+            super().__init__(200, {}, b"ok")
+            self.fp = SimpleNamespace(raw=SimpleNamespace(_sock=SlowSock()))
+
+    class SlowClient:
+        def open(self, _req, timeout):
+            seen_timeouts.append(timeout)
+            return SlowResp()
+
+    status, _, body = assessment_runner._fetch(
+        SlowClient(),
+        "https://staging.example.org/items",
+        request_deadline=8.0,
+    )
+    assert status == 200 and body == b"ok"
+    assert seen_timeouts[0] > 7.5 and seen_timeouts[1] > 7.5
+
+    # Stalled DNS calls share bounded worker pool (<= _DNS_MAX_WORKERS threads spawned)
+    gate = threading.Event()
+    calls = {"n": 0}
+
+    def hanging_dns(*_a, **_kw):
+        calls["n"] += 1
+        gate.wait(timeout=3.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", hanging_dns)
+    threads_before = threading.active_count()
+    for _ in range(hc._DNS_MAX_WORKERS + 3):
+        with pytest.raises(TimeoutError):
+            hc.resolve_and_validate_host("slow.invalid", 80, timeout=0.06)
+    gate.set()
+    assert threading.active_count() - threads_before <= hc._DNS_MAX_WORKERS
+
+
+def test_wave3_bola_empty_204_and_200_never_emit_medium_findings(monkeypatch):
+    """204 No Content and empty 200 ('', '[]', '{}') must not produce false-positive medium BOLA/BFLA findings."""
+    case = {"kind": "empty_204"}
+
+    class _Client:
+        def open(self, request, timeout):
+            assert timeout == 10.0
+            auth = request.headers.get("Authorization", "")
+            k = case["kind"]
+            if k == "empty_204":
+                return FakeResponse(204, {}, b"")
+            if k == "empty_200_str":
+                return FakeResponse(200, {"Content-Type": "text/plain"}, b"")
+            if k == "empty_200_list":
+                return FakeResponse(200, {"Content-Type": "application/json"}, b"[]")
+            if k == "empty_200_dict":
+                return FakeResponse(200, {"Content-Type": "application/json"}, b"{}")
+            if k == "meaningful":
+                if auth == "Bearer owner-tok" or auth == "Bearer other-tok":
+                    return FakeResponse(200, {"Content-Type": "application/json"}, b'{"user":"alice","balance":100}')
+                return FakeResponse(401, {"Content-Type": "application/json"}, b'{"error":"denied"}')
+            return FakeResponse(403, {}, b"")
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = (
+        "## Разрешённые цели\n- https://staging.example.org/\n"
+        "## Разрешённые изменения\n- https://staging.example.org/\n"
+    )
+    for empty_kind in ("empty_204", "empty_200_str", "empty_200_list", "empty_200_dict"):
+        case["kind"] = empty_kind
+        res = run_access_comparison(
+            {
+                "url": "https://staging.example.org/api/orders/1",
+                "other_url": "https://staging.example.org/api/orders/2",
+                "include_unauth": True,
+                "owner": {"authorization": "Bearer owner-tok"},
+                "other": {"authorization": "Bearer other-tok"},
+            },
+            scope,
+        )
+        assert all(f["severity"] != "medium" for f in res["findings"]), (empty_kind, res["findings"])
+        assert all(f["severity"] == "info" for f in res["findings"])
+
+    case["kind"] = "meaningful"
+    res_med = run_access_comparison(
+        {
+            "url": "https://staging.example.org/api/orders/1",
+            "include_unauth": True,
+            "owner": {"authorization": "Bearer owner-tok"},
+            "other": {"authorization": "Bearer other-tok"},
+        },
+        scope,
+    )
+    assert res_med["findings"][0]["severity"] == "medium"
+
+
+def test_wave3_cors_get_reflection_null_origin_wildcard_creds_within_budget(monkeypatch):
+    """Expanded CORS detects GET reflection, Origin: null, wildcard+creds, and keeps 8-req budget."""
+    mode = {"kind": "get_reflect"}
+    calls = []
+
+    class _CorsClient:
+        def open(self, request, timeout):
+            calls.append(request)
+            method = request.get_method()
+            origin = request.headers.get("Origin", "")
+            k = mode["kind"]
+            if k == "get_reflect":
+                if method == "OPTIONS":
+                    return FakeResponse(405, {}, b"method not allowed")
+                if method == "GET" and origin.startswith("https://audit-"):
+                    return FakeResponse(200, {
+                        "Access-Control-Allow-Origin": origin,
+                        "Access-Control-Allow-Credentials": "true",
+                    }, b"{}")
+            elif k == "null_origin":
+                if origin == "null":
+                    return FakeResponse(200, {
+                        "Access-Control-Allow-Origin": "null",
+                        "Access-Control-Allow-Credentials": "true",
+                    }, b"{}")
+                return FakeResponse(200, {"Content-Type": "application/json"}, b"{}")
+            elif k == "wildcard_creds":
+                if method == "OPTIONS":
+                    return FakeResponse(204, {
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Credentials": "true",
+                    }, b"")
+            elif k == "wildcard_public":
+                return FakeResponse(200, {"Access-Control-Allow-Origin": "*"}, b"{}")
+            return FakeResponse(200, {"Content-Type": "text/html"}, b"<html>ok</html>")
+
+    @contextmanager
+    def opener():
+        yield _CorsClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n"
+
+    # 1. GET reflection detected when OPTIONS fails
+    res_get = run_assessment({"url": "https://staging.example.org/api/profile", "scenarios": ["cors"]}, scope)
+    assert res_get["requests"] == 2
+    assert res_get["findings"][0]["rule"] == "active.cors"
+    assert res_get["findings"][0]["severity"] == "medium"
+
+    # 2. Origin: null with credentials detected cleanly within budget
+    calls.clear()
+    mode["kind"] = "null_origin"
+    res_null = run_assessment({"url": "https://staging.example.org/api/profile", "scenarios": ["cors"]}, scope)
+    assert res_null["requests"] == 3
+    assert res_null["findings"][0]["rule"] == "active.cors"
+    assert "null" in res_null["findings"][0]["evidence"]
+
+    # 3. Wildcard (*) + credentials triggers medium, while wildcard without credentials is clear
+    calls.clear()
+    mode["kind"] = "wildcard_creds"
+    res_wc = run_assessment({"url": "https://staging.example.org/api/profile", "scenarios": ["cors"]}, scope)
+    assert res_wc["findings"][0]["rule"] == "active.cors"
+    assert res_wc["findings"][0]["severity"] == "medium"
+
+    calls.clear()
+    mode["kind"] = "wildcard_public"
+    res_pub = run_assessment({"url": "https://staging.example.org/api/profile", "scenarios": ["cors"]}, scope)
+    assert res_pub["findings"] == []
+
+    # 4. All 8 scenarios never exceed MAX_HTTP_REQUESTS=8 even when OPTIONS returns no CORS
+    calls.clear()
+    mode["kind"] = "none"
+    res_all = run_assessment(
+        {"url": "https://staging.example.org/search?q=ok", "parameter": "q", "scenarios": list(assessment_runner.SCENARIOS)},
+        scope,
+    )
+    assert res_all["requests"] == len(calls) == assessment_runner.MAX_HTTP_REQUESTS == 8
+    assert len(res_all["results"]) == 8
+
+
+def test_wave3_sql_error_signatures_and_multi_engine_template_markers(monkeypatch):
+    """Expanded DB signatures and ${7*13} / <%= 7*13 %> template probes fire cleanly within 1 request."""
+    mode = {"kind": "pg"}
+
+    class _Client:
+        def open(self, request, timeout):
+            val = parse_qs(urlsplit(request.full_url).query, keep_blank_values=True).get("q", [""])[0]
+            k = mode["kind"]
+            if val == "ok":
+                return FakeResponse(200, {"Content-Type": "text/html"}, b"<html>baseline</html>")
+            if k == "pg" and val.endswith("'"):
+                return FakeResponse(500, {}, b"ERROR: PG::SyntaxError: unterminated quoted string")
+            if k == "mssql" and val.endswith("'"):
+                return FakeResponse(500, {}, b"Microsoft OLE DB Provider for SQL Server: Incorrect syntax near ''")
+            if k == "el" and "${7*13}" in val:
+                return FakeResponse(200, {"Content-Type": "text/html"}, val.replace("${7*13}", "91").encode())
+            if k == "erb" and "<%= 7*13 %>" in val:
+                return FakeResponse(200, {"Content-Type": "text/html"}, val.replace("<%= 7*13 %>", "91").encode())
+            return FakeResponse(200, {"Content-Type": "text/html"}, f"<html>{val}</html>".encode())
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n"
+
+    for db_kind in ("pg", "mssql"):
+        mode["kind"] = db_kind
+        res_sql = run_assessment(
+            {"url": "https://staging.example.org/items?q=ok", "parameter": "q", "scenarios": ["sql_error"]},
+            scope,
+        )
+        assert res_sql["requests"] == 2
+        assert res_sql["findings"][0]["rule"] == "active.sql-error"
+
+    for tpl_kind in ("el", "erb"):
+        mode["kind"] = tpl_kind
+        res_tpl = run_assessment(
+            {"url": "https://staging.example.org/items?q=ok", "parameter": "q", "scenarios": ["template"]},
+            scope,
+        )
+        assert res_tpl["requests"] == 2
+        assert res_tpl["findings"][0]["rule"] == "active.template"
+
+    mode["kind"] = "literal"
+    res_lit = run_assessment(
+        {"url": "https://staging.example.org/items?q=ok", "parameter": "q", "scenarios": ["template"]},
+        scope,
+    )
+    assert res_lit["requests"] == 2 and res_lit["findings"] == []
+
+
+def test_wave6_passive_security_headers_zero_budget_and_no_cookie_secret_leak(monkeypatch):
+    """Passive header checks detect unsafe CSP, cookies without flags (names only), HSTS, and Referrer-Policy in 1 request."""
+    mode = {"kind": "weak"}
+    cookie_secret_1 = "super-secret-sid-value-abc123"
+    cookie_secret_2 = "csrf-secret-value-xyz789"
+
+    class _Client:
+        def open(self, request, timeout):
+            if mode["kind"] == "weak":
+                resp = FakeResponse(
+                    200,
+                    {
+                        "Content-Type": "text/html; charset=utf-8",
+                        "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' *; style-src 'unsafe-inline'; frame-ancestors 'self'",
+                        "X-Content-Type-Options": "nosniff",
+                        "Referrer-Policy": "no-referrer, unsafe-url",
+                        "Strict-Transport-Security": "max-age=0",
+                    },
+                    b"<html>ok</html>",
+                )
+                resp.headers.add_header(
+                    "Set-Cookie", f"session_id={cookie_secret_1}; Path=/; SameSite=Lax"
+                )
+                resp.headers.add_header(
+                    "Set-Cookie", f"prefs={cookie_secret_2}; Path=/; HttpOnly"
+                )
+                return resp
+            if mode["kind"] == "safe_https":
+                resp = FakeResponse(
+                    200,
+                    {
+                        "Content-Type": "text/html; charset=utf-8",
+                        "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; img-src * data:; frame-ancestors 'none'",
+                        "X-Content-Type-Options": "nosniff",
+                        "Referrer-Policy": "strict-origin-when-cross-origin",
+                        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+                    },
+                    b"<html>safe</html>",
+                )
+                resp.headers.add_header(
+                    "Set-Cookie",
+                    f"session_id={cookie_secret_1}; Path=/; HttpOnly; Secure; SameSite=Strict",
+                )
+                return resp
+            return FakeResponse(200, {"Content-Type": "application/json"}, b"{}")
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n- http://127.0.0.1:8080/\n"
+
+    res_weak = run_assessment(
+        {"url": "https://staging.example.org/app", "scenarios": ["headers"]},
+        scope,
+    )
+    assert res_weak["requests"] == 1
+    assert res_weak["results"][0]["status"] == "finding"
+    by_rule = {f["rule"]: f for f in res_weak["findings"]}
+    assert {
+        "active.csp",
+        "active.referrer-policy",
+        "active.hsts",
+        "active.cookie-flags",
+    } <= set(by_rule)
+    assert "'unsafe-inline'" in by_rule["active.csp"]["evidence"]
+    assert by_rule["active.hsts"]["owasp_api"] == "API8:2023"
+    assert by_rule["active.hsts"]["cwe"] == "CWE-319"
+    assert by_rule["active.cookie-flags"]["owasp_api"] == "API8:2023"
+    assert by_rule["active.cookie-flags"]["cwe"] == "CWE-614"
+    assert by_rule["active.referrer-policy"]["owasp_api"] == "API8:2023"
+    assert by_rule["active.referrer-policy"]["cwe"] == "CWE-116"
+    assert "session_id" in by_rule["active.cookie-flags"]["evidence"]
+    assert "prefs" in by_rule["active.cookie-flags"]["evidence"]
+    dumped = json.dumps(res_weak, ensure_ascii=False)
+    assert cookie_secret_1 not in dumped
+    assert cookie_secret_2 not in dumped
+
+    # Safe HTTPS headers + style-src 'unsafe-inline' / img-src * produce zero findings
+    mode["kind"] = "safe_https"
+    res_safe = run_assessment(
+        {"url": "https://staging.example.org/app", "scenarios": ["headers"]},
+        scope,
+    )
+    assert res_safe["requests"] == 1
+    assert res_safe["findings"] == []
+    assert res_safe["results"][0]["status"] == "clear"
+
+    # Loopback HTTP JSON response with nosniff emits no HSTS / Referrer-Policy false positives
+    mode["kind"] = "json_only"
+    res_loop = run_assessment(
+        {"url": "http://127.0.0.1:8080/api", "scenarios": ["headers"]},
+        scope,
+    )
+    assert [f["rule"] for f in res_loop["findings"]] == ["active.nosniff"]
+
+
+def test_wave7_cors_prefix_and_suffix_origin_bypass_within_budget(monkeypatch):
+    """CORS scenario detects evil.<host> prefix and <host>.invalid suffix allowlist regex bypasses within 8 reqs."""
+    mode = {"kind": "prefix"}
+    calls = []
+
+    class _Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            origin = request.headers.get("Origin", "")
+            if mode["kind"] == "prefix" and origin == "https://evil.staging.example.org":
+                return FakeResponse(200, {
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Credentials": "true",
+                }, b"{}")
+            if mode["kind"] == "suffix" and origin == "https://staging.example.org.invalid":
+                return FakeResponse(200, {"Access-Control-Allow-Origin": origin}, b"{}")
+            return FakeResponse(200, {"Content-Type": "application/json"}, b"{}")
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(assessment_runner, "_opener", opener)
+    scope = "## Разрешённые цели\n- https://staging.example.org/\n"
+
+    res_pref = run_assessment(
+        {"url": "https://staging.example.org/api/me", "scenarios": ["cors"]},
+        scope,
+    )
+    assert res_pref["requests"] <= assessment_runner.MAX_HTTP_REQUESTS
+    assert res_pref["findings"][0]["rule"] == "active.cors"
+    assert res_pref["findings"][0]["severity"] == "medium"
+
+    calls.clear()
+    mode["kind"] = "suffix"
+    res_suf = run_assessment(
+        {"url": "https://staging.example.org/api/me", "scenarios": ["cors"]},
+        scope,
+    )
+    assert res_suf["requests"] == 5 <= assessment_runner.MAX_HTTP_REQUESTS
+    assert res_suf["findings"][0]["rule"] == "active.cors"
+    assert res_suf["findings"][0]["severity"] == "low"
+    assert "staging.example.org.invalid" in res_suf["findings"][0]["evidence"]
+
+
+def test_wave8_http_client_validate_custom_headers_shares_qwen_common_bounds():
+    """http_client.validate_custom_headers reuses qwen_common validation rules and exact Russian ValueErrors."""
+    from qwen_ui_server.http_client import validate_custom_headers
+
+    assert validate_custom_headers(None) == {}
+    assert validate_custom_headers("") == {}
+    assert validate_custom_headers({"X-Tenant-Id": "team-1", "Accept": "application/json"}) == {
+        "x-tenant-id": "team-1",
+        "accept": "application/json",
+    }
+    for bad, msg_re in (
+        ([], "словар"),
+        ({"Proxy-User": "abc"}, "запрещён"),
+        ({"X-Qwen-Custom": "1"}, "запрещён"),
+        ({"Authorization": "Bearer secret"}, "запрещён"),
+        ({"X-Test": "café"}, "Некорректное значение"),
+        ({"X-Bad\x00": "1"}, "Некорректное имя"),
+        ({"X-One": "1", "x-one": "2"}, "Повторяющийся"),
+        ({f"X-K{i}": "v" for i in range(17)}, "Слишком много"),
+        ({"X-Big": "a" * 2049}, "Некорректное значение"),
+        ({f"X-B{i}": "z" * 1800 for i in range(5)}, "Суммарный размер"),
+    ):
+        with pytest.raises(ValueError, match=msg_re):
+            validate_custom_headers(bad)
 
 
 

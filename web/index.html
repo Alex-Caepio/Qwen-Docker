@@ -12,6 +12,8 @@
   <link rel="stylesheet" href="/styles/tokens.css" />
   <link rel="stylesheet" href="/styles/base.css" />
   <link rel="stylesheet" href="/styles/workbench.css" />
+  <link rel="stylesheet" href="/styles/browser_pane.css" />
+  <link rel="stylesheet" href="/styles/modals.css" />
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -54,7 +56,7 @@
           <span class="sse-text">Подключение...</span>
         </button>
 
-        <button type="button" id="toggle-browser-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-label="Показать или скрыть встроенный браузер" title="Встроенный браузер">
+        <button type="button" id="toggle-browser-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-controls="browser-pane" aria-label="Показать или скрыть встроенный браузер" title="Встроенный браузер">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6.5" cy="6.5" r="1" fill="currentColor"/><circle cx="9.5" cy="6.5" r="1" fill="currentColor"/></svg>
           <span class="btn-label-hide-xs">Браузер</span>
           <span id="browser-badge" class="browser-dot" hidden></span>
@@ -191,7 +193,10 @@
                   </select>
                 </label>
                 <p class="chat-note">Количество сохранённых и закреплённых диалогов не ограничено. Закреплённые и текущий диалог защищены от удаления по сроку. Удаление уменьшает учтённые расходы.</p>
-                <button id="chat-clear-all" class="btn btn-danger-outline btn-xs" type="button">Очистить историю SQLite</button>
+                <div class="chat-data-actions">
+                  <button id="chat-db-backup-btn" class="btn btn-secondary btn-xs" type="button" hidden disabled>Скачать бэкап SQLite (.sqlite3)</button>
+                  <button id="chat-clear-all" class="btn btn-danger-outline btn-xs" type="button">Очистить историю SQLite</button>
+                </div>
               </div>
               <div class="chat-note">Временный режим запускается командой <code>qwen-ui --temporary</code>. Провайдер по-прежнему получает содержимое запросов.</div>
             </div>
@@ -773,6 +778,7 @@
 
       <!-- Embedded VNC Browser Pane -->
       <aside id="browser-pane" class="browser-pane" aria-label="Встроенный браузер" hidden>
+        <div id="browser-splitter" class="browser-splitter" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели браузера" tabindex="0"></div>
         <div class="browser-pane-header">
           <div class="browser-pane-title-group">
             <span id="browser-pane-status-dot" class="browser-status-dot" aria-hidden="true"></span>
@@ -783,15 +789,51 @@
             <button type="button" id="browser-takeover-btn" class="btn btn-secondary btn-xs" aria-pressed="false" title="Перехватить управление мышью и клавиатурой">
               <span>Перехватить</span>
             </button>
+            <button type="button" id="browser-nav-back-btn" class="btn btn-ghost btn-xs" disabled title="Назад в браузере (Alt+←)">
+              <span>←</span>
+            </button>
+            <button type="button" id="browser-nav-forward-btn" class="btn btn-ghost btn-xs" disabled title="Вперёд в браузере (Alt+→)">
+              <span>→</span>
+            </button>
+            <button type="button" id="browser-nav-reload-btn" class="btn btn-ghost btn-xs" disabled title="Обновить страницу в браузере (Ctrl+R)">
+              <span>↻</span>
+            </button>
+            <button type="button" id="browser-paste-btn" class="btn btn-secondary btn-xs" aria-expanded="false" aria-controls="browser-paste-popover" title="Ввести текст или отправить в буфер обмена X11">
+              <span>Вставить</span>
+            </button>
+            <button type="button" id="browser-copy-remote-btn" class="btn btn-ghost btn-xs" hidden title="Скопировать текст из буфера обмена браузера">
+              <span>Из буфера</span>
+            </button>
+            <button type="button" id="browser-snapshot-btn" class="btn btn-ghost btn-xs" title="Прикрепить снимок экрана в чат">
+              <span>Снимок в чат</span>
+            </button>
+            <button type="button" id="browser-scale-btn" class="btn btn-ghost btn-xs" aria-pressed="false" title="Переключить масштаб: вписать или 1:1">
+              <span>1:1</span>
+            </button>
+            <button type="button" id="browser-fullscreen-btn" class="btn btn-ghost btn-xs" aria-pressed="false" title="Полноэкранный режим">
+              <span>Во весь экран</span>
+            </button>
             <button type="button" id="browser-hide-input-btn" class="btn btn-ghost btn-xs" aria-pressed="false" title="Скрыть экран и поставить трансляцию на паузу">
               <span>Скрыть экран</span>
             </button>
             <button type="button" id="browser-release-focus-btn" class="btn btn-ghost btn-xs" hidden title="Вернуть фокус в чат (Ctrl+Shift+Esc)">
               <span>Отпустить фокус</span>
             </button>
+            <a id="browser-send-assessment-link" class="btn btn-ghost btn-xs" href="/assessment" target="_blank" rel="noopener noreferrer" hidden title="Отправить текущий URL браузера в консоль аудита">
+              <span>В /assessment ↗</span>
+            </a>
             <button type="button" id="browser-close-btn" class="icon-btn icon-btn-sm" aria-label="Скрыть панель браузера" title="Скрыть панель браузера">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             </button>
+          </div>
+        </div>
+
+        <div id="browser-paste-popover" class="browser-paste-popover" hidden>
+          <textarea id="browser-paste-input" class="text-input browser-paste-input" rows="2" placeholder="Введите или вставьте текст..."></textarea>
+          <div class="browser-paste-actions">
+            <button type="button" id="browser-paste-send-btn" class="btn btn-primary btn-xs">Ввести текст</button>
+            <button type="button" id="browser-paste-clipboard-btn" class="btn btn-secondary btn-xs" title="Поместить Latin-1 текст в буфер X11 для Ctrl+V">В буфер X11</button>
+            <button type="button" id="browser-paste-close-btn" class="btn btn-ghost btn-xs">Отмена</button>
           </div>
         </div>
 
@@ -801,6 +843,7 @@
           <div id="browser-offline-overlay" class="browser-overlay">
             <strong id="browser-offline-title" class="browser-overlay-title">Встроенный браузер не запущен</strong>
             <p id="browser-offline-sub" class="browser-overlay-sub">Запустите сессию в режиме auto/unconfined, чтобы видеть действия браузера в реальном времени.</p>
+            <button type="button" id="browser-reconnect-btn" class="btn btn-primary btn-xs" hidden>Переподключить</button>
           </div>
 
           <div id="browser-privacy-overlay" class="browser-overlay browser-privacy-overlay" hidden>
@@ -902,8 +945,8 @@
             class="text-input"
             autocomplete="off"
             spellcheck="false"
-            placeholder="Поиск по названию, тексту, модели..."
-            aria-label="Поиск по сохранённым сессиям"
+            placeholder="Поиск по названию, чату и выводу инструментов..."
+            aria-label="Поиск по сохранённым сессиям и выводу инструментов"
           />
           <button
             type="button"
@@ -1001,15 +1044,26 @@
           <div>
             <select id="compare-session-a" class="text-input" aria-label="Диалог A"></select>
             <select id="compare-turn-a" class="text-input" aria-label="Ответ A"></select>
-            <pre id="compare-answer-a" tabindex="0"></pre>
+            <div id="compare-answer-a" class="compare-answer" tabindex="0"></div>
           </div>
           <div>
             <select id="compare-session-b" class="text-input" aria-label="Диалог B"></select>
             <select id="compare-turn-b" class="text-input" aria-label="Ответ B"></select>
-            <pre id="compare-answer-b" tabindex="0"></pre>
+            <div id="compare-answer-b" class="compare-answer" tabindex="0"></div>
           </div>
         </div>
+        <div id="compare-diff-summary" class="compare-diff-summary" hidden></div>
       </section>
+      <details id="commands-shortcuts" class="commands-shortcuts">
+        <summary id="commands-shortcuts-title">Горячие клавиши</summary>
+        <dl class="commands-shortcuts-list">
+          <dt><kbd>Ctrl+K</kbd> / <kbd>⌘K</kbd></dt><dd id="shortcut-commands">Команды (открыть/закрыть)</dd>
+          <dt><kbd>Enter</kbd> / <kbd>Ctrl+Enter</kbd></dt><dd id="shortcut-send">Отправить запрос</dd>
+          <dt><kbd>Shift+Enter</kbd></dt><dd id="shortcut-newline">Перенос строки</dd>
+          <dt><kbd>Y</kbd> / <kbd>N</kbd> / <kbd>Esc</kbd></dt><dd id="shortcut-approve">Разрешить / отклонить инструмент</dd>
+          <dt><kbd>Ctrl+Shift+Esc</kbd></dt><dd id="shortcut-browser-blur">Вернуть фокус из браузера</dd>
+        </dl>
+      </details>
       <p class="chat-note" role="status" id="command-status"></p>
     </div>
   </dialog>
@@ -1019,8 +1073,8 @@
       <button id="export-close" class="btn btn-ghost btn-xs" type="button">Отмена</button>
     </div>
     <div class="chat-export-body">
-      <label id="export-log-label"><input id="export-logs" type="checkbox" /> Добавить журнал событий в JSON</label>
-      <p class="chat-note">Проверьте сообщения и вложенные данные перед передачей файла другим людям.</p>
+      <label id="export-log-label"><input id="export-logs" type="checkbox" /> <span id="export-log-label-text">Добавить журнал событий в JSON</span></label>
+      <p id="export-note" class="chat-note">Проверьте сообщения и вложенные данные перед передачей файла другим людям.</p>
       <pre id="export-text" class="mono" tabindex="0"></pre>
       <button id="export-confirm" class="btn btn-primary btn-sm" type="button">Скачать</button>
     </div>

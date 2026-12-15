@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import atexit
+import concurrent.futures
 import contextvars
 import errno
 import http.client
@@ -17,7 +19,10 @@ import urllib.error
 import urllib.request
 from typing import Callable
 
+from .constants import DEFAULT_PORT
 from qwen_common import (  # noqa: F401 - shared primitives & backward-compatible re-exports
+    DISALLOWED_TRANSPORT_HEADER_NAMES,
+    HOP_BY_HOP_HEADER_NAMES,
     SENSITIVE_HEADER_MARKERS as _SENSITIVE_HEADER_MARKERS,
     SSRF_BLOCKED_CATEGORIES,
     _SENSITIVE_HEADER_NAMES,
@@ -30,6 +35,7 @@ from qwen_common import (  # noqa: F401 - shared primitives & backward-compatibl
     strip_host_brackets_and_zone,
     try_classify_ip_address,
     unwrap_ip_address,
+    validate_custom_headers_core,
 )
 
 
@@ -44,6 +50,33 @@ class RequestCancelledError(OSError):
 _ACTIVE_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = (
     contextvars.ContextVar("qwen_http_cancel_event", default=None)
 )
+
+_BLOCKED_LOOPBACK_PORTS: contextvars.ContextVar[frozenset[int] | None] = (
+    contextvars.ContextVar("qwen_blocked_loopback_ports", default=None)
+)
+
+
+def get_blocked_loopback_ports() -> frozenset[int]:
+    """Return loopback ports blocked for outbound assessment/probe HTTP requests."""
+    ports = _BLOCKED_LOOPBACK_PORTS.get()
+    return ports if ports is not None else frozenset({DEFAULT_PORT})
+
+
+@contextmanager
+def scoped_blocked_loopback_ports(*ports: int | None):
+    """Bind blocked UI loopback ports (falling back to DEFAULT_PORT when none given) into contextvars."""
+    clean = {
+        port
+        for port in ports
+        if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+    }
+    if not clean:
+        clean = {DEFAULT_PORT}
+    token = _BLOCKED_LOOPBACK_PORTS.set(frozenset(clean))
+    try:
+        yield
+    finally:
+        _BLOCKED_LOOPBACK_PORTS.reset(token)
 
 
 @contextmanager
@@ -60,23 +93,10 @@ def scoped_cancel_event(cancel_event: threading.Event | None):
 
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
-HOP_BY_HOP_HEADERS = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    }
-)
-DISALLOWED_CUSTOM_HEADERS = HOP_BY_HOP_HEADERS | frozenset(
+HOP_BY_HOP_HEADERS = HOP_BY_HOP_HEADER_NAMES
+DISALLOWED_CUSTOM_HEADERS = DISALLOWED_TRANSPORT_HEADER_NAMES | frozenset(
     {
         "host",
-        "content-length",
         "content-type",
         "authorization",
         "cookie",
@@ -93,6 +113,9 @@ DISALLOWED_CUSTOM_HEADERS = HOP_BY_HOP_HEADERS | frozenset(
         "x-method-override",
         "x-original-url",
         "x-rewrite-url",
+        "x-qwen-token",
+        "x-qwen-csrf",
+        "x-qwen-assessment-token",
     }
 )
 SENSITIVE_CUSTOM_HEADERS = frozenset(
@@ -156,31 +179,37 @@ def validate_custom_headers(
     max_headers: int = 16,
     max_total_bytes: int = 8192,
 ) -> dict[str, str]:
-    """Validate optional custom_headers dict, rejecting smuggling, Host, and hop-by-hop headers."""
+    """Validate optional custom_headers dict, reusing qwen_common.validate_custom_headers_core."""
     if raw_headers is None or raw_headers == "":
         return {}
-    if not isinstance(raw_headers, dict):
+    cleaned, err_code, detail = validate_custom_headers_core(
+        raw_headers,
+        max_headers=max_headers,
+        max_total_bytes=max_total_bytes,
+        max_value_len=2048,
+        max_name_len=128,
+        disallowed_names=DISALLOWED_CUSTOM_HEADERS,
+        disallowed_prefixes=("proxy-", "x-qwen-"),
+        ascii_names_only=True,
+        ascii_values_only=True,
+    )
+    if err_code is None and cleaned is not None:
+        return cleaned
+    if err_code == "not_dict":
         raise ValueError("custom_headers должен быть словарём заголовков.")
-    if len(raw_headers) > max_headers:
+    if err_code == "too_many":
         raise ValueError(f"Слишком много custom_headers (максимум {max_headers}).")
-    cleaned: dict[str, str] = {}
-    seen_lower: set[str] = set()
-    total_bytes = 0
-    for raw_name, raw_value in raw_headers.items():
-        if not isinstance(raw_name, str) or not _HEADER_NAME_RE.fullmatch(raw_name):
-            raise ValueError("Некорректное имя заголовка в custom_headers.")
-        lower_name = raw_name.lower()
-        if lower_name in seen_lower:
-            raise ValueError("Повторяющийся заголовок в custom_headers.")
-        if lower_name in DISALLOWED_CUSTOM_HEADERS:
-            raise ValueError(f"Заголовок {raw_name} запрещён в custom_headers.")
-        val = validate_header_value(raw_value, f"заголовка {raw_name}")
-        seen_lower.add(lower_name)
-        total_bytes += len(raw_name.encode("ascii")) + len(val.encode("ascii"))
-        if total_bytes > max_total_bytes:
-            raise ValueError("Суммарный размер custom_headers превышает лимит.")
-        cleaned[lower_name] = val
-    return cleaned
+    if err_code in ("invalid_name", "invalid_type"):
+        raise ValueError("Некорректное имя заголовка в custom_headers.")
+    if err_code == "duplicate":
+        raise ValueError("Повторяющийся заголовок в custom_headers.")
+    if err_code == "disallowed":
+        raise ValueError(f"Заголовок {detail} запрещён в custom_headers.")
+    if err_code == "invalid_value":
+        raise ValueError(f"Некорректное значение заголовка {detail}.")
+    if err_code == "too_large":
+        raise ValueError("Суммарный размер custom_headers превышает лимит.")
+    raise ValueError("Некорректные custom_headers.")
 
 
 def classify_ip_address(
@@ -229,6 +258,43 @@ def default_ip_validator(host: str, ip_str: str) -> None:
         )
 
 
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_DNS_MAX_WORKERS = 16
+_DNS_CACHE_TTL = 10.0
+_DNS_CACHE_MAX = 256
+_DNS_SLOT_MAX_WAIT = 0.5
+_DNS_EXECUTOR_LOCK = threading.RLock()
+_DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_DNS_SLOTS = threading.BoundedSemaphore(_DNS_MAX_WORKERS)
+_DNS_CACHE: dict[tuple[str, int], tuple[float, list]] = {}
+_DNS_INFLIGHT: dict[tuple[int, str, int], concurrent.futures.Future] = {}
+
+
+def _get_dns_executor_unlocked() -> concurrent.futures.ThreadPoolExecutor:
+    global _DNS_EXECUTOR
+    if _DNS_EXECUTOR is None:
+        _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_DNS_MAX_WORKERS, thread_name_prefix="qwen-dns-resolve"
+        )
+        atexit.register(_shutdown_dns_executor)
+    return _DNS_EXECUTOR
+
+
+def _shutdown_dns_executor() -> None:
+    """Shut down DNS resolver pool cleanly on interpreter exit."""
+    global _DNS_EXECUTOR
+    with _DNS_EXECUTOR_LOCK:
+        pool = _DNS_EXECUTOR
+        _DNS_EXECUTOR = None
+        _DNS_CACHE.clear()
+        _DNS_INFLIGHT.clear()
+    if pool is not None:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
 def resolve_and_validate_host(
     host: str,
     port: int,
@@ -237,7 +303,7 @@ def resolve_and_validate_host(
     timeout: float | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[tuple[int, int, int, str, tuple]]:
-    """Resolve host via getaddrinfo, validate all returned IPs, and return pinned addrs."""
+    """Resolve host via getaddrinfo with inflight dedupe, short-TTL cache, and SSRF pinning."""
     cleaned_host = str(host or "").strip().lower().rstrip(".")
     if cleaned_host.startswith("[") and cleaned_host.endswith("]"):
         cleaned_host = cleaned_host[1:-1]
@@ -257,41 +323,100 @@ def resolve_and_validate_host(
         else None
     )
 
-    if eff_timeout is None and eff_cancel is None:
-        infos = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
-    else:
-        done = threading.Event()
-        result_box: list[tuple[list | None, BaseException | None]] = []
+    getaddrinfo_fn = socket.getaddrinfo
+    is_default_resolver = getaddrinfo_fn is _ORIG_GETADDRINFO
+    cache_key = (cleaned_host, int(port))
+    cache_hit = False
+    infos: list = []
 
-        def _lookup() -> None:
+    if is_default_resolver:
+        now = time.monotonic()
+        with _DNS_EXECUTOR_LOCK:
+            cached = _DNS_CACHE.get(cache_key)
+            if cached is not None:
+                if now < cached[0]:
+                    infos = list(cached[1])
+                    cache_hit = True
+                else:
+                    _DNS_CACHE.pop(cache_key, None)
+
+    if not cache_hit:
+        if eff_timeout is None and eff_cancel is None:
+            infos = getaddrinfo_fn(cleaned_host, port, type=socket.SOCK_STREAM)
+        else:
+            deadline = time.monotonic() + eff_timeout if eff_timeout is not None else None
+            inflight_key = (id(getaddrinfo_fn), cleaned_host, int(port))
+            created_future = False
+            with _DNS_EXECUTOR_LOCK:
+                fut = _DNS_INFLIGHT.get(inflight_key)
+
+            if fut is None:
+                slot_wait_deadline = time.monotonic() + _DNS_SLOT_MAX_WAIT
+                if deadline is not None:
+                    slot_wait_deadline = min(slot_wait_deadline, deadline)
+                while not _DNS_SLOTS.acquire(blocking=False):
+                    if eff_cancel is not None and eff_cancel.is_set():
+                        raise RequestCancelledError("Проверка отменена")
+                    now_s = time.monotonic()
+                    if deadline is not None and now_s >= deadline:
+                        raise TimeoutError("Превышен таймаут DNS-разрешения цели")
+                    if now_s >= slot_wait_deadline:
+                        raise TimeoutError("Пул DNS-разрешения перегружен зависшими запросами")
+                    time.sleep(min(0.02, max(0.001, slot_wait_deadline - now_s)))
+
+                with _DNS_EXECUTOR_LOCK:
+                    fut = _DNS_INFLIGHT.get(inflight_key)
+                    if fut is not None:
+                        _DNS_SLOTS.release()
+                    else:
+                        def _lookup():
+                            try:
+                                return (getaddrinfo_fn(cleaned_host, port, type=socket.SOCK_STREAM), None)
+                            except BaseException as exc:  # noqa: BLE001 - propagated back to caller
+                                return (None, exc)
+                            finally:
+                                _DNS_SLOTS.release()
+
+                        try:
+                            fut = _get_dns_executor_unlocked().submit(_lookup)
+                        except (OSError, RuntimeError):
+                            _DNS_SLOTS.release()
+                            raise
+                        _DNS_INFLIGHT[inflight_key] = fut
+                        created_future = True
+
+                        def _cleanup(_done_fut, key=inflight_key) -> None:
+                            with _DNS_EXECUTOR_LOCK:
+                                if _DNS_INFLIGHT.get(key) is _done_fut:
+                                    _DNS_INFLIGHT.pop(key, None)
+
+                        fut.add_done_callback(_cleanup)
+
             try:
-                res = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
-                result_box.append((res, None))
-            except BaseException as exc:  # noqa: BLE001 - propagated back to caller
-                result_box.append((None, exc))
+                while not fut.done():
+                    if eff_cancel is not None and eff_cancel.is_set():
+                        raise RequestCancelledError("Проверка отменена")
+                    wait_step = 0.05
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError("Превышен таймаут DNS-разрешения цели")
+                        wait_step = min(wait_step, rem)
+                    concurrent.futures.wait((fut,), timeout=wait_step)
+                if eff_cancel is not None and eff_cancel.is_set():
+                    raise RequestCancelledError("Проверка отменена")
+                res_list, err = fut.result()
+                if err is not None:
+                    raise err
+                infos = res_list or []
             finally:
-                done.set()
-
-        threading.Thread(target=_lookup, name="qwen-dns-resolve", daemon=True).start()
-        deadline = time.monotonic() + eff_timeout if eff_timeout is not None else None
-        while not done.is_set():
-            if eff_cancel is not None and eff_cancel.is_set():
-                raise RequestCancelledError("Проверка отменена")
-            wait_step = 0.05
-            if deadline is not None:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("Превышен таймаут DNS-разрешения цели")
-                wait_step = min(wait_step, rem)
-            done.wait(timeout=wait_step)
-        if eff_cancel is not None and eff_cancel.is_set():
-            raise RequestCancelledError("Проверка отменена")
-        res_list, err = result_box[0]
-        if err is not None:
-            raise err
-        infos = res_list or []
+                if created_future and fut.done():
+                    with _DNS_EXECUTOR_LOCK:
+                        if _DNS_INFLIGHT.get(inflight_key) is fut:
+                            _DNS_INFLIGHT.pop(inflight_key, None)
 
     validator = ip_validator or default_ip_validator
+    blocked_ports = get_blocked_loopback_ports()
     validated: list[tuple[int, int, int, str, tuple]] = []
     seen: set[tuple[int, int, int, tuple]] = set()
     for family, socktype, proto, canonname, sockaddr in infos:
@@ -299,6 +424,15 @@ def resolve_and_validate_host(
             continue
         ip_raw = str(sockaddr[0])
         validator(cleaned_host, ip_raw)
+        if port in blocked_ports:
+            try:
+                ip_category, _ = classify_ip_address(ip_raw)
+            except SSRFBlockedError:
+                ip_category = ""
+            if ip_category == "loopback":
+                raise SSRFBlockedError(
+                    f"Запрос к локальному порту UI ({port}) заблокирован политикой безопасности."
+                )
         if len(sockaddr) >= 2 and not sockaddr[1]:
             sockaddr = (sockaddr[0], port, *sockaddr[2:])
         key = (family, socktype, proto, sockaddr)
@@ -307,6 +441,11 @@ def resolve_and_validate_host(
             validated.append((family, socktype, proto, canonname, sockaddr))
     if not validated:
         raise OSError(f"Не удалось разрешить IP-адрес для {cleaned_host}")
+    if is_default_resolver and not cache_hit and infos:
+        with _DNS_EXECUTOR_LOCK:
+            if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                _DNS_CACHE.clear()
+            _DNS_CACHE[cache_key] = (time.monotonic() + _DNS_CACHE_TTL, list(infos))
     return validated
 
 

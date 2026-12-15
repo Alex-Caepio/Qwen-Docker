@@ -223,3 +223,41 @@ def test_build_client_container_cmd_vnc_replaces_xauth_and_disables_in_seccomp(t
     assert "QWEN_VNC_SOCKET" not in env_out
     assert "QWEN_VNC_GEOMETRY" not in env_out
     assert "QWEN_UI_PORT" not in env_out
+
+
+def test_playwright_args_seccomp_no_sandbox_proxy_loopback_and_login_lock_cleanup(
+    tmp_path, monkeypatch
+):
+    """build_playwright_args switches to --no-sandbox for seccomp, routes loopback through proxy, and cleans --login locks safely."""
+    import types
+    from qwen_client import mcp_tools as qmcp
+
+    cur = types.SimpleNamespace(login=False)
+    monkeypatch.delenv("QWEN_SECURITY", raising=False)
+    args_default = qmcp.build_playwright_args(cur, proxy_port=8123, virtual_display=True)
+    assert "--sandbox" in args_default
+    assert "--no-sandbox" not in args_default
+    idx_proxy = args_default.index("--proxy-server")
+    assert args_default[idx_proxy + 1] == "http://127.0.0.1:8123"
+    idx_bypass = args_default.index("--proxy-bypass")
+    assert args_default[idx_bypass + 1] == "<-loopback>"
+
+    monkeypatch.setenv("QWEN_SECURITY", "seccomp")
+    args_seccomp = qmcp.build_playwright_args(cur, proxy_port=9001, virtual_display=False)
+    assert "--no-sandbox" in args_seccomp
+    assert "--sandbox" not in args_seccomp
+    assert "--proxy-bypass" in args_seccomp and "<-loopback>" in args_seccomp
+
+    missing_dir = tmp_path / "missing-logged-in"
+    qmcp.cleanup_profile_locks(missing_dir, create=False)
+    assert not missing_dir.exists()
+
+    login_dir = tmp_path / "logged-in"
+    login_dir.mkdir()
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "Preferences"):
+        (login_dir / name).write_text("x", encoding="utf-8")
+    qmcp.cleanup_profile_locks(login_dir, create=False)
+    assert not (login_dir / "SingletonLock").exists()
+    assert not (login_dir / "SingletonSocket").exists()
+    assert not (login_dir / "SingletonCookie").exists()
+    assert (login_dir / "Preferences").exists()

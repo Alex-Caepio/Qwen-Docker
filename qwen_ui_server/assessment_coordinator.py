@@ -23,17 +23,24 @@ from qwen_common import (
 from .constants import (
     CHAT_ASSESSMENT_WINDOW_SECONDS,
     DEFAULT_CHAT_ASSESSMENT_RPM,
+    DEFAULT_PORT,
     MAX_OPENAPI_SPEC_BYTES,
     now_utc_iso,
 )
-from .http_client import SSRFBlockedError, is_sensitive_header_name
+from .http_client import (
+    SSRFBlockedError,
+    is_sensitive_header_name,
+    scoped_blocked_loopback_ports,
+)
 from .scope_policy import (
     AssessmentCancelled,
     AssessmentInputError,
     AssessmentTimedOut,
     ResponseTooLarge,
+    scoped_progress_callback,
 )
 from .host_probe import read_scope_safe
+from .scanner_ingest import parse_scan_output
 from .setup_vars import collect_setup_secrets
 
 
@@ -142,7 +149,7 @@ def assessment_body_secrets(body: dict) -> tuple[str, ...]:
     """Extract credential strings from an assessment payload for defensive redaction."""
     secrets_list: list[str] = []
     extract_dict_secrets(body, secrets_list)
-    for nested_key in ("owner", "other", "setup_request"):
+    for nested_key in ("owner", "other", "setup_request", "baseline"):
         extract_dict_secrets(body.get(nested_key), secrets_list)
     return tuple(dict.fromkeys(secrets_list))
 
@@ -528,7 +535,7 @@ class AssessmentCoordinator:
         """Run bounded checks using the current on-disk scope, one run at a time."""
         ctrl = self._ctrl
         hooks = self._hooks
-        if ctrl._shutdown_event.is_set():
+        if ctrl.is_shutting_down():
             return 503, {"error": "Сервер завершает работу"}
         if not isinstance(body, dict):
             return 400, {"error": "Тело запроса должно быть JSON-объектом."}
@@ -541,12 +548,13 @@ class AssessmentCoordinator:
             return 409, {"error": "Другая проверка уже выполняется."}
         eff_gen: int | None = None
         rpc_req_id = getattr(self.rpc_ctx, "request_id", None)
+        recorded_chat_ts: float | None = None
         try:
             run_id = uuid.uuid4().hex
             run_cancel_event = threading.Event()
             rpc_gen = getattr(self.rpc_ctx, "session_gen", None)
             with ctrl._lock:
-                if ctrl._shutdown_event.is_set():
+                if ctrl.is_shutting_down():
                     self.pending_cancel = None
                     return 503, {"error": "Сервер завершает работу"}
                 if norm_source == "chat":
@@ -571,6 +579,7 @@ class AssessmentCoordinator:
                             )
                         }
                     self.chat_assessment_timestamps.append(now_ts)
+                    recorded_chat_ts = now_ts
 
                 eff_gen = (
                     rpc_gen
@@ -663,7 +672,43 @@ class AssessmentCoordinator:
                     "access": hooks.run_access_comparison,
                     "api": hooks.run_api_assessment,
                 }.get(mode, hooks.run_assessment)
-                with collect_setup_secrets() as collected_setup_secrets:
+                setup_secrets: list[str] = []
+
+                def _emit_progress(**info) -> None:
+                    if ctrl.is_shutting_down():
+                        return
+                    cur_secrets = tuple(
+                        dict.fromkeys(all_secrets + tuple(setup_secrets))
+                    )
+                    progress_payload = {
+                        **base_meta,
+                        "status": "running",
+                        "completed": int(info.get("completed") or 0),
+                        "total": int(info.get("total") or 0),
+                        "check": sanitize_assessment_text(
+                            str(info.get("check") or ""), cur_secrets
+                        )[:64],
+                        "check_status": sanitize_assessment_text(
+                            str(info.get("check_status") or ""), cur_secrets
+                        )[:32],
+                        "findings_count": int(info.get("findings_count") or 0),
+                        "requests": int(info.get("requests") or 0),
+                        "timestamp": now_utc_iso(),
+                    }
+                    with ctrl._lock:
+                        if (
+                            self.active_assessment is not None
+                            and self.active_assessment.get("run_id") == run_id
+                        ):
+                            ctrl._emit_event_unlocked(
+                                "assessment_progress", progress_payload
+                            )
+
+                with (
+                    scoped_blocked_loopback_ports(getattr(ctrl, "port", DEFAULT_PORT)),
+                    collect_setup_secrets() as collected_setup_secrets,
+                    scoped_progress_callback(_emit_progress),
+                ):
                     setup_secrets = collected_setup_secrets
                     result = runner(
                         body,
@@ -685,6 +730,11 @@ class AssessmentCoordinator:
                     "timestamp": now_utc_iso(),
                 }
                 with ctrl._lock:
+                    if recorded_chat_ts is not None:
+                        for idx in range(len(self.chat_assessment_timestamps) - 1, -1, -1):
+                            if self.chat_assessment_timestamps[idx] == recorded_chat_ts:
+                                del self.chat_assessment_timestamps[idx]
+                                break
                     if self.active_assessment is not None:
                         self.active_assessment["completed"] = True
                     ctrl._append_log_unlocked(
@@ -798,13 +848,82 @@ class AssessmentCoordinator:
         """Return a deep copy of the canonical assessment catalog."""
         return copy.deepcopy(self._hooks.get_assessment_catalog())
 
+    def run_http_replay(self, body: dict) -> tuple[int, dict]:
+        """Execute a bounded HTTP replay/redirect inspection request against SCOPE.md."""
+        ctrl = self._ctrl
+        hooks = self._hooks
+        if ctrl.is_shutting_down():
+            return 503, {"error": "Сервер завершает работу"}
+        if not isinstance(body, dict):
+            return 400, {"error": "Тело запроса должно быть JSON-объектом."}
+        with ctrl._lock:
+            known_secrets = ctrl._all_known_secrets_unlocked()
+        all_secrets = tuple(dict.fromkeys(known_secrets + assessment_body_secrets(body)))
+        with ctrl._scope_io_lock:
+            scope_text = read_scope_safe(ctrl.scope_path)
+        try:
+            with scoped_blocked_loopback_ports(getattr(ctrl, "port", DEFAULT_PORT)):
+                result = hooks.run_http_replay(
+                    body,
+                    scope_text,
+                    cancel_event=ctrl.shutdown_event,
+                )
+        except AssessmentCancelled as exc:
+            return 499, {"error": sanitize_assessment_text(str(exc), all_secrets)}
+        except AssessmentTimedOut as exc:
+            return 504, {"error": sanitize_assessment_text(str(exc), all_secrets)}
+        except (AssessmentInputError, SSRFBlockedError, ResponseTooLarge, ValueError) as exc:
+            return 400, {"error": sanitize_assessment_text(str(exc), all_secrets)}
+        except OSError as exc:
+            return 502, {
+                "error": sanitize_assessment_text(
+                    f"Ошибка HTTP-повтора: {type(exc).__name__}", all_secrets
+                )
+            }
+        safe_result = hooks._redact_replay_result(result, all_secrets)
+        safe_url = sanitize_sse_url(body.get("url"), all_secrets) or "-"
+        ctrl.record_log(
+            "assessment",
+            f"HTTP Replay ({safe_url}): HTTP {safe_result.get('status')} ({safe_result.get('elapsed_ms')}мс)",
+        )
+        return 200, safe_result
+
+    def ingest_scan(self, body: dict) -> tuple[int, dict]:
+        """Parse nuclei/ffuf/httpx output offline against SCOPE.md with secret scrubbing."""
+        ctrl = self._ctrl
+        if ctrl.is_shutting_down():
+            return 503, {"error": "Сервер завершает работу"}
+        if not isinstance(body, dict):
+            return 400, {"error": "Тело запроса должно быть JSON-объектом."}
+        with ctrl._lock:
+            known_secrets = ctrl._all_known_secrets_unlocked()
+        all_secrets = tuple(dict.fromkeys(known_secrets + assessment_body_secrets(body)))
+        with ctrl._scope_io_lock:
+            scope_text = read_scope_safe(ctrl.scope_path)
+        try:
+            result = parse_scan_output(
+                body.get("tool", "auto"),
+                body.get("content"),
+                scope_text,
+                asset_id=body.get("asset_id", ""),
+                extra_secrets=all_secrets,
+            )
+        except AssessmentInputError as exc:
+            return 400, {"error": sanitize_assessment_text(str(exc), all_secrets)}
+        ctrl.record_log(
+            "assessment",
+            f"Импорт сканера ({result['tool']}): обработано={result['parsed_items']}, "
+            f"находок={len(result['findings'])}, вне scope={result['skipped_out_of_scope']}",
+        )
+        return 200, result
+
     def parse_openapi(
         self, body: dict, *, cancel_event: threading.Event | None = None
     ) -> tuple[int, dict]:
         """Parse an OpenAPI/Swagger spec from text or an explicitly scoped URL."""
         ctrl = self._ctrl
         hooks = self._hooks
-        if ctrl._shutdown_event.is_set():
+        if ctrl.is_shutting_down():
             return 503, {"error": "Сервер завершает работу"}
         if not isinstance(body, dict):
             return 400, {"error": "Тело запроса должно быть JSON-объектом."}
@@ -842,12 +961,13 @@ class AssessmentCoordinator:
             else:
                 with ctrl._scope_io_lock:
                     scope_text = read_scope_safe(ctrl.scope_path)
-                parsed_spec = hooks.fetch_and_parse_openapi_spec(
-                    spec_url,
-                    scope_text,
-                    base_url=base_url,
-                    cancel_event=cancel_event or ctrl._shutdown_event,
-                )
+                with scoped_blocked_loopback_ports(getattr(ctrl, "port", DEFAULT_PORT)):
+                    parsed_spec = hooks.fetch_and_parse_openapi_spec(
+                        spec_url,
+                        scope_text,
+                        base_url=base_url,
+                        cancel_event=cancel_event or ctrl.shutdown_event,
+                    )
         except AssessmentCancelled as exc:
             return 499, {"error": sanitize_assessment_text(str(exc), known_secrets)}
         except (AssessmentInputError, SSRFBlockedError, ResponseTooLarge, ValueError) as exc:
@@ -870,7 +990,7 @@ class AssessmentCoordinator:
         if not isinstance(request_id, str) or not request_id.strip():
             return
         with ctrl._lock:
-            if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+            if gen != ctrl._session_gen or ctrl.is_shutting_down():
                 return
             key = (gen, request_id)
             if key not in self.cancelled_rpc_requests:
@@ -894,7 +1014,7 @@ class AssessmentCoordinator:
             return
 
         with ctrl._lock:
-            if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+            if gen != ctrl._session_gen or ctrl.is_shutting_down():
                 return
             snap_proc = ctrl._client_proc
 
@@ -935,13 +1055,13 @@ class AssessmentCoordinator:
             return
 
         with ctrl._lock:
-            if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+            if gen != ctrl._session_gen or ctrl.is_shutting_down():
                 return
             snap_proc = ctrl._client_proc
 
         def _worker() -> None:
             with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+                if gen != ctrl._session_gen or ctrl.is_shutting_down():
                     return
             self.rpc_ctx.session_gen = gen
             self.rpc_ctx.request_id = request_id

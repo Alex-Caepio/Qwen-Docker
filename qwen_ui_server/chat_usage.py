@@ -41,9 +41,14 @@ def summarize(messages: list[dict], flags: dict) -> list[dict]:
         row["input"] += inp
         row["output"] += out
         details = usage.get("prompt_tokens_details")
-        cached = _count(details.get("cached_tokens") if isinstance(details, dict) else usage.get("cached_tokens"))
-        if cached is not None and cached <= inp:
-            row["cached"] += cached
+        raw_cached = (
+            details.get("cached_tokens")
+            if isinstance(details, dict) and "cached_tokens" in details
+            else usage.get("cached_tokens")
+        )
+        cached = _count(raw_cached)
+        if cached is not None:
+            row["cached"] += min(cached, inp)
             row["cache_reports"] += 1
     return list(groups.values())
 
@@ -77,9 +82,9 @@ def report(current: list[dict], others: list[dict], settings: dict, today: str) 
                 stats["unknown"] = True
             if not rate:
                 continue
-            cached = row["cached"]
+            cached = min(row["cached"], row["input"])
             cached_rate = rate["cached"] if rate.get("cached") is not None else rate["input"]
-            cost = (Decimal(str(rate["input"])) * (row["input"] - cached)
+            cost = (Decimal(str(rate["input"])) * max(0, row["input"] - cached)
                     + Decimal(str(cached_rate)) * cached
                     + Decimal(str(rate["output"])) * row["output"]) / 1_000_000
             stats["cost"] += cost

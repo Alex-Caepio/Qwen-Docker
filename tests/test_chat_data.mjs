@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { installMockDom, installWorkbenchElements } from "./web_dom.mjs";
+import { flushMicrotasks, waitForCondition } from "./test_helpers.mjs";
 import { bindCommands, compareTurns, plainTurns } from "../web/modules/chat_commands.js";
 import { els } from "../web/modules/dom.js";
 import { initSidebarResponsiveness, resetModalStateForTest } from "../web/modules/modals.js";
@@ -188,7 +189,7 @@ test("chat_data renders human DB size, refreshes usage when streaming finishes, 
   bindChatData();
   chatData.open = true;
   chatData.dispatchEvent({ type: "toggle" });
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForCondition(() => Boolean(env.byId.get("chat-db-size").textContent));
 
   assert.equal(usageCalls, 1);
   assert.equal(env.byId.get("chat-db-size").textContent, `Файл SQLite · ${formatHumanBytes(1887437)}`);
@@ -202,7 +203,8 @@ test("chat_data renders human DB size, refreshes usage when streaming finishes, 
     sessions: [],
   });
   refreshUsageIfChanged();
-  await new Promise((r) => setTimeout(r, 290));
+  await waitForCondition(() => usageCalls >= 2);
+  await flushMicrotasks();
   const callsAfterStreamingStart = usageCalls;
   assert.ok(callsAfterStreamingStart >= 2);
 
@@ -215,7 +217,8 @@ test("chat_data renders human DB size, refreshes usage when streaming finishes, 
     usage: { total_tokens: 15 },
   }];
   refreshUsageIfChanged();
-  await new Promise((r) => setTimeout(r, 290));
+  await waitForCondition(() => usageCalls === callsAfterStreamingStart + 1);
+  await flushMicrotasks();
   assert.equal(usageCalls, callsAfterStreamingStart + 1);
 
   // Retention 0 ("Бессрочно") saves without window.confirm
@@ -223,9 +226,36 @@ test("chat_data renders human DB size, refreshes usage when streaming finishes, 
   env.win.confirm = () => { confirmed = true; return true; };
   retention.value = "0";
   retention.dispatchEvent({ type: "change" });
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForCondition(() => retentionPayload !== null);
+  await flushMicrotasks();
   assert.equal(confirmed, false);
   assert.deepEqual(retentionPayload, { days: 0 });
+
+  // Closing #chat-data skips background /api/chat/usage polls on idle state updates
+  chatData.open = false;
+  const callsWhileClosed = usageCalls;
+  store.state.messages = [...store.state.messages, { id: "m2", role: "user", content: "next" }];
+  refreshUsageIfChanged();
+  await flushMicrotasks();
+  assert.equal(usageCalls, callsWhileClosed);
+
+  // If retention POST succeeds but subsequent refresh fails, retention select keeps the newly saved value
+  chatData.open = true;
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/sessions/retention") {
+      retentionPayload = JSON.parse(init.body);
+      return Response.json({ ok: true, removed: 2 });
+    }
+    return Response.json({ error: "usage refresh transient failure" }, { status: 500 });
+  };
+  const opt30 = env.doc.createElement("option");
+  opt30.value = "30";
+  retention.appendChild(opt30);
+  retention.value = "30";
+  retention.dispatchEvent({ type: "change" });
+  await waitForCondition(() => retentionPayload?.days === 30);
+  await flushMicrotasks();
+  assert.equal(retention.value, "30");
 });
 
 test("chat_commands compares replies across tool calls with export caching and backdrop close", async (t) => {
@@ -243,7 +273,6 @@ test("chat_commands compares replies across tool calls with export caching and b
     dialog.open = false;
     dialog.dispatchEvent({ type: "close" });
   };
-  dialog.getBoundingClientRect = () => ({ left: 100, right: 500, top: 100, bottom: 400, width: 400, height: 300 });
 
   for (const [id, tag] of [
     ["open-commands", "button"],
@@ -316,7 +345,11 @@ test("chat_commands compares replies across tool calls with export caching and b
   assert.equal(dialog.open, true);
 
   env.byId.get("command-compare").click();
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForCondition(
+    () =>
+      env.byId.get("compare-answer-a").textContent === "Final result for s1" &&
+      env.byId.get("compare-answer-b").textContent === "Final result for s2"
+  );
   assert.deepEqual(exportCalls, ["s1", "s2"]);
   assert.equal(env.byId.get("compare-answer-a").textContent, "Final result for s1");
   assert.equal(env.byId.get("compare-answer-b").textContent, "Final result for s2");
@@ -324,7 +357,7 @@ test("chat_commands compares replies across tool calls with export caching and b
   // Switch side B to s1: served from cache without extra fetch
   env.byId.get("compare-session-b").value = "s1";
   env.byId.get("compare-session-b").onchange();
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForCondition(() => env.byId.get("compare-answer-b").textContent === "Final result for s1");
   assert.deepEqual(exportCalls, ["s1", "s2"]);
   assert.equal(env.byId.get("compare-answer-b").textContent, "Final result for s1");
 
@@ -355,4 +388,287 @@ test("chat_commands compares replies across tool calls with export caching and b
   assert.equal(els.sidebar.inert, false);
   assert.equal(chatDataEl.open, true);
   assert.equal(env.doc.activeElement, chatDataSummary);
+});
+
+test("plainTurns stops on assistant attachment_turn without affecting later compareTurns", () => {
+  const messages = [
+    { role: "user", id: "u1", content: "First question" },
+    { role: "assistant", id: "a1", content: "Plain reply" },
+    { role: "assistant", id: "a-att", content: "[attached]", attachment_turn: true },
+    { role: "user", id: "u2", content: "After attachment" },
+    { role: "assistant", id: "a2", content: "Final reply" },
+  ];
+  assert.deepEqual(plainTurns(messages, "user"), [{ index: 0, text: "First question", id: "u1" }]);
+  assert.deepEqual(plainTurns(messages, "assistant"), [{ index: 1, text: "Plain reply", id: "a1" }]);
+  assert.deepEqual(compareTurns(messages, "assistant"), [
+    { index: 1, text: "Plain reply", id: "a1" },
+    { index: 4, text: "Final reply", id: "a2" },
+  ]);
+});
+
+test("bindCommands localizes export controls without removing #export-logs checkbox and refreshes history on branch", async (t) => {
+  resetStateStoreForTest();
+  resetTransportStateForTest();
+  const env = installMockDom();
+  installWorkbenchElements(env);
+  captureCsrfToken({ csrf_token: "csrf-branch" });
+
+  const dialog = env.registerEl("chat-commands", "dialog");
+  dialog.open = false;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = (val) => {
+    dialog.returnValue = val;
+    dialog.open = false;
+    dialog.dispatchEvent({ type: "close" });
+  };
+
+  for (const [id, tag] of [
+    ["open-commands", "button"],
+    ["commands-title", "h3"],
+    ["commands-close", "button"],
+    ["command-history", "button"],
+    ["command-cost", "button"],
+    ["command-copy", "button"],
+    ["command-compare", "button"],
+    ["font-label", "span"],
+    ["chat-size", "select"],
+    ["commands-language", "select"],
+    ["chat-copy", "section"],
+    ["copy-label", "span"],
+    ["copy-turn", "select"],
+    ["copy-text", "textarea"],
+    ["copy-note", "p"],
+    ["copy-submit", "button"],
+    ["chat-compare", "section"],
+    ["compare-note", "p"],
+    ["compare-session-a", "select"],
+    ["compare-turn-a", "select"],
+    ["compare-answer-a", "pre"],
+    ["compare-session-b", "select"],
+    ["compare-turn-b", "select"],
+    ["compare-answer-b", "pre"],
+    ["command-status", "p"],
+    ["export-heading", "h3"],
+    ["export-close", "button"],
+    ["export-confirm", "button"],
+    ["export-note", "p"],
+  ]) {
+    env.registerEl(id, tag, dialog);
+  }
+  const exportLogLabel = env.registerEl("export-log-label", "label", dialog);
+  const exportLogsCheckbox = env.registerEl("export-logs", "input", exportLogLabel, { type: "checkbox" });
+  const exportLogLabelText = env.registerEl("export-log-label-text", "span", exportLogLabel);
+  env.byId.get("chat-size").value = "14";
+  env.byId.get("commands-language").value = "ru";
+
+  const branchCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/sessions/branch") {
+      branchCalls.push(JSON.parse(init.body));
+      return Response.json({ ok: true, id: "s-branch" });
+    }
+    return Response.json({ ok: true });
+  };
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    env.restore();
+  });
+
+  store.state.session.history_backend = "sqlite";
+  store.state.session.active_session_id = "s-orig";
+  store.state.messages = [
+    { role: "user", id: "u1", content: "Original prompt" },
+    { role: "assistant", id: "a1", content: "Original reply" },
+  ];
+  store.state.sessions = [];
+
+  let refreshCount = 0;
+  const refreshHistory = async () => {
+    refreshCount += 1;
+    if (branchCalls.length > 0) {
+      store.state.sessions = [
+        { id: "s-orig", title: "Original" },
+        { id: "s-branch", title: "Branched" },
+      ];
+    }
+  };
+
+  bindCommands(() => {}, refreshHistory);
+
+  // Switching to English updates export labels cleanly while preserving #export-logs checkbox node
+  env.byId.get("commands-language").value = "en";
+  env.byId.get("commands-language").dispatchEvent({ type: "change" });
+  assert.equal(exportLogLabelText.textContent, "Include event log in JSON");
+  assert.match(env.byId.get("export-note").textContent, /^Review messages/);
+  assert.equal(exportLogLabel.contains(exportLogsCheckbox), true);
+  assert.equal(env.byId.get("export-logs"), exportLogsCheckbox);
+
+  // Branching refreshes history and enables #command-compare
+  env.byId.get("open-commands").click();
+  await waitForCondition(() => refreshCount === 1);
+  assert.equal(env.byId.get("command-compare").disabled, true);
+
+  env.byId.get("command-copy").click();
+  assert.equal(env.byId.get("copy-text").value, "Original prompt");
+  env.byId.get("copy-text").value = "Edited prompt";
+  env.byId.get("copy-submit").click();
+  await waitForCondition(() => refreshCount === 2);
+
+  assert.equal(branchCalls.length, 1);
+  assert.deepEqual(branchCalls[0], {
+    id: "s-orig",
+    message_id: "u1",
+    index: 0,
+    text: "Edited prompt",
+  });
+  assert.equal(refreshCount, 2);
+  assert.equal(env.byId.get("command-compare").disabled, false);
+});
+
+test("chat_data gates #chat-db-backup-btn strictly to SQLite mode and downloads .sqlite3 backup", async (t) => {
+  resetStateStoreForTest();
+  resetTransportStateForTest();
+  resetChatDataForTest();
+  const env = installMockDom();
+  installWorkbenchElements(env);
+  captureCsrfToken({ csrf_token: "csrf-backup" });
+
+  const sidebar = env.byId.get("sidebar");
+  const chatData = env.registerEl("chat-data", "details", sidebar);
+  const form = env.registerEl("chat-rates", "form", chatData);
+  const rateInputs = {};
+  for (const key of ["input", "output", "cached", "daily", "monthly"]) {
+    rateInputs[key] = env.registerEl(`rate-${key}`, "input", form, { name: key });
+  }
+  form.elements = { namedItem: (k) => rateInputs[k] };
+  for (const id of [
+    "chat-usage-model", "chat-tokens", "chat-cached", "chat-requests",
+    "chat-cost", "chat-daily", "chat-monthly", "chat-usage-note",
+    "chat-models", "chat-budget-warning", "chat-data-privacy", "chat-db-size",
+  ]) {
+    env.registerEl(id, "div", chatData);
+  }
+  env.registerEl("chat-retention", "select", chatData, { value: "0" });
+  env.registerEl("chat-clear-all", "button", chatData);
+  const backupBtn = env.registerEl("chat-db-backup-btn", "button", chatData, {
+    hidden: true,
+    disabled: true,
+  });
+  const toastPolite = env.registerEl("toast-polite", "div", env.doc.body);
+  const toastAssertive = env.registerEl("toast-assertive", "div", env.doc.body);
+  els.toastPolite = toastPolite;
+  els.toastAssertive = toastAssertive;
+
+  let usageEditable = true;
+  let backupMode = "ok";
+  const backupHeadersSeen = [];
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  const createdUrls = [];
+  const revokedUrls = [];
+  const clickedDownloads = [];
+  const origCreateElement = env.doc.createElement.bind(env.doc);
+  env.doc.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    if (String(tag).toLowerCase() === "a") {
+      el.click = () => clickedDownloads.push({ href: el.href, download: el.download });
+    }
+    return el;
+  };
+  URL.createObjectURL = (blob) => {
+    const url = `blob:sqlite-${createdUrls.length + 1}`;
+    createdUrls.push({ url, size: blob.size, type: blob.type });
+    return url;
+  };
+  URL.revokeObjectURL = (url) => revokedUrls.push(url);
+
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/chat/usage") {
+      return Response.json({
+        model: "gpt-4o-mini",
+        input: 10,
+        output: 20,
+        cached: 0,
+        cache_reports: 0,
+        requests: 1,
+        costs: { session: 0.001, daily: 0.001, monthly: 0.001 },
+        daily: null,
+        monthly: null,
+        models: {},
+        warnings: [],
+        incomplete: false,
+        editable: usageEditable,
+        rate: { input: 0.15, output: 0.6, cached: null },
+        storage_bytes: usageEditable ? 4096 : null,
+        retention: 0,
+      });
+    }
+    if (url === "/api/chat/db-backup") {
+      backupHeadersSeen.push(init.headers);
+      if (backupMode === "fail") {
+        return Response.json({ error: "Резервное копирование недоступно" }, { status: 500 });
+      }
+      return new Response(new Uint8Array([0x53, 0x51, 0x4c, 0x69, 0x74, 0x65]), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/x-sqlite3",
+          "Content-Disposition": 'attachment; filename="qwen-history-backup.sqlite3"',
+        },
+      });
+    }
+    return Response.json({ ok: true });
+  };
+
+  t.after(() => {
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.fetch = origFetch;
+    resetChatDataForTest();
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    env.restore();
+  });
+
+  bindChatData();
+
+  // 1) JSON mode hides and disables #chat-db-backup-btn
+  store.state.session.history_backend = "json";
+  usageEditable = false;
+  chatData.open = true;
+  chatData.dispatchEvent({ type: "toggle" });
+  await waitForCondition(() => env.byId.get("chat-usage-model").textContent === "gpt-4o-mini");
+  assert.equal(backupBtn.hidden, true);
+  assert.equal(backupBtn.disabled, true);
+
+  // 2) SQLite mode reveals and enables #chat-db-backup-btn; clicking fetches blob with CSRF and downloads .sqlite3
+  store.state.session.history_backend = "sqlite";
+  store.sessionsPersistenceEnabled = true;
+  usageEditable = true;
+  chatData.dispatchEvent({ type: "toggle" });
+  await waitForCondition(() => backupBtn.hidden === false && backupBtn.disabled === false);
+
+  backupBtn.click();
+  await waitForCondition(() => clickedDownloads.length === 1);
+  assert.equal(backupHeadersSeen.length, 1);
+  assert.equal(backupHeadersSeen[0]["X-Qwen-CSRF"], "csrf-backup");
+  assert.equal(createdUrls[0].size, 6);
+  assert.equal(clickedDownloads[0].download, "qwen-history-backup.sqlite3");
+  assert.match(toastPolite.textContent, /Резервная копия SQLite скачана/);
+
+  // 3) Failure surfaces server error via toastAssertive without throwing
+  backupMode = "fail";
+  toastAssertive.replaceChildren();
+  backupBtn.click();
+  await waitForCondition(() => toastAssertive.textContent.includes("Резервное копирование недоступно"));
+  assert.equal(backupBtn.disabled, false);
+
+  // 4) --temporary / disabled persistence hides and disables backup button even if editable flag were set
+  store.sessionsPersistenceEnabled = false;
+  chatData.dispatchEvent({ type: "toggle" });
+  await waitForCondition(() => backupBtn.hidden === true && backupBtn.disabled === true);
 });

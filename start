@@ -57,7 +57,8 @@ if [[ -n "${QWEN_LLM_UDS_SOCKET:-}" && -n "${QWEN_LLM_UDS_PORT:-}" ]]; then
         echo "Ошибка: UDS-сокет LLM не найден: ${QWEN_LLM_UDS_SOCKET}" >&2
         exit 1
     fi
-    socat "TCP-LISTEN:${QWEN_LLM_UDS_PORT},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:${QWEN_LLM_UDS_SOCKET}" &
+    env -u AIMLAPI_API_KEY -u OPENAI_API_KEY -u LLM_API_KEY \
+        socat "TCP-LISTEN:${QWEN_LLM_UDS_PORT},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:${QWEN_LLM_UDS_SOCKET}" &
     _qwen_uds_pid=$!
     _qwen_hex_port="$(printf '%04X' "${QWEN_LLM_UDS_PORT}")"
     _qwen_uds_ready=0
@@ -131,6 +132,17 @@ if [[ -n "${QWEN_VNC_SOCKET:-}" ]]; then
         kill "$_qwen_xvnc_pid" 2>/dev/null || true
         exit 1
     fi
+    if ! kill -0 "$_qwen_xvnc_pid" 2>/dev/null || [[ ! -S "$QWEN_VNC_SOCKET" ]]; then
+        echo "Ошибка: Xvnc завершился преждевременно после запуска оконного менеджера." >&2
+        tail -n 20 /tmp/xvnc.log >&2 2>/dev/null || true
+        kill "$_qwen_wm_pid" 2>/dev/null || true
+        exit 1
+    fi
+fi
+
+if [[ -n "${_qwen_uds_pid:-}" ]] && ! kill -0 "$_qwen_uds_pid" 2>/dev/null; then
+    echo "Ошибка: локальный socat UDS-туннель завершился преждевременно." >&2
+    exit 1
 fi
 
 exec /venv/bin/python /app/client.py "$@"

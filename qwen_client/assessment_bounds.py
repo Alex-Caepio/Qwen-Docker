@@ -35,13 +35,55 @@ def _finding_severity_rank(item: object) -> int:
     return _SEVERITY_RANK.get(sev, 0)
 
 
-def _pop_lowest_severity_finding(findings: list) -> None:
-    """Remove the lowest-severity finding (breaking ties toward the tail)."""
-    drop_idx = min(
+def _pop_lowest_severity_finding(findings: list, count: int = 1) -> None:
+    """Remove up to `count` lowest-severity findings (breaking ties toward the tail)."""
+    n = min(count, len(findings))
+    if n <= 0:
+        return
+    if n == 1:
+        drop_idx = min(
+            range(len(findings)),
+            key=lambda idx: (_finding_severity_rank(findings[idx]), -idx),
+        )
+        findings.pop(drop_idx)
+        return
+    drop_order = sorted(
         range(len(findings)),
         key=lambda idx: (_finding_severity_rank(findings[idx]), -idx),
     )
-    findings.pop(drop_idx)
+    drop_set = set(drop_order[:n])
+    findings[:] = [item for idx, item in enumerate(findings) if idx not in drop_set]
+
+
+def _compact_summary_dict(val: object, *, str_len: int = 64, list_limit: int = 4) -> object:
+    """Keep compact scalar/short-list counters for spec_summary/comparison under tight tiers."""
+    if isinstance(val, dict):
+        compact: dict = {}
+        for k, v in val.items():
+            if not isinstance(k, str):
+                continue
+            if isinstance(v, (int, float, bool)) or v is None:
+                compact[k] = v
+            elif isinstance(v, str) and v.strip():
+                compact[k] = _clip_str(v.strip(), str_len)
+            elif isinstance(v, list):
+                short = [
+                    _clip_str(item.strip(), str_len)
+                    for item in v[:list_limit]
+                    if isinstance(item, str) and item.strip()
+                ]
+                if short:
+                    compact[k] = short
+                elif v:
+                    compact[f"{k}_count"] = len(v)
+        return compact
+    if isinstance(val, list):
+        return [
+            _clip_str(item.strip(), str_len) if isinstance(item, str) else item
+            for item in val[:list_limit]
+            if isinstance(item, (str, int, float, bool))
+        ]
+    return val
 
 
 def _compact_diagnostics(
@@ -125,6 +167,7 @@ def _compact_assessment_items(
     rec_len: int,
     title_len: int,
     drop_extras: bool,
+    keep_summaries: bool = True,
     diag_path_len: int = 140,
     diag_key_limit: int = 8,
     diag_key_str_len: int = 40,
@@ -137,20 +180,25 @@ def _compact_assessment_items(
             out[key] = payload[key]
     if "error" in out and isinstance(out["error"], str):
         out["error"] = _clip_str(out["error"], max(120, evidence_len))
-    if not drop_extras:
+    if not drop_extras or keep_summaries:
         for extra_key in ("spec_summary", "comparison"):
             if extra_key in payload:
                 val = payload[extra_key]
-                if isinstance(val, dict):
-                    trimmed = dict(val)
-                    for lk in ("server_urls", "version_prefixes"):
-                        if isinstance(trimmed.get(lk), list):
-                            trimmed[lk] = trimmed[lk][:5]
-                    out[extra_key] = trimmed
-                elif isinstance(val, list):
-                    out[extra_key] = val[:6]
+                if not drop_extras:
+                    if isinstance(val, dict):
+                        trimmed = dict(val)
+                        for lk in ("server_urls", "version_prefixes"):
+                            if isinstance(trimmed.get(lk), list):
+                                trimmed[lk] = trimmed[lk][:5]
+                        out[extra_key] = trimmed
+                    elif isinstance(val, list):
+                        out[extra_key] = val[:6]
+                    else:
+                        out[extra_key] = val
                 else:
-                    out[extra_key] = val
+                    compacted = _compact_summary_dict(val)
+                    if compacted:
+                        out[extra_key] = compacted
     if isinstance(payload.get("results"), list):
         compact_results = []
         for item in payload["results"]:
@@ -221,6 +269,7 @@ _COMPACT_TIERS = (
         rec_len=160,
         title_len=120,
         drop_extras=False,
+        keep_summaries=True,
         diag_path_len=140,
         diag_key_limit=8,
         diag_key_str_len=40,
@@ -233,6 +282,7 @@ _COMPACT_TIERS = (
         rec_len=90,
         title_len=90,
         drop_extras=True,
+        keep_summaries=True,
         diag_path_len=96,
         diag_key_limit=4,
         diag_key_str_len=32,
@@ -245,6 +295,7 @@ _COMPACT_TIERS = (
         rec_len=0,
         title_len=60,
         drop_extras=True,
+        keep_summaries=True,
         diag_path_len=64,
         diag_key_limit=2,
         diag_key_str_len=24,
@@ -257,6 +308,7 @@ _COMPACT_TIERS = (
         rec_len=0,
         title_len=50,
         drop_extras=True,
+        keep_summaries=False,
         diag_path_len=48,
         diag_key_limit=0,
         diag_key_str_len=20,
@@ -316,17 +368,28 @@ def bounded_assessment_json(
     if orig_results_total:
         cand["results_total"] = orig_results_total
 
-    while isinstance(cand.get("findings"), list) and cand["findings"]:
-        _pop_lowest_severity_finding(cand["findings"])
+    def _trim_list_by_batch(key: str, pop_fn) -> str | None:
+        items = cand.get(key)
+        while isinstance(items, list) and items:
+            s = _dump(cand)
+            if len(s) <= limit:
+                return s
+            over = len(s) - limit
+            batch = max(1, min(len(items), (len(items) * over) // (2 * max(len(s), 1))))
+            pop_fn(items, batch)
         s = _dump(cand)
-        if len(s) <= limit:
-            return s
+        return s if len(s) <= limit else None
 
-    while isinstance(cand.get("results"), list) and cand["results"]:
-        cand["results"].pop()
-        s = _dump(cand)
-        if len(s) <= limit:
-            return s
+    trimmed_f = _trim_list_by_batch("findings", _pop_lowest_severity_finding)
+    if trimmed_f is not None:
+        return trimmed_f
+
+    trimmed_r = _trim_list_by_batch(
+        "results",
+        lambda items, cnt: items.__delitem__(slice(-cnt, None)),
+    )
+    if trimmed_r is not None:
+        return trimmed_r
 
     minimal: dict = {"truncated": True}
     if "requests" in payload and isinstance(payload["requests"], int):
@@ -337,7 +400,15 @@ def bounded_assessment_json(
     if orig_findings_total or isinstance(payload.get("findings"), list):
         minimal["findings"] = []
         minimal["findings_total"] = orig_findings_total
-    if isinstance(payload.get("error"), str) and payload["error"]:
+    for drop_key in ("results", "findings", "results_total", "findings_total", "requests"):
+        if len(_dump(minimal)) <= limit:
+            break
+        minimal.pop(drop_key, None)
+    if (
+        isinstance(payload.get("error"), str)
+        and payload["error"]
+        and len(_dump({**minimal, "error": ""})) <= limit
+    ):
         err_text = payload["error"]
         lo, hi = 0, len(err_text)
         best_err = ""

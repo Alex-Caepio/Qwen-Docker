@@ -454,7 +454,7 @@ def normalize_persisted_logs(
 
 
 def sanitize_saved_flags(raw_flags: object) -> dict:
-    """Extract only SAFE_PERSISTED_FLAG_KEYS and scrub credentials in base_url."""
+    """Extract only SAFE_PERSISTED_FLAG_KEYS (excluding bypass_permissions) and scrub base_url credentials."""
     if not isinstance(raw_flags, dict):
         return {}
     safe: dict = {}

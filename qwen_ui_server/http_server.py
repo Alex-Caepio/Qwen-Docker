@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import hashlib
+import concurrent.futures
+from contextlib import contextmanager
 import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -12,8 +11,8 @@ import queue
 import secrets
 import select
 import socket
-import struct
 import sys
+import threading
 import time
 import traceback
 import urllib.parse
@@ -27,100 +26,26 @@ from .constants import (
     MAX_BROWSER_WS_CLIENTS,
     MAX_REQUEST_BODY_BYTES,
     MAX_SSE_SUBSCRIBERS,
-    MAX_WS_FRAME_BYTES,
     SECURITY_HEADERS,
     STATIC_ROUTES,
     now_iso,
     redact_secret,
 )
 from .controller import AppController, TooManySubscribersError
+from .ws_vnc_proxy import (
+    _WS_MAGIC_GUID,
+    _RfbClientGate,
+    _WsProtocolError,
+    _ws_encode_frame,
+    _ws_send_close,
+    _ws_try_decode_frame,
+    connect_vnc_uds_with_wait,
+    handle_browser_ws,
+    validate_ws_upgrade_headers,
+)
 
 
-_WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-
-class _WsProtocolError(Exception):
-    def __init__(self, code: int, reason: str) -> None:
-        super().__init__(reason)
-        self.code = code
-        self.reason = reason
-
-
-def _ws_encode_frame(opcode: int, payload: bytes = b"") -> bytes:
-    """Encode an unmasked server->client RFC 6455 WebSocket frame."""
-    b0 = 0x80 | (opcode & 0x0F)
-    n = len(payload)
-    if n < 126:
-        header = bytes((b0, n))
-    elif n <= 0xFFFF:
-        header = struct.pack("!BBH", b0, 126, n)
-    else:
-        header = struct.pack("!BBQ", b0, 127, n)
-    return header + payload
-
-
-def _ws_send_close(sock: socket.socket, code: int = 1000, reason: str = "") -> None:
-    payload = struct.pack("!H", code) + reason.encode("utf-8", errors="ignore")[:123]
-    try:
-        sock.sendall(_ws_encode_frame(0x8, payload))
-    except OSError:
-        pass
-
-
-def _ws_try_decode_frame(buf: bytearray) -> tuple[bool, int, bytes] | None:
-    """Decode one masked client->server RFC 6455 frame from `buf` in-place, or None if incomplete."""
-    if len(buf) < 2:
-        return None
-    b0 = buf[0]
-    b1 = buf[1]
-    fin = bool(b0 & 0x80)
-    rsv = b0 & 0x70
-    opcode = b0 & 0x0F
-    masked = bool(b1 & 0x80)
-    length = b1 & 0x7F
-
-    if rsv != 0:
-        raise _WsProtocolError(1002, "Non-zero RSV bits")
-    if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
-        raise _WsProtocolError(1002, "Unsupported WebSocket opcode")
-    if not masked:
-        raise _WsProtocolError(1002, "Client frames must be masked")
-    if opcode >= 0x8 and (not fin or length > 125):
-        raise _WsProtocolError(1002, "Invalid control frame")
-
-    pos = 2
-    if length == 126:
-        if len(buf) < 4:
-            return None
-        length = struct.unpack("!H", buf[2:4])[0]
-        pos = 4
-    elif length == 127:
-        if len(buf) < 10:
-            return None
-        length = struct.unpack("!Q", buf[2:10])[0]
-        if length >> 63:
-            raise _WsProtocolError(1002, "Invalid 64-bit payload length")
-        pos = 10
-
-    if length > MAX_WS_FRAME_BYTES:
-        raise _WsProtocolError(1009, "WebSocket frame too large")
-
-    total = pos + 4 + length
-    if len(buf) < total:
-        return None
-
-    mask = bytes(buf[pos : pos + 4])
-    masked_data = bytes(buf[pos + 4 : total])
-    del buf[:total]
-
-    if not masked_data:
-        return fin, opcode, b""
-
-    mask_rep = (mask * ((len(masked_data) // 4) + 1))[: len(masked_data)]
-    payload = (
-        int.from_bytes(masked_data, "big") ^ int.from_bytes(mask_rep, "big")
-    ).to_bytes(len(masked_data), "big")
-    return fin, opcode, payload
+DEFAULT_HTTP_MAX_WORKERS = 24
 
 
 class QwenUIHandler(BaseHTTPRequestHandler):
@@ -128,9 +53,38 @@ class QwenUIHandler(BaseHTTPRequestHandler):
     server: "QwenUIHTTPServer"
 
     def setup(self) -> None:
+        self._stream_handed_off = False
         super().setup()
         try:
             self.connection.settimeout(30.0)
+        except OSError:
+            pass
+
+    def handle_one_request(self) -> None:
+        if getattr(getattr(self, "server", None), "is_draining", False):
+            self.close_connection = True
+            return
+        super().handle_one_request()
+
+    @contextmanager
+    def _server_in_flight(self):
+        srv = getattr(self, "server", None)
+        tracker = getattr(srv, "track_in_flight", None) if srv is not None else None
+        if callable(tracker):
+            with tracker():
+                yield
+        else:
+            yield
+
+    def finish(self) -> None:
+        if getattr(self, "_stream_handed_off", False):
+            return
+        super().finish()
+
+    def _finalize_handed_off_stream(self) -> None:
+        self._stream_handed_off = False
+        try:
+            super().finish()
         except OSError:
             pass
 
@@ -311,7 +265,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         for k, v in SECURITY_HEADERS.items():
             self.send_header(k, v)
-        if close_conn or status >= 400:
+        if close_conn or status >= 400 or getattr(getattr(self, "server", None), "is_draining", False):
             self.close_connection = True
             self.send_header("Connection", "close")
         if extra_headers:
@@ -359,7 +313,13 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
         self._send_json(code, {"error": str(message or shortmsg)})
 
-    def _read_json_body(self, *, limit: int = MAX_REQUEST_BODY_BYTES) -> tuple[dict | None, str | None, int]:
+    def _read_json_body(
+        self,
+        *,
+        limit: int = MAX_REQUEST_BODY_BYTES,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[dict | None, str | None, int]:
+        """Read and parse a Content-Length JSON object with an overall slowloris wall-clock deadline."""
         if self.headers.get("Transfer-Encoding"):
             return (
                 None,
@@ -381,14 +341,37 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return None, "Размер тела запроса превышает лимит", 413
         if length == 0:
             return {}, None, 200
+        deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+        conn = getattr(self, "connection", None)
+        has_settimeout = conn is not None and callable(getattr(conn, "settimeout", None))
+        read_fn = getattr(self.rfile, "read1", None) or self.rfile.read
+        chunks = bytearray()
         try:
-            raw = self.rfile.read(length)
+            while len(chunks) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, "Превышен тайм-аут чтения тела запроса", 408
+                if has_settimeout:
+                    try:
+                        conn.settimeout(min(30.0, max(0.05, remaining)))
+                    except (OSError, AttributeError):
+                        pass
+                chunk = read_fn(min(65536, length - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
         except TimeoutError:
             return None, "Превышен тайм-аут чтения тела запроса", 408
-        if len(raw) != length:
+        finally:
+            if has_settimeout:
+                try:
+                    conn.settimeout(30.0)
+                except (OSError, AttributeError):
+                    pass
+        if len(chunks) != length:
             return None, "Тело запроса передано не полностью", 400
         try:
-            obj = json.loads(raw.decode("utf-8"))
+            obj = json.loads(bytes(chunks).decode("utf-8"))
         except Exception:
             return None, "Некорректный JSON", 400
         if not isinstance(obj, dict):
@@ -444,10 +427,14 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         try:
-            if not self._is_valid_host():
-                self._send_json(403, {"error": "Forbidden: invalid Host"})
-                return
-            self._handle_get()
+            with self._server_in_flight():
+                if not self._is_valid_host():
+                    self._send_json(403, {"error": "Forbidden: invalid Host"})
+                    return
+                if getattr(getattr(self, "server", None), "is_draining", False):
+                    self._send_json(503, {"error": "Сервер завершает работу"})
+                    return
+                self._handle_get()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except HistoryError as exc:
@@ -457,48 +444,55 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         try:
-            if not self._is_valid_host():
-                self._send_json(403, {"error": "Forbidden: invalid Host"})
-                return
-            req_path = urllib.parse.urlsplit(self.path).path
-            if req_path == "/api/events":
-                self._send_json(
-                    405,
-                    {"error": "Method not allowed"},
-                    extra_headers={"Allow": "GET"},
-                )
-                return
-            if req_path == "/api/browser/ws":
-                self._send_json(
-                    405,
-                    {"error": "Method not allowed"},
-                    extra_headers={"Allow": "GET"},
-                )
-                return
-            if req_path == "/api/llm/models":
-                self._send_json(
-                    405,
-                    {"error": "Method not allowed"},
-                    extra_headers={"Allow": "GET, POST"},
-                )
-                return
-            self._handle_get()
+            with self._server_in_flight():
+                if not self._is_valid_host():
+                    self._send_json(403, {"error": "Forbidden: invalid Host"})
+                    return
+                if getattr(getattr(self, "server", None), "is_draining", False):
+                    self._send_json(503, {"error": "Сервер завершает работу"})
+                    return
+                req_path = urllib.parse.urlsplit(self.path).path
+                if req_path == "/api/events":
+                    self._send_json(
+                        405,
+                        {"error": "Method not allowed"},
+                        extra_headers={"Allow": "GET"},
+                    )
+                    return
+                if req_path == "/api/browser/ws":
+                    self._send_json(
+                        405,
+                        {"error": "Method not allowed"},
+                        extra_headers={"Allow": "GET"},
+                    )
+                    return
+                if req_path == "/api/llm/models":
+                    self._send_json(
+                        405,
+                        {"error": "Method not allowed"},
+                        extra_headers={"Allow": "GET, POST"},
+                    )
+                    return
+                self._handle_get()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
+        except HistoryError as exc:
+            self._send_json(500, {"error": str(exc)})
         except Exception as exc:
             self._handle_unexpected_error("HEAD", exc)
 
     def do_OPTIONS(self) -> None:
         try:
-            if not self._is_valid_host():
-                self._send_json(403, {"error": "Forbidden: invalid Host"})
-                return
-            self._send_bytes(
-                204,
-                "text/plain; charset=utf-8",
-                b"",
-                extra_headers={"Allow": "GET, HEAD, POST, OPTIONS"},
-            )
+            with self._server_in_flight():
+                if not self._is_valid_host():
+                    self._send_json(403, {"error": "Forbidden: invalid Host"})
+                    return
+                self._send_bytes(
+                    204,
+                    "text/plain; charset=utf-8",
+                    b"",
+                    extra_headers={"Allow": "GET, HEAD, POST, OPTIONS"},
+                )
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except Exception as exc:
@@ -624,6 +618,28 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if path == "/api/chat/usage":
                 self._send_json(200, self.controller.chat_settings.usage_report())
                 return
+            if path == "/api/chat/db-backup":
+                header_tok = self._get_header_token()
+                cookie_tok = self._get_cookie_token()
+                csrf_tok = self._get_csrf_header()
+                if not self._token_ok(header_tok) and not (
+                    self._cookie_token_ok(cookie_tok) and self._csrf_token_ok(csrf_tok)
+                ):
+                    self._send_json(403, {"error": "Forbidden: missing X-Qwen-Token or X-Qwen-CSRF"})
+                    return
+                status, backup_bytes, err_msg = self.controller.export_sqlite_backup()
+                if status != 200 or backup_bytes is None:
+                    self._send_json(status, {"error": err_msg or "Ошибка создания резервной копии"})
+                    return
+                self._send_bytes(
+                    200,
+                    "application/x-sqlite3",
+                    backup_bytes,
+                    extra_headers={
+                        "Content-Disposition": 'attachment; filename="qwen-history-backup.sqlite3"',
+                    },
+                )
+                return
             if path == "/api/sessions":
                 raw_limit = (params.get("limit") or [""])[0].strip()
                 raw_offset = (params.get("offset") or [""])[0].strip()
@@ -688,13 +704,13 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             if readable:
                 peek = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
                 if peek == b"":
+                    self.wfile.write(b":\n\n")
+                    self.wfile.flush()
                     if not probe_half_closed:
-                        self.wfile.write(b":\n\n")
-                        self.wfile.flush()
                         time.sleep(0.01)
-                        if conn.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
-                            return True, True
-                        return False, True
+                    if conn.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                        return True, True
+                    return False, True
         except BlockingIOError:
             return False, probe_half_closed
         except (
@@ -727,6 +743,25 @@ class QwenUIHandler(BaseHTTPRequestHandler):
                 extra_headers={"Retry-After": "5"},
             )
             return
+        srv = getattr(self, "server", None)
+        submit_fn = getattr(srv, "submit_stream_worker", None) if srv is not None else None
+        if callable(submit_fn):
+            if not submit_fn(self, lambda: self._run_sse_stream(q, snap)):
+                self.controller.remove_subscriber(q)
+                self._send_json(
+                    503,
+                    {"error": "Сервер завершает работу или потоковый пул заполнен."},
+                    extra_headers={"Retry-After": "5"},
+                )
+            return
+        self._run_sse_stream(q, snap)
+
+    def _run_sse_stream(self, q: queue.Queue, snap: dict) -> None:
+        srv = getattr(self, "server", None)
+        reg_fn = getattr(srv, "register_sse_queue", None) if srv is not None else None
+        unreg_fn = getattr(srv, "unregister_sse_queue", None) if srv is not None else None
+        if callable(reg_fn):
+            reg_fn(q)
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -757,7 +792,7 @@ class QwenUIHandler(BaseHTTPRequestHandler):
 
             last_heartbeat = time.monotonic()
             half_closed_probed = False
-            while not self.controller._shutdown_event.is_set():
+            while not self.controller.is_shutting_down() and not getattr(srv, "is_draining", False):
                 try:
                     item = q.get(timeout=2.0)
                 except queue.Empty:
@@ -803,266 +838,57 @@ class QwenUIHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
+            if callable(unreg_fn):
+                unreg_fn(q)
             self.controller.remove_subscriber(q)
 
     def _validate_ws_upgrade_headers(self) -> tuple[bool, str, int, str]:
-        """Validate Origin/Sec-Fetch-Site and RFC 6455 handshake headers."""
-        allowed = self._allowed_host_netlocs()
-        ok_org, origin = self._get_single_header("Origin")
-        if not ok_org or origin is None or not self._valid_same_origin_url(origin, allowed):
-            return False, "Forbidden: invalid or missing Origin", 403, ""
-
-        ok_ref, referer = self._get_single_header("Referer")
-        if not ok_ref or (referer is not None and not self._valid_same_origin_url(referer, allowed)):
-            return False, "Forbidden: invalid Referer", 403, ""
-
-        ok_sf, sec_fetch_site = self._get_single_header("Sec-Fetch-Site")
-        if not ok_sf or (
-            sec_fetch_site is not None and sec_fetch_site.strip().lower() != "same-origin"
-        ):
-            return False, "Forbidden: cross-site WebSocket rejected", 403, ""
-
-        ok_upg, upgrade = self._get_single_header("Upgrade")
-        if not ok_upg or not upgrade or upgrade.strip().lower() != "websocket":
-            return False, "Bad WebSocket Upgrade header", 400, ""
-
-        conn_hdr = self.headers.get("Connection") or ""
-        conn_tokens = {tok.strip().lower() for tok in conn_hdr.split(",") if tok.strip()}
-        if "upgrade" not in conn_tokens:
-            return False, "Bad Connection header for WebSocket", 400, ""
-
-        ok_ver, ver = self._get_single_header("Sec-WebSocket-Version")
-        if not ok_ver or (ver or "").strip() != "13":
-            return False, "Unsupported Sec-WebSocket-Version", 400, ""
-
-        ok_key, raw_key = self._get_single_header("Sec-WebSocket-Key")
-        if not ok_key or not raw_key:
-            return False, "Missing Sec-WebSocket-Key", 400, ""
-        key = raw_key.strip()
-        try:
-            decoded_key = base64.b64decode(key.encode("ascii"), validate=True)
-        except (UnicodeEncodeError, binascii.Error):
-            return False, "Invalid Sec-WebSocket-Key", 400, ""
-        if len(decoded_key) != 16:
-            return False, "Invalid Sec-WebSocket-Key length", 400, ""
-
-        return True, "", 200, key
+        return validate_ws_upgrade_headers(self)
 
     def _connect_vnc_uds_with_wait(self, session_gen: int, timeout_seconds: float = 2.0) -> tuple[socket.socket | None, int, str]:
-        """Wait up to timeout_seconds for the container VNC Unix socket to accept connections."""
-        deadline = time.monotonic() + timeout_seconds
-        while True:
-            if self.controller._shutdown_event.is_set() or not self.controller.is_ws_session_active(session_gen):
-                return None, 409, "Сессия браузера завершена"
-            sock_path = self.controller.get_vnc_target(session_gen)
-            if not sock_path:
-                return None, 409, "VNC-сокет браузера недоступен"
-            uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                remaining = max(0.05, deadline - time.monotonic())
-                uds.settimeout(min(0.5, remaining))
-                uds.connect(sock_path)
-                return uds, 200, ""
-            except OSError:
-                try:
-                    uds.close()
-                except OSError:
-                    pass
-                now = time.monotonic()
-                if now >= deadline:
-                    return None, 503, "VNC-сервер браузера ещё не готов"
-                time.sleep(min(0.05, deadline - now))
+        return connect_vnc_uds_with_wait(self.controller, session_gen, timeout_seconds=timeout_seconds)
 
     def _handle_browser_ws(self, params: dict[str, list[str]]) -> None:
         self.close_connection = True
-        ok_hdr, err_msg, err_status, ws_key = self._validate_ws_upgrade_headers()
-        if not ok_hdr:
-            self._send_json(err_status, {"error": err_msg})
-            return
-
-        tickets = params.get("ticket") or []
-        if len(tickets) != 1 or not tickets[0]:
-            self._send_json(403, {"error": "Forbidden: missing WebSocket ticket"})
-            return
-
-        ok_ticket, session_gen = self.controller.consume_ws_ticket(tickets[0])
-        if not ok_ticket or session_gen is None:
-            self._send_json(403, {"error": "Forbidden: invalid or expired WebSocket ticket"})
-            return
-
-        uds, uds_status, uds_err = self._connect_vnc_uds_with_wait(session_gen)
-        if uds is None:
-            self._send_json(uds_status, {"error": uds_err})
-            return
-
-        registered = False
-        try:
-            if not self.controller.register_ws_connection(
-                session_gen, self.connection, max_clients=MAX_BROWSER_WS_CLIENTS
-            ):
+        srv = getattr(self, "server", None)
+        submit_fn = getattr(srv, "submit_stream_worker", None) if srv is not None else None
+        if callable(submit_fn):
+            if not submit_fn(self, lambda: handle_browser_ws(self, params)):
                 self._send_json(
                     503,
-                    {"error": "Превышен лимит активных подключений к браузеру"},
-                    extra_headers={"Retry-After": "2"},
+                    {"error": "Сервер завершает работу или потоковый пул заполнен."},
+                    extra_headers={"Retry-After": "5"},
                 )
-                return
-            registered = True
+            return
+        handle_browser_ws(self, params)
 
-            accept_token = base64.b64encode(
-                hashlib.sha1((ws_key + _WS_MAGIC_GUID).encode("ascii")).digest()
-            ).decode("ascii")
-
-            self.send_response(101)
-            self.send_header("Upgrade", "websocket")
-            self.send_header("Connection", "Upgrade")
-            self.send_header("Sec-WebSocket-Accept", accept_token)
-            for k, v in SECURITY_HEADERS.items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.flush()
-
-            try:
-                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-
-            # Drain any pipelined/coalesced client bytes from BufferedReader before raw select().
-            client_buf = bytearray()
-            self.connection.settimeout(0.0)
-            try:
-                while len(client_buf) < MAX_WS_FRAME_BYTES + 14:
-                    chunk = self.rfile.read1(65536)
-                    if not chunk:
-                        break
-                    client_buf.extend(chunk)
-            except BlockingIOError:
-                pass
-            self.connection.settimeout(5.0)
-            uds.settimeout(5.0)
-
-            frag_opcode: int | None = None
-            frag_buf = bytearray()
-            close_sent = False
-            last_rx = time.monotonic()
-            ping_sent_at: float | None = None
-
-            def _pump_client_frames() -> bool:
-                nonlocal frag_opcode, close_sent, ping_sent_at
-                while True:
-                    try:
-                        decoded = _ws_try_decode_frame(client_buf)
-                    except _WsProtocolError as exc:
-                        _ws_send_close(self.connection, exc.code, exc.reason)
-                        close_sent = True
-                        return False
-                    if decoded is None:
-                        return True
-                    fin, opcode, payload = decoded
-                    if opcode == 0x8:
-                        close_code = 1000
-                        if len(payload) >= 2:
-                            candidate = struct.unpack("!H", payload[:2])[0]
-                            if 1000 <= candidate <= 4999 and candidate not in (1004, 1005, 1006, 1015):
-                                close_code = candidate
-                        _ws_send_close(self.connection, close_code)
-                        close_sent = True
-                        return False
-                    if opcode == 0x9:
-                        self.connection.sendall(_ws_encode_frame(0xA, payload))
-                        continue
-                    if opcode == 0xA:
-                        ping_sent_at = None
-                        continue
-                    if opcode == 0x1:
-                        _ws_send_close(self.connection, 1003, "Binary frames only")
-                        close_sent = True
-                        return False
-                    if opcode == 0x0:
-                        if frag_opcode is None:
-                            _ws_send_close(self.connection, 1002, "Unexpected continuation")
-                            close_sent = True
-                            return False
-                        if len(frag_buf) + len(payload) > MAX_WS_FRAME_BYTES:
-                            _ws_send_close(self.connection, 1009, "Message exceeds limit")
-                            close_sent = True
-                            return False
-                        frag_buf.extend(payload)
-                        if fin:
-                            uds.sendall(bytes(frag_buf))
-                            frag_buf.clear()
-                            frag_opcode = None
-                        continue
-                    # opcode == 0x2 (binary)
-                    if frag_opcode is not None:
-                        _ws_send_close(self.connection, 1002, "Interleaved binary frame")
-                        close_sent = True
-                        return False
-                    if fin:
-                        if payload:
-                            uds.sendall(payload)
-                    else:
-                        frag_opcode = 0x2
-                        frag_buf.clear()
-                        frag_buf.extend(payload)
-
-            if client_buf and not _pump_client_frames():
-                return
-
-            while (
-                not self.controller._shutdown_event.is_set()
-                and self.controller.is_ws_session_active(session_gen)
-            ):
-                readable, _, _ = select.select([self.connection, uds], [], [], 0.25)
-                now = time.monotonic()
-
-                if self.connection in readable:
-                    chunk = self.connection.recv(65536)
-                    if not chunk:
-                        break
-                    last_rx = now
-                    ping_sent_at = None
-                    client_buf.extend(chunk)
-                    if not _pump_client_frames():
-                        break
-
-                if uds in readable:
-                    vnc_data = uds.recv(65536)
-                    if not vnc_data:
-                        _ws_send_close(self.connection, 1001, "VNC stream ended")
-                        close_sent = True
-                        break
-                    self.connection.sendall(_ws_encode_frame(0x2, vnc_data))
-
-                if not readable:
-                    if ping_sent_at is None and (now - last_rx) >= 20.0:
-                        self.connection.sendall(_ws_encode_frame(0x9, b"qwen-vnc"))
-                        ping_sent_at = now
-                    elif ping_sent_at is not None and (now - ping_sent_at) >= 10.0:
-                        _ws_send_close(self.connection, 1001, "Keepalive timeout")
-                        close_sent = True
-                        break
-
-            if not close_sent and (
-                self.controller._shutdown_event.is_set()
-                or not self.controller.is_ws_session_active(session_gen)
-            ):
-                _ws_send_close(self.connection, 1001, "Browser session closed")
-        except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError, ValueError):
-            pass
+    def _run_with_heavy_slot(self, slot_name: str, fn) -> None:
+        semaphores = getattr(getattr(self, "server", None), "_heavy_semaphores", None)
+        sem = semaphores.get(slot_name) if isinstance(semaphores, dict) else None
+        if sem is not None and not sem.acquire(blocking=False):
+            self._send_json(
+                503,
+                {"error": "Сервер занят обработкой аналогичного запроса. Повторите позже."},
+                extra_headers={"Retry-After": "2"},
+            )
+            return
+        try:
+            status, payload = fn()
+            self._send_json(status, payload)
         finally:
-            if registered:
-                self.controller.unregister_ws_connection(self.connection)
-            try:
-                uds.close()
-            except OSError:
-                pass
+            if sem is not None:
+                sem.release()
 
     def do_POST(self) -> None:
         try:
-            if not self._is_valid_host():
-                self._send_json(403, {"error": "Forbidden: invalid Host"})
-                return
-            self._handle_post()
+            with self._server_in_flight():
+                if not self._is_valid_host():
+                    self._send_json(403, {"error": "Forbidden: invalid Host"})
+                    return
+                if getattr(getattr(self, "server", None), "is_draining", False):
+                    self._send_json(503, {"error": "Сервер завершает работу"})
+                    return
+                self._handle_post()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             raise
         except HistoryError as exc:
@@ -1110,7 +936,9 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/chat/attachments":
-            self._send_json(*submit_attachments(self.controller, body))
+            self._run_with_heavy_slot(
+                "attachments", lambda: submit_attachments(self.controller, body)
+            )
             return
 
         if path == "/api/session/start":
@@ -1284,13 +1112,26 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/assessment/run":
-            status, payload = self.controller.run_http_assessment(body)
+            self._run_with_heavy_slot(
+                "assessment", lambda: self.controller.run_http_assessment(body)
+            )
+            return
+
+        if path == "/api/assessment/replay":
+            self._run_with_heavy_slot(
+                "replay", lambda: self.controller.run_http_replay(body)
+            )
+            return
+
+        if path == "/api/assessment/ingest-scan":
+            status, payload = self.controller.ingest_scan(body)
             self._send_json(status, payload)
             return
 
         if path == "/api/assessment/openapi-parse":
-            status, payload = self.controller.parse_openapi(body)
-            self._send_json(status, payload)
+            self._run_with_heavy_slot(
+                "openapi", lambda: self.controller.parse_openapi(body)
+            )
             return
 
         if path == "/api/assessment/cancel":
@@ -1340,10 +1181,221 @@ class QwenUIHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         RequestHandlerClass: type[BaseHTTPRequestHandler],
         controller: AppController,
+        *,
+        max_workers: int = DEFAULT_HTTP_MAX_WORKERS,
     ) -> None:
         self.controller = controller
+        self._http_max_workers = max(1, int(max_workers))
+        self._http_max_pending = max(self._http_max_workers * 3, self._http_max_workers + 8)
+        self._http_admission = threading.BoundedSemaphore(self._http_max_pending)
+        self._http_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._http_max_workers,
+            thread_name_prefix="qwen-http",
+        )
+        self._stream_max_workers = (
+            max(int(self.max_sse_subscribers), MAX_SSE_SUBSCRIBERS)
+            + MAX_BROWSER_WS_CLIENTS
+            + 8
+        )
+        self._stream_slots = threading.BoundedSemaphore(self._stream_max_workers)
+        self._stream_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._stream_max_workers,
+            thread_name_prefix="qwen-stream",
+        )
+        self._conn_lock = threading.Lock()
+        self._drain_cond = threading.Condition(self._conn_lock)
+        self._draining = False
+        self._closed = False
+        self._in_flight_requests = 0
+        self._active_streams = 0
+        self._active_sockets: set[socket.socket] = set()
+        self._handed_off_requests: set[socket.socket] = set()
+        self._sse_queues: set[queue.Queue] = set()
+        self._heavy_semaphores = {
+            "attachments": threading.BoundedSemaphore(2),
+            "openapi": threading.BoundedSemaphore(2),
+            "assessment": threading.BoundedSemaphore(4),
+            "replay": threading.BoundedSemaphore(4),
+        }
         super().__init__(server_address, RequestHandlerClass)
         self.controller.port = self.server_address[1]
+
+    @property
+    def is_draining(self) -> bool:
+        with self._conn_lock:
+            return self._draining or self._closed
+
+    @contextmanager
+    def track_in_flight(self):
+        with self._conn_lock:
+            self._in_flight_requests += 1
+        try:
+            yield
+        finally:
+            with self._conn_lock:
+                self._in_flight_requests = max(0, self._in_flight_requests - 1)
+                if self._in_flight_requests == 0 and self._active_streams == 0:
+                    self._drain_cond.notify_all()
+
+    def register_sse_queue(self, q: queue.Queue) -> None:
+        with self._conn_lock:
+            self._sse_queues.add(q)
+
+    def unregister_sse_queue(self, q: queue.Queue) -> None:
+        with self._conn_lock:
+            self._sse_queues.discard(q)
+
+    def _reject_unavailable_socket(self, request: socket.socket, message: str) -> None:
+        payload = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
+        try:
+            request.settimeout(0.5)
+            head = (
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: application/json; charset=utf-8\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                "Retry-After: 2\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            request.sendall(head + payload)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def _consume_handed_off(self, request: socket.socket) -> bool:
+        with self._conn_lock:
+            if request in self._handed_off_requests:
+                self._handed_off_requests.discard(request)
+                return True
+            return False
+
+    def submit_stream_worker(self, handler: QwenUIHandler, stream_fn) -> bool:
+        """Promote an authenticated SSE/WS handler out of the REST pool into the bounded stream pool."""
+        if not self._stream_slots.acquire(blocking=False):
+            return False
+        req_sock = handler.request
+        with self._conn_lock:
+            if self._draining or self._closed:
+                self._stream_slots.release()
+                return False
+            self._handed_off_requests.add(req_sock)
+            self._active_streams += 1
+        handler._stream_handed_off = True
+        handler.close_connection = True
+
+        def _run_stream() -> None:
+            try:
+                stream_fn()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass
+            except Exception:
+                self.handle_error(req_sock, handler.client_address)
+            finally:
+                try:
+                    handler._finalize_handed_off_stream()
+                finally:
+                    with self._conn_lock:
+                        self._active_sockets.discard(req_sock)
+                        self._active_streams = max(0, self._active_streams - 1)
+                        if self._in_flight_requests == 0 and self._active_streams == 0:
+                            self._drain_cond.notify_all()
+                    self._stream_slots.release()
+                    self.shutdown_request(req_sock)
+
+        try:
+            self._stream_pool.submit(_run_stream)
+            return True
+        except RuntimeError:
+            with self._conn_lock:
+                self._handed_off_requests.discard(req_sock)
+                self._active_streams = max(0, self._active_streams - 1)
+                if self._in_flight_requests == 0 and self._active_streams == 0:
+                    self._drain_cond.notify_all()
+            handler._stream_handed_off = False
+            self._stream_slots.release()
+            return False
+
+    def _process_request_pooled(self, request: socket.socket, client_address) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self._http_admission.release()
+            if not self._consume_handed_off(request):
+                with self._conn_lock:
+                    self._active_sockets.discard(request)
+                self.shutdown_request(request)
+
+    def process_request(self, request, client_address) -> None:
+        """Dispatch connection into bounded HTTP pool without spawning unbounded threads."""
+        with self._conn_lock:
+            draining = self._draining or self._closed
+        if draining:
+            self._reject_unavailable_socket(request, "Сервер завершает работу")
+            return
+        if not self._http_admission.acquire(blocking=False):
+            self._reject_unavailable_socket(request, "Сервер перегружен запросами")
+            return
+        with self._conn_lock:
+            if self._draining or self._closed:
+                self._http_admission.release()
+                self._reject_unavailable_socket(request, "Сервер завершает работу")
+                return
+            self._active_sockets.add(request)
+        try:
+            self._http_pool.submit(self._process_request_pooled, request, client_address)
+        except RuntimeError:
+            with self._conn_lock:
+                self._active_sockets.discard(request)
+            self._http_admission.release()
+            self.shutdown_request(request)
+
+    def begin_drain(self) -> None:
+        """Stop accepting new work, set Connection: close on responses, and wake active SSE streams."""
+        with self._conn_lock:
+            self._draining = True
+            queues = list(self._sse_queues)
+        for q in queues:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def drain_connections(self, timeout: float = 2.0) -> bool:
+        """Wait up to `timeout` seconds for active requests and streams to finish cleanly."""
+        self.begin_drain()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._drain_cond:
+            while self._in_flight_requests > 0 or self._active_streams > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._drain_cond.wait(timeout=remaining)
+        return True
+
+    def server_close(self) -> None:
+        self.drain_connections(timeout=1.5)
+        with self._conn_lock:
+            self._closed = True
+            leftover = list(self._active_sockets)
+            self._active_sockets.clear()
+            self._handed_off_requests.clear()
+        for sock in leftover:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        for pool in (self._http_pool, self._stream_pool):
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        super().server_close()
 
     def handle_error(self, request, client_address) -> None:
         exc = sys.exc_info()[1]
@@ -1353,12 +1405,21 @@ class QwenUIHTTPServer(ThreadingHTTPServer):
 
 
 def create_http_server(
-    controller: AppController, port: int | None = None
+    controller: AppController,
+    port: int | None = None,
+    *,
+    max_workers: int = DEFAULT_HTTP_MAX_WORKERS,
 ) -> QwenUIHTTPServer:
     """Bind strictly to 127.0.0.1. Auto-picks free port if default 8765 is busy."""
     if port is not None:
-        return QwenUIHTTPServer(("127.0.0.1", port), QwenUIHandler, controller)
+        return QwenUIHTTPServer(
+            ("127.0.0.1", port), QwenUIHandler, controller, max_workers=max_workers
+        )
     try:
-        return QwenUIHTTPServer(("127.0.0.1", DEFAULT_PORT), QwenUIHandler, controller)
+        return QwenUIHTTPServer(
+            ("127.0.0.1", DEFAULT_PORT), QwenUIHandler, controller, max_workers=max_workers
+        )
     except OSError:
-        return QwenUIHTTPServer(("127.0.0.1", 0), QwenUIHandler, controller)
+        return QwenUIHTTPServer(
+            ("127.0.0.1", 0), QwenUIHandler, controller, max_workers=max_workers
+        )

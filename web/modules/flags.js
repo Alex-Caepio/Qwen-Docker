@@ -207,7 +207,7 @@ export function getLlmKeyMeta(llm, provider) {
       : apiKeySet
         ? "env"
         : "none";
-  const isSet = keySource === "session" || keySource === "env" || apiKeySet;
+  const isSet = keySource === "session" || keySource === "saved" || keySource === "env" || apiKeySet;
 
   if (keySource === "session" || keySource === "saved") {
     return {

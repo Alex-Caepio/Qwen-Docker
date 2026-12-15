@@ -23,24 +23,66 @@ from qwen_client import rpc as qrpc  # noqa: E402
 
 
 class _PipeReader:
-    """Minimal async line reader for deterministic RPC loop tests."""
+    """Event-driven async line reader for deterministic RPC loop tests."""
 
     def __init__(self, initial: list[dict] | None = None) -> None:
         self._lines = [json.dumps(obj) + "\n" for obj in (initial or [])]
         self._closed = False
+        self._wake: asyncio.Event | None = None
 
     def push(self, obj: dict) -> None:
         self._lines.append(json.dumps(obj) + "\n")
+        if self._wake is not None:
+            self._wake.set()
 
     async def readline(self) -> str:
+        if self._wake is None:
+            self._wake = asyncio.Event()
         while not self._lines:
             if self._closed:
                 return ""
-            await asyncio.sleep(0.01)
+            self._wake.clear()
+            if self._lines or self._closed:
+                break
+            await self._wake.wait()
         return self._lines.pop(0)
 
     def close(self) -> None:
         self._closed = True
+        if self._wake is not None:
+            self._wake.set()
+
+
+class _EmitRecorder(list):
+    """Event-emitting list recorder eliminating fixed-sleep polling waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._waiters: list[asyncio.Event] = []
+
+    def emit(self, payload: dict) -> None:
+        self.append(payload)
+        for ev in list(self._waiters):
+            ev.set()
+
+    async def wait_until(self, predicate, *, timeout: float = 2.0) -> None:
+        if predicate(self):
+            return
+        ev = asyncio.Event()
+        self._waiters.append(ev)
+        deadline = asyncio.get_running_loop().time() + timeout
+        try:
+            while not predicate(self):
+                rem = deadline - asyncio.get_running_loop().time()
+                if rem <= 0:
+                    raise TimeoutError(f"Timed out waiting for event; seen={self[-5:]}")
+                ev.clear()
+                if predicate(self):
+                    return
+                await asyncio.wait_for(ev.wait(), timeout=rem)
+        finally:
+            if ev in self._waiters:
+                self._waiters.remove(ev)
 
 
 class TestHistoryCompactionResilience:
@@ -159,8 +201,8 @@ class TestHistoryCompactionResilience:
 
         # 4) _run_turn completes cleanly on single-turn huge tool output instead of emitting history_limit
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         calls = {"n": 0}
 
@@ -200,8 +242,8 @@ class TestHistoryCompactionResilience:
     def test_run_turn_strips_think_blocks_immediately_while_keeping_assistant_reasoning(self, monkeypatch):
         """Each step strips <think>...</think> from hist_msg in h while keeping reasoning on assistant RPC event."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         seen_histories: list[list[dict]] = []
 
@@ -258,8 +300,8 @@ class TestSessionTokenLearningAndCalibration:
     def test_learned_token_limit_persists_across_rpc_turns_and_new_command(self, monkeypatch):
         """Once Turn 1 overflows a smaller n_ctx, Turn 2 proactively compacts without overflowing again."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         req = httpx.Request("POST", "https://local.gguf/v1/chat/completions")
         overflow_count = {"n": 0}
@@ -297,20 +339,24 @@ class TestSessionTokenLearningAndCalibration:
             )
             # Turn 1: huge prompt triggers overflow -> compacts & learns token_limit <= 650
             pipe.push({"cmd": "prompt", "text": "Prompt1 " + ("A" * 2400)})
-            for _ in range(100):
-                if any(e.get("event") == "assistant" and e.get("content", "").startswith("ok(") for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content", "").startswith("ok(")
+                    for e in evs
+                )
+            )
             assert overflow_count["n"] >= 1
             overflows_after_turn1 = overflow_count["n"]
 
             # Turn 2 in same session: large prompt is proactively compacted before calling API -> ZERO new overflows
             emitted.clear()
             pipe.push({"cmd": "prompt", "text": "Prompt2 " + ("B" * 2400)})
-            for _ in range(100):
-                if any(e.get("event") == "assistant" and e.get("content", "").startswith("ok(") for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content", "").startswith("ok(")
+                    for e in evs
+                )
+            )
             assert overflow_count["n"] == overflows_after_turn1
             assert any(e.get("event") == "assistant" and e.get("content", "").startswith("ok(") for e in emitted)
 
@@ -318,10 +364,12 @@ class TestSessionTokenLearningAndCalibration:
             emitted.clear()
             pipe.push({"cmd": "new"})
             pipe.push({"cmd": "prompt", "text": "Prompt3 " + ("C" * 2400)})
-            for _ in range(100):
-                if any(e.get("event") == "assistant" and e.get("content", "").startswith("ok(") for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content", "").startswith("ok(")
+                    for e in evs
+                )
+            )
             assert overflow_count["n"] == overflows_after_turn1
             assert any(e.get("event") == "assistant" and e.get("content", "").startswith("ok(") for e in emitted)
 
@@ -366,8 +414,8 @@ class TestSessionTokenLearningAndCalibration:
     def test_usage_prompt_tokens_calibration_warns_and_tightens_compaction(self, monkeypatch):
         """When API usage.prompt_tokens significantly exceeds _estimate_tokens(h), warns once and scales compaction."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         seen_est_tokens: list[int] = []
         step_num = {"n": 0}
@@ -431,8 +479,8 @@ class TestAutoContinueStreamingAndErrorPreservation:
     def test_auto_continues_on_length_and_max_tokens_bounded_by_cap_and_max_steps(self, monkeypatch):
         """finish_reason in ('length', 'max_tokens') auto-continues up to 3x or active_max_steps; stop exits immediately."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         # 1) Continues twice ('length' -> 'max_tokens' -> 'stop')
         calls1 = {"n": 0}
@@ -496,8 +544,8 @@ class TestAutoContinueStreamingAndErrorPreservation:
     def test_reasoning_delta_streaming_signature_fallback_and_overflow_retry_safety(self, monkeypatch):
         """Passes on_reasoning_delta safely, emits reasoning_delta without blocking overflow retry, and falls back on TypeError."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         req = httpx.Request("POST", "https://local.gguf/v1/chat/completions")
         attempts = {"n": 0}
@@ -580,8 +628,8 @@ class TestAutoContinueStreamingAndErrorPreservation:
     def test_step_progress_and_step_limit_events_on_tool_loop(self, monkeypatch):
         """Each active step emits step_progress and hitting max_steps emits step_limit."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         def chat_tool_loop(h, reg, on_delta=None):
             return {
@@ -619,8 +667,8 @@ class TestAutoContinueStreamingAndErrorPreservation:
     def test_handle_chat_error_step_zero_preserves_partial_and_rolls_back_empty(self, monkeypatch):
         """step==0 error keeps user+partial output with partial=True, while empty step==0 error rolls back with partial=False."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         # 1) step == 0 with partial output preserves user prompt + partial assistant text and sets partial=True
         def chat_partial_fail(h, reg, on_delta=None):
@@ -799,3 +847,299 @@ class TestAutoContinueStreamingAndErrorPreservation:
             rc = asyncio.run(qapp.main(client.build_parser().parse_args([])))
         assert rc == 0
         assert seen_timeouts == [421.5]
+
+    def test_wave2_live_redaction_session_secrets_cancel_no_dup_approval_cap_and_adaptive_overflow(self, monkeypatch):
+        """Wave 2: live delta/reasoning/history redaction, cross-turn session_secrets without mutating redact_secrets, cancel during approval_request, approval preview cap, and adaptive overflow."""
+        from qwen_client import approval as qapproval
+        from qwen_client import redaction as qred
+
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
+
+        # 1) redact_arg_value uses dict key context + extract_assessment_secrets extracts body/json_body
+        arg_redacted = qred.redact_arg_value(
+            {
+                "password": "plain-user-pass",
+                "nested": {"X-Api-Key": "nested-api-key", "authorization": "Bearer nested-bearer"},
+                "safe_flag": "verbose",
+            },
+            (),
+        )
+        assert arg_redacted["password"] == "***"
+        assert arg_redacted["nested"]["X-Api-Key"] == "***"
+        assert arg_redacted["nested"]["authorization"] == "Bearer ***"
+        assert arg_redacted["safe_flag"] == "verbose"
+
+        body_secrets = qred.extract_assessment_secrets(
+            {
+                "url": "https://app.example/login",
+                "body": "email=a@b.c&password=form-pass-987&csrf_token=form-csrf-654",
+                "json_body": json.dumps({"auth": {"client_secret": "json-cs-321"}}),
+            }
+        )
+        assert "form-pass-987" in body_secrets
+        assert "form-csrf-654" in body_secrets
+        assert "json-cs-321" in body_secrets
+
+        # 2) Multi-turn _run_rpc: Turn 1 extracts body secret; Turn 2 live streams & _export_rpc_history redact it
+        # AND caller's redact_secrets passed directly to _run_turn stays unmutated.
+        caller_secrets = {"sk-caller-only"}
+        extracted_turn_state: dict = {}
+
+        def _chat_extract_once(h, reg, on_delta=None):
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "ar1",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {
+                                "url": "https://app.example/api",
+                                "mode": "api",
+                                "checks": ["json_exposure"],
+                                "json_body": json.dumps({"api_key": "turn-body-secret-xyz"}),
+                            },
+                        },
+                    }
+                ],
+            } if len(h) <= 2 else {"role": "assistant", "content": "done"}
+
+        asyncio.run(
+            qrpc._run_turn(
+                [],
+                "go",
+                {"assessment_run": (None, {"type": "function", "function": {"name": "assessment_run"}})},
+                _chat_extract_once,
+                lambda n, a: ("ok", False),
+                is_rpc=True,
+                bypass_state={"enabled": True},
+                redact_secrets=caller_secrets,
+                turn_state=extracted_turn_state,
+            )
+        )
+        assert caller_secrets == {"sk-caller-only"}
+        assert "turn-body-secret-xyz" in extracted_turn_state["target_secrets"]
+
+        emitted.clear()
+        turn_no = {"n": 0}
+
+        def _chat_multi(h, reg, on_delta=None, on_reasoning_delta=None):
+            turn_no["n"] += 1
+            if turn_no["n"] == 1:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "a_t1",
+                            "function": {
+                                "name": "assessment_run",
+                                "arguments": {
+                                    "url": "https://app.example/api",
+                                    "mode": "api",
+                                    "checks": ["json_exposure"],
+                                    "body": "secret=cross_turn_body_tok_999",
+                                },
+                            },
+                        }
+                    ],
+                }
+            if turn_no["n"] == 2:
+                return {"role": "assistant", "content": "Turn 1 completed."}
+            # Turn 2 echoes cross_turn_body_tok_999 across reasoning + delta + content
+            if on_reasoning_delta is not None:
+                on_reasoning_delta("Thinking with cross_turn_body_tok_999 ")
+            if on_delta is not None:
+                on_delta("Leak cross_turn_body_tok_999 here")
+            return {
+                "role": "assistant",
+                "content": "Leak cross_turn_body_tok_999 here",
+                "reasoning": "Thinking with cross_turn_body_tok_999 ",
+            }
+
+        async def _rpc_cross_turn():
+            pipe = _PipeReader()
+            monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    client.build_parser().parse_args(["--rpc", "--bypass-permissions"]),
+                    {"assessment_run": (None, {"type": "function", "function": {"name": "assessment_run"}})},
+                    _chat_multi,
+                    lambda n, a: ("ok", False),
+                    llm_config={
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": "https://api.openai.com/v1",
+                        "api_key": "sk-test-api",
+                        "history_limit": 240000,
+                        "max_steps": 6,
+                    },
+                )
+            )
+            pipe.push({"cmd": "prompt", "text": "t1"})
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content") == "Turn 1 completed."
+                    for e in evs
+                )
+            )
+            emitted.clear()
+            pipe.push({"cmd": "prompt", "text": "t2"})
+            await emitted.wait_until(
+                lambda evs: any(e.get("event") == "history_state" for e in evs)
+            )
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=1.0)
+
+        asyncio.run(_rpc_cross_turn())
+        t2_dump = json.dumps(emitted, ensure_ascii=False)
+        assert "cross_turn_body_tok_999" not in t2_dump
+        hist_ev = [e for e in emitted if e.get("event") == "history_state"][-1]
+        assert "_target_secrets" not in hist_ev["session_state"]
+        assert "cross_turn_body_tok_999" not in json.dumps(hist_ev)
+
+        # 3) Cancel during approval_request emits NO duplicate assistant event and caps large preview args
+        emitted.clear()
+        seen_exec_cmd = []
+
+        def _chat_big_tool(h, reg, on_delta=None):
+            return {
+                "role": "assistant",
+                "content": "Running large command",
+                "tool_calls": [
+                    {
+                        "id": "big_1",
+                        "function": {
+                            "name": "bash",
+                            "arguments": {"command": "echo " + ("Q" * 3500)},
+                        },
+                    }
+                ],
+            }
+
+        async def _rpc_cancel_approval():
+            pipe = _PipeReader()
+            monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    client.build_parser().parse_args(["--rpc"]),
+                    {"bash": (None, {"type": "function", "function": {"name": "bash"}})},
+                    _chat_big_tool,
+                    lambda n, a: (seen_exec_cmd.append(a["command"]), ("ok", False))[1],
+                    llm_config={
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": "https://api.openai.com/v1",
+                        "api_key": "sk-test",
+                        "history_limit": 240000,
+                        "max_steps": 4,
+                    },
+                )
+            )
+            pipe.push({"cmd": "prompt", "text": "run big"})
+            await emitted.wait_until(
+                lambda evs: any(e.get("event") == "approval_request" for e in evs)
+            )
+            pipe.push({"cmd": "cancel"})
+            await emitted.wait_until(
+                lambda evs: any(e.get("event") == "cancelled" for e in evs)
+            )
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=1.0)
+
+        asyncio.run(_rpc_cancel_approval())
+        app_req = next(e for e in emitted if e.get("event") == "approval_request")
+        assert "...[truncated]" in app_req["arguments"]["command"]
+        assert len(app_req["arguments"]["command"]) < 1200
+        asst_evs = [e for e in emitted if e.get("event") == "assistant"]
+        assert len(asst_evs) == 1
+        assert seen_exec_cmd == []
+
+        # Verify large non-assessment args are size-capped in tool_start while un-truncated in call_fn
+        emitted.clear()
+        exec_full = []
+        long_js = "() => '" + ("Z" * 2500) + "'"
+        asyncio.run(
+            qapproval.handle_tool_call(
+                {"id": "cap1", "function": {"name": "browser_evaluate", "arguments": {"function": long_js}}},
+                0,
+                0,
+                {"browser_evaluate": (None, {"type": "function", "function": {"name": "browser_evaluate"}})},
+                lambda n, a: (exec_full.append(a["function"]), ("ok", False))[1],
+                is_rpc=True,
+                reader=None,
+                history_bytes=0,
+                bypass_state={"enabled": True},
+            )
+        )
+        ts_ev = next(e for e in emitted if e.get("event") == "tool_start")
+        assert "...[truncated]" in ts_ev["arguments"]["function"]
+        assert exec_full == [long_js]
+
+        # 4) Severe overflow recovery compacts past 2 retries (up to 4 attempts) + cap_scope_for_history respects token_limit/tools_bytes
+        scope_big = "## Разрешённые цели\n" + ("- https://target.example/path\n" * 60)
+        capped_scope, scope_was_cut = qconfig.cap_scope_for_history(
+            scope_big,
+            240000,
+            user_text="go",
+            tools_bytes=500,
+            token_limit=450,
+        )
+        assert scope_was_cut is True and len(capped_scope.encode("utf-8")) < 1200
+
+        req_ov = httpx.Request("POST", "https://local.gguf/v1/chat/completions")
+        ov_attempts = {"n": 0}
+
+        def _severe_nctx_chat(h, reg, on_delta=None):
+            ov_attempts["n"] += 1
+            if qhistory._estimate_tokens(h) > 700:
+                resp = httpx.Response(
+                    400,
+                    request=req_ov,
+                    json={"error": {"message": "too many tokens"}},
+                )
+                raise httpx.HTTPStatusError("400 overflow", request=req_ov, response=resp)
+            return {"role": "assistant", "content": "recovered-severe"}
+
+        emitted.clear()
+        big_hist = [
+            {"role": "user", "content": "u1 " + ("A" * 2400)},
+            {"role": "assistant", "content": "a1 " + ("B" * 2400)},
+            {"role": "user", "content": "u2 " + ("C" * 2400)},
+            {"role": "assistant", "content": "a2 " + ("D" * 2400)},
+            {"role": "user", "content": "u3 " + ("E" * 2400)},
+            {"role": "assistant", "content": "a3 " + ("F" * 2400)},
+        ]
+        h_sev, _ = asyncio.run(
+            qrpc._run_turn(
+                big_hist,
+                "final question",
+                {},
+                _severe_nctx_chat,
+                lambda n, a: ("", False),
+                is_rpc=True,
+                max_steps=2,
+            )
+        )
+        assert h_sev[-1]["content"] == "recovered-severe"
+        assert 3 <= ov_attempts["n"] <= 5
+
+    def test_wave4_shrink_tool_message_retains_head_and_tail_utf8_safely(self):
+        """Wave 4: Stage 1/3 tool compaction retains both leading metadata and trailing summary/exit cleanly."""
+        body = (
+            "HEAD_START: target=https://app.test/\n"
+            + ("Я" * 600)
+            + "\nTAIL_SUMMARY: critical_finding=true"
+        )
+        msg = {"role": "tool", "tool_call_id": "c_ht", "content": body}
+        changed = qhistory._shrink_message_content(msg, min_bytes=200, keep_bytes=240)
+        assert changed is True
+        compacted = msg["content"]
+        assert compacted.startswith(qconfig.HISTORY_COMPACT_PREFIX)
+        assert "HEAD_START:" in compacted
+        assert "TAIL_SUMMARY: critical_finding=true" in compacted
+        assert "\ufffd" not in compacted
+        assert qhistory._utf8_len(compacted) < qhistory._utf8_len(body)

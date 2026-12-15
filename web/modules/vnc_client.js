@@ -82,6 +82,19 @@ export function domEventToKeysym(ev) {
   return 0;
 }
 
+/**
+ * Return true iff every code point fits within ISO-8859-1 (Latin-1) for RFB ClientCutText.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isPureLatin1(text) {
+  if (typeof text !== "string") return false;
+  for (const ch of text) {
+    if (ch.codePointAt(0) > 0xff) return false;
+  }
+  return true;
+}
+
 class AsyncByteQueue {
   constructor() {
     this._chunks = [];
@@ -771,5 +784,45 @@ export class VncClient {
     dv.setUint32(4, bytes.length, false);
     buf.set(bytes, 8);
     this._sendRaw(buf);
+  }
+
+  /**
+   * Type arbitrary Unicode text via RFB KeyEvent pairs (using X11 keysyms / 0x01000000|cp)
+   * so Cyrillic and non-Latin-1 text pastes reliably across VNC.
+   * @param {string} text
+   */
+  typeUnicodeText(text) {
+    if (this.readOnly || !this._ready || typeof text !== "string" || !text) return;
+    const chars = Array.from(text);
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      if (ch === "\r") {
+        if (chars[i + 1] === "\n") i += 1;
+        this.sendKeyEvent(0xff0d, true);
+        this.sendKeyEvent(0xff0d, false);
+        continue;
+      }
+      if (ch === "\n") {
+        this.sendKeyEvent(0xff0d, true);
+        this.sendKeyEvent(0xff0d, false);
+        continue;
+      }
+      if (ch === "\t") {
+        this.sendKeyEvent(0xff09, true);
+        this.sendKeyEvent(0xff09, false);
+        continue;
+      }
+      const cp = ch.codePointAt(0);
+      let keysym = 0;
+      if ((cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)) {
+        keysym = cp;
+      } else if (cp >= 0x0100) {
+        keysym = 0x01000000 | cp;
+      }
+      if (keysym) {
+        this.sendKeyEvent(keysym, true);
+        this.sendKeyEvent(keysym, false);
+      }
+    }
   }
 }

@@ -53,6 +53,7 @@
     <div class="assessment-toolbar">
       <p>Черновик хранится в текущей вкладке. Скачайте отчёт, чтобы продолжить позже.</p>
       <div class="assessment-actions">
+        <button id="assessment-import-chat" class="btn btn-secondary btn-sm" type="button">Импортировать проверки из чата</button>
         <button id="assessment-open-report" class="btn btn-secondary btn-sm" type="button">Открыть отчёт JSON</button>
         <input id="assessment-report-file" type="file" accept=".json,application/json" hidden />
         <button id="assessment-export" class="btn btn-primary btn-sm" type="button" disabled>Скачать отчёт JSON</button>
@@ -63,6 +64,22 @@
     </div>
     <p id="assessment-report-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
     <p id="assessment-sync-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
+    <div id="assessment-progress-wrap" class="assessment-progress-wrap" hidden>
+      <span id="assessment-progress-text" class="assessment-progress-text" role="status" aria-live="polite" aria-atomic="true"></span>
+      <progress id="assessment-progress-bar" class="assessment-progress-bar" value="0" max="1"></progress>
+    </div>
+
+    <nav id="assessment-section-nav" class="assessment-section-nav" aria-label="Быстрый переход к разделам">
+      <a class="chip-btn" href="#assessment-credentials-panel">Профили</a>
+      <a class="chip-btn" href="#assessment-openapi-panel">OpenAPI</a>
+      <a class="chip-btn" href="#assessment-replay-panel">HTTP Repeater</a>
+      <a class="chip-btn" href="#assessment-scope-title">Область</a>
+      <a class="chip-btn" href="#assessment-active-title">HTTP-проверка</a>
+      <a class="chip-btn" href="#assessment-api-title">API-проверки</a>
+      <a class="chip-btn" href="#assessment-scan-panel">Сканеры</a>
+      <a class="chip-btn" href="#assessment-results-title">Находки</a>
+      <a class="chip-btn" href="#assessment-history-title">История</a>
+    </nav>
 
     <div class="assessment-grid">
       <details id="assessment-scope-viewer" class="panel assessment-panel assessment-results">
@@ -150,6 +167,11 @@
             <input id="assessment-openapi-base-url" class="text-input assessment-openapi-base-url" type="url" maxlength="2048" aria-label="Базовый URL для подстановки OpenAPI" placeholder="Базовый URL (например https://staging.example.org)" />
             <button id="assessment-openapi-parse" class="btn btn-primary btn-xs" type="button">Разобрать OpenAPI</button>
           </div>
+          <div id="assessment-openapi-conflict" class="assessment-actions" hidden>
+            <span class="assessment-hint">Указаны и текст, и URL OpenAPI: выберите один источник.</span>
+            <button id="assessment-openapi-clear-spec" class="btn btn-ghost btn-xs" type="button">Очистить текст</button>
+            <button id="assessment-openapi-clear-url" class="btn btn-ghost btn-xs" type="button">Очистить URL</button>
+          </div>
           <p id="assessment-openapi-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
           <div id="assessment-openapi-results" class="assessment-openapi-results" hidden>
             <label for="assessment-openapi-endpoint">Найденные endpoints</label>
@@ -160,9 +182,77 @@
               <button id="assessment-openapi-fill-active" class="btn btn-secondary btn-xs" type="button">Подставить в HTTP-проверку</button>
               <button id="assessment-openapi-fill-access" class="btn btn-secondary btn-xs" type="button">Подставить в сравнение доступа</button>
             </div>
+            <div id="assessment-openapi-batch-controls" class="assessment-actions">
+              <button id="assessment-openapi-select-all" class="btn btn-ghost btn-xs" type="button">Выбрать все</button>
+              <button id="assessment-openapi-select-get" class="btn btn-ghost btn-xs" type="button">Только GET</button>
+              <button id="assessment-openapi-select-none" class="btn btn-ghost btn-xs" type="button">Снять выбор</button>
+              <button id="assessment-openapi-add-queue" class="btn btn-secondary btn-xs" type="button">Добавить в серию</button>
+            </div>
+            <div id="assessment-openapi-batch-list" class="assessment-openapi-batch-list" role="group" aria-label="Выбор endpoints для серии"></div>
           </div>
         </div>
       </details>
+
+      <section id="assessment-replay-panel" class="panel assessment-panel assessment-results" aria-labelledby="assessment-replay-title">
+        <div class="assessment-toolbar assessment-panel-toolbar">
+          <div>
+            <h2 id="assessment-replay-title">HTTP Repeater и сравнение ответов (Diff)</h2>
+            <p class="assessment-hint">Одиночный управляемый запрос через сервер (с учётом SCOPE.md и SSRF-защиты) с фиксацией Baseline и сравнением заголовков/JSON/тела.</p>
+          </div>
+          <span id="assessment-replay-baseline-status" class="badge badge-neutral">Baseline не задан</span>
+        </div>
+        <form id="assessment-replay-form">
+          <fieldset id="assessment-replay-fields">
+            <div class="assessment-replay-grid">
+              <div>
+                <label for="assessment-replay-method">Метод</label>
+                <select id="assessment-replay-method" class="select-input">
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT</option>
+                  <option value="PATCH">PATCH</option>
+                  <option value="DELETE">DELETE</option>
+                </select>
+              </div>
+              <div>
+                <label for="assessment-replay-url">Точный URL</label>
+                <input id="assessment-replay-url" class="text-input" type="url" maxlength="2048" placeholder="https://staging.example.org/api/items" />
+              </div>
+            </div>
+            <div class="assessment-actions">
+              <button id="assessment-replay-use-profile" class="btn btn-secondary btn-xs" type="button">Подставить активный профиль</button>
+            </div>
+            <div class="assessment-replay-grid">
+              <div>
+                <label for="assessment-replay-authorization">Authorization (необязательно)</label>
+                <input id="assessment-replay-authorization" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="Bearer …" />
+              </div>
+              <div>
+                <label for="assessment-replay-cookie">Cookie (необязательно)</label>
+                <input id="assessment-replay-cookie" class="text-input" type="password" autocomplete="off" maxlength="2048" placeholder="session=…" />
+              </div>
+            </div>
+            <label for="assessment-replay-headers">Дополнительные заголовки (Header: Value или JSON)</label>
+            <textarea id="assessment-replay-headers" class="text-input mono" rows="2" placeholder="X-Requested-With: XMLHttpRequest"></textarea>
+            <label for="assessment-replay-body">Тело запроса (JSON или текст, до 16 КиБ)</label>
+            <textarea id="assessment-replay-body" class="text-input mono" rows="3" placeholder='{"id":1}'></textarea>
+            <label for="assessment-replay-raw">Или Raw HTTP/1.x запрос (необязательно)</label>
+            <textarea id="assessment-replay-raw" class="text-input mono" rows="4" placeholder="GET /api/items HTTP/1.1&#10;Host: staging.example.org"></textarea>
+            <label class="assessment-inline-check">
+              <input id="assessment-replay-redirects" type="checkbox" />
+              <span>Проверять цепочку редиректов (до 3 переходов, без передачи секретов на другой origin)</span>
+            </label>
+            <div class="assessment-actions">
+              <button id="assessment-replay-send" type="submit" class="btn btn-primary btn-sm">Отправить запрос</button>
+              <button id="assessment-replay-save-baseline" type="button" class="btn btn-secondary btn-sm" disabled>Зафиксировать как Baseline</button>
+              <button id="assessment-replay-clear-baseline" type="button" class="btn btn-ghost btn-sm" hidden>Сбросить Baseline</button>
+              <button id="assessment-replay-add-finding" type="button" class="btn btn-secondary btn-sm" disabled>Добавить как находку</button>
+            </div>
+          </fieldset>
+        </form>
+        <p id="assessment-replay-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
+        <div id="assessment-replay-result" class="assessment-replay-result" hidden></div>
+      </section>
 
       <section class="panel assessment-panel" aria-labelledby="assessment-scope-title">
         <h2 id="assessment-scope-title">Область проверки</h2>
@@ -253,6 +343,18 @@
             </div>
             <label for="assessment-active-delay">Пауза между запросами, мс (0–2000)</label>
             <input id="assessment-active-delay" class="text-input" type="number" min="0" max="2000" step="50" value="250" />
+            <div id="assessment-preset-bar" class="assessment-preset-bar">
+              <label for="assessment-preset-select">Пресеты сценариев (в памяти вкладки)</label>
+              <div class="assessment-actions">
+                <select id="assessment-preset-select" class="select-input assessment-preset-select" aria-label="Выбор пресета сценариев"></select>
+                <button id="assessment-preset-apply" class="btn btn-secondary btn-xs" type="button">Применить</button>
+                <button id="assessment-preset-delete" class="btn btn-ghost btn-xs" type="button">Удалить</button>
+              </div>
+              <div class="assessment-actions">
+                <input id="assessment-preset-name" class="text-input assessment-preset-name" maxlength="64" placeholder="Название нового пресета…" aria-label="Название пресета сценариев" />
+                <button id="assessment-preset-save" class="btn btn-secondary btn-xs" type="button">Сохранить пресет</button>
+              </div>
+            </div>
             <label for="assessment-active-queue">Серия точных URL, по одному в строке (до 10)</label>
             <textarea id="assessment-active-queue" class="text-input mono" rows="3" placeholder="https://staging.example.org/search?q=one"></textarea>
             <div class="assessment-actions">
@@ -260,7 +362,9 @@
               <button id="assessment-active-pause-queue" class="btn btn-secondary" type="button" disabled>Пауза</button>
               <button id="assessment-active-resume-queue" class="btn btn-secondary" type="button" disabled>Продолжить</button>
               <button id="assessment-active-cancel-queue" class="btn btn-danger-outline" type="button" disabled>Остановить</button>
+              <button id="assessment-active-retry-failed" class="btn btn-secondary" type="button" disabled>Повторить сбойные</button>
             </div>
+            <ol id="assessment-active-queue-status" class="assessment-queue-status" hidden></ol>
           </fieldset>
         </form>
         <p id="assessment-active-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
@@ -371,6 +475,30 @@
         <ol id="assessment-api-results" class="assessment-history"></ol>
       </section>
 
+      <section id="assessment-scan-panel" class="panel assessment-panel assessment-results" aria-labelledby="assessment-scan-title">
+        <h2 id="assessment-scan-title">Импорт вывода сканера (nuclei / ffuf / httpx)</h2>
+        <p class="assessment-hint">Разбор структурированного JSON/JSONL без сетевых запросов, с проверкой SCOPE.md и маскированием секретов.</p>
+        <form id="assessment-scan-form">
+          <fieldset id="assessment-scan-fields">
+            <label for="assessment-scan-tool">Инструмент</label>
+            <select id="assessment-scan-tool" class="select-input">
+              <option value="auto">Автоопределение (nuclei / ffuf / httpx)</option>
+              <option value="nuclei">nuclei (JSONL)</option>
+              <option value="ffuf">ffuf (JSON)</option>
+              <option value="httpx">httpx (JSONL)</option>
+            </select>
+            <label for="assessment-scan-content">Вставьте вывод JSON/JSONL (до 512 КиБ)</label>
+            <textarea id="assessment-scan-content" class="text-input mono" rows="4" placeholder='{"template-id":"http-missing-security-headers","matched-at":"https://staging.example.org/"}'></textarea>
+            <label for="assessment-scan-file">Или выберите файл вывода сканера</label>
+            <input id="assessment-scan-file" type="file" accept=".json,.jsonl,.txt,application/json,text/plain" />
+            <div class="assessment-actions">
+              <button id="assessment-scan-submit" type="submit" class="btn btn-primary btn-sm" disabled>Импортировать вывод сканера</button>
+            </div>
+          </fieldset>
+        </form>
+        <p id="assessment-scan-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
+      </section>
+
       <section class="panel assessment-panel assessment-results" aria-labelledby="assessment-results-title">
         <h2 id="assessment-results-title">Находки выбранного актива</h2>
         <div class="assessment-actions">
@@ -444,6 +572,7 @@
                 <option value="docker">Конфигурация контейнера</option>
                 <option value="dependencies">Зависимости Node.js</option>
                 <option value="source">Исходный код Python</option>
+                <option value="scan">Вывод сканера</option>
                 <option value="sarif">SARIF</option>
                 <option value="manual">Ручная проверка</option>
               </select>
@@ -458,6 +587,33 @@
                 <option value="reopened">Открыта повторно</option>
               </select>
             </label>
+            <label class="assessment-severity-filter assessment-search-filter-label">
+              <span>Поиск</span>
+              <input
+                type="search"
+                id="assessment-search-filter"
+                class="text-input assessment-search-filter"
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="200"
+                placeholder="Текст или /regex/i…"
+                aria-label="Поиск по находкам"
+              />
+            </label>
+          </div>
+          <div class="assessment-bulk-bar" aria-label="Массовые действия по видимым находкам">
+            <span id="assessment-visible-count" class="assessment-visible-count"></span>
+            <label class="assessment-severity-filter">
+              <span>Массовый статус</span>
+              <select id="assessment-bulk-status" class="select-input">
+                <option value="open">Открыта</option>
+                <option value="fixed">Исправлена, ждёт проверки</option>
+                <option value="verified">Исправление подтверждено</option>
+                <option value="reopened">Открыта повторно</option>
+              </select>
+            </label>
+            <button type="button" id="assessment-bulk-apply" class="btn btn-secondary btn-sm">Применить к видимым</button>
+            <button type="button" id="assessment-bulk-delete" class="btn btn-danger-outline btn-sm">Удалить видимые</button>
           </div>
         </div>
         <p id="assessment-findings-empty">Сначала добавьте актив.</p>

@@ -15,6 +15,7 @@ import uuid
 import httpx
 
 from qwen_common import (
+    DEFAULT_CLOUD_MAX_TOKENS,
     DEFAULT_CLOUD_MAX_TOOL_STEPS,
     MAX_TOOL_STEPS,
     parse_optional_positive_int_env,
@@ -42,6 +43,7 @@ from qwen_client.history import (
     _compact_history_if_needed,
     _effective_limits,
     _estimate_tokens,
+    _estimate_tools_bytes,
     _estimate_tools_tokens,
     _history_bytes,
     _history_over_budget,
@@ -49,6 +51,11 @@ from qwen_client.history import (
     ensure_valid_history_tail,
 )
 from qwen_client.loop_guard import ToolLoopGuard
+from qwen_client.providers import (
+    async_probe_model_context_limit,
+    remember_model_context_limit,
+    resolve_model_context_limit,
+)
 from qwen_client.redaction import extract_assessment_secrets
 from qwen_client.rpc_protocol import (
     _AsyncLineReader,
@@ -208,12 +215,88 @@ def _call_chat_fn(
             cur_kwargs.pop(bad_kw, None)
 
 
+def _resolve_cfg_model_context(
+    llm_config: dict | None,
+    model_name: str | None = None,
+    model_context_limit: int | None = None,
+) -> tuple[str | None, str | None, int | None]:
+    """Resolve (base_url, model_name, context_limit) combining llm_config, cache, and model heuristics."""
+    cfg_base: str | None = None
+    cfg_model: str | None = None
+    cfg_ctx: int | None = None
+    if isinstance(llm_config, dict):
+        raw_base = llm_config.get("base_url")
+        if isinstance(raw_base, str) and raw_base.strip():
+            cfg_base = raw_base.strip()
+        raw_model = llm_config.get("model")
+        if isinstance(raw_model, str) and raw_model.strip():
+            cfg_model = raw_model.strip()
+        raw_ctx = llm_config.get("context_limit")
+        if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx >= 256:
+            cfg_ctx = raw_ctx
+    eff_model = (
+        model_name.strip()
+        if isinstance(model_name, str) and model_name.strip()
+        else cfg_model
+    )
+    explicit = (
+        model_context_limit
+        if isinstance(model_context_limit, int)
+        and not isinstance(model_context_limit, bool)
+        and model_context_limit >= 256
+        else cfg_ctx
+    )
+    resolved_ctx = resolve_model_context_limit(cfg_base, eff_model, explicit)
+    if explicit is not None and resolved_ctx is not None:
+        resolved_ctx = min(explicit, resolved_ctx)
+    return cfg_base, eff_model, resolved_ctx
+
+
+def _spawn_model_context_probe(
+    cfg: dict | None,
+    probe_tasks: set[asyncio.Task],
+    *,
+    enabled: bool,
+) -> None:
+    """Spawn a best-effort non-blocking /models probe when enabled and context_limit is unresolved."""
+    if not enabled or not isinstance(cfg, dict):
+        return
+    if cfg.get("token_limit") is not None or cfg.get("context_limit") is not None:
+        return
+
+    async def _probe() -> None:
+        limit = await async_probe_model_context_limit(cfg)
+        if limit is not None:
+            cfg["context_limit"] = limit
+
+    task = asyncio.create_task(_probe())
+    probe_tasks.add(task)
+    task.add_done_callback(probe_tasks.discard)
+
+
+async def _cancel_model_context_probes(probe_tasks: set[asyncio.Task]) -> None:
+    """Cancel and await any pending background /models probe tasks cleanly."""
+    pending = [t for t in probe_tasks if not t.done()]
+    for task in pending:
+        task.cancel()
+    for task in pending:
+        try:
+            await task
+        except BaseException:
+            pass
+
+
 def _prepare_turn_scope(
     h: list,
     text: str,
     history_limit: int,
     *,
     is_rpc: bool,
+    tools_bytes: int = 0,
+    token_limit: int | None = None,
+    max_tokens: int | None = None,
+    model_name: str | None = None,
+    model_context_limit: int | None = None,
 ) -> tuple[list, str]:
     """Load and bound SCOPE.md into system prompt, returning (updated_history, raw_scope)."""
     scope_fn = _get_read_scope_fn()
@@ -224,8 +307,23 @@ def _prepare_turn_scope(
         scope_truncated_at_read = (
             f"[SCOPE.md truncated to {SCOPE_MAX_BYTES} bytes]" in raw_scope
         )
+    scope_token_limit = token_limit
+    if scope_token_limit is None and (model_context_limit is not None or model_name):
+        eff_ctx = resolve_model_context_limit(None, model_name, model_context_limit)
+        if eff_ctx is not None:
+            _, scope_token_limit = _effective_limits(
+                history_limit,
+                token_limit=None,
+                max_tokens=max_tokens,
+                model_name=model_name,
+                model_context_limit=eff_ctx,
+            )
     fitted_scope, scope_truncated_for_limit = cap_scope_for_history(
-        raw_scope, history_limit, user_text=text
+        raw_scope,
+        history_limit,
+        user_text=text,
+        tools_bytes=tools_bytes,
+        token_limit=scope_token_limit,
     )
     if scope_truncated_at_read or scope_truncated_for_limit:
         warn_msg = (
@@ -275,6 +373,36 @@ def _is_context_overflow_error(exc: Exception) -> bool:
     return _CONTEXT_OVERFLOW_RE.search("\n".join(parts)) is not None
 
 
+_CONTEXT_LIMIT_HINT_RE = re.compile(
+    r"(?:maximum[\s_-]+context[\s_-]+length[\s_-]+is|max_model_len[\s:=(\[]+|n_ctx[\s:=(\[]+)\s*(\d{3,7})\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_context_limit_hint(exc: Exception | None) -> int | None:
+    """Extract an explicit model context window size from an overflow HTTP error, if present."""
+    if exc is None:
+        return None
+    parts = [str(exc) or ""]
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        try:
+            if getattr(resp, "is_stream_consumed", True):
+                txt = getattr(resp, "text", "") or ""
+                if txt:
+                    parts.append(str(txt))
+        except Exception:
+            pass
+    m = _CONTEXT_LIMIT_HINT_RE.search("\n".join(parts))
+    if not m:
+        return None
+    try:
+        val = int(m.group(1))
+        return val if val >= 256 else None
+    except ValueError:
+        return None
+
+
 def _compact_for_context_overflow(
     h: list,
     registry: dict,
@@ -283,8 +411,13 @@ def _compact_for_context_overflow(
     max_tokens: int | None,
     *,
     token_scale: float = 1.0,
+    attempt: int = 0,
+    error_exc: Exception | None = None,
+    base_url: str | None = None,
+    model_name: str | None = None,
+    model_context_limit: int | None = None,
 ) -> tuple[int, bool]:
-    """Tighten token_limit below current prompt tokens and compact h; return (new_token_limit, shrunk)."""
+    """Adaptively tighten token_limit below current prompt tokens and compact h; return (new_token_limit, shrunk)."""
     prev_bytes = _history_bytes(h)
     prev_tokens = _estimate_tokens(h)
     tools_tokens = _estimate_tools_tokens(registry)
@@ -297,13 +430,20 @@ def _compact_for_context_overflow(
         if current_token_limit is None
         else min(current_token_limit, cur_prompt_tokens)
     )
-    target_hist_tokens = max(64, (prev_tokens * 2) // 3)
+    keep_num, keep_den = ((2, 3), (1, 2), (1, 3), (1, 4))[min(max(0, int(attempt)), 3)]
+    target_hist_tokens = max(64, (prev_tokens * keep_num) // keep_den)
     target_scaled = int(round((target_hist_tokens + tools_tokens) * scale))
     new_token_limit = min(base_limit - 1, target_scaled)
     min_floor = int(round((tools_tokens + 64) * scale))
+    hint_ctx = _extract_context_limit_hint(error_exc)
+    if hint_ctx is not None:
+        remember_model_context_limit(base_url, model_name, hint_ctx)
+        out_res = max(0, int(max_tokens)) if max_tokens is not None else 0
+        hint_cap = max(min_floor, int(hint_ctx) - out_res)
+        new_token_limit = min(new_token_limit, hint_cap)
     new_token_limit = max(min_floor, new_token_limit)
     if new_token_limit >= cur_prompt_tokens and prev_tokens > 64:
-        step_down = max(64, prev_tokens - max(1, prev_tokens // 3))
+        step_down = max(64, prev_tokens - max(1, (prev_tokens * (keep_den - keep_num)) // keep_den))
         new_token_limit = int(round((tools_tokens + step_down) * scale))
 
     _compact_history_if_needed(
@@ -313,6 +453,9 @@ def _compact_for_context_overflow(
         token_limit=new_token_limit,
         max_tokens=max_tokens,
         token_scale=scale,
+        allow_recap=False,
+        model_name=model_name,
+        model_context_limit=hint_ctx if hint_ctx is not None else model_context_limit,
     )
     shrunk = _history_bytes(h) < prev_bytes or _estimate_tokens(h) < prev_tokens
     return new_token_limit, shrunk
@@ -327,6 +470,8 @@ def _check_turn_history_budget(
     token_limit: int | None = None,
     token_scale: float = 1.0,
     is_rpc: bool,
+    model_name: str | None = None,
+    model_context_limit: int | None = None,
 ) -> bool:
     """Compact history and report True if it still exceeds the effective turn budget."""
     _compact_history_if_needed(
@@ -336,6 +481,8 @@ def _check_turn_history_budget(
         token_limit=token_limit,
         max_tokens=max_tokens,
         token_scale=token_scale,
+        model_name=model_name,
+        model_context_limit=model_context_limit,
     )
     effective_byte_limit, effective_token_limit = _effective_limits(
         history_limit,
@@ -343,6 +490,8 @@ def _check_turn_history_budget(
         token_limit=token_limit,
         max_tokens=max_tokens,
         token_scale=token_scale,
+        model_name=model_name,
+        model_context_limit=model_context_limit,
     )
     if not _history_over_budget(h, effective_byte_limit, effective_token_limit):
         return False
@@ -408,6 +557,7 @@ def _make_delta_callback(
     is_rpc: bool,
     cancel_event: threading.Event | None,
     turn_state: dict | None,
+    turn_secrets: set[str] | None = None,
 ):
     """Prepare stream output state for one step and return its chunk delta callback."""
     if is_rpc:
@@ -422,9 +572,12 @@ def _make_delta_callback(
             if turn_state is not None and turn_state.get("cancelled"):
                 return
             state[0] = True
+            safe_delta = redact_secret(
+                delta, extra_secrets=_build_redaction_secrets(turn_secrets)
+            )
             if turn_state is not None and isinstance(turn_state.get("partial_content"), list):
-                turn_state["partial_content"].append(delta)
-            _emit({"event": "assistant_delta", "id": sid, "delta": delta})
+                turn_state["partial_content"].append(safe_delta)
+            _emit({"event": "assistant_delta", "id": sid, "delta": safe_delta})
 
         return on_rpc_delta
 
@@ -436,9 +589,12 @@ def _make_delta_callback(
         if turn_state is not None and turn_state.get("cancelled"):
             return
         state[0] = True
+        safe_delta = redact_secret(
+            delta, extra_secrets=_build_redaction_secrets(turn_secrets)
+        )
         if turn_state is not None and isinstance(turn_state.get("partial_content"), list):
-            turn_state["partial_content"].append(delta)
-        _write_stream_delta(delta)
+            turn_state["partial_content"].append(safe_delta)
+        _write_stream_delta(safe_delta)
 
     return on_cli_delta
 
@@ -449,6 +605,7 @@ def _make_reasoning_delta_callback(
     is_rpc: bool,
     cancel_event: threading.Event | None,
     turn_state: dict | None,
+    turn_secrets: set[str] | None = None,
 ):
     """Return RPC reasoning_delta callback (without marking content streamed_any), or None for CLI."""
     if not is_rpc:
@@ -461,9 +618,12 @@ def _make_reasoning_delta_callback(
             return
         if turn_state is not None and turn_state.get("cancelled"):
             return
+        safe_delta = redact_secret(
+            delta, extra_secrets=_build_redaction_secrets(turn_secrets)
+        )
         if turn_state is not None and isinstance(turn_state.get("partial_reasoning"), list):
-            turn_state["partial_reasoning"].append(delta)
-        _emit({"event": "reasoning_delta", "id": sid, "delta": delta})
+            turn_state["partial_reasoning"].append(safe_delta)
+        _emit({"event": "reasoning_delta", "id": sid, "delta": safe_delta})
 
     return on_rpc_reasoning_delta
 
@@ -526,6 +686,7 @@ def _rollback_chat_cancel(
     is_rpc: bool,
     cancel_event: threading.Event | None,
     turn_state: dict | None,
+    turn_secrets: set[str] | None = None,
 ) -> None:
     """Cleanly preserve partial output or roll back history when chat_fn is cancelled."""
     if turn_state is not None:
@@ -534,7 +695,10 @@ def _rollback_chat_cancel(
         cancel_event.set()
     del h[step_base_len:]
     if is_rpc and turn_state is not None and turn_state.get("stream_id"):
-        partial = "".join(turn_state.get("partial_content") or [])
+        raw_partial = "".join(turn_state.get("partial_content") or [])
+        partial = redact_secret(
+            raw_partial, extra_secrets=_build_redaction_secrets(turn_secrets)
+        )
         h.append(
             {
                 "role": "assistant",
@@ -613,13 +777,39 @@ def _handle_chat_error(
     show(err_msg)
 
 
+def _sync_session_secrets(session_secrets: object, turn_secrets: set[str]) -> None:
+    """Persist newly discovered target secrets into a destination set up to 512 entries."""
+    if not isinstance(session_secrets, set) or not turn_secrets:
+        return
+    for secret in turn_secrets:
+        if len(session_secrets) >= 512:
+            break
+        if isinstance(secret, str) and secret.strip():
+            session_secrets.add(secret.strip())
+
+
+def _sync_turn_target_secrets(
+    turn_state: dict, turn_secrets: set[str], *, base_secrets=None
+) -> None:
+    """Store newly extracted turn target secrets on turn_state without mutating caller redact_secrets."""
+    base_set = set(base_secrets or ()) if base_secrets else set()
+    extracted = {s for s in turn_secrets if s not in base_set}
+    if not extracted:
+        return
+    dst = turn_state.get("target_secrets")
+    if not isinstance(dst, set):
+        dst = set()
+        turn_state["target_secrets"] = dst
+    _sync_session_secrets(dst, extracted)
+
+
 def _collect_and_prepare_step_tools(
     tool_calls: list,
     step: int,
     turn_secrets: set[str],
 ) -> tuple[list, list]:
     """Normalize tool call IDs/types and produce redacted event/history call lists."""
-    step_call_secrets: list[str] = list(turn_secrets)
+    extracted: list[str] = []
     for idx, call in enumerate(tool_calls):
         if not isinstance(call, dict):
             continue
@@ -629,8 +819,9 @@ def _collect_and_prepare_step_tools(
         call.setdefault("type", "function")
         fn = call.get("function")
         if isinstance(fn, dict) and fn.get("name") == "assessment_run":
-            step_call_secrets.extend(extract_assessment_secrets(fn.get("arguments")))
-    step_secrets = _build_redaction_secrets(step_call_secrets)
+            extracted.extend(extract_assessment_secrets(fn.get("arguments")))
+    _sync_session_secrets(turn_secrets, set(extracted))
+    step_secrets = _build_redaction_secrets((*turn_secrets, *extracted))
     return _prepare_visible_tool_calls(tool_calls, step_secrets)
 
 
@@ -644,13 +835,16 @@ def _emit_step_assistant_output(
     history_limit: int,
     *,
     is_rpc: bool,
+    turn_secrets: set[str] | None = None,
 ) -> None:
-    """Emit/print the assistant step result and any generation-truncation warning."""
+    """Emit/print the redacted assistant step result and any generation-truncation warning."""
+    extra = _build_redaction_secrets(turn_secrets)
+    safe_content = redact_secret(content, extra_secrets=extra)
     if is_rpc:
         assistant_ev: dict = {
             "event": "assistant",
             "id": stream_id,
-            "content": content,
+            "content": safe_content,
             "tool_calls": visible_tool_calls,
             "history_bytes": _history_bytes(h),
             "history_limit": history_limit,
@@ -659,14 +853,14 @@ def _emit_step_assistant_output(
             assistant_ev["finish_reason"] = m["finish_reason"]
         reasoning = m.get("reasoning") or m.get("reasoning_content")
         if isinstance(reasoning, str) and reasoning:
-            assistant_ev["reasoning"] = reasoning
+            assistant_ev["reasoning"] = redact_secret(reasoning, extra_secrets=extra)
         if isinstance(m.get("usage"), dict):
             assistant_ev["usage"] = m["usage"]
         _emit(assistant_ev)
     elif streamed[0]:
         _write_stream_end()
-    elif content:
-        show(content)
+    elif safe_content:
+        show(safe_content)
 
     if m.get("truncated") or m.get("finish_reason") in ("length", "max_tokens"):
         trunc_msg = (
@@ -691,18 +885,24 @@ def _handle_loop_guard_stop(
     *,
     is_rpc: bool,
     active_turn_state: dict,
+    turn_secrets: set[str] | None = None,
 ) -> None:
     """Finalize turn cleanly when ToolLoopGuard aborts a repetitive/stagnant loop."""
-    stripped_text = _strip_think_blocks(content, has_tool_calls=False)
+    extra = _build_redaction_secrets(turn_secrets)
+    safe_notice = redact_secret(stop_notice, extra_secrets=extra)
+    stripped_text = redact_secret(
+        _strip_think_blocks(content, has_tool_calls=False),
+        extra_secrets=extra,
+    )
     combined_notice = (
-        f"{stripped_text.rstrip()}\n\n{stop_notice}"
+        f"{stripped_text.rstrip()}\n\n{safe_notice}"
         if stripped_text and stripped_text != "[thinking omitted]"
-        else stop_notice
+        else safe_notice
     )
     h.append({"role": m.get("role") or "assistant", "content": combined_notice})
     active_turn_state["stream_id"] = None
     if is_rpc:
-        _emit({"event": "warning", "message": stop_notice})
+        _emit({"event": "warning", "message": safe_notice})
         _emit_step_assistant_output(
             m,
             combined_notice,
@@ -712,11 +912,12 @@ def _handle_loop_guard_stop(
             h,
             history_limit,
             is_rpc=True,
+            turn_secrets=turn_secrets,
         )
         return
     if streamed[0]:
         _write_stream_end()
-        show(stop_notice)
+        show(safe_notice)
     else:
         show(combined_notice)
 
@@ -735,12 +936,16 @@ def _rollback_tool_cancel(
     is_rpc: bool,
     cancel_event: threading.Event | None,
     turn_state: dict | None,
+    turn_secrets: set[str] | None = None,
 ) -> None:
     """Preserve completed tool calls or cleanly unwind the cancelled step."""
     if turn_state is not None:
         turn_state["cancelled"] = True
     if cancel_event is not None:
         cancel_event.set()
+    safe_content = redact_secret(
+        content, extra_secrets=_build_redaction_secrets(turn_secrets)
+    )
     completed_count = max(0, len(h) - (step_base_len + 1))
     if completed_count > 0:
         hist_msg["tool_calls"] = history_tool_calls[:completed_count]
@@ -748,7 +953,7 @@ def _rollback_tool_cancel(
         if is_rpc and turn_state is not None:
             turn_state["history"] = h
             turn_state["cancelled_assistant_id"] = stream_id
-            turn_state["cancelled_assistant_content"] = content
+            turn_state["cancelled_assistant_content"] = safe_content
             turn_state["cancelled_assistant_tool_calls"] = visible_tool_calls[
                 :completed_count
             ]
@@ -756,13 +961,18 @@ def _rollback_tool_cancel(
 
     del h[step_base_len:]
     if is_rpc:
-        cancel_content = content or "[Запрос отменён пользователем]"
+        cancel_content = safe_content or "[Запрос отменён пользователем]"
         h.append({"role": "assistant", "content": cancel_content})
         if turn_state is not None:
             turn_state["history"] = h
-            turn_state["cancelled_assistant_id"] = stream_id
-            turn_state["cancelled_assistant_content"] = cancel_content
-            turn_state["cancelled_assistant_tool_calls"] = []
+            if not turn_state.get("step_assistant_emitted"):
+                turn_state["cancelled_assistant_id"] = stream_id
+                turn_state["cancelled_assistant_content"] = cancel_content
+                turn_state["cancelled_assistant_tool_calls"] = []
+            else:
+                turn_state["cancelled_assistant_id"] = None
+                turn_state["cancelled_assistant_content"] = ""
+                turn_state["cancelled_assistant_tool_calls"] = []
     elif step == 0:
         del h[prev_len:]
     else:
@@ -788,11 +998,18 @@ async def _run_turn(
     redact_secrets=(),
     turn_state: dict | None = None,
     emit_idle: bool = True,
+    llm_config: dict | None = None,
+    model_name: str | None = None,
+    model_context_limit: int | None = None,
 ):
     """Run one conversation turn (up to max_steps iterations) for CLI or RPC."""
     if bypass_state is None:
         bypass_state = {"enabled": False}
     turn_secrets: set[str] = set(redact_secrets or ())
+    if turn_state is not None and isinstance(
+        turn_state.get("target_secrets"), (set, list, tuple)
+    ):
+        _sync_session_secrets(turn_secrets, set(turn_state["target_secrets"]))
     active_max_steps = MAX_TOOL_STEPS if max_steps is None else max_steps
     active_token_limit = (
         token_limit
@@ -803,8 +1020,21 @@ async def _run_turn(
         h and isinstance(h[0], dict) and h[0].get("role") == "system"
     )
     prev_len = len(h)
+    eff_base_url, eff_model_name, eff_model_ctx = _resolve_cfg_model_context(
+        llm_config, model_name, model_context_limit
+    )
 
-    h, _ = _prepare_turn_scope(h, text, history_limit, is_rpc=is_rpc)
+    h, _ = _prepare_turn_scope(
+        h,
+        text,
+        history_limit,
+        is_rpc=is_rpc,
+        tools_bytes=_estimate_tools_bytes(registry),
+        token_limit=active_token_limit,
+        max_tokens=max_tokens,
+        model_name=eff_model_name,
+        model_context_limit=eff_model_ctx,
+    )
     if prev_len > 0 and not had_system_prefix:
         prev_len += 1
     active_turn_state = turn_state if turn_state is not None else {}
@@ -828,6 +1058,9 @@ async def _run_turn(
     for step in range(active_max_steps):
         last_step_had_tools = False
         last_step_truncated_at_limit = False
+        eff_base_url, eff_model_name, eff_model_ctx = _resolve_cfg_model_context(
+            llm_config, model_name, model_context_limit
+        )
         if _check_turn_history_budget(
             h,
             registry,
@@ -836,6 +1069,8 @@ async def _run_turn(
             token_limit=active_token_limit,
             token_scale=active_token_scale,
             is_rpc=is_rpc,
+            model_name=eff_model_name,
+            model_context_limit=eff_model_ctx,
         ):
             completed_all_steps = False
             break
@@ -855,6 +1090,7 @@ async def _run_turn(
         stream_id = f"step_{step}_{uuid.uuid4().hex[:8]}"
         streamed = [False]
         active_turn_state["stream_id"] = stream_id if is_rpc else None
+        active_turn_state["step_assistant_emitted"] = False
         active_turn_state["partial_content"] = []
         active_turn_state["partial_reasoning"] = []
 
@@ -864,17 +1100,20 @@ async def _run_turn(
             is_rpc=is_rpc,
             cancel_event=cancel_event,
             turn_state=active_turn_state,
+            turn_secrets=turn_secrets,
         )
         on_reasoning_delta = _make_reasoning_delta_callback(
             stream_id,
             is_rpc=is_rpc,
             cancel_event=cancel_event,
             turn_state=active_turn_state,
+            turn_secrets=turn_secrets,
         )
 
         m = None
         step_failed = False
-        for overflow_attempt in range(3):
+        overflow_had_hint = False
+        for overflow_attempt in range(5):
             sent_est_tokens = _estimate_tokens(h) + _estimate_tools_tokens(registry)
             try:
                 m = await _invoke_turn_chat(
@@ -913,6 +1152,17 @@ async def _run_turn(
                     if post_prompt_tokens > active_token_limit:
                         active_token_limit = post_prompt_tokens
                         active_turn_state["learned_token_limit"] = active_token_limit
+                    if not overflow_had_hint:
+                        out_res = (
+                            max(0, int(max_tokens))
+                            if max_tokens is not None
+                            else (DEFAULT_CLOUD_MAX_TOKENS if history_limit >= 100000 else 0)
+                        )
+                        remember_model_context_limit(
+                            eff_base_url,
+                            eff_model_name,
+                            post_prompt_tokens + out_res,
+                        )
                 break
             except asyncio.CancelledError:
                 _rollback_chat_cancel(
@@ -923,14 +1173,17 @@ async def _run_turn(
                     is_rpc=is_rpc,
                     cancel_event=cancel_event,
                     turn_state=turn_state,
+                    turn_secrets=turn_secrets,
                 )
                 raise
             except Exception as exc:
                 if (
-                    overflow_attempt < 2
+                    overflow_attempt < 4
                     and not streamed[0]
                     and _is_context_overflow_error(exc)
                 ):
+                    if _extract_context_limit_hint(exc) is not None:
+                        overflow_had_hint = True
                     active_token_limit, shrunk = _compact_for_context_overflow(
                         h,
                         registry,
@@ -938,6 +1191,11 @@ async def _run_turn(
                         active_token_limit,
                         max_tokens,
                         token_scale=active_token_scale,
+                        attempt=overflow_attempt,
+                        error_exc=exc,
+                        base_url=eff_base_url,
+                        model_name=eff_model_name,
+                        model_context_limit=eff_model_ctx,
                     )
                     if shrunk:
                         active_turn_state["learned_token_limit"] = active_token_limit
@@ -949,7 +1207,7 @@ async def _run_turn(
                         active_turn_state["partial_reasoning"] = []
                         warn_msg = (
                             "Превышен лимит контекста модели; история сжата, "
-                            f"повторная попытка ({overflow_attempt + 1}/2)."
+                            f"повторная попытка ({overflow_attempt + 1}/4)."
                         )
                         if is_rpc:
                             _emit({"event": "warning", "message": warn_msg})
@@ -999,6 +1257,7 @@ async def _run_turn(
                     history_limit,
                     is_rpc=is_rpc,
                     active_turn_state=active_turn_state,
+                    turn_secrets=turn_secrets,
                 )
                 completed_all_steps = False
                 break
@@ -1006,7 +1265,14 @@ async def _run_turn(
         visible_tool_calls, history_tool_calls = _collect_and_prepare_step_tools(
             tool_calls, step, turn_secrets
         )
-        hist_content = _strip_think_blocks(content, has_tool_calls=bool(tool_calls))
+        _sync_turn_target_secrets(
+            active_turn_state, turn_secrets, base_secrets=redact_secrets
+        )
+        step_redaction_tuple = _build_redaction_secrets(turn_secrets)
+        hist_content = redact_secret(
+            _strip_think_blocks(content, has_tool_calls=bool(tool_calls)),
+            extra_secrets=step_redaction_tuple,
+        )
         hist_msg: dict = {
             "role": m.get("role") or "assistant",
             "content": hist_content,
@@ -1026,7 +1292,9 @@ async def _run_turn(
             h,
             history_limit,
             is_rpc=is_rpc,
+            turn_secrets=turn_secrets,
         )
+        active_turn_state["step_assistant_emitted"] = True
 
         if not tool_calls:
             is_truncated = bool(
@@ -1074,6 +1342,9 @@ async def _run_turn(
                     redact_secrets=turn_secrets,
                     turn_state=active_turn_state,
                 )
+                _sync_turn_target_secrets(
+                    active_turn_state, turn_secrets, base_secrets=redact_secrets
+                )
                 if should_quit:
                     del h[step_base_len:]
                     ensure_valid_history_tail(h, "[Сессия завершена]")
@@ -1099,6 +1370,7 @@ async def _run_turn(
                 is_rpc=is_rpc,
                 cancel_event=cancel_event,
                 turn_state=turn_state,
+                turn_secrets=turn_secrets,
             )
             raise
         _nudge_kind, nudge_text = loop_guard.record_after_tools(
@@ -1186,16 +1458,25 @@ def _seed_turn_token_state(
     turn_state["learned_token_limit"] = eff_limit
     turn_state["token_scale"] = eff_scale
     turn_state["calibration_warned_scale"] = eff_warned
+    turn_state["target_secrets"] = (
+        set(session_state.get("_target_secrets") or ())
+        if session_state is not None
+        else set()
+    )
     return eff_limit, eff_scale
 
 
 def _sync_session_token_state(session_state: dict | None, turn_state: dict) -> None:
-    """Persist learned token limit and calibration values back into session_state."""
+    """Persist learned token limit, calibration values, and extracted target secrets into session_state."""
     if session_state is None:
         return
     for key in ("learned_token_limit", "token_scale", "calibration_warned_scale"):
         if turn_state.get(key) is not None:
             session_state[key] = turn_state[key]
+    t_secrets = turn_state.get("target_secrets")
+    if isinstance(t_secrets, set) and t_secrets:
+        dst = session_state.setdefault("_target_secrets", set())
+        _sync_session_secrets(dst, t_secrets)
 
 
 async def _run_cli(
@@ -1207,6 +1488,7 @@ async def _run_cli(
     history_limit: int = HISTORY_LIMIT,
     max_steps: int | None = None,
     llm_config: dict | None = None,
+    probe_models: bool = False,
 ) -> None:
     """Run the interactive CLI chat loop."""
     bypass_state = _resolve_bypass_state(cur, bypass_state)
@@ -1219,74 +1501,80 @@ async def _run_cli(
                 active_max_steps = _resolve_llm_config(cur)["max_steps"]
             except Exception:
                 active_max_steps = MAX_TOOL_STEPS
-    active_secrets: tuple[str, ...] = ()
+    active_secrets: set[str] = set()
     if isinstance(llm_config, dict):
         cli_key = str(llm_config.get("api_key") or "").strip()
         if cli_key:
-            active_secrets = (cli_key,)
+            active_secrets.add(cli_key)
     cli_max_tokens = llm_config.get("max_tokens") if isinstance(llm_config, dict) else None
     cli_token_limit = llm_config.get("token_limit") if isinstance(llm_config, dict) else None
     session_state = _new_session_token_state(cli_token_limit)
+    probe_tasks: set[asyncio.Task] = set()
+    _spawn_model_context_probe(llm_config, probe_tasks, enabled=probe_models)
     show(
         "/new очищает историю, /bypass переключает авто-разрешение, "
         "/scope показывает SCOPE.md, /quit завершает чат. Сеть Bash "
         + ("включена" if getattr(cur, "network", False) else "выключена")
     )
     h: list = []
-    while True:
-        try:
-            q = await asyncio.to_thread(input, "> ")
-        except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
-            return
-        cmd_text = q.strip()
-        if not cmd_text:
-            continue
-        if cmd_text == "/quit":
-            return
-        if cmd_text == "/new":
-            h = []
-            show("История очищена.")
-            continue
-        if cmd_text == "/bypass":
-            bypass_state["enabled"] = not bool(bypass_state.get("enabled"))
-            show(
-                "Авто-разрешение инструментов: "
-                + ("ВКЛ" if bypass_state["enabled"] else "ВЫКЛ")
+    try:
+        while True:
+            try:
+                q = await asyncio.to_thread(input, "> ")
+            except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
+                return
+            cmd_text = q.strip()
+            if not cmd_text:
+                continue
+            if cmd_text == "/quit":
+                return
+            if cmd_text == "/new":
+                h = []
+                show("История очищена.")
+                continue
+            if cmd_text == "/bypass":
+                bypass_state["enabled"] = not bool(bypass_state.get("enabled"))
+                show(
+                    "Авто-разрешение инструментов: "
+                    + ("ВКЛ" if bypass_state["enabled"] else "ВЫКЛ")
+                )
+                continue
+            if cmd_text == "/scope":
+                scope_fn = _get_read_scope_fn()
+                if scope_fn is _read_scope:
+                    _DEFAULT_SCOPE_READER._reset_cache()
+                scope_text = scope_fn().strip()
+                show(scope_text if scope_text else "SCOPE.md не задан или пуст.")
+                continue
+            turn_state: dict = {}
+            eff_token_limit, eff_token_scale = _seed_turn_token_state(
+                turn_state, session_state, cli_token_limit
             )
-            continue
-        if cmd_text == "/scope":
-            scope_fn = _get_read_scope_fn()
-            if scope_fn is _read_scope:
-                _DEFAULT_SCOPE_READER._reset_cache()
-            scope_text = scope_fn().strip()
-            show(scope_text if scope_text else "SCOPE.md не задан или пуст.")
-            continue
-        turn_state: dict = {}
-        eff_token_limit, eff_token_scale = _seed_turn_token_state(
-            turn_state, session_state, cli_token_limit
-        )
-        try:
-            h, _ = await _run_turn(
-                h,
-                q,
-                registry,
-                chat_fn,
-                call_fn,
-                is_rpc=False,
-                bypass_state=bypass_state,
-                history_limit=history_limit,
-                max_steps=active_max_steps,
-                max_tokens=cli_max_tokens,
-                token_limit=eff_token_limit,
-                token_scale=eff_token_scale,
-                redact_secrets=active_secrets,
-                turn_state=turn_state,
-            )
-        except asyncio.CancelledError:
-            show("Запрос отменён.")
-            return
-        finally:
-            _sync_session_token_state(session_state, turn_state)
+            try:
+                h, _ = await _run_turn(
+                    h,
+                    q,
+                    registry,
+                    chat_fn,
+                    call_fn,
+                    is_rpc=False,
+                    bypass_state=bypass_state,
+                    history_limit=history_limit,
+                    max_steps=active_max_steps,
+                    max_tokens=cli_max_tokens,
+                    token_limit=eff_token_limit,
+                    token_scale=eff_token_scale,
+                    redact_secrets=active_secrets,
+                    turn_state=turn_state,
+                    llm_config=llm_config,
+                )
+            except asyncio.CancelledError:
+                show("Запрос отменён.")
+                return
+            finally:
+                _sync_session_token_state(session_state, turn_state)
+    finally:
+        await _cancel_model_context_probes(probe_tasks)
 
 
 def _normalize_redacted_content(
@@ -1401,6 +1689,13 @@ def _sanitize_rpc_history(raw_history: list, secrets=()) -> list[dict]:
                 entry["tool_calls"] = tool_calls
                 for tc in tool_calls:
                     pending_tool_call_ids.append(tc["id"])
+                    if isinstance(secrets, set):
+                        tc_fn = tc.get("function")
+                        if isinstance(tc_fn, dict) and tc_fn.get("name") == "assessment_run":
+                            _sync_session_secrets(
+                                secrets,
+                                set(extract_assessment_secrets(tc_fn.get("arguments"))),
+                            )
             sanitized.append(entry)
             continue
 
@@ -1449,6 +1744,9 @@ def _export_rpc_history(h: list, secrets=()) -> list[dict]:
         entry["content"] = _normalize_redacted_content(
             entry.get("content"), norm_secrets
         )
+        for rkey in ("reasoning", "reasoning_content"):
+            if rkey in entry and entry.get(rkey) is not None:
+                entry[rkey] = _normalize_redacted_content(entry.get(rkey), norm_secrets)
         raw_tcs = entry.get("tool_calls")
         if isinstance(raw_tcs, list):
             for tc in raw_tcs:
@@ -1510,13 +1808,24 @@ def _emit_history_state(
     session_state: dict,
 ) -> None:
     """Emit history_state event containing redacted non-system messages and session state."""
+    target_secrets = (
+        session_state.get("_target_secrets")
+        if isinstance(session_state, dict)
+        else ()
+    ) or ()
+    combined_secrets = (*tuple(secrets or ()), *tuple(target_secrets))
+    public_session_state = {
+        k: v
+        for k, v in session_state.items()
+        if not str(k).startswith("_")
+    }
     _emit(
         {
             "event": "history_state",
-            "history": _export_rpc_history(h, secrets),
+            "history": _export_rpc_history(h, combined_secrets),
             "history_bytes": _history_bytes(h),
             "history_limit": active_history_limit,
-            "session_state": dict(session_state),
+            "session_state": public_session_state,
         }
     )
 
@@ -1580,14 +1889,19 @@ def _emit_cancelled_turn_events(
     turn_state: dict,
     *,
     emit_idle: bool = True,
+    secrets=(),
 ) -> list:
     """Repair cancelled history, finalize any open assistant message, and emit idle."""
     h = turn_state.get("history", h)
     ensure_valid_history_tail(h, "[Запрос отменён пользователем]")
+    extra = _build_redaction_secrets(secrets)
     open_sid = turn_state.get("stream_id")
     cancelled_aid = turn_state.get("cancelled_assistant_id")
     if open_sid:
-        partial = "".join(turn_state.get("partial_content") or [])
+        partial = redact_secret(
+            "".join(turn_state.get("partial_content") or []),
+            extra_secrets=extra,
+        )
         _emit(
             {
                 "event": "assistant",
@@ -1600,11 +1914,15 @@ def _emit_cancelled_turn_events(
             }
         )
     elif cancelled_aid:
+        c_content = redact_secret(
+            str(turn_state.get("cancelled_assistant_content", "") or ""),
+            extra_secrets=extra,
+        )
         _emit(
             {
                 "event": "assistant",
                 "id": cancelled_aid,
-                "content": turn_state.get("cancelled_assistant_content", ""),
+                "content": c_content,
                 "tool_calls": turn_state.get("cancelled_assistant_tool_calls", []),
                 "finish_reason": "cancelled",
                 "history_bytes": _history_bytes(h),
@@ -1709,6 +2027,7 @@ async def _run_rpc_prompt(
             redact_secrets=active_secrets,
             turn_state=turn_state,
             emit_idle=emit_idle,
+            llm_config=cfg,
         )
     )
     dispatcher.set_active_turn(turn_task, cancel_ev)
@@ -1725,7 +2044,14 @@ async def _run_rpc_prompt(
         if was_user_cancel:
             dispatcher.cancel_event.clear()
             return _emit_cancelled_turn_events(
-                h, active_history_limit, turn_state, emit_idle=emit_idle
+                h,
+                active_history_limit,
+                turn_state,
+                emit_idle=emit_idle,
+                secrets=(
+                    *tuple(active_secrets),
+                    *tuple((session_state or {}).get("_target_secrets") or ()),
+                ),
             ), False
         raise
     finally:
@@ -1742,6 +2068,7 @@ async def _run_rpc(
     history_limit: int | None = None,
     llm_config: dict | None = None,
     max_steps: int | None = None,
+    probe_models: bool = False,
 ) -> None:
     """Run the JSON Lines RPC command loop with async stdin dispatching."""
     bypass_state = _resolve_bypass_state(cur, bypass_state)
@@ -1772,6 +2099,8 @@ async def _run_rpc(
 
     h: list = []
     session_state = _new_session_token_state(cfg.get("token_limit"))
+    probe_tasks: set[asyncio.Task] = set()
+    _spawn_model_context_probe(cfg, probe_tasks, enabled=probe_models)
     reader = _AsyncLineReader(sys.stdin)
     dispatcher = _AsyncStdinDispatcher(
         reader,
@@ -1789,7 +2118,8 @@ async def _run_rpc(
             if cmd == "quit":
                 return
             if cmd == "set_api_key":
-                _apply_set_api_key(msg, cfg, active_secrets)
+                if _apply_set_api_key(msg, cfg, active_secrets):
+                    _spawn_model_context_probe(cfg, probe_tasks, enabled=probe_models)
                 continue
             if cmd == "cancel":
                 dispatcher.cancel_event.clear()
@@ -1797,6 +2127,8 @@ async def _run_rpc(
                 continue
             if cmd == "new":
                 h = []
+                if session_state is not None:
+                    session_state.pop("_target_secrets", None)
                 _emit(
                     {
                         "event": "history_cleared",
@@ -1817,7 +2149,29 @@ async def _run_rpc(
                         }
                     )
                     continue
-                h = _sanitize_rpc_history(raw_history, active_secrets)
+                restored_secrets: set[str] = set()
+                for raw_msg in raw_history:
+                    if not isinstance(raw_msg, dict):
+                        continue
+                    for tc in raw_msg.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and fn.get("name") == "assessment_run":
+                            _sync_session_secrets(
+                                restored_secrets,
+                                set(extract_assessment_secrets(fn.get("arguments"))),
+                            )
+                if restored_secrets:
+                    _sync_session_secrets(
+                        session_state.setdefault("_target_secrets", set()),
+                        restored_secrets,
+                    )
+                combined_restore_secrets = (
+                    *tuple(active_secrets),
+                    *tuple(session_state.get("_target_secrets") or ()),
+                )
+                h = _sanitize_rpc_history(raw_history, combined_restore_secrets)
                 _restore_rpc_session_state(
                     session_state,
                     msg.get("session_state"),
@@ -1870,6 +2224,7 @@ async def _run_rpc(
                 }
             )
     finally:
+        await _cancel_model_context_probes(probe_tasks)
         reset_assessment_dispatcher(dispatcher_token)
         await dispatcher.close()
         reader.close()

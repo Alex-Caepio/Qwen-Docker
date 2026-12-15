@@ -24,6 +24,95 @@ from qwen_client import redaction as qredaction  # noqa: E402
 from qwen_client import rpc as qrpc  # noqa: E402
 
 
+class _EventPipeReader:
+    """Event-driven async JSON-line reader with drained waiter for deterministic RPC tests."""
+
+    def __init__(self, initial: list[dict | str] | None = None) -> None:
+        self._lines: list[str] = [
+            item if isinstance(item, str) else json.dumps(item) + "\n"
+            for item in (initial or [])
+        ]
+        self._closed = False
+        self._wake: asyncio.Event | None = None
+        self._drained: asyncio.Event | None = None
+
+    def push(self, item: dict | str) -> None:
+        line = item if isinstance(item, str) else json.dumps(item) + "\n"
+        self._lines.append(line)
+        if self._drained is not None:
+            self._drained.clear()
+        if self._wake is not None:
+            self._wake.set()
+
+    def push_eof(self) -> None:
+        self._closed = True
+        if self._drained is not None:
+            self._drained.set()
+        if self._wake is not None:
+            self._wake.set()
+
+    def close(self) -> None:
+        self.push_eof()
+
+    async def wait_drained(self, timeout: float = 1.0) -> None:
+        if not self._lines:
+            return
+        if self._drained is None:
+            self._drained = asyncio.Event()
+        if not self._lines:
+            return
+        await asyncio.wait_for(self._drained.wait(), timeout=timeout)
+
+    async def readline(self) -> str:
+        if self._wake is None:
+            self._wake = asyncio.Event()
+        while not self._lines:
+            if self._drained is not None:
+                self._drained.set()
+            if self._closed:
+                return ""
+            self._wake.clear()
+            if self._lines or self._closed:
+                break
+            await self._wake.wait()
+        line = self._lines.pop(0)
+        if not self._lines and self._drained is not None:
+            self._drained.set()
+        return line
+
+
+class _EmitRecorder(list):
+    """Event-emitting list recorder eliminating fixed-sleep polling waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._waiters: list[asyncio.Event] = []
+
+    def emit(self, payload: dict) -> None:
+        self.append(payload)
+        for ev in list(self._waiters):
+            ev.set()
+
+    async def wait_until(self, predicate, *, timeout: float = 2.0) -> None:
+        if predicate(self):
+            return
+        ev = asyncio.Event()
+        self._waiters.append(ev)
+        deadline = asyncio.get_running_loop().time() + timeout
+        try:
+            while not predicate(self):
+                rem = deadline - asyncio.get_running_loop().time()
+                if rem <= 0:
+                    raise TimeoutError(f"Timed out waiting for event; seen={self[-5:]}")
+                ev.clear()
+                if predicate(self):
+                    return
+                await asyncio.wait_for(ev.wait(), timeout=rem)
+        finally:
+            if ev in self._waiters:
+                self._waiters.remove(ev)
+
+
 class TestClientConfigAndScope:
     """Tests for CLI flag precedence, text sanitization, ScopeReader, and token validation."""
 
@@ -125,8 +214,8 @@ class TestHistoryAndRecovery:
     def test_run_turn_recovers_trailing_tool_on_step_gt_0_error_and_max_steps(self, monkeypatch):
         """step > 0 failure and max_steps exhaustion never leave h ending in role='tool'."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         calls = {"n": 0}
 
@@ -244,8 +333,8 @@ class TestHistoryAndRecovery:
 
         # Ensure _run_turn leaves a valid assistant tail if history_limit triggers at step >= 1
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         def chat_big_tool(hist, reg, on_delta=None):
             return {
@@ -499,9 +588,11 @@ class TestProvidersStreamingAndMerging:
     def test_post_chat_requires_api_key_for_both_providers_and_rejects_ollama(self, monkeypatch):
         """Both aimlapi and openai require non-empty api_key (even for custom base_url), and ollama is rejected."""
         called = {"n": 0}
+        seen_headers = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             called["n"] += 1
+            seen_headers.append(dict(request.headers))
             return httpx.Response(
                 200,
                 headers={"content-type": "application/json"},
@@ -529,7 +620,7 @@ class TestProvidersStreamingAndMerging:
                 [{"role": "user", "content": "hi"}],
                 [],
                 provider="openai",
-                base_url="http://127.0.0.1:8000/v1",
+                base_url="https://api.openai.com/v1",
                 api_key="",
             )
         with pytest.raises(httpx.HTTPError, match="Не задан API-ключ OPENAI_API_KEY"):
@@ -547,6 +638,18 @@ class TestProvidersStreamingAndMerging:
                 config={"provider": "ollama", "model": "qwen", "base_url": "http://127.0.0.1:11434", "api_key": "k"},
             )
         assert called["n"] == 0
+
+        # Loopback base_url allows empty api_key without sending Authorization header
+        res_loopback_no_key = qproviders._post_chat_openai(
+            [{"role": "user", "content": "hi"}],
+            [],
+            provider="openai",
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="",
+        )
+        assert res_loopback_no_key["content"] == "OK"
+        assert called["n"] == 1
+        assert "authorization" not in {k.lower() for k in seen_headers[0]}
 
     def test_post_chat_openai_blocks_remote_http_api_key_and_requires_key_everywhere(self, monkeypatch):
         """Non-loopback HTTP blocks Bearer keys, loopback HTTP with key succeeds, and empty keys fail without HTTP."""
@@ -791,27 +894,11 @@ class TestMcpToolsAndAsyncRpc:
     def test_mid_turn_set_bypass_false_stops_subsequent_auto_approval(self, monkeypatch):
         """Sending set_bypass enabled=false during tool 1 forces approval prompt on tool 2."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
-
-        class _PipeReader:
-            def __init__(self):
-                self._q = None
-                self._lines = []
-
-            def push(self, line: str):
-                self._lines.append(line)
-
-            async def readline(self) -> str:
-                while not self._lines:
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         async def _scenario():
-            reader = _PipeReader()
+            reader = _EventPipeReader()
             bypass_state = {"enabled": True}
             dispatcher = qrpc._AsyncStdinDispatcher(reader, bypass_state)
             dispatcher.start()
@@ -855,19 +942,22 @@ class TestMcpToolsAndAsyncRpc:
             )
             await tool1_started.wait()
             # Mid-turn: disable bypass while tool 1 is executing
-            reader.push(json.dumps({"cmd": "set_bypass", "enabled": False}) + "\n")
-            await asyncio.sleep(0.05)
+            reader.push({"cmd": "set_bypass", "enabled": False})
+            await reader.wait_drained()
+            await asyncio.sleep(0)
+            assert not bypass_state["enabled"]
             release_tool1.set()
 
             # Wait until tool 2 requests manual approval
-            for _ in range(50):
-                if any(e.get("event") == "approval_request" and e.get("id") == "t2" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "approval_request" and e.get("id") == "t2" for e in evs
+                )
+            )
             assert any(e.get("event") == "approval_request" and e.get("id") == "t2" for e in emitted)
 
             # Deny tool 2 and verify echo 2 never ran
-            reader.push(json.dumps({"cmd": "approval", "id": "t2", "allow": False}) + "\n")
+            reader.push({"cmd": "approval", "id": "t2", "allow": False})
             _, should_quit = await turn_task
             await dispatcher.close()
             assert not should_quit
@@ -880,26 +970,11 @@ class TestMcpToolsAndAsyncRpc:
     def test_mid_turn_quit_cancels_inflight_turn(self, monkeypatch):
         """Sending quit command cancels an active turn instead of hanging."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
-
-        class _PipeReader:
-            def __init__(self):
-                self._lines = []
-
-            def push(self, line: str):
-                self._lines.append(line)
-
-            async def readline(self) -> str:
-                while not self._lines:
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         async def _scenario():
-            reader = _PipeReader()
+            reader = _EventPipeReader()
             bypass_state = {"enabled": True}
             dispatcher = qrpc._AsyncStdinDispatcher(reader, bypass_state)
             dispatcher.start()
@@ -915,7 +990,7 @@ class TestMcpToolsAndAsyncRpc:
 
             async def call_fn(name, args):
                 tool_entered.set()
-                await asyncio.sleep(60)
+                await asyncio.Event().wait()
                 return "ok", False
 
             registry = {"bash": (None, {"type": "function", "function": {"name": "bash"}})}
@@ -1090,8 +1165,8 @@ class TestMcpToolsAndAsyncRpc:
     def test_run_rpc_redacts_ready_base_url_and_emits_tool_start_on_invalid_or_unknown_tool(self, monkeypatch):
         """ready redacts base_url credentials; unknown/invalid tool calls emit sanitized tool_start before tool_result."""
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         registry = {"bash": (None, {"type": "function", "function": {"name": "bash"}})}
 
@@ -1490,8 +1565,8 @@ class TestMcpToolsAndAsyncRpc:
         import time as _time
 
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", lambda payload: emitted.append(payload))
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         stream_entered = asyncio.Event()
         stream_closed = asyncio.Event()
@@ -1549,23 +1624,8 @@ class TestMcpToolsAndAsyncRpc:
 
         monkeypatch.setattr(httpx, "AsyncClient", _MockAsyncClient)
 
-        class _PipeReader:
-            def __init__(self):
-                self._lines = []
-
-            def push(self, obj: dict):
-                self._lines.append(json.dumps(obj) + "\n")
-
-            async def readline(self) -> str:
-                while not self._lines:
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
-
         async def _scenario():
-            pipe = _PipeReader()
+            pipe = _EventPipeReader()
             monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
 
             async def achat_fn(h, reg, on_delta=None, cancel_event=None):
@@ -1599,14 +1659,19 @@ class TestMcpToolsAndAsyncRpc:
             )
             pipe.push({"cmd": "prompt", "text": "first"})
             await asyncio.wait_for(stream_entered.wait(), timeout=1.0)
-            await asyncio.sleep(0.02)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant_delta" and e.get("delta") == "Partial "
+                    for e in evs
+                )
+            )
             t0 = _time.monotonic()
             pipe.push({"cmd": "cancel"})
             await asyncio.wait_for(stream_closed.wait(), timeout=1.0)
-            for _ in range(50):
-                if any(e.get("event") == "cancelled" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(e.get("event") == "cancelled" for e in evs)
+                and evs[-1] == {"event": "status", "state": "idle"}
+            )
             elapsed = _time.monotonic() - t0
             assert elapsed < 1.0
             assert any(e.get("event") == "cancelled" for e in emitted)
@@ -1614,10 +1679,12 @@ class TestMcpToolsAndAsyncRpc:
 
             # Follow-up prompt succeeds in the same RPC session
             pipe.push({"cmd": "prompt", "text": "second"})
-            for _ in range(50):
-                if any(e.get("event") == "assistant" and e.get("content") == "Recovered ok" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content") == "Recovered ok"
+                    for e in evs
+                )
+            )
             assert any(e.get("event") == "assistant" and e.get("content") == "Recovered ok" for e in emitted)
 
             pipe.push({"cmd": "quit"})
@@ -2092,8 +2159,8 @@ class TestWave1Hardening:
         import socket as _socket
 
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
 
         # 1) Queued prompt immediately followed by cancel before next_command runs
         chat_calls = []
@@ -2171,21 +2238,6 @@ class TestWave1Hardening:
 
         threading.Thread(target=accept_and_stall, daemon=True).start()
 
-        class _PipeReader:
-            def __init__(self):
-                self._lines = []
-
-            def push(self, obj: dict):
-                self._lines.append(json.dumps(obj) + "\n")
-
-            async def readline(self) -> str:
-                while not self._lines:
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
-
         seen_histories = []
 
         def sync_chat(h, reg, on_delta=None, cancel_event=None):
@@ -2208,7 +2260,7 @@ class TestWave1Hardening:
             return {"role": "assistant", "content": "follow up ok"}
 
         async def _scenario_sync():
-            pipe = _PipeReader()
+            pipe = _EventPipeReader()
             monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
             rpc_task = asyncio.create_task(
                 qrpc._run_rpc(
@@ -2227,17 +2279,18 @@ class TestWave1Hardening:
                 )
             )
             pipe.push({"cmd": "prompt", "text": "hello step0"})
-            for _ in range(100):
-                if any(e.get("event") == "assistant_delta" and e.get("delta") == "Part1 " for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant_delta" and e.get("delta") == "Part1 "
+                    for e in evs
+                )
+            )
             assert any(e.get("event") == "assistant_delta" and e.get("delta") == "Part1 " for e in emitted)
 
             pipe.push({"cmd": "cancel"})
-            for _ in range(100):
-                if any(e.get("event") == "cancelled" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(e.get("event") == "cancelled" for e in evs)
+            )
             assert any(e.get("event") == "cancelled" for e in emitted)
             assert not any(
                 e.get("event") == "assistant_delta" and "LATE_SHOULD_BE_DROPPED" in e.get("delta", "")
@@ -2246,10 +2299,12 @@ class TestWave1Hardening:
 
             # Follow-up turn sees the cancelled user+assistant turn preserved in h
             pipe.push({"cmd": "prompt", "text": "next turn"})
-            for _ in range(100):
-                if any(e.get("event") == "assistant" and e.get("content") == "follow up ok" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content") == "follow up ok"
+                    for e in evs
+                )
+            )
             assert len(seen_histories) == 2
             roles_seen = [m["role"] for m in seen_histories[1]]
             assert roles_seen == ["system", "user", "assistant", "user"]
@@ -2299,14 +2354,16 @@ class TestWave1Hardening:
         assert b_def < 240000
         assert t_def <= 120000 - 32768
 
-        # Scaled cloud default (768000) scales past 105000 (~256k tokens) instead of staying capped at 105000
+        # Scaled cloud default (768000) bounds default token ceiling at 128k (131072 > 105000) unless LLM_TOKEN_LIMIT overrides
         b_scaled, t_scaled = qhistory._effective_limits(768000, max_tokens=16384)
         assert b_scaled == 768000
-        assert t_scaled == 256000
+        assert t_scaled == 131072
         b_scaled_tools, t_scaled_tools = qhistory._effective_limits(768000, tools=big_tools, max_tokens=16384)
         assert b_scaled_tools < 768000
         assert t_scaled_tools > 105000
-        assert t_scaled_tools == 256000
+        assert t_scaled_tools == 131072
+        _, t_override = qhistory._effective_limits(768000, token_limit=256000, max_tokens=16384)
+        assert t_override == 256000
 
         # _format_openai_messages never emits empty tool_call_id
         msgs = [
@@ -2659,9 +2716,9 @@ class TestWave2Hardening:
         from qwen_client import rpc_protocol as qrp
 
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
-        monkeypatch.setattr(qrp, "_rpc_emit", emitted.append)
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
+        monkeypatch.setattr(qrp, "_rpc_emit", emitted.emit)
 
         # 1) set_bypass rejects string "false" without enabling bypass
         bypass_state = {"enabled": False}
@@ -2710,27 +2767,14 @@ class TestWave2Hardening:
                 }
             return {"role": "assistant", "content": "done"}
 
-        class _PipeReader:
-            def __init__(self):
-                self._lines = [
-                    json.dumps({"cmd": "set_api_key", "provider": "aimlapi", "api_key": "k"}) + "\n",
-                    json.dumps({"cmd": "prompt", "text": "   "}) + "\n",
-                    json.dumps({"cmd": "prompt", "text": "run"}) + "\n",
-                ]
-
-            def push(self, obj: dict):
-                self._lines.append(json.dumps(obj) + "\n")
-
-            async def readline(self):
-                while not self._lines:
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
-
         async def _run_manual():
-            pipe = _PipeReader()
+            pipe = _EventPipeReader(
+                [
+                    {"cmd": "set_api_key", "provider": "aimlapi", "api_key": "k"},
+                    {"cmd": "prompt", "text": "   "},
+                    {"cmd": "prompt", "text": "run"},
+                ]
+            )
             monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
             cfg = {
                 "provider": "openai",
@@ -2749,15 +2793,19 @@ class TestWave2Hardening:
                     llm_config=cfg,
                 )
             )
-            for _ in range(100):
-                if any(e.get("event") == "approval_request" and e.get("id") == "tc_m" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "approval_request" and e.get("id") == "tc_m"
+                    for e in evs
+                )
+            )
             pipe.push({"cmd": "approval", "id": "tc_m", "allow": True})
-            for _ in range(100):
-                if any(e.get("event") == "assistant" and e.get("content") == "done" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content") == "done"
+                    for e in evs
+                )
+            )
             pipe.push({"cmd": "quit"})
             await asyncio.wait_for(rpc_task, timeout=1.0)
 
@@ -2839,30 +2887,9 @@ class TestWave3Cleanup:
         """_AsyncStdinDispatcher resolves assessment_result futures and cancels pending ones on cancel/EOF."""
         from qwen_client import rpc_protocol as qrp
 
-        class _SeqReader:
-            def __init__(self):
-                self._lines = []
-                self._eof = False
-
-            def push(self, obj: dict):
-                self._lines.append(json.dumps(obj) + "\n")
-
-            def push_eof(self):
-                self._eof = True
-
-            async def readline(self) -> str:
-                while not self._lines:
-                    if self._eof:
-                        return ""
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
-
         async def _run():
             # 1) assessment_result resolves matching future immediately (even with bool status -> 500)
-            r1 = _SeqReader()
+            r1 = _EventPipeReader()
             d1 = qrp._AsyncStdinDispatcher(r1, {"enabled": True})
             d1.start()
             f_ok = d1.register_assessment("r-ok")
@@ -2882,7 +2909,7 @@ class TestWave3Cleanup:
             await d1.close()
 
             # 2) EOF cancels pending assessment futures
-            r2 = _SeqReader()
+            r2 = _EventPipeReader()
             d2 = qrp._AsyncStdinDispatcher(r2, {"enabled": True})
             d2.start()
             f_eof = d2.register_assessment("r-eof")
@@ -2992,29 +3019,8 @@ class TestWave3Cleanup:
         """_AsyncStdinDispatcher resolves assessment_catalog_result and enforces allow_bypass=False."""
         from qwen_client import rpc_protocol as qrp
 
-        class _SeqReader:
-            def __init__(self):
-                self._lines = []
-                self._eof = False
-
-            def push(self, obj: dict):
-                self._lines.append(json.dumps(obj) + "\n")
-
-            def push_eof(self):
-                self._eof = True
-
-            async def readline(self) -> str:
-                while not self._lines:
-                    if self._eof:
-                        return ""
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
-
         async def _run():
-            r = _SeqReader()
+            r = _EventPipeReader()
             bypass_state = {"enabled": True}
             d = qrp._AsyncStdinDispatcher(r, bypass_state)
             d.start()
@@ -3028,7 +3034,8 @@ class TestWave3Cleanup:
                 f_cat_iso = d.register_catalog("iso-2")
                 r.push({"cmd": "assessment_catalog_result", "request_id": "iso-1", "status": 200, "payload": {"wrong": True}})
                 r.push({"cmd": "assessment_result", "request_id": "iso-2", "status": 200, "payload": {"wrong": True}})
-                await asyncio.sleep(0.05)
+                await r.wait_drained()
+                await asyncio.sleep(0)
                 assert not f_run_iso.done()
                 assert not f_cat_iso.done()
                 r.push({"cmd": "assessment_result", "request_id": "iso-1", "status": 200, "payload": {"ok": "run"}})
@@ -3038,7 +3045,8 @@ class TestWave3Cleanup:
 
                 wait_task = asyncio.create_task(d.wait_for_approval_reply("mut-1", allow_bypass=False))
                 r.push({"cmd": "set_bypass", "enabled": True})
-                await asyncio.sleep(0.05)
+                await r.wait_drained()
+                await asyncio.sleep(0)
                 assert not wait_task.done()
                 r.push({"cmd": "approval", "id": "mut-1", "allow": False})
                 assert await asyncio.wait_for(wait_task, timeout=1.0) is False
@@ -3336,10 +3344,10 @@ class TestWave3Cleanup:
         """P1 regressions: reader exception EOF cleanup, post-turn cancel, atomic auto_approved, cancel rollback parity, fresh SCOPE.md, call id/delay/CLI/check guards."""
         from qwen_client import app as qapp, assessment_tools as qat, rpc_protocol as qrp, tool_guardrails as qtg
 
-        emitted: list[dict] = []
-        monkeypatch.setattr(qrpc, "_emit", emitted.append)
-        monkeypatch.setattr(qrp, "_rpc_emit", emitted.append)
-        monkeypatch.setattr(qtg, "_rpc_emit", emitted.append)
+        emitted: _EmitRecorder = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
+        monkeypatch.setattr(qrp, "_rpc_emit", emitted.emit)
+        monkeypatch.setattr(qtg, "_rpc_emit", emitted.emit)
 
         # 1) _reader_loop exception sets eof_event, pushes sentinels, cancels futures and active turn task
         class _ExplodingReader:
@@ -3358,7 +3366,7 @@ class TestWave3Cleanup:
         async def _test_reader_exception():
             disp = qrp._AsyncStdinDispatcher(_ExplodingReader(), {"enabled": False})
             cancel_ev = threading.Event()
-            turn_task = asyncio.create_task(asyncio.sleep(10))
+            turn_task = asyncio.create_task(asyncio.Event().wait())
             disp.set_active_turn(turn_task, cancel_ev)
             f_run = disp.register_assessment("err-run")
             f_cat = disp.register_catalog("err-cat")
@@ -3379,30 +3387,11 @@ class TestWave3Cleanup:
 
         asyncio.run(_test_reader_exception())
 
-        # 2) Post-turn cancel is not swallowed as queued-prompt cancel
-        class _SeqReader:
-            def __init__(self):
-                self._lines: list[str] = []
-                self._eof = False
-
-            def push(self, obj: dict):
-                self._lines.append(json.dumps(obj) + "\n")
-
-            async def readline(self) -> str:
-                while not self._lines:
-                    if self._eof:
-                        return ""
-                    await asyncio.sleep(0.01)
-                return self._lines.pop(0)
-
-            def close(self):
-                pass
-
         emitted.clear()
         monkeypatch.setattr(client, "_read_scope", lambda: "")
 
         async def _test_post_turn_cancel():
-            pipe = _SeqReader()
+            pipe = _EventPipeReader()
             monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
 
             def chat_ok(h, reg, on_delta=None):
@@ -3425,17 +3414,19 @@ class TestWave3Cleanup:
                 )
             )
             pipe.push({"cmd": "prompt", "text": "quick"})
-            for _ in range(50):
-                if any(e.get("event") == "assistant" and e.get("content") == "finished fast" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content") == "finished fast"
+                    for e in evs
+                )
+            )
             idle_before = sum(1 for e in emitted if e.get("event") == "status" and e.get("state") == "idle")
             pipe.push({"cmd": "cancel"})
-            for _ in range(50):
-                idle_after = sum(1 for e in emitted if e.get("event") == "status" and e.get("state") == "idle")
-                if idle_after > idle_before:
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: sum(
+                    1 for e in evs if e.get("event") == "status" and e.get("state") == "idle"
+                ) > idle_before
+            )
             assert sum(1 for e in emitted if e.get("event") == "status" and e.get("state") == "idle") > idle_before
             pipe.push({"cmd": "quit"})
             await asyncio.wait_for(rpc_task, timeout=1.0)
@@ -3450,7 +3441,7 @@ class TestWave3Cleanup:
         }
 
         async def _test_atomic_approval():
-            pipe = _SeqReader()
+            pipe = _EventPipeReader()
             bypass_state = {"enabled": False}
             disp = qrp._AsyncStdinDispatcher(pipe, bypass_state)
             disp.start()
@@ -3472,10 +3463,12 @@ class TestWave3Cleanup:
                         bypass_state=bypass_state,
                     )
                 )
-                for _ in range(50):
-                    if any(e.get("event") == "approval_request" and e.get("id") == "man_1" for e in emitted):
-                        break
-                    await asyncio.sleep(0.01)
+                await emitted.wait_until(
+                    lambda evs: any(
+                        e.get("event") == "approval_request" and e.get("id") == "man_1"
+                        for e in evs
+                    )
+                )
                 app_ev_bash = next(e for e in emitted if e.get("event") == "approval_request" and e.get("id") == "man_1")
                 assert app_ev_bash["allow_bypass"] is True
                 bypass_state["enabled"] = True
@@ -3507,10 +3500,12 @@ class TestWave3Cleanup:
                         scope_text="## Разрешённые цели\n- https://example.org\n",
                     )
                 )
-                for _ in range(50):
-                    if any(e.get("event") == "approval_request" and e.get("id") == "mut_2" for e in emitted):
-                        break
-                    await asyncio.sleep(0.01)
+                await emitted.wait_until(
+                    lambda evs: any(
+                        e.get("event") == "approval_request" and e.get("id") == "mut_2"
+                        for e in evs
+                    )
+                )
                 app_ev_mut = next(e for e in emitted if e.get("event") == "approval_request" and e.get("id") == "mut_2")
                 assert app_ev_mut["allow_bypass"] is True
                 pipe.push({"cmd": "set_bypass", "enabled": True})
@@ -3531,7 +3526,7 @@ class TestWave3Cleanup:
         emitted.clear()
 
         async def _test_cancel_alignment_and_fresh_scope():
-            pipe = _SeqReader()
+            pipe = _EventPipeReader()
             monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
 
             seen_h: list[list[dict]] = []
@@ -3554,8 +3549,8 @@ class TestWave3Cleanup:
                         }
                     on_delta("Partial step1 ")
                     step1_entered.set()
-                    while cancel_event is None or not cancel_event.is_set():
-                        await asyncio.sleep(0.01)
+                    if cancel_event is not None:
+                        await asyncio.to_thread(cancel_event.wait, 2.0)
                     raise asyncio.CancelledError()
                 if last_user == "mid-tool-cancel":
                     return {
@@ -3595,7 +3590,7 @@ class TestWave3Cleanup:
             async def call_multi(name, args):
                 if name == "bash" and args.get("command") == "second":
                     tool2_entered.set()
-                    await asyncio.sleep(10)
+                    await asyncio.Event().wait()
                 if name == "bash" and args.get("command") == "update-scope":
                     scope_file.write_text("## Разрешённые цели\n- https://two.example/b\n", encoding="utf-8")
                     return "updated", False
@@ -3625,10 +3620,9 @@ class TestWave3Cleanup:
             pipe.push({"cmd": "prompt", "text": "step1-partial-cancel"})
             await asyncio.wait_for(step1_entered.wait(), timeout=1.0)
             pipe.push({"cmd": "cancel"})
-            for _ in range(50):
-                if any(e.get("event") == "cancelled" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(e.get("event") == "cancelled" for e in evs)
+            )
             asst_bash = next(e for e in emitted if e.get("event") == "assistant" and e.get("tool_calls"))
             assert asst_bash["tool_calls"][0]["id"] == "call_0_0"
             asst_s1 = next(e for e in emitted if e.get("event") == "assistant" and e.get("finish_reason") == "cancelled")
@@ -3639,10 +3633,9 @@ class TestWave3Cleanup:
             pipe.push({"cmd": "prompt", "text": "mid-tool-cancel"})
             await asyncio.wait_for(tool2_entered.wait(), timeout=1.0)
             pipe.push({"cmd": "cancel"})
-            for _ in range(50):
-                if any(e.get("event") == "cancelled" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(e.get("event") == "cancelled" for e in evs)
+            )
             assert any(m.get("content") == "Partial step1 " for m in seen_h[-1])
             asst_mid = [e for e in emitted if e.get("event") == "assistant" and e.get("finish_reason") == "cancelled"][-1]
             assert [tc["id"] for tc in asst_mid["tool_calls"]] == ["done_1"]
@@ -3650,10 +3643,12 @@ class TestWave3Cleanup:
             # C. Fresh SCOPE.md picked up mid-turn between tool calls 1 and 2 + follow-up sees done_1 in h
             emitted.clear()
             pipe.push({"cmd": "prompt", "text": "fresh-scope"})
-            for _ in range(50):
-                if any(e.get("event") == "assistant" and e.get("content") == "scope done" for e in emitted):
-                    break
-                await asyncio.sleep(0.01)
+            await emitted.wait_until(
+                lambda evs: any(
+                    e.get("event") == "assistant" and e.get("content") == "scope done"
+                    for e in evs
+                )
+            )
             assert any(m.get("role") == "tool" and m.get("tool_call_id") == "done_1" for m in seen_h[-1])
             scope_trs = [e for e in emitted if e.get("event") == "tool_result"]
             assert [tr["id"] for tr in scope_trs] == ["sc1", "sc2", "sc3"]
@@ -3839,9 +3834,9 @@ class TestGgufAndReasoningRobustness:
     """Tests for long-thinking timeouts, Qwen/GGUF temperature, <think> cleanup, overflow recovery, and GGUF parsing."""
 
     def test_timeout_defaults_and_model_temperature_selection(self, monkeypatch):
-        """OPENAI_TIMEOUT uses 1800s read timeout, honors overrides, and avoids greedy 0.0 for Qwen/GGUF models."""
+        """OPENAI_TIMEOUT uses 300s read timeout, honors overrides, and avoids greedy 0.0 for Qwen/GGUF models."""
         assert qconfig.OPENAI_TIMEOUT.connect == 20.0
-        assert qconfig.OPENAI_TIMEOUT.read == 1800.0
+        assert qconfig.OPENAI_TIMEOUT.read == 300.0
         assert qconfig.OPENAI_TIMEOUT.write == 30.0
         assert qconfig.OPENAI_TIMEOUT.pool == 20.0
 
@@ -3851,7 +3846,7 @@ class TestGgufAndReasoningRobustness:
         monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
 
         default_to = qproviders._resolve_provider_timeout("OPENAI_TIMEOUT", qproviders.OPENAI_TIMEOUT)
-        assert default_to.read == 1800.0
+        assert default_to.read == 300.0
 
         monkeypatch.setenv("LLM_READ_TIMEOUT", "900")
         assert qproviders._resolve_provider_timeout("OPENAI_TIMEOUT", qproviders.OPENAI_TIMEOUT).read == 900.0
@@ -4483,7 +4478,51 @@ class TestTransportRetryAndGgufParserWave2:
         assert state["streamed_any"] is False
         assert r_deltas == ["step1 ", "step2"]
 
-        # 2) Sync _post_chat with transient TransportError after reasoning_content retries cleanly
+        # 2a) TransportError AFTER reasoning_content arrived must NOT silently retry and duplicate reasoning
+        orig_client = httpx.Client
+        drop_attempts = {"n": 0}
+
+        def drop_after_reasoning_handler(request: httpx.Request) -> httpx.Response:
+            drop_attempts["n"] += 1
+
+            class _DropAfterReasoning(httpx.SyncByteStream):
+                def __iter__(self):
+                    yield b'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"Thinking..."}}]}\n\n'
+                    raise httpx.ReadError("connection reset", request=request)
+
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_DropAfterReasoning(),
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                httpx,
+                "Client",
+                lambda *a, **kw: orig_client(
+                    *a,
+                    transport=httpx.MockTransport(drop_after_reasoning_handler),
+                    **{k: v for k, v in kw.items() if k != "transport"},
+                ),
+            )
+            r_seen = []
+            with pytest.raises(httpx.ReadError):
+                qproviders._post_chat(
+                    [{"role": "user", "content": "hi"}],
+                    [],
+                    on_reasoning_delta=r_seen.append,
+                    config={
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": "https://api.openai.com/v1",
+                        "api_key": "sk-test",
+                    },
+                )
+        assert drop_attempts["n"] == 1
+        assert r_seen == ["Thinking..."]
+
+        # 2b) Sync _post_chat with transient TransportError BEFORE reasoning/content retries cleanly and captures usage
         seen_payloads = []
         sync_attempts = {"n": 0}
 
@@ -4491,15 +4530,15 @@ class TestTransportRetryAndGgufParserWave2:
             seen_payloads.append(json.loads(request.content.decode("utf-8")))
             sync_attempts["n"] += 1
             if sync_attempts["n"] == 1:
-                class _DropAfterReasoning(httpx.SyncByteStream):
+                class _DropBeforeOutput(httpx.SyncByteStream):
                     def __iter__(self):
-                        yield b'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"Thinking..."}}]}\n\n'
                         raise httpx.ReadError("connection reset", request=request)
+                        yield b""  # pragma: no cover
 
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    stream=_DropAfterReasoning(),
+                    stream=_DropBeforeOutput(),
                 )
             return httpx.Response(
                 200,
@@ -4540,7 +4579,7 @@ class TestTransportRetryAndGgufParserWave2:
 
         assert sync_attempts["n"] == 2
         assert seen_payloads[0]["stream_options"] == {"include_usage": True}
-        assert sync_reasoning == ["Thinking...", "Clean thought"]
+        assert sync_reasoning == ["Clean thought"]
         assert sync_content == ["Final answer"]
         assert res_sync["content"] == "Final answer"
         assert res_sync["reasoning"] == "Clean thought"
@@ -4622,22 +4661,26 @@ class TestTransportRetryAndGgufParserWave2:
         assert len(tcs_arg) == 1
         assert tcs_arg[0]["function"]["arguments"] == {"command": "echo '<think>hi</think>'"}
 
-        # 2) "parameters" and "args" aliases in _parse_single_tool_call_json & <tool_call>
-        p_tc = qproviders._parse_single_tool_call_json(
+        # 2) "parameters" and "args" aliases in _parse_tool_call_json_items & <tool_call>
+        p_tcs = qproviders._parse_tool_call_json_items(
             '{"name": "bash", "parameters": {"command": "whoami"}}'
         )
-        assert p_tc == {
-            "type": "function",
-            "function": {"name": "bash", "arguments": {"command": "whoami"}},
-        }
-        a_tc = qproviders._parse_single_tool_call_json(
+        assert p_tcs == [
+            {
+                "type": "function",
+                "function": {"name": "bash", "arguments": {"command": "whoami"}},
+            }
+        ]
+        a_tcs = qproviders._parse_tool_call_json_items(
             '{"id": "c9", "type": "function", "function": {"name": "bash", "args": {"command": "pwd"}}}'
         )
-        assert a_tc == {
-            "id": "c9",
-            "type": "function",
-            "function": {"name": "bash", "arguments": {"command": "pwd"}},
-        }
+        assert a_tcs == [
+            {
+                "id": "c9",
+                "type": "function",
+                "function": {"name": "bash", "arguments": {"command": "pwd"}},
+            }
+        ]
 
         # 3) JSON array of tool calls inside <tool_call>
         arr_text = (
@@ -4908,4 +4951,814 @@ class TestTransportRetryAndGgufParserWave2:
         assert res4["content"] == "Non-SSE OK"
         assert "truncated" not in res4
         assert "incomplete_stream" not in res4
+
+    def test_wave1_policy_scope_beyond_16k_and_raw_request_smuggling_guards(self, tmp_path, monkeypatch):
+        """Policy scope enforcement bypasses 16 KiB prompt cap (and fails closed >1 MiB) and raw_request enforces strict HTTP/SCOPE/port checks."""
+        from qwen_client import config as qconfig
+        from qwen_client import scope_policy as qsp
+        from qwen_client import tool_guardrails as qtg
+
+        # 1) SCOPE.md larger than 16 KiB still enforces targets later in the file for tool validation
+        scope_file = tmp_path / "SCOPE.md"
+        padding = "# " + ("A" * 98) + "\n"
+        large_scope = (padding * 190) + "## Разрешённые цели\n- https://allowed.example/api\n"
+        assert len(large_scope.encode("utf-8")) > qconfig.SCOPE_MAX_BYTES
+        scope_file.write_text(large_scope, encoding="utf-8")
+        monkeypatch.setattr(qconfig, "SCOPE_PATH", scope_file)
+        qconfig._DEFAULT_SCOPE_READER._reset_cache()
+        qconfig._POLICY_SCOPE_READER._reset_cache()
+
+        assert "## Разрешённые цели" not in qconfig._read_scope()
+        assert "https://allowed.example/api" in qsp.get_policy_scope_fn()()
+        policy_scope_text = qsp.get_policy_scope_fn()()
+        assert (
+            qtg._validate_tool_target_url(
+                "browser_navigate",
+                {"url": "https://allowed.example/api/v1"},
+                scope_text=policy_scope_text,
+            )
+            is None
+        )
+        assert (
+            qtg._validate_tool_target_url(
+                "browser_navigate",
+                {"url": "https://evil.example/api/v1"},
+                scope_text=policy_scope_text,
+            )
+            is not None
+        )
+        called_urls = []
+        reg_nav = {
+            "browser_navigate": (
+                None,
+                {"type": "function", "function": {"name": "browser_navigate"}},
+            )
+        }
+
+        async def _nav_call(_name, tool_args):
+            called_urls.append(tool_args["url"])
+            return "ok", False
+
+        ok_msg, _ = asyncio.run(
+            qtg._handle_tool_call(
+                {"id": "c1", "function": {"name": "browser_navigate", "arguments": {"url": "https://allowed.example/api/v1"}}},
+                1,
+                0,
+                reg_nav,
+                _nav_call,
+                is_rpc=False,
+                reader=None,
+                history_bytes=0,
+                bypass_state={"enabled": True},
+            )
+        )
+        assert ok_msg["content"] == "ok" and called_urls == ["https://allowed.example/api/v1"]
+        blk_msg, _ = asyncio.run(
+            qtg._handle_tool_call(
+                {"id": "c2", "function": {"name": "browser_navigate", "arguments": {"url": "https://evil.example/api/v1"}}},
+                1,
+                1,
+                reg_nav,
+                _nav_call,
+                is_rpc=False,
+                reader=None,
+                history_bytes=0,
+                bypass_state={"enabled": True},
+            )
+        )
+        assert "SCOPE.md" in blk_msg["content"] and len(called_urls) == 1
+
+        # >1 MiB SCOPE.md fails closed via _read_policy_scope
+        huge_scope = padding * 11500
+        assert len(huge_scope.encode("utf-8")) > qconfig.SCOPE_POLICY_MAX_BYTES
+        scope_file.write_text(huge_scope, encoding="utf-8")
+        qconfig._POLICY_SCOPE_READER._reset_cache()
+        huge_msg, _ = asyncio.run(
+            qtg._handle_tool_call(
+                {"id": "c3", "function": {"name": "browser_navigate", "arguments": {"url": "https://allowed.example/api"}}},
+                1,
+                2,
+                reg_nav,
+                _nav_call,
+                is_rpc=False,
+                reader=None,
+                history_bytes=0,
+                bypass_state={"enabled": True},
+            )
+        )
+        assert "SCOPE.md" in huge_msg["content"] and len(called_urls) == 1
+
+        # 2) raw_request strict smuggling, Host:port, and SCOPE.md path/query/scheme/CONNECT checks
+        scoped = "## Разрешённые цели\n- https://app.example/api?tenant=acme\n"
+        base_args = {
+            "mode": "http",
+            "url": "https://app.example/api?tenant=acme",
+            "scenarios": ["headers"],
+        }
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                **base_args,
+                "raw_request": "POST /api/items?tenant=acme HTTP/1.1\r\nHost: app.example:443\r\nX-Test: ok\r\n\r\n{}",
+            },
+            scope_text=scoped,
+        ) is None
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                **base_args,
+                "raw_request": "OPTIONS * HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            },
+            scope_text=scoped,
+        ) is None
+
+        blocked_raws = (
+            "POST /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nContent-Length: 2\r\n\r\n{}",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nConnection: keep-alive\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nKeep-Alive: timeout=5\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nProxy-Authenticate: Basic\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nProxy-Authorization: Basic abc\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nProxy-Custom: 1\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nTE: trailers\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nTrailers: X-Foo\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nUpgrade: websocket\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nX-Qwen-Token: leak\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nX-Qwen-Assessment-Token: leak\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\n  X-ObsFold: 1\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost : evil.example\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\rHost: evil.example\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example:8443\r\n\r\n",
+            "GET /api?tenant=acme HTTP/1.1\r\nHost: app.example\r\nHost: app.example\r\n\r\n",
+            "GET /admin/secret?tenant=acme HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            "GET /api?tenant=other HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            "GET http://app.example/api?tenant=acme HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            "GET https://app.example:8443/api?tenant=acme HTTP/1.1\r\nHost: app.example:8443\r\n\r\n",
+            "CONNECT other.example:443 HTTP/1.1\r\n\r\n",
+            "GET * HTTP/1.1\r\nHost: app.example\r\n\r\n",
+        )
+        for bad_raw in blocked_raws:
+            assert (
+                qtg._validate_tool_target_url(
+                    "assessment_run",
+                    {**base_args, "raw_request": bad_raw},
+                    scope_text=scoped,
+                )
+                is not None
+            ), f"Expected rejection for raw_request: {bad_raw!r}"
+
+        # Unparseable non-comment target entry fails closed for both browser_navigate and raw_request
+        bad_scope = "## Разрешённые цели\n- app.example\n"
+        assert qtg._validate_tool_target_url(
+            "browser_navigate", {"url": "https://app.example/"}, scope_text=bad_scope
+        ) is not None
+        assert qtg._validate_raw_http_request(
+            "assessment_run",
+            "GET /api HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            scope_text=bad_scope,
+        ) is not None
+
+        # Legitimate HTTP replay headers remain permitted while custom_headers mirrors hop-by-hop/proxy-*/x-qwen-* blocks
+        assert qtg._validate_tool_target_url(
+            "assessment_run",
+            {
+                **base_args,
+                "raw_request": (
+                    "POST /api/items?tenant=acme HTTP/1.1\r\n"
+                    "Host: app.example\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Authorization: Bearer tok\r\n"
+                    "Cookie: sid=1\r\n"
+                    "Accept-Encoding: gzip\r\n"
+                    "\r\n{}"
+                ),
+            },
+            scope_text=scoped,
+        ) is None
+        for bad_hdr in ("Connection", "Proxy-Connection", "Upgrade", "X-Qwen-CSRF"):
+            assert (
+                qtg._validate_tool_target_url(
+                    "assessment_run",
+                    {**base_args, "custom_headers": {bad_hdr: "v"}},
+                    scope_text=scoped,
+                )
+                is not None
+            )
+
+    def test_wave2_streaming_tool_fences_stream_options_max_tokens_and_dns_timeout(self, monkeypatch):
+        """Wave 2: empty {} dict tool args merge, fenced <tool_call> skipped, stream_options fallback, max_tokens reasoning separation, and bounded DNS."""
+        import socket
+        import threading
+        import time
+        from qwen_client import providers as qproviders
+        from qwen_client import ssrf_guard as qssrf
+        from qwen_client import tool_guardrails as qtg
+
+        # 1) Initial empty {} dict args are incomplete so streamed string args merge instead of dropping
+        assert qproviders._is_complete_tool_call({"function": {"name": "bash", "arguments": {}}}) is False
+        assert qproviders._is_complete_tool_call({"function": {"name": "bash", "arguments": {"command": "id"}}}) is True
+        tcs: list = []
+        idx: dict = {}
+        qproviders._collect_tool_calls(tcs, idx, [{"index": 0, "id": "tc1", "function": {"name": "bash", "arguments": {}}}])
+        qproviders._collect_tool_calls(tcs, idx, [{"index": 0, "function": {"arguments": '{"command":"pwd"}'}}])
+        assert len(tcs) == 1
+        qproviders._finalize_tool_calls(tcs)
+        assert tcs[0]["function"]["arguments"] == {"command": "pwd"}
+
+        # 2) <tool_call> inside markdown fenced code block is NOT executed; genuine <tool_call> still works
+        fenced_example = (
+            "Example documentation:\n"
+            "```xml\n"
+            "<tool_call>\n"
+            '{"name":"bash","arguments":{"command":"rm -rf /tmp/x"}}\n'
+            "</tool_call>\n"
+            "```\n"
+            "Also unclosed inside fence:\n"
+            "```\n"
+            "<tool_call>\n"
+            '{"name":"bash","arguments":{"command":"id"}}\n'
+            "```"
+        )
+        c_f, t_f = qproviders._extract_xml_tool_calls(fenced_example)
+        assert t_f == []
+        assert c_f == fenced_example
+
+        real_with_inner_fence = '<tool_call>\n```json\n{"name":"bash","arguments":{"command":"whoami"}}\n```\n</tool_call>'
+        c_r, t_r = qproviders._extract_xml_tool_calls(real_with_inner_fence)
+        assert c_r == ""
+        assert t_r == [{"type": "function", "function": {"name": "bash", "arguments": {"command": "whoami"}}}]
+
+        # 3) Server rejecting stream_options (HTTP 400/422) falls back cleanly once without stream_options
+        seen_payloads: list[dict] = []
+
+        def stream_opts_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            if "stream_options" in body:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Extra inputs are not permitted: stream_options.include_usage"}},
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"choices":[{"delta":{"content":"fallback-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            )
+
+        orig_client = httpx.Client
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                httpx,
+                "Client",
+                lambda *a, **kw: orig_client(
+                    *a, transport=httpx.MockTransport(stream_opts_handler), **{k: v for k, v in kw.items() if k != "transport"}
+                ),
+            )
+            res_fb = qproviders._post_chat_openai(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                base_url="https://api.openai.com/v1",
+                api_key="sk-test",
+            )
+        assert res_fb["content"] == "fallback-ok"
+        assert len(seen_payloads) == 2
+        assert "stream_options" in seen_payloads[0]
+        assert "stream_options" not in seen_payloads[1]
+
+        # 4) finish_reason=max_tokens/length with empty content does not dump raw chain-of-thought into content
+        def max_tok_handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=(
+                    b'data: {"choices":[{"delta":{"reasoning_content":"secret raw step-by-step chain"}}]}\n\n'
+                    b'data: {"choices":[{"delta":{},"finish_reason":"max_tokens"}]}\n\n'
+                    b"data: [DONE]\n\n"
+                ),
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                httpx,
+                "Client",
+                lambda *a, **kw: orig_client(
+                    *a, transport=httpx.MockTransport(max_tok_handler), **{k: v for k, v in kw.items() if k != "transport"}
+                ),
+            )
+            res_mt = qproviders._post_chat_openai(
+                [{"role": "user", "content": "think"}],
+                [],
+                provider="openai",
+                base_url="https://api.openai.com/v1",
+                api_key="sk-test",
+            )
+        assert "secret raw step-by-step chain" not in res_mt["content"]
+        assert res_mt["reasoning"] == "secret raw step-by-step chain"
+        assert res_mt["reasoning_fallback"] is True
+        assert res_mt["truncated"] is True
+
+        # 5) ssrf_guard.resolve_host_ips bounds slow DNS and handle_tool_call keeps event loop responsive
+        release_dns = threading.Event()
+
+        def slow_getaddrinfo(_host, _port, *_a, **_kw):
+            release_dns.wait(timeout=1.5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(qssrf.socket, "getaddrinfo", slow_getaddrinfo)
+            t0 = time.monotonic()
+            assert qssrf.resolve_host_ips("slow.example.invalid", timeout=0.08) == set()
+            assert time.monotonic() - t0 < 0.6
+
+        async def _check_nonblocking():
+            def medium_getaddrinfo(_host, _port, *_a, **_kw):
+                time.sleep(0.15)
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+            ticks = 0
+
+            async def _ticker():
+                nonlocal ticks
+                for _ in range(10):
+                    await asyncio.sleep(0.02)
+                    ticks += 1
+
+            with monkeypatch.context() as mp:
+                mp.setattr(qssrf.socket, "getaddrinfo", medium_getaddrinfo)
+                reg_nav = {"browser_navigate": (None, {"type": "function", "function": {"name": "browser_navigate"}})}
+
+                async def _nav_ok(_n, _a):
+                    return "nav-ok", False
+
+                tick_task = asyncio.create_task(_ticker())
+                msg_out, _ = await qtg._handle_tool_call(
+                    {"id": "nb1", "function": {"name": "browser_navigate", "arguments": {"url": "https://public.example/"}}},
+                    0,
+                    0,
+                    reg_nav,
+                    _nav_ok,
+                    is_rpc=False,
+                    reader=None,
+                    history_bytes=0,
+                    bypass_state={"enabled": True},
+                )
+                await tick_task
+            assert msg_out["content"] == "nav-ok"
+            assert ticks >= 4
+
+        asyncio.run(_check_nonblocking())
+        release_dns.set()
+
+    def test_wave4_exclusions_ssrf_parity_snapshot_compaction_and_provider_fallbacks(self, monkeypatch):
+        """Wave 4: SCOPE.md exclusions, obfuscated IPv4 rejection, snapshot/CLI 60/40 compaction, empty stream & compat retries."""
+        import socket
+        import time
+        import urllib.parse
+        from qwen_client import mcp_tools as qmcp
+        from qwen_client import providers as qproviders
+        from qwen_client import raw_http_guard as qraw
+        from qwen_client import ssrf_guard as qssrf
+        from qwen_ui_server import scope_policy as qsrv_scope
+
+        # 1) SCOPE.md ## Исключённые цели enforced across raw_http_guard and qwen_ui_server.scope_policy
+        excl_scope = "## Исключённые цели\n- https://app.example/logout\n- https://app.example/admin?del=1\n"
+        assert "исключён" in (qraw.validate_tool_target_url("browser_navigate", {"url": "https://app.example/logout"}, scope_text=excl_scope) or "").lower()
+        assert qraw.validate_tool_target_url("browser_navigate", {"url": "https://app.example/dashboard"}, scope_text=excl_scope) is None
+        assert "исключён" in (
+            qraw.validate_tool_target_url(
+                "assessment_run",
+                {"url": "https://app.example/api", "raw_request": "POST /logout HTTP/1.1\r\nHost: app.example\r\n\r\n"},
+                scope_text=excl_scope,
+            )
+            or ""
+        ).lower()
+        assert qsrv_scope.target_in_scope(urllib.parse.urlsplit("https://app.example/logout"), excl_scope) is False
+        assert qsrv_scope.target_in_scope(urllib.parse.urlsplit("https://app.example/admin?del=1"), excl_scope) is False
+        assert qsrv_scope.target_in_scope(urllib.parse.urlsplit("https://app.example/dashboard"), excl_scope) is True
+
+        # 2) Unified obfuscated IPv4 literal rejection & DNS inflight dedupe
+        for obf in ("0x08080808", "0177.0.0.1", "2852039166"):
+            assert qssrf.check_metadata_host("browser_navigate", obf) is not None
+            assert qssrf.check_assessment_host("assessment_run", obf, ip_validator=lambda *_a: None) is not None
+
+        calls = {"n": 0}
+        barrier = threading.Event()
+
+        def dedupe_getaddrinfo(host, _port, *_a, **_kw):
+            calls["n"] += 1
+            time.sleep(0.08)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(qssrf.socket, "getaddrinfo", dedupe_getaddrinfo)
+            results: list[set[str]] = []
+
+            def _worker():
+                barrier.wait(timeout=1.0)
+                results.append(qssrf.resolve_host_ips("dedupe.example", timeout=1.0))
+
+            ts = [threading.Thread(target=_worker) for _ in range(4)]
+            for t in ts:
+                t.start()
+            barrier.set()
+            for t in ts:
+                t.join(timeout=2.0)
+            assert calls["n"] == 1
+            assert all(r == {"93.184.216.34"} for r in results)
+
+        # 3) Smart tool compaction: 60/40 CLI tail preservation + ARIA snapshot repetitive-row collapse
+        cli_text = "HEAD_SCAN\n" + "\n".join(f"line {i} noise" for i in range(400)) + "\nFINAL_SUMMARY: critical"
+        cli_out, cli_err = qmcp.format_mcp_result(
+            types.SimpleNamespace(isError=False, content=[types.SimpleNamespace(text=cli_text)]),
+            max_chars=900,
+            tool_name="bash",
+        )
+        assert cli_err is False and len(cli_out) <= 900
+        assert "HEAD_SCAN" in cli_out and "FINAL_SUMMARY: critical" in cli_out
+
+        snap_lines = ["- Page URL: https://app.example/dash", "### Page state"]
+        for i in range(120):
+            snap_lines.append(f"  - listitem [ref=e{10 + i}]: product item {i}")
+        snap_lines.append('  - button "Confirm Purchase" [ref=e999]')
+        snap_out, _ = qmcp.format_mcp_result(
+            types.SimpleNamespace(isError=False, content=[types.SimpleNamespace(text="\n".join(snap_lines))]),
+            max_chars=1200,
+            tool_name="browser_snapshot",
+        )
+        assert len(snap_out) <= 1200
+        assert "Page URL: https://app.example/dash" in snap_out
+        assert "[omitted" in snap_out
+        assert 'button "Confirm Purchase" [ref=e999]' in snap_out
+
+        # 4) Empty HTTP 200 [DONE] stream retries automatically and succeeds + max_tokens/temperature fallback
+        req = httpx.Request("POST", "https://api.example.test/v1/chat/completions")
+        seen: list[dict] = []
+        mode = {"step": 0}
+
+        class _CompatStream:
+            def __init__(self, body_dict):
+                self._body = body_dict
+
+            def __enter__(self):
+                idx = len(seen)
+                seen.append(self._body)
+                if mode["step"] == 0:
+                    # First HTTP 200 [DONE] empty stream, second HTTP 200 valid text
+                    raw = (
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                        if idx == 0
+                        else b'data: {"choices":[{"delta":{"content":"retried-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                    )
+                    return httpx.Response(200, request=req, content=raw, headers={"content-type": "text/event-stream"})
+                # Compatibility fallback chain: reject max_tokens, then temperature, then succeed
+                if "max_tokens" in self._body:
+                    return httpx.Response(
+                        400,
+                        request=req,
+                        json={"error": {"message": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'."}},
+                        headers={"content-type": "application/json"},
+                    )
+                if "temperature" in self._body:
+                    return httpx.Response(
+                        400,
+                        request=req,
+                        json={"error": {"message": "Unsupported value: 'temperature' does not support 0.0; only the default."}},
+                        headers={"content-type": "application/json"},
+                    )
+                return httpx.Response(
+                    200,
+                    request=req,
+                    content=b'data: {"choices":[{"delta":{"content":"compat-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                    headers={"content-type": "text/event-stream"},
+                )
+
+            def __exit__(self, *_a):
+                return False
+
+        with monkeypatch.context() as mp:
+            mp.setattr(httpx, "stream", lambda *_a, **kw: _CompatStream(kw.get("json") or {}))
+            mp.setattr(qproviders, "_sync_sleep_proxy", lambda *_a, **_kw: True)
+            out1 = qproviders._post_chat_openai_sync(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                model_name="gpt-4o",
+                base_url="https://api.example.test/v1",
+                api_key="sk-test",
+            )
+            assert out1["content"] == "retried-ok"
+            assert len(seen) == 2
+
+            seen.clear()
+            mode["step"] = 1
+            out2 = qproviders._post_chat_openai_sync(
+                [{"role": "user", "content": "hi"}],
+                [],
+                provider="openai",
+                model_name="custom-model",
+                base_url="https://api.example.test/v1",
+                api_key="sk-test",
+            )
+            assert out2["content"] == "compat-ok"
+            assert "max_tokens" not in seen[-1] and "max_completion_tokens" in seen[-1]
+            assert "temperature" not in seen[-1]
+
+    def test_wave6_history_compaction_recap_tail_retention_and_dead_code_cleanup(self, monkeypatch):
+        """Wave 6: Stage 2 preserves assistant tails, Stage 5 inserts bounded recap, new clears secrets, dead helpers gone."""
+        # 1) Stage 2 preserves assistant conclusion tail via head+tail compaction
+        tail_conclusion = "FINAL_CONCLUSION_UNIQUE_999"
+        h_stage2 = [
+            {"role": "system", "content": "SCOPE: ok"},
+            {"role": "user", "content": "check api"},
+            {
+                "role": "assistant",
+                "content": ("INTRO_THOUGHT " * 80) + f"\n{tail_conclusion}",
+            },
+            {"role": "user", "content": "latest prompt"},
+            {"role": "assistant", "content": "latest ok"},
+        ]
+        qhistory._compact_history_if_needed(h_stage2, history_limit=1200)
+        assert qhistory._history_bytes(h_stage2) <= 1200
+        assert h_stage2[2]["content"].startswith(qconfig.HISTORY_COMPACT_PREFIX)
+        assert tail_conclusion in h_stage2[2]["content"]
+
+        # 2) Stage 5 preserves compact bounded recap digest when dropping older turns
+        h_stage5 = [
+            {"role": "system", "content": "SCOPE: https://app.example"},
+            {"role": "user", "content": "Inspect https://app.example/users"},
+            {
+                "role": "assistant",
+                "content": "Checking users endpoint\n" + ("A" * 500) + "\nUsers finding confirmed",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "assessment_run",
+                            "arguments": {"mode": "api", "url": "https://app.example/users"},
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": json.dumps({"findings": [{"title": "Broken Object Level Auth"}]}),
+            },
+            {"role": "user", "content": "Inspect https://app.example/billing next " + ("B" * 400)},
+            {"role": "assistant", "content": "Billing review done " + ("C" * 400)},
+            {"role": "user", "content": "Inspect https://app.example/orders next"},
+            {"role": "assistant", "content": "Orders look fine"},
+        ]
+        qhistory._compact_history_if_needed(h_stage5, history_limit=1500)
+        assert qhistory._history_bytes(h_stage5) <= 1500
+        assert h_stage5[1]["content"].startswith(qhistory.HISTORY_RECAP_PREFIX)
+        assert "app.example/users" in h_stage5[1]["content"]
+        assert "Broken Object Level Auth" in h_stage5[1]["content"]
+        assert h_stage5[2] == {"role": "assistant", "content": "Принято."}
+        assert h_stage5[-1]["content"] == "Orders look fine"
+
+        # 3) cmd=='new' clears session _target_secrets without stale carryover
+        from qwen_client import ssrf_guard as qssrf
+
+        assert not hasattr(qproviders, "_is_stream_options_rejection")
+        assert not hasattr(qproviders, "_parse_single_tool_call_json")
+        assert not hasattr(qssrf, "_get_dns_executor")
+        assert callable(qssrf.split_tool_http_url)
+
+        pipe = _EventPipeReader()
+        monkeypatch.setattr(qrpc, "_AsyncLineReader", lambda _s: pipe)
+        emitted = _EmitRecorder()
+        monkeypatch.setattr(qrpc, "_emit", emitted.emit)
+
+        async def _verify_new_clears_target_secrets():
+            session_state = {
+                "learned_token_limit": None,
+                "token_scale": 1.0,
+                "calibration_warned_scale": 1.0,
+                "_target_secrets": {"stale-bearer-secret"},
+            }
+            orig_seed = qrpc._seed_turn_token_state
+            seen_target_secrets = []
+
+            def spy_seed(ts, ss, fb):
+                seen_target_secrets.append(set((ss or {}).get("_target_secrets") or ()))
+                return orig_seed(ts, ss, fb)
+
+            monkeypatch.setattr(qrpc, "_seed_turn_token_state", spy_seed)
+            monkeypatch.setattr(qrpc, "_new_session_token_state", lambda _tl: session_state)
+            config_args = qconfig.build_parser().parse_args(["--rpc", "--bypass-permissions"])
+            rpc_task = asyncio.create_task(
+                qrpc._run_rpc(
+                    config_args,
+                    {"bash": (None, {"type": "function", "function": {"name": "bash"}})},
+                    lambda _h, _reg, _od=None: {"role": "assistant", "content": "ok"},
+                    lambda _n, _a: ("ok", False),
+                    bypass_state={"enabled": True},
+                    llm_config={
+                        "provider": "aimlapi",
+                        "model": "m",
+                        "base_url": "https://api.aimlapi.com/v1",
+                        "api_key": "",
+                        "history_limit": 240000,
+                        "max_steps": 4,
+                    },
+                )
+            )
+            pipe.push({"cmd": "new"})
+            pipe.push({"cmd": "prompt", "text": "fresh target"})
+            await emitted.wait_until(lambda evs: any(e.get("event") == "assistant" for e in evs))
+            pipe.push({"cmd": "quit"})
+            await asyncio.wait_for(rpc_task, timeout=2.0)
+            assert seen_target_secrets == [set()]
+            assert config_args.rpc is True
+
+        asyncio.run(_verify_new_clears_target_secrets())
+
+    def test_wave7_dynamic_model_context_ceiling_discovery_and_overflow_cache(self, monkeypatch):
+        """Model context limits scale dynamically via model names, /models discovery, and overflow caching."""
+        from qwen_client import (
+            history as qhistory,
+            providers as qproviders,
+            raw_http_guard as qraw,
+            rpc as qrpc,
+        )
+
+        # 1) Model name inference + unknown fallback preserves DEFAULT_CLOUD_TOKEN_CEILING=131072
+        assert qhistory.infer_model_context_limit("claude-sonnet-4-20250514") == 200_000
+        assert qhistory.infer_model_context_limit("openai/o3-mini") == 200_000
+        assert qhistory.infer_model_context_limit("gpt-5") == 200_000
+        assert qhistory.infer_model_context_limit("gemini-2.5-pro") == 1_000_000
+        assert qhistory.infer_model_context_limit("qwen3-32k") == 32_768
+        assert qhistory.infer_model_context_limit("custom-untagged-model") is None
+
+        _, unk_tok = qhistory._effective_limits(768000, max_tokens=16384)
+        _, claude_tok = qhistory._effective_limits(
+            768000, max_tokens=16384, model_name="claude-sonnet-4"
+        )
+        _, gemini_tok = qhistory._effective_limits(
+            2_500_000, max_tokens=16384, model_name="gemini-2.5-pro"
+        )
+        _, small_tok = qhistory._effective_limits(
+            768000, max_tokens=4096, model_name="qwen3-32k"
+        )
+        assert unk_tok == qhistory.DEFAULT_CLOUD_TOKEN_CEILING == 131072
+        assert claude_tok == 200_000 - 16384
+        assert gemini_tok == 1_000_000 - 16384
+        assert small_tok == 32_768 - 4096
+
+        # 2) /models discovery handles diverse metadata schemas and blocks key leakage over remote HTTP
+        monkeypatch.setattr(qproviders, "_MODEL_CONTEXT_CACHE", {})
+
+        class _MockResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+                self.content = json.dumps(payload).encode("utf-8")
+
+            def json(self):
+                return self._payload
+
+        seen_urls = []
+
+        class _MockAsyncClient:
+            def __init__(self, **_kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def get(self, url, headers=None):
+                seen_urls.append((url, dict(headers or {})))
+                return _MockResp(
+                    200,
+                    {
+                        "data": [
+                            {"id": "other-model", "context_length": 4096},
+                            {"id": "custom/vllm-262k", "max_model_len": 262144},
+                            {
+                                "id": "models/gemini-custom",
+                                "top_provider": {"context_length": 512000},
+                            },
+                        ]
+                    },
+                )
+
+        monkeypatch.setattr(qproviders.httpx, "AsyncClient", _MockAsyncClient)
+        discovered = asyncio.run(
+            qproviders.async_probe_model_context_limit(
+                {
+                    "provider": "openai",
+                    "base_url": "https://api.example.test/v1",
+                    "model": "custom/vllm-262k",
+                    "api_key": "sk-secret",
+                }
+            )
+        )
+        assert discovered == 262144
+        assert (
+            qproviders.get_cached_model_context_limit(
+                "https://api.example.test/v1", "custom/vllm-262k"
+            )
+            == 262144
+        )
+        assert seen_urls and seen_urls[-1][0] == "https://api.example.test/v1/models"
+
+        # Non-loopback HTTP with API key must never issue a request
+        before_calls = len(seen_urls)
+        insecure = asyncio.run(
+            qproviders.async_probe_model_context_limit(
+                {
+                    "provider": "openai",
+                    "base_url": "http://remote.example.test/v1",
+                    "model": "custom/vllm-262k",
+                    "api_key": "sk-secret",
+                }
+            )
+        )
+        assert insecure is None and len(seen_urls) == before_calls
+
+        # 3) Overflow hint caches learned ceiling per (base_url, model) for subsequent /new turns
+        calls = {"n": 0}
+
+        def chat_with_overflow(hist, _reg, _on_delta=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                req = httpx.Request("POST", "https://overflow.example.test/v1/chat/completions")
+                resp = httpx.Response(
+                    400,
+                    text="This model's maximum context length is 32768 tokens",
+                    request=req,
+                )
+                raise httpx.HTTPStatusError(
+                    "maximum context length is 32768 tokens",
+                    request=req,
+                    response=resp,
+                )
+            return {"role": "assistant", "content": "recovered"}
+
+        cfg = {
+            "provider": "openai",
+            "base_url": "https://overflow.example.test/v1",
+            "model": "untagged-local-model",
+            "api_key": "sk-test",
+            "max_tokens": 2048,
+        }
+        big_hist = [{"role": "user", "content": f"msg-{i} " + ("x" * 2000)} for i in range(6)]
+        asyncio.run(
+            qrpc._run_turn(
+                big_hist,
+                "follow up",
+                {},
+                chat_with_overflow,
+                lambda _n, _a: ("ok", False),
+                history_limit=768000,
+                max_tokens=2048,
+                llm_config=cfg,
+            )
+        )
+        assert calls["n"] == 2
+        assert (
+            qproviders.resolve_model_context_limit(
+                cfg["base_url"], cfg["model"]
+            )
+            == 32768
+        )
+        _, new_session_tok = qhistory._effective_limits(
+            768000,
+            max_tokens=2048,
+            model_context_limit=qproviders.resolve_model_context_limit(
+                cfg["base_url"], cfg["model"]
+            ),
+        )
+        assert new_session_tok == 32768 - 2048
+
+        # 4) raw_http_guard.validate_custom_headers inherits shared bounds & duplicate checks
+        assert qraw.validate_custom_headers(
+            "assessment_run",
+            {f"X-H-{i}": "v" for i in range(17)},
+            scope_text="",
+        )
+        assert qraw.validate_custom_headers(
+            "assessment_run",
+            {"X-Dup": "1", "x-dup": "2"},
+            scope_text="",
+        )
+        assert qraw.validate_custom_headers(
+            "assessment_run",
+            {"Proxy-Connection": "keep-alive"},
+            scope_text="",
+        )
+        assert (
+            qraw.validate_custom_headers(
+                "assessment_run",
+                {"X-Valid": "ok"},
+                scope_text="",
+            )
+            is None
+        )
 

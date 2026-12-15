@@ -160,3 +160,50 @@ def test_cli_restores_saved_key_and_avoids_keychain_in_temporary_mode(tmp_path, 
     monkeypatch.setattr(cli, "system_key_store", lambda: pytest.fail("unexpected system keychain access"))
     assert cli.main(["--provider", "openai", "--temporary"]) == 1
     assert sources == ["saved", "none"]
+
+
+def test_key_store_unavailable_dbus_or_glib_reports_unavailable_not_locked(tmp_path, monkeypatch):
+    """D-Bus / GLib.GError backend unavailability maps cleanly to unavailable instead of locked."""
+    from qwen_ui_server import key_store as ks_mod
+
+    class GError(Exception):
+        domain = "g-dbus-error-quark"
+
+    GError.__module__ = "gi.repository.GLib"
+
+    class _UnavailableBackend:
+        def get_password(self, _service, _username):
+            raise GError("Cannot autolaunch D-Bus without X11 $DISPLAY")
+
+        def set_password(self, _service, _username, _password):
+            raise GError("org.freedesktop.DBus.Error.ServiceUnknown")
+
+        def delete_password(self, _service, _username):
+            raise GError("org.freedesktop.DBus.Error.ServiceUnknown")
+
+    path = tmp_path / "chat.db"
+    ctrl = AppController(
+        base_dir=tmp_path,
+        state_file=path,
+        key_store=KeyStore(_UnavailableBackend()),
+    )
+    try:
+        st = ctrl.get_state()
+        assert st["health"]["llm"]["key_storage"] == "unavailable"
+        status_code, payload = ctrl.set_api_key("sk-session-only", "openai", remember=True)
+        assert status_code == 409
+        assert "недоступно" in payload["error"].lower()
+    finally:
+        ctrl.shutdown()
+
+    # system_key_store() returns None cleanly when _LibSecret probe raises GLib.GError
+    class _BrokenLibSecret:
+        def __init__(self):
+            pass
+
+        def probe(self):
+            raise GError("Cannot autolaunch D-Bus without X11 $DISPLAY")
+
+    monkeypatch.setattr(ks_mod.sys, "platform", "linux")
+    monkeypatch.setattr(ks_mod, "_LibSecret", _BrokenLibSecret)
+    assert ks_mod.system_key_store() is None

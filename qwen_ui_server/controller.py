@@ -31,14 +31,16 @@ from .assessment_runner import (
     get_assessment_catalog,  # noqa: F401 - monkeypatch hook for AssessmentCoordinator
     run_access_comparison,  # noqa: F401 - monkeypatch hook for AssessmentCoordinator
     run_assessment,  # noqa: F401 - monkeypatch hook for AssessmentCoordinator
+    run_http_replay,  # noqa: F401 - monkeypatch hook for AssessmentCoordinator
 )
+from .session_store import redact_recursive as _redact_recursive
 from .api_assessment import (
     run_api_assessment,  # noqa: F401 - monkeypatch hook for AssessmentCoordinator
 )
-from .chat_export import build_export_payload, export_archived
+from . import llm_config_ops, session_state_ops
 from .chat_settings import ChatSettings
 from .sqlite_history import SQLiteHistory
-from .chat_history import HistoryError, JsonHistory, SAVE_ERROR
+from .chat_history import HistoryError, JsonHistory
 from .constants import (
     BASE_DIR,
     CLIENT_IMAGE_NAME,
@@ -69,6 +71,7 @@ from .constants import (
 from .docker_ops import (
     SessionResources,
     cleanup_session_resources,  # noqa: F401 - monkeypatch hook for SessionSupervisor
+    env_local_llm_uds,
     env_require_apparmor,
 )
 from .event_bus import EventBus, TooManySubscribersError
@@ -79,9 +82,18 @@ from .host_probe import (
     read_scope_safe,
     write_scope_inplace,
 )
-from .http_client import build_safe_opener
-from .key_store import KeyStore, KeyStoreError, endpoint_id
-from .llm_probe import fallback_models_for, fetch_llm_models
+from .http_client import build_safe_opener, scoped_blocked_loopback_ports
+from .key_store import (
+    KeyStore,
+    KeyStoreError,
+    KeyStoreUnavailableError,
+    endpoint_id,
+)
+from .llm_probe import (
+    allows_empty_api_key_for_url,
+    fallback_models_for,
+    fetch_llm_models,
+)
 from .openapi_assessment import (
     fetch_and_parse_openapi_spec,  # noqa: F401 - monkeypatch hook for AssessmentCoordinator
     parse_openapi_spec,  # noqa: F401 - monkeypatch hook for AssessmentCoordinator
@@ -121,6 +133,12 @@ if TYPE_CHECKING:
     from .docker_ops import VncSocketDir
 
 
+def _redact_replay_result(result: dict, extra_secrets: tuple[str, ...]) -> dict:
+    """Recursively redact sensitive tokens from HTTP replay results."""
+    redacted = _redact_recursive(result, extra_secrets=extra_secrets)
+    return redacted if isinstance(redacted, dict) else dict(result)
+
+
 class AppController:
     """Manages session state, Docker containers, health checks, SCOPE.md, and SSE."""
 
@@ -151,7 +169,7 @@ class AppController:
             else:
                 self._history = JsonHistory(self._state_file)
         self.chat_settings = ChatSettings(self)
-        self._history_revision: int | tuple[int, int, int] | None = None
+        self._history_revision: tuple[int, ...] | int | None = None
         self._pending_archives: dict[str, dict] = {}
         self._pending_deletes: set[str] = set()
         self._sessions_cache: dict[str, dict] = {}
@@ -177,6 +195,8 @@ class AppController:
         self._persist_seq = 0
         self._persisted_seq = 0
         self._dirty = False
+        self._persist_timer: threading.Timer | None = None
+        self._persist_debounce_seconds: float = 0.35
         self._event_bus = EventBus()
         self._shutdown_event = threading.Event()
         self._api_key_overrides: dict[str, str] = {}
@@ -189,6 +209,12 @@ class AppController:
             for name in VALID_PROVIDERS:
                 try:
                     saved = self._key_store.load(name)
+                except KeyStoreUnavailableError:
+                    self._key_storage = "unavailable"
+                    self._key_store = None
+                    self._api_key_overrides.clear()
+                    self._saved_key_targets.clear()
+                    break
                 except KeyStoreError:
                     self._key_storage = "locked"
                     continue
@@ -205,7 +231,9 @@ class AppController:
             chat_assessment_rpm=chat_assessment_rpm,
         )
 
-        env_warnings: list[str] = []
+        env_warnings: list[str] = list(
+            getattr(self._history, "init_warnings", ()) or ()
+        )
         raw_env_provider = (os.getenv("LLM_PROVIDER") or "").strip().lower()
         if not raw_env_provider:
             env_provider = "aimlapi"
@@ -257,6 +285,8 @@ class AppController:
             if load_warn:
                 env_warnings.append(load_warn)
             for k, v in saved_flags.items():
+                if k == "bypass_permissions":
+                    continue
                 flags[k] = v
             restored_messages = saved_msgs
             restored_logs = saved_logs
@@ -287,7 +317,7 @@ class AppController:
                     and v is None
                 ):
                     continue
-                if k in SAFE_PERSISTED_FLAG_KEYS:
+                if k in SAFE_PERSISTED_FLAG_KEYS or k == "bypass_permissions":
                     flags[k] = v
 
         flags = self._sanitize_flags_dict(
@@ -344,12 +374,16 @@ class AppController:
             "last_error": env_warnings[0] if env_warnings else None,
         }
         self._host_caps = detect_host_capabilities()
+        initial_allows_empty = allows_empty_api_key_for_url(
+            active_url,
+            local_llm_uds=bool(flags.get("local_llm_uds")) or env_local_llm_uds(),
+        )
         initial_llm_detail = (
             env_warnings[0]
             if env_warnings
             else (
                 f"Не задан API-ключ {provider_env_key_name(provider)}"
-                if not eff_key
+                if (not eff_key and not initial_allows_empty)
                 else "Проверка не выполнялась"
             )
         )
@@ -408,14 +442,6 @@ class AppController:
         self._ipc_volume: str | None = None
         self._active_resources: dict[int, SessionResources] = {}
         self._session_threads: dict[int, threading.Thread] = {}
-
-        self._health_cv = threading.Condition()
-        self._health_inflight = False
-        self._health_inflight_key: tuple | None = None
-        self._health_committed_key: tuple | None = None
-        self._health_committed_ok = False
-        self._health_gen = 0
-        self._health_commit_gen = 0
 
         self._rpc_reducer = RpcEventReducer(self)
         self._health_coordinator = HealthCoordinator(self)
@@ -641,6 +667,17 @@ class AppController:
                 and bool(self._session.get("browser_enabled"))
             )
 
+    def is_browser_takeover_active(self, expected_gen: int) -> bool:
+        """Return True only when the active browser session has interactive takeover enabled."""
+        with self._lock:
+            return (
+                not self._shutdown_event.is_set()
+                and expected_gen == self._session_gen
+                and self._session.get("status") in ("starting", "running")
+                and bool(self._session.get("browser_enabled"))
+                and bool(self._session.get("browser_takeover"))
+            )
+
     def register_ws_connection(
         self,
         expected_gen: int,
@@ -793,6 +830,19 @@ class AppController:
     def get_assessment_catalog(self) -> dict:
         """Return the canonical assessment catalog from the runner."""
         return self._assessment_coordinator.get_catalog()
+
+    @staticmethod
+    def _redact_replay_result(result: dict, extra_secrets: tuple[str, ...]) -> dict:
+        redacted = _redact_recursive(result, extra_secrets=extra_secrets)
+        return redacted if isinstance(redacted, dict) else dict(result)
+
+    def run_http_replay(self, body: dict) -> tuple[int, dict]:
+        """Run a bounded HTTP replay / redirect-chain inspection under SCOPE.md and SSRF controls."""
+        return self._assessment_coordinator.run_http_replay(body)
+
+    def ingest_scan(self, body: dict) -> tuple[int, dict]:
+        """Parse structured nuclei/ffuf/httpx scan output offline against SCOPE.md."""
+        return self._assessment_coordinator.ingest_scan(body)
 
     def parse_openapi(
         self, body: dict, *, cancel_event: threading.Event | None = None
@@ -1194,269 +1244,53 @@ class AppController:
     def _load_persisted_state(
         self,
     ) -> tuple[dict, list[dict], list[dict], str | None]:
-        if self._history is None:
-            return {}, [], [], None
-        try:
-            data = self._history.read_state()
-        except (OSError, ValueError, TypeError, HistoryError) as exc:
-            if isinstance(self._history, SQLiteHistory):
-                raise HistoryError("Не удалось прочитать сохранённое состояние UI") from exc
-            return {}, [], [], "Не удалось прочитать сохранённое состояние UI"
-        if not data:
-            return {}, [], [], None
-
-        safe_flags = sanitize_saved_flags(data.get("flags"))
-        restored_msgs = normalize_persisted_messages(data.get("messages"))
-        restored_logs = normalize_persisted_logs(data.get("logs"))
-
-        restored_sid = validate_session_id(data.get("active_session_id"))
-        self._active_session_id = restored_sid or str(uuid.uuid4())
-        raw_title = data.get("active_session_title")
-        self._active_session_title = (
-            clean_single_line(raw_title, max_len=120)
-            if isinstance(raw_title, str)
-            else ""
-        )
-        raw_created = data.get("active_session_created_at")
-        saved_at = str(data.get("saved_at") or "").strip()
-        self._active_session_created_at = (
-            raw_created.strip()
-            if isinstance(raw_created, str) and raw_created.strip()
-            else (saved_at or now_utc_iso())
-        )
-        self._active_session_updated_at = saved_at or self._active_session_created_at
-
-        raw_llm = data.get("llm_history")
-        if isinstance(raw_llm, list) and raw_llm:
-            self._llm_history = sanitize_llm_history(raw_llm)
-        elif restored_msgs:
-            self._llm_history = build_llm_history_from_ui_messages(restored_msgs)
-        else:
-            self._llm_history = []
-        self._llm_session_state = sanitize_session_state(data.get("session_state"))
-
-        raw_hb = data.get("history_bytes")
-        if self._llm_history:
-            self._restored_history_bytes = (
-                raw_hb
-                if isinstance(raw_hb, int)
-                and not isinstance(raw_hb, bool)
-                and raw_hb > 0
-                else compute_history_bytes(self._llm_history)
-            )
-        else:
-            self._restored_history_bytes = 0
-        self._preserve_history_on_start = bool(self._llm_history or restored_msgs)
-
-        return safe_flags, restored_msgs, restored_logs, None
+        return session_state_ops.load_persisted_state(self)
 
     def _build_ui_state_payload_unlocked(self) -> tuple[dict, dict | None, tuple[str, ...]]:
-        secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-        saved_at = now_utc_iso()
-        record = self._build_active_session_record_unlocked(secrets_tuple, updated_at=saved_at)
-        # Reuse the same sanitized snapshot for both the UI and the archive.
-        state = {key: record[key] for key in (
-            "version", "flags", "messages", "llm_history", "session_state", "history_bytes", "logs"
-        )}
-        state.update(
-            saved_at=saved_at,
-            active_session_id=record["id"],
-            active_session_title=record["title"] if self._active_session_title else "",
-            active_session_created_at=record["created_at"],
-        )
-        return state, record if self._messages or self._llm_history else None, secrets_tuple
+        return session_state_ops.build_ui_state_payload_unlocked(self)
+
+    def _cancel_persist_timer_unlocked(self) -> None:
+        session_state_ops.cancel_persist_timer_unlocked(self)
+
+    def _run_debounced_persist(self) -> None:
+        session_state_ops.run_debounced_persist(self)
+
+    def schedule_persist_state(self) -> None:
+        """Schedule a debounced persist_state() flush to avoid write amplification on bursts."""
+        session_state_ops.schedule_persist_state(self)
+
+    def _persist_state_under_lock(self, *, force: bool = False) -> bool:
+        """Commit active UI state and queued archives/deletes while holding self._persist_lock."""
+        return session_state_ops.persist_state_under_lock(self, force=force)
 
     def persist_state(self, *, force: bool = False) -> bool:
         """Serialize snapshots and retain pending changes for a retry on any write failure."""
         if self._history is None:
             return True
         with self._persist_lock:
-            with self._lock:
-                if not self._dirty and not force:
-                    return True
-                state, record, secrets_tuple = self._build_ui_state_payload_unlocked()
-                self._persist_seq += 1
-                seq = self._persist_seq
-                self._dirty = False
-                pending = self._pending_archives.copy()
-                deleted = self._pending_deletes.copy()
-                records = list(pending.values())
-                if record is not None:
-                    records.append(record)
-            pre_rev = self._history.revision()
-            try:
-                pruned = self._history.commit(state, records, secrets_tuple, deleted)
-            except (HistoryError, OSError, TypeError, ValueError):
-                with self._lock:
-                    self._dirty = True
-                    self._set_save_status_unlocked("error")
-                return False
-            post_rev = self._history.revision()
-            with self._lock:
-                if self._history_revision == pre_rev:
-                    self._history_revision = post_rev
-                self._persisted_seq = seq
-                if record and record["id"] == self._active_session_id and not self._dirty:
-                    self._active_session_updated_at = record["updated_at"]
-                    self._sessions_cache[record["id"]] = build_session_summary(
-                        record, active_session_id=record["id"], extra_secrets=secrets_tuple
-                    )
-                for sid, archived in pending.items():
-                    if self._pending_archives.get(sid) is archived:
-                        self._pending_archives.pop(sid)
-                self._pending_deletes.difference_update(deleted)
-                for sid in set(pruned) | deleted:
-                    self._sessions_cache.pop(sid, None)
-                    self._labels.pop(sid, None)
-                if pruned:
-                    self._state_seq += 1
-                    self._emit_domain_unlocked("sessions")
-                self._set_save_status_unlocked("pending" if self._dirty else "saved")
-            return True
+            return self._persist_state_under_lock(force=force)
 
     def export_chat(self) -> dict:
         """Export redacted chat messages, logs, safe session metadata, and markdown."""
-        with self._lock:
-            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-            safe_flags = self._safe_flags_snapshot_unlocked(extra_secrets=secrets_tuple)
-            safe_session = {
-                "active_session_id": self._active_session_id,
-                "active_session_title": self._effective_active_title_unlocked(),
-                "status": self._session.get("status"),
-                "phase": self._session.get("phase"),
-                "flags": safe_flags,
-                "history_bytes": self._session.get("history_bytes", 0),
-                "history_limit": self._session.get("history_limit", 0),
-                "step": self._session.get("step", 0),
-                "max_steps": self._session.get("max_steps", DEFAULT_CLOUD_MAX_TOOL_STEPS),
-                "step_limit_reached": bool(self._session.get("step_limit_reached")),
-            }
-            safe_messages = [
-                self._redact_value_unlocked(copy.deepcopy(m), secrets_tuple)
-                for m in self._messages
-            ]
-            safe_logs = [
-                self._redact_value_unlocked(dict(entry), secrets_tuple)
-                for entry in self._logs
-            ]
-
-        return build_export_payload(
-            safe_session=safe_session,
-            safe_flags=safe_flags,
-            safe_messages=safe_messages,
-            safe_logs=safe_logs,
-        )
+        return session_state_ops.export_chat(self)
 
     def export_session(self, session_id: str | None = None) -> tuple[int, dict]:
         """Export active or archived session in exact export_chat() format."""
-        if session_id is None or session_id == "":
-            return 200, self.export_chat()
-        sid = validate_session_id(session_id)
-        if sid is None:
-            return 400, {"error": "Некорректный идентификатор сессии"}
-        with self._lock:
-            is_active = sid == self._active_session_id
-            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-        if is_active:
-            return 200, self.export_chat()
-        if self._history is None:
-            return 404, {"error": "Сессия не найдена"}
-        with self._persist_lock:
-            rec = self._history.get(sid, secrets_tuple)
-        if rec is None:
-            return 404, {"error": "Сессия не найдена"}
+        return session_state_ops.export_session(self, session_id=session_id)
 
-        return 200, export_archived(rec, secrets_tuple, self._resolve_host_max_steps())
+    def export_sqlite_backup(self) -> tuple[int, bytes | None, str]:
+        """Create and read a consistent hot SQLite backup snapshot."""
+        return session_state_ops.export_sqlite_backup(self)
 
     def list_sessions(
         self, *, limit: int | None = None, offset: int = 0
     ) -> dict:
         """Return list of saved sessions and active session metadata."""
-        if self._history is not None:
-            self._sync_sessions_cache_from_disk(
-                force=not isinstance(self._history, SQLiteHistory)
-            )
-        with self._lock:
-            self._sync_active_session_meta_unlocked()
-            all_sessions = self._build_sessions_snapshot_unlocked()
-            if limit is not None or offset > 0:
-                start = max(0, offset)
-                end = start + limit if limit is not None else None
-                return {
-                    "ok": True,
-                    "active_session_id": self._active_session_id,
-                    "active_session_title": self._session["active_session_title"],
-                    "persistence_enabled": self._state_file is not None,
-                    "sessions": all_sessions[start:end],
-                    "total": len(all_sessions),
-                    "limit": limit,
-                    "offset": start,
-                }
-            return {
-                "ok": True,
-                "active_session_id": self._active_session_id,
-                "active_session_title": self._session["active_session_title"],
-                "persistence_enabled": self._state_file is not None,
-                "sessions": all_sessions,
-            }
+        return session_state_ops.list_sessions(self, limit=limit, offset=offset)
 
     def save_current_session(self, title: str | None = None) -> tuple[int, dict]:
         """Set or update active session title and persist session to disk."""
-        cleaned_title = ""
-        if title is not None:
-            if not isinstance(title, str):
-                return 400, {"error": "Поле title должно быть строкой"}
-            cleaned_title = " ".join(title.split())
-            if len(cleaned_title) > 120:
-                return 400, {"error": "Название сессии не должно превышать 120 символов"}
-
-        with self._lock:
-            retry_only = not self._messages and not self._llm_history
-            if retry_only and self._session["save_status"] != "error":
-                return 400, {"error": "Нет сообщений для сохранения сессии"}
-        if retry_only:
-            if not self.persist_state(force=True):
-                return 500, {"error": SAVE_ERROR}
-            return 200, {"ok": True, "persisted": True, "state": self.get_state()}
-
-        with self._lock:
-            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-            if cleaned_title:
-                self._active_session_title = clean_single_line(
-                    redact_secret(cleaned_title, extra_secrets=secrets_tuple),
-                    max_len=120,
-                )
-            elif not self._active_session_title:
-                derived = derive_session_title(self._messages)
-                self._active_session_title = clean_single_line(
-                    redact_secret(derived, extra_secrets=secrets_tuple),
-                    max_len=120,
-                )
-            self._active_session_updated_at = now_utc_iso()
-            self._sync_active_session_meta_unlocked()
-            rec = self._build_active_session_record_unlocked(
-                secrets_tuple, updated_at=self._active_session_updated_at
-            )
-            summary = build_session_summary(
-                rec,
-                active_session_id=self._active_session_id,
-                extra_secrets=secrets_tuple,
-            )
-            self._dirty = True
-
-        if not self.persist_state(force=True):
-            return 500, {"error": SAVE_ERROR}
-        with self._lock:
-            self._state_seq += 1
-            self._emit_domain_unlocked("sessions")
-        state = self.get_state()
-        return 200, {
-            "ok": True,
-            "session": summary,
-            "persisted": self._history is not None,
-            "sessions": state["sessions"],
-            "state": state,
-        }
+        return session_state_ops.save_current_session(self, title=title)
 
     def _turn_busy_unlocked(self) -> bool:
         return (
@@ -1467,374 +1301,15 @@ class AppController:
 
     def load_session(self, session_id: str) -> tuple[int, dict]:
         """Auto-archive active non-empty session, restore target session, and sync live container."""
-        sid = validate_session_id(session_id)
-        if sid is None:
-            return 400, {"error": "Некорректный идентификатор сессии"}
-
-        with self._lock:
-            status = self._session.get("status")
-            if status == "running" and self._turn_busy_unlocked():
-                return 409, {
-                    "error": "Нельзя переключить сессию во время выполнения запроса"
-                }
-            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-            is_same_active = sid == self._active_session_id
-            active_non_empty = bool(self._messages) or bool(self._llm_history)
-            active_fallback_rec = (
-                self._build_active_session_record_unlocked(secrets_tuple)
-                if (is_same_active and active_non_empty)
-                else None
-            )
-
-        if self._history is None:
-            return 404, {"error": "Сохранение сессий отключено"}
-
-        if active_non_empty and not self.persist_state(force=True):
-            return 500, {"error": SAVE_ERROR}
-        with self._persist_lock:
-            target_record = self._history.get(sid, secrets_tuple)
-        if target_record is None and active_fallback_rec is not None:
-            target_record = active_fallback_rec
-        if target_record is None:
-            return 404, {"error": "Сессия не найдена"}
-
-        archive_record: dict | None = None
-        sync_payload: dict | None = None
-        snap_gen = 0
-        snap_proc = None
-        should_send_live = False
-
-        with self._lock:
-            status = self._session.get("status")
-            if status == "running" and self._turn_busy_unlocked():
-                return 409, {
-                    "error": "Нельзя переключить сессию во время выполнения запроса"
-                }
-            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-            if (
-                self._active_session_id != sid
-                and (self._messages or self._llm_history)
-                and self._history is not None
-            ):
-                archive_record = self._build_active_session_record_unlocked(secrets_tuple)
-                self._sessions_cache[archive_record["id"]] = build_session_summary(
-                    archive_record,
-                    active_session_id=sid,
-                    extra_secrets=secrets_tuple,
-                )
-
-            restored_messages = normalize_persisted_messages(
-                target_record.get("messages"), extra_secrets=secrets_tuple
-            )
-            raw_llm = target_record.get("llm_history")
-            if isinstance(raw_llm, list) and raw_llm:
-                restored_llm = sanitize_llm_history(
-                    raw_llm, extra_secrets=secrets_tuple
-                )
-            elif restored_messages:
-                restored_llm = build_llm_history_from_ui_messages(
-                    restored_messages, extra_secrets=secrets_tuple
-                )
-            else:
-                restored_llm = []
-            restored_ss = sanitize_session_state(target_record.get("session_state"))
-
-            raw_rec_flags = target_record.get("flags")
-            rec_flags = (
-                sanitize_saved_flags(raw_rec_flags)
-                if isinstance(raw_rec_flags, dict)
-                else {}
-            )
-            cur_flags = dict(self._session.get("flags") or {})
-            merged_flags = dict(cur_flags)
-            if (
-                "provider" in rec_flags
-                and rec_flags["provider"] != cur_flags.get("provider")
-            ):
-                if "model" not in rec_flags:
-                    merged_flags["model"] = ""
-                if "base_url" not in rec_flags:
-                    merged_flags["base_url"] = ""
-            merged_flags.update(rec_flags)
-            safe_flags = self._sanitize_flags_dict(
-                merged_flags, env_req_aa=env_require_apparmor()
-            )
-
-            prov = str(safe_flags.get("provider") or "aimlapi")
-            eff_hist_limit = (
-                safe_flags["history_limit"]
-                if safe_flags.get("history_limit") is not None
-                else history_limit_for_provider(prov)
-            )
-            eff_max_steps = (
-                safe_flags["max_steps"]
-                if safe_flags.get("max_steps") is not None
-                else self._resolve_host_max_steps()
-            )
-            raw_hb = target_record.get("history_bytes")
-            if restored_llm:
-                eff_hb = (
-                    raw_hb
-                    if isinstance(raw_hb, int)
-                    and not isinstance(raw_hb, bool)
-                    and raw_hb > 0
-                    else compute_history_bytes(restored_llm)
-                )
-            else:
-                eff_hb = 0
-
-            self._active_session_id = sid
-            self._active_session_created_at = str(
-                target_record.get("created_at") or now_utc_iso()
-            )
-            self._active_session_updated_at = str(
-                target_record.get("updated_at") or self._active_session_created_at
-            )
-            raw_title = clean_single_line(
-                redact_secret(
-                    str(target_record.get("title") or ""), extra_secrets=secrets_tuple
-                ),
-                max_len=120,
-            )
-            if raw_title == DEFAULT_SESSION_TITLE and not any(
-                isinstance(m, dict) and m.get("role") == "user"
-                for m in restored_messages
-            ):
-                self._active_session_title = ""
-            else:
-                self._active_session_title = raw_title
-
-            self._messages = restored_messages
-            self._llm_history = restored_llm
-            self._llm_session_state = restored_ss
-            self._preserve_history_on_start = bool(restored_llm or restored_messages)
-            self._streaming_msg_by_id.clear()
-            self._pending_approval = None
-            self._pending_args_by_id.clear()
-            self._session["flags"] = safe_flags
-            self._session["history_limit"] = eff_hist_limit
-            self._session["max_steps"] = eff_max_steps
-            self._session["history_bytes"] = eff_hb
-            self._session["step"] = 0
-            self._session["step_limit_reached"] = False
-            self._session["active_tool"] = None
-            self._session["last_error"] = None
-            self._scope["dirty_since_session"] = False
-
-            self._sync_llm_health_for_flags_unlocked(safe_flags)
-
-            self._sync_active_session_meta_unlocked()
-            loaded_summary = build_session_summary(
-                target_record,
-                active_session_id=sid,
-                extra_secrets=secrets_tuple,
-            )
-            self._sessions_cache[sid] = loaded_summary
-            self._dirty = True
-            self._state_seq += 1
-            self._append_log_unlocked(
-                "session",
-                f"Загружена сессия: {self._session['active_session_title'] or sid}",
-            )
-            self._emit_domain_unlocked("state")
-
-            snap_gen = self._session_gen
-            snap_proc = self._client_proc
-            should_send_live = (
-                status == "running"
-                and (snap_proc is not None or self._has_custom_send_rpc())
-            )
-            if should_send_live:
-                sync_payload = {
-                    "cmd": "set_history",
-                    "history": copy.deepcopy(restored_llm),
-                    "session_state": copy.deepcopy(restored_ss),
-                }
-
-            if archive_record is not None:
-                self._queue_archive_unlocked(archive_record)
-        saved = self.persist_state(force=True)
-
-        synced_live = False
-        if should_send_live and sync_payload is not None:
-            ok_sync, err_sync = self._send_rpc_cmd(
-                sync_payload,
-                expected_gen=snap_gen,
-                expected_proc=snap_proc,
-            )
-            if ok_sync:
-                synced_live = True
-            else:
-                self.append_log(
-                    "warning",
-                    f"Не удалось синхронизировать историю с контейнером: {err_sync or 'ошибка RPC'}",
-                )
-
-        if not saved:
-            return 500, {"error": SAVE_ERROR}
-        return 200, {
-            "ok": True,
-            "state": self.get_state(),
-            "synced_live": synced_live,
-        }
+        return session_state_ops.load_session(self, session_id)
 
     def rename_session(self, session_id: str, title: str) -> tuple[int, dict]:
         """Validate and update title for active or archived session."""
-        sid = validate_session_id(session_id)
-        if sid is None:
-            return 400, {"error": "Некорректный идентификатор сессии"}
-        if not isinstance(title, str):
-            return 400, {"error": "Поле title должно быть строкой"}
-        cleaned = " ".join(title.split())
-        if not cleaned:
-            return 400, {"error": "Название сессии не должно быть пустым"}
-        if len(cleaned) > 120:
-            return 400, {"error": "Название сессии не должно превышать 120 символов"}
-
-        with self._lock:
-            is_active = sid == self._active_session_id
-            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-            safe_title = clean_single_line(
-                redact_secret(cleaned, extra_secrets=secrets_tuple),
-                max_len=120,
-            ) or DEFAULT_SESSION_TITLE
-            active_id_snap = self._active_session_id
-
-        summary: dict | None = None
-        if not is_active:
-            if self._history is None:
-                return 404, {"error": "Сессия не найдена"}
-            with self._persist_lock:
-                pre_rev = self._history.revision()
-                rec = self._history.get(sid, secrets_tuple)
-                if rec is None:
-                    return 404, {"error": "Сессия не найдена"}
-                rec["title"] = safe_title
-                try:
-                    self._history.put(rec, secrets_tuple)
-                except HistoryError:
-                    return 500, {"error": SAVE_ERROR}
-                post_rev = self._history.revision()
-                summary = build_session_summary(
-                    rec,
-                    active_session_id=active_id_snap,
-                    extra_secrets=secrets_tuple,
-                )
-            with self._lock:
-                if self._history_revision == pre_rev:
-                    self._history_revision = post_rev
-                self._sessions_cache[sid] = summary
-                self._state_seq += 1
-                self._emit_domain_unlocked("sessions")
-        else:
-            with self._lock:
-                self._active_session_title = safe_title
-                self._sync_active_session_meta_unlocked()
-                active_rec = self._build_active_session_record_unlocked(secrets_tuple)
-                summary = build_session_summary(
-                    active_rec,
-                    active_session_id=self._active_session_id,
-                    extra_secrets=secrets_tuple,
-                )
-                if self._state_file is not None and (
-                    self._messages or self._llm_history
-                ):
-                    self._sessions_cache[sid] = summary
-                self._dirty = True
-                self._state_seq += 1
-                self._emit_domain_unlocked("sessions")
-            if not self.persist_state(force=True):
-                return 500, {"error": SAVE_ERROR}
-
-        state = self.get_state()
-        return 200, {
-            "ok": True,
-            "session": summary,
-            "persisted": self._history is not None,
-            "sessions": state["sessions"],
-            "state": state,
-        }
+        return session_state_ops.rename_session(self, session_id, title)
 
     def delete_session(self, session_id: str) -> tuple[int, dict]:
         """Delete archived or idle active session cleanly."""
-        sid = validate_session_id(session_id)
-        if sid is None:
-            return 400, {"error": "Некорректный идентификатор сессии"}
-
-        with self._lock:
-            is_active = sid == self._active_session_id
-            status = self._session.get("status")
-            if is_active and status == "running" and self._turn_busy_unlocked():
-                return 409, {
-                    "error": "Нельзя удалить активную сессию во время выполнения запроса"
-                }
-
-        if not is_active:
-            if self._history is None:
-                return 404, {"error": "Сессия не найдена"}
-            with self._persist_lock:
-                pre_rev = self._history.revision()
-                try:
-                    deleted = self._history.delete(sid)
-                except HistoryError as exc:
-                    return 500, {"error": str(exc)}
-                post_rev = self._history.revision()
-            if not deleted:
-                return 404, {"error": "Сессия не найдена"}
-            with self._lock:
-                if self._history_revision == pre_rev:
-                    self._history_revision = post_rev
-                self._sessions_cache.pop(sid, None)
-                self._labels.pop(sid, None)
-                self._state_seq += 1
-                self._emit_domain_unlocked("sessions")
-            state = self.get_state()
-            return 200, {"ok": True, "sessions": state["sessions"], "state": state}
-
-        exists_on_disk = False
-        if self._history is not None:
-            with self._persist_lock:
-                exists_on_disk = self._history.get(sid) is not None
-
-        with self._lock:
-            status = self._session.get("status")
-            if status == "running" and self._turn_busy_unlocked():
-                return 409, {
-                    "error": "Нельзя удалить активную сессию во время выполнения запроса"
-                }
-            active_non_empty = bool(self._messages) or bool(self._llm_history)
-            if not active_non_empty and not exists_on_disk:
-                return 404, {"error": "Сессия не найдена"}
-
-            snap_gen = self._session_gen
-            snap_proc = self._client_proc
-            should_send_new = status == "running" and (
-                snap_proc is not None or self._has_custom_send_rpc()
-            )
-
-            self._reset_active_session_unlocked()
-            self._sessions_cache.pop(sid, None)
-            self._dirty = True
-            self._state_seq += 1
-            self._append_log_unlocked("session", "Активная сессия удалена.")
-            self._emit_domain_unlocked("state")
-
-            if self._history:
-                self._pending_deletes.add(sid)
-                self._pending_archives.pop(sid, None)
-        saved = self.persist_state(force=True)
-
-        if should_send_new:
-            self._send_rpc_cmd(
-                {"cmd": "new"},
-                expected_gen=snap_gen,
-                expected_proc=snap_proc,
-            )
-
-        if not saved:
-            return 500, {"error": SAVE_ERROR}
-        state = self.get_state()
-        return 200, {"ok": True, "sessions": state["sessions"], "state": state}
+        return session_state_ops.delete_session(self, session_id)
 
     def subscribe_with_snapshot(
         self, max_subscribers: int | None = None
@@ -1951,6 +1426,9 @@ class AppController:
         clean = strip_ansi(text).rstrip("\r\n")
         if not clean:
             return
+        secrets_tuple = self._all_persisted_redact_secrets_unlocked()
+        if secrets_tuple:
+            clean = redact_secret(clean, extra_secrets=secrets_tuple)
         self._log_seq += 1
         entry = {
             "seq": self._log_seq,
@@ -1970,7 +1448,106 @@ class AppController:
             return
         with self._lock:
             self._append_log_unlocked(source, clean)
-        self.persist_state()
+        self.schedule_persist_state()
+
+    def record_log(self, source: str, text: str) -> None:
+        """Record a sanitized log entry under lock without scheduling disk persistence."""
+        clean = strip_ansi(text).rstrip("\r\n")
+        if not clean:
+            return
+        with self._lock:
+            self._append_log_unlocked(source, clean)
+
+    def _bump_state_seq_unlocked(
+        self,
+        domain: str | None = None,
+        *,
+        mark_dirty: bool = False,
+        **emit_kwargs,
+    ) -> int:
+        """Increment _state_seq under _lock, optionally mark dirty, and emit an SSE event."""
+        if mark_dirty:
+            self._dirty = True
+        self._state_seq += 1
+        if domain is not None:
+            self._emit_domain_unlocked(domain, **emit_kwargs)
+        return self._state_seq
+
+    def reconcile_history_meta_unlocked(
+        self,
+        *,
+        pruned: list[str] | tuple[str, ...] = (),
+        deleted: set[str] | frozenset[str] = frozenset(),
+        pending_archives: dict[str, dict] | None = None,
+        pre_rev=None,
+        post_rev=None,
+        seq_snap: int | None = None,
+        update_history_meta: bool = True,
+    ) -> bool:
+        """Reconcile pending archives/deletes, session cache, and revision counters under _lock."""
+        if pending_archives:
+            for sid, archived in pending_archives.items():
+                if self._pending_archives.get(sid) is archived:
+                    self._pending_archives.pop(sid)
+        if deleted:
+            self._pending_deletes.difference_update(deleted)
+        for sid in set(pruned) | set(deleted):
+            self._sessions_cache.pop(sid, None)
+            self._labels.pop(sid, None)
+        rev_synced = self._history_revision == pre_rev
+        if update_history_meta and self._history is not None:
+            if rev_synced:
+                self._history_revision = post_rev
+            if seq_snap is not None:
+                self._persisted_seq = max(self._persisted_seq, seq_snap)
+        return rev_synced
+
+    def apply_session_cache_update(
+        self,
+        *,
+        pre_rev,
+        post_rev,
+        pruned: list[str] | tuple[str, ...] = (),
+        upsert_summary: tuple[str, dict] | None = None,
+        label_update: tuple[str, dict] | None = None,
+        default_labels: tuple[str, dict] | None = None,
+    ) -> None:
+        """Update in-memory session cache on expected history revision or reload cleanly from disk."""
+        with self._lock:
+            rev_synced = self.reconcile_history_meta_unlocked(
+                pruned=pruned,
+                pre_rev=pre_rev,
+                post_rev=post_rev,
+                update_history_meta=True,
+            )
+            if rev_synced:
+                if upsert_summary is not None:
+                    self._sessions_cache[upsert_summary[0]] = upsert_summary[1]
+                if default_labels is not None:
+                    self._labels.setdefault(default_labels[0], dict(default_labels[1]))
+            if label_update is not None:
+                self._labels.setdefault(label_update[0], {}).update(label_update[1])
+        if not rev_synced:
+            self._sync_sessions_cache_from_disk()
+        with self._lock:
+            self._bump_state_seq_unlocked("sessions")
+
+    def reset_cleared_history(self, *, new_rev, warning: str | None = None) -> dict:
+        """Reset active controller caches after SQLite history wipe (caller holds _lifecycle_lock/_persist_lock/_lock)."""
+        self._history_revision = new_rev
+        self._reset_active_session_unlocked()
+        self._sessions_cache.clear()
+        self._labels.clear()
+        self._pending_deletes.clear()
+        self._pending_archives.clear()
+        self._logs.clear()
+        self._dirty = False
+        self._session["save_status"] = "idle"
+        self._state_seq += 1
+        if warning:
+            self._append_log_unlocked("warning", warning)
+        self._emit_domain_unlocked("state")
+        return self._snapshot_unlocked()
 
     def _append_message_unlocked(self, msg: dict) -> bool:
         return self._rpc_reducer.append_message_unlocked(msg)
@@ -1985,24 +1562,8 @@ class AppController:
     def _effective_api_key_unlocked(
         self, provider: str | None = None, *, base_url: str | None = None,
     ) -> tuple[str, str]:
-        prov = str(
-            provider or self._session["flags"].get("provider") or "aimlapi"
-        ).strip().lower()
-        if prov not in VALID_PROVIDERS:
-            return "", "none"
-        override = self._api_key_overrides.get(prov, "")
-        target = self._saved_key_targets.get(prov)
-        if target:
-            if base_url is None:
-                flags = self._session["flags"]
-                base_url = flags.get("base_url") if prov == flags.get("provider") else ""
-            if endpoint_id(resolve_base_url(prov, base_url)) == target:
-                return override, "saved"
-            override = ""
-        return resolve_api_key(
-            prov,
-            session_override=override,
-            env=os.environ,
+        return llm_config_ops.effective_api_key_unlocked(
+            self, provider, base_url=base_url
         )
 
     def _effective_api_key(self, provider: str | None = None) -> tuple[str, str]:
@@ -2010,154 +1571,22 @@ class AppController:
             return self._effective_api_key_unlocked(provider)
 
     def _llm_key_maps_unlocked(self) -> tuple[dict[str, bool], dict[str, str]]:
-        keys_set: dict[str, bool] = {}
-        key_sources: dict[str, str] = {}
-        for prov in VALID_PROVIDERS:
-            eff_key, src = self._effective_api_key_unlocked(prov)
-            keys_set[prov] = bool(eff_key)
-            key_sources[prov] = "other_url" if not eff_key and prov in self._saved_key_targets else src
-        return keys_set, key_sources
+        return llm_config_ops.llm_key_maps_unlocked(self)
 
     def set_api_key(
         self, raw_key: str, provider: str | None = None, *,
         remember: bool = False, base_url: str | None = None,
     ) -> tuple[int, dict]:
-        if type(remember) is not bool:
-            return 400, {"error": "Поле remember должно быть булевым"}
-        if base_url is not None and (not isinstance(base_url, str) or (base_url and not validate_base_url(base_url))):
-            return 400, {"error": "Некорректный адрес API"}
-        if not isinstance(raw_key, str):
-            return 400, {"error": "Поле api_key должно быть строкой"}
-        if provider is not None and not isinstance(provider, str):
-            return 400, {"error": "Поле provider должно быть строкой"}
-        req_prov = provider.strip().lower() if provider is not None else ""
-        if req_prov and req_prov not in VALID_PROVIDERS:
-            return 400, {"error": f"Неизвестный провайдер: {req_prov}"}
-        if not validate_api_key(raw_key):
-            return 400, {
-                "error": "API-ключ должен содержать только печатные ASCII-символы без пробелов и управляющих символов"
-            }
-        key = raw_key.strip()
-        # Serialize writes, but keep the controller lock free while the desktop may prompt for unlock.
-        with self._key_write_lock:
-            with self._lock:
-                flags = self._session["flags"]
-                target_prov = req_prov or normalize_provider(flags.get("provider"))
-                if base_url is None:
-                    base_url = flags.get("base_url") if target_prov == flags.get("provider") else ""
-                target = endpoint_id(resolve_base_url(target_prov, base_url))
-            if remember:
-                if self._key_store is None:
-                    return 409, {"error": "Сохранение ключей недоступно. Снимите отметку «Запомнить»."}
-                try:
-                    if key:
-                        self._key_store.save(target_prov, key, target)
-                    else:
-                        self._key_store.clear(target_prov)
-                except KeyStoreError:
-                    return 503, {"error": "Не удалось изменить ключ. Разблокируйте системное хранилище и повторите."}
-            return self._apply_api_key(target_prov, key, target if remember else None)
+        return llm_config_ops.set_api_key(
+            self,
+            raw_key,
+            provider,
+            remember=remember,
+            base_url=base_url,
+        )
 
     def _apply_api_key(self, target_prov: str, key: str, saved_target: str | None) -> tuple[int, dict]:
-        sync_rpc_provider: str | None = None
-        sync_rpc_key: str | None = None
-        sync_rpc_gen: int | None = None
-        sync_rpc_proc: subprocess.Popen | None = None
-
-        with self._lock:
-            active_prov = str(
-                self._session["flags"].get("provider") or "aimlapi"
-            ).strip().lower()
-            if active_prov not in VALID_PROVIDERS:
-                active_prov = "aimlapi"
-            for prev_val in self._api_key_overrides.values():
-                if prev_val:
-                    try:
-                        self._retired_secrets.remove(prev_val)
-                    except ValueError:
-                        pass
-                    self._retired_secrets.append(prev_val)
-            self._saved_key_targets.pop(target_prov, None)
-            if saved_target:
-                self._key_storage = "available"
-            if not key:
-                self._api_key_overrides.pop(target_prov, None)
-                log_msg = f"API-ключ ({target_prov}) сброшен."
-            else:
-                self._api_key_overrides[target_prov] = key
-                log_msg = f"API-ключ ({target_prov}) задан в памяти сессии."
-                if saved_target:
-                    self._saved_key_targets[target_prov] = saved_target
-                    log_msg = f"API-ключ ({target_prov}) сохранён в системном хранилище."
-
-            if (
-                self._session["status"] == "running"
-                and self._client_proc is not None
-                and target_prov == active_prov
-            ):
-                active_eff_key, _ = self._effective_api_key_unlocked(active_prov)
-                sync_rpc_provider = active_prov
-                sync_rpc_key = active_eff_key
-                sync_rpc_gen = self._session_gen
-                sync_rpc_proc = self._client_proc
-
-            llm_health = dict(self._health.get("llm") or {})
-            llm_health["key_storage"] = self._key_storage
-            health_prov = str(
-                llm_health.get("provider")
-                or self._session["flags"].get("provider")
-                or "aimlapi"
-            ).strip().lower()
-            if health_prov not in VALID_PROVIDERS:
-                health_prov = "aimlapi"
-            eff_key, key_source = self._effective_api_key_unlocked(health_prov)
-            llm_health["api_key_set"] = bool(eff_key)
-            llm_health["key_source"] = key_source
-            keys_set, key_sources = self._llm_key_maps_unlocked()
-            llm_health["api_keys_set"] = keys_set
-            llm_health["key_sources"] = key_sources
-            if not eff_key:
-                llm_health["ok"] = False
-                llm_health["detail"] = (
-                    f"Не задан API-ключ {provider_env_key_name(health_prov)}"
-                )
-            elif not llm_health.get("ok") and (
-                "ключ" in str(llm_health.get("detail") or "").lower()
-            ):
-                llm_health["detail"] = (
-                    "API-ключ задан; обновите статус или запустите сессию"
-                )
-            self._health["llm"] = llm_health
-            self._state_seq += 1
-            self._append_log_unlocked("session", log_msg)
-            if sync_rpc_provider is None:
-                self._emit_domain_unlocked("health")
-
-        if sync_rpc_provider is not None and sync_rpc_key is not None:
-            ok_rpc, err_rpc = self._send_rpc_cmd(
-                {
-                    "cmd": "set_api_key",
-                    "provider": sync_rpc_provider,
-                    "api_key": sync_rpc_key,
-                },
-                expected_gen=sync_rpc_gen,
-                expected_proc=sync_rpc_proc,
-            )
-            if not ok_rpc:
-                err_msg = err_rpc or "Ошибка передачи API-ключа контейнеру сессии"
-                with self._lock:
-                    self._append_log_unlocked("error", err_msg)
-                    if self._session_gen == sync_rpc_gen:
-                        self._session["last_error"] = err_msg
-                        self._state_seq += 1
-                        self._emit_domain_unlocked("session_status")
-                    self._emit_domain_unlocked("health")
-                if self._session_gen != sync_rpc_gen:
-                    return 409, {"error": err_msg}
-                return 500, {"error": err_msg}
-            with self._lock:
-                self._emit_domain_unlocked("health")
-        return 200, {"ok": True, "state": self.get_state()}
+        return llm_config_ops.apply_api_key(self, target_prov, key, saved_target)
 
     def fetch_llm_models(
         self,
@@ -2167,81 +1596,12 @@ class AppController:
         allow_custom_url: bool = False,
         confirm_base_url: bool = False,
     ) -> tuple[int, dict]:
-        if provider is not None and not isinstance(provider, str):
-            return 400, {
-                "ok": False,
-                "provider": "aimlapi",
-                "error": "Поле provider должно быть строкой",
-                "models": [],
-            }
-        if base_url is not None and not isinstance(base_url, str):
-            return 400, {
-                "ok": False,
-                "provider": str(provider or "aimlapi"),
-                "error": "Поле base_url должно быть строкой",
-                "models": [],
-            }
-
-        with self._lock:
-            cur_flags = dict(self._session["flags"])
-            extra_secrets = self._all_known_secrets_unlocked()
-
-        prov = (
-            provider.strip().lower()
-            if provider is not None and provider.strip()
-            else str(cur_flags.get("provider") or "aimlapi").strip().lower()
-        )
-        if prov not in VALID_PROVIDERS:
-            return 400, {
-                "ok": False,
-                "provider": prov,
-                "error": f"Неизвестный провайдер: {prov}",
-                "models": [],
-            }
-
-        configured_explicit = (
-            str(cur_flags.get("base_url") or "").strip()
-            if prov == cur_flags.get("provider")
-            else ""
-        )
-        configured_url = resolve_base_url(prov, configured_explicit)
-
-        explicit_url = base_url.strip().rstrip("/") if base_url is not None else ""
-        if explicit_url:
-            if not validate_base_url(explicit_url):
-                return 400, {
-                    "ok": False,
-                    "provider": prov,
-                    "error": "Некорректный Base URL (ожидается http:// или https:// без учётных данных)",
-                    "models": fallback_models_for(prov, explicit_url),
-                }
-            resolved_url = resolve_base_url(prov, explicit_url)
-            if resolved_url != configured_url:
-                if not allow_custom_url:
-                    return 400, {
-                        "ok": False,
-                        "provider": prov,
-                        "error": "Передача пользовательского base_url через GET запрещена; используйте POST /api/llm/models",
-                        "models": fallback_models_for(prov, resolved_url),
-                    }
-                if not confirm_base_url:
-                    return 400, {
-                        "ok": False,
-                        "provider": prov,
-                        "error": "Требуется confirm_base_url=true для пользовательского Base URL",
-                        "models": fallback_models_for(prov, resolved_url),
-                    }
-        else:
-            resolved_url = configured_url
-
-        with self._lock:
-            eff_key, _ = self._effective_api_key_unlocked(prov, base_url=resolved_url)
-        return fetch_llm_models(
-            self._opener,
-            provider=prov,
-            resolved_url=resolved_url,
-            api_key=eff_key,
-            extra_secrets=extra_secrets,
+        return llm_config_ops.fetch_llm_models_for_controller(
+            self,
+            provider,
+            base_url,
+            allow_custom_url=allow_custom_url,
+            confirm_base_url=confirm_base_url,
         )
 
     # ------------------------------------------------------------------
@@ -2266,8 +1626,79 @@ class AppController:
     def _health_probe_key_unlocked(self) -> tuple:
         return self._health_coordinator.health_probe_key_unlocked()
 
-    def refresh_health(self) -> dict:
-        return self._health_coordinator.refresh_health()
+    @property
+    def _health_cv(self) -> threading.Condition:
+        return self._health_coordinator._health_cv
+
+    @_health_cv.setter
+    def _health_cv(self, value: threading.Condition) -> None:
+        self._health_coordinator._health_cv = value
+
+    @property
+    def _health_inflight(self) -> bool:
+        return self._health_coordinator._health_inflight
+
+    @_health_inflight.setter
+    def _health_inflight(self, value: bool) -> None:
+        self._health_coordinator._health_inflight = value
+
+    @property
+    def _health_inflight_key(self) -> tuple | None:
+        return self._health_coordinator._health_inflight_key
+
+    @_health_inflight_key.setter
+    def _health_inflight_key(self, value: tuple | None) -> None:
+        self._health_coordinator._health_inflight_key = value
+
+    @property
+    def _health_committed_key(self) -> tuple | None:
+        return self._health_coordinator._health_committed_key
+
+    @_health_committed_key.setter
+    def _health_committed_key(self, value: tuple | None) -> None:
+        self._health_coordinator._health_committed_key = value
+
+    @property
+    def _health_committed_ok(self) -> bool:
+        return self._health_coordinator._health_committed_ok
+
+    @_health_committed_ok.setter
+    def _health_committed_ok(self, value: bool) -> None:
+        self._health_coordinator._health_committed_ok = value
+
+    @property
+    def _health_gen(self) -> int:
+        return self._health_coordinator._health_gen
+
+    @_health_gen.setter
+    def _health_gen(self, value: int) -> None:
+        self._health_coordinator._health_gen = value
+
+    @property
+    def _health_commit_gen(self) -> int:
+        return self._health_coordinator._health_commit_gen
+
+    @_health_commit_gen.setter
+    def _health_commit_gen(self, value: int) -> None:
+        self._health_coordinator._health_commit_gen = value
+
+    @property
+    def shutdown_event(self) -> threading.Event:
+        """Return the controller shutdown event."""
+        return self._shutdown_event
+
+    def is_shutting_down(self) -> bool:
+        """Return True once controller shutdown has been initiated."""
+        return self._shutdown_event.is_set()
+
+    def is_sqlite_history(self) -> bool:
+        """Return True when the active persistence backend is SQLiteHistory."""
+        return isinstance(self._history, SQLiteHistory)
+
+    has_sqlite_history = is_sqlite_history
+
+    def refresh_health(self, *, timeout: float | None = None) -> dict:
+        return self._health_coordinator.refresh_health(timeout=timeout)
 
     # ------------------------------------------------------------------
     # SCOPE.md API
@@ -2300,8 +1731,18 @@ class AppController:
     # ------------------------------------------------------------------
     # Container command building & supervision
     # ------------------------------------------------------------------
-    def _resolve_security_mode(self, security: str, apparmor_loaded: bool) -> str:
-        return self._session_supervisor.resolve_security_mode(security, apparmor_loaded)
+    def _resolve_security_mode(
+        self,
+        security: str,
+        apparmor_loaded: bool,
+        *,
+        unprivileged_userns_disabled: bool | None = None,
+    ) -> str:
+        return self._session_supervisor.resolve_security_mode(
+            security,
+            apparmor_loaded,
+            unprivileged_userns_disabled=unprivileged_userns_disabled,
+        )
 
     def _sandbox_recovery_hint(self, eff_sec: str | None = None) -> str:
         return self._session_supervisor.sandbox_recovery_hint(eff_sec)
@@ -2322,12 +1763,15 @@ class AppController:
         client_network: str | None = None,
         vnc_socket_dir: str | Path | None = None,
         blocked_ui_port: int | None = None,
+        unprivileged_userns_disabled: bool | None = None,
     ) -> list[str]:
         extra_kw: dict = {}
         if vnc_socket_dir is not None:
             extra_kw["vnc_socket_dir"] = vnc_socket_dir
         if blocked_ui_port is not None:
             extra_kw["blocked_ui_port"] = blocked_ui_port
+        if unprivileged_userns_disabled is not None:
+            extra_kw["unprivileged_userns_disabled"] = unprivileged_userns_disabled
         return self._session_supervisor.build_client_container_cmd(
             client_name=client_name,
             ipc_vol=ipc_vol,
@@ -2349,6 +1793,389 @@ class AppController:
         self._session_supervisor.stop_session_under_lifecycle_lock(
             reset_status=reset_status
         )
+
+    def is_gen_active_unlocked(self, gen: int) -> bool:
+        """Return True when `gen` is the active session generation and server is not shutting down."""
+        return gen == self._session_gen and not self._shutdown_event.is_set()
+
+    def is_gen_active(self, gen: int) -> bool:
+        """Thread-safe check returning True when `gen` is active and not shutting down."""
+        with self._lock:
+            return self.is_gen_active_unlocked(gen)
+
+    def _clear_session_transient_unlocked(
+        self,
+        *,
+        status: str | None = None,
+        set_last_error: bool = False,
+        last_error: str | None = None,
+        clear_tools: bool = False,
+        clear_security: bool = False,
+        clear_browser_enabled: bool = True,
+        reset_step: bool = False,
+        reset_step_limit: bool = False,
+        update_history_bytes: bool = False,
+        rotate_tool_token: bool = True,
+        clear_pending_approvals: bool = True,
+        finalize_streaming: bool = True,
+    ) -> None:
+        """Reset transient session runtime fields under `self._lock`."""
+        if rotate_tool_token:
+            self._assessment_tool_token = secrets.token_urlsafe(24)
+        self._vnc_socket_dir = None
+        self.close_all_ws_connections_unlocked()
+        self._pending_bypass_override = None
+        self._session["browser_takeover"] = False
+        self._session["active_tool"] = None
+        if clear_browser_enabled:
+            self._session["browser_enabled"] = False
+        if status is not None:
+            self._session["status"] = status
+            self._session["phase"] = "idle"
+        if clear_security:
+            self._session["effective_security"] = None
+        if clear_tools:
+            self._session["tools"] = []
+            self._session["mcp_servers"] = {}
+        if set_last_error:
+            self._session["last_error"] = last_error
+        if reset_step:
+            self._session["step"] = 0
+        if reset_step_limit:
+            self._session["step_limit_reached"] = False
+        if update_history_bytes:
+            eff_history = self._effective_llm_history_unlocked()
+            prev_hb = int(self._session.get("history_bytes") or 0)
+            self._session["history_bytes"] = (
+                prev_hb
+                if (prev_hb > 0 and eff_history)
+                else compute_history_bytes(eff_history)
+            )
+        if clear_pending_approvals:
+            self._pending_approval = None
+            self._pending_args_by_id.clear()
+        if finalize_streaming:
+            self._streaming_msg_by_id.clear()
+            self._finalize_streaming_messages_unlocked()
+
+    def detach_session_for_stop_unlocked(
+        self, *, reset_status: bool = True
+    ) -> tuple[
+        int,
+        object | None,
+        threading.Thread | None,
+        subprocess.Popen | None,
+        str | None,
+        str | None,
+        str | None,
+    ]:
+        """Advance session generation, clear runtime handles, and optionally mark session stopped."""
+        prev_gen = self._session_gen
+        self._session_gen += 1
+        self._cancel_active_assessment_unlocked(source="chat", session_gen=prev_gen)
+        res = self._active_resources.pop(prev_gen, None)
+        prev_thread = self._session_threads.pop(prev_gen, None)
+        client_proc = self._client_proc
+        client_name = self._client_name
+        shell_cid = self._shell_cid
+        ipc_vol = self._ipc_volume
+        self._client_proc = None
+        self._client_name = None
+        self._shell_cid = None
+        self._ipc_volume = None
+        self._clear_session_transient_unlocked(
+            status="stopped" if reset_status else None,
+            clear_tools=reset_status,
+            clear_security=reset_status,
+            clear_browser_enabled=reset_status,
+            reset_step=reset_status,
+            reset_step_limit=reset_status,
+            update_history_bytes=reset_status,
+            rotate_tool_token=True,
+            clear_pending_approvals=reset_status,
+            finalize_streaming=reset_status,
+        )
+        if reset_status:
+            self._state_seq += 1
+            self._dirty = True
+        return prev_gen, res, prev_thread, client_proc, client_name, shell_cid, ipc_vol
+
+    def prepare_session_start_unlocked(
+        self,
+        *,
+        new_flags: dict,
+        effective_preserve_messages: bool,
+        res_factory,
+        thread_factory,
+    ) -> tuple[int, object, threading.Thread] | None:
+        """Allocate generation/resources, archive old chat if needed, and register worker thread."""
+        if self._health["docker"].get("building"):
+            return None
+        self._session_gen += 1
+        gen = self._session_gen
+        res = res_factory(gen)
+        self._active_resources[gen] = res
+        self._clear_session_transient_unlocked(
+            status="starting",
+            set_last_error=True,
+            last_error=None,
+            clear_tools=True,
+            clear_security=True,
+            clear_browser_enabled=True,
+            reset_step=True,
+            reset_step_limit=True,
+            rotate_tool_token=False,
+            clear_pending_approvals=False,
+            finalize_streaming=False,
+        )
+        self._session["flags"] = dict(new_flags)
+        self._session["history_limit"] = (
+            new_flags["history_limit"]
+            if new_flags.get("history_limit") is not None
+            else history_limit_for_provider(str(new_flags.get("provider") or "aimlapi"))
+        )
+        self._session["max_steps"] = (
+            new_flags["max_steps"]
+            if new_flags.get("max_steps") is not None
+            else self._resolve_host_max_steps()
+        )
+        if effective_preserve_messages:
+            self._finalize_streaming_messages_unlocked()
+            eff_history = self._effective_llm_history_unlocked()
+            self._preserve_history_on_start = bool(eff_history or self._messages)
+            prev_hb = int(self._session.get("history_bytes") or 0)
+            self._session["history_bytes"] = (
+                prev_hb
+                if (prev_hb > 0 and eff_history)
+                else compute_history_bytes(eff_history)
+            )
+        else:
+            archive_record: dict | None = None
+            secrets_tuple: tuple[str, ...] = ()
+            if (self._messages or self._llm_history) and self._history is not None:
+                secrets_tuple = self._all_persisted_redact_secrets_unlocked()
+                archive_record = self._build_active_session_record_unlocked(secrets_tuple)
+            new_id = str(uuid.uuid4())
+            if archive_record is not None:
+                self._sessions_cache[archive_record["id"]] = build_session_summary(
+                    archive_record,
+                    active_session_id=new_id,
+                    extra_secrets=secrets_tuple,
+                )
+                self._queue_archive_unlocked(archive_record)
+            self._reset_active_session_unlocked(new_id=new_id)
+        self._sync_active_session_meta_unlocked()
+        self._pending_approval = None
+        self._pending_args_by_id.clear()
+        self._scope["dirty_since_session"] = False
+        self._sync_llm_health_for_flags_unlocked(new_flags)
+        self._state_seq += 1
+        self._dirty = True
+        worker = thread_factory(gen, res)
+        self._session_threads[gen] = worker
+        self._emit_domain_unlocked("state")
+        return gen, res, worker
+
+    def finish_session_unlocked(
+        self,
+        gen: int,
+        *,
+        status: str,
+        log_source: str = "session",
+        log_message: str | None = None,
+        set_last_error: bool = False,
+        last_error: str | None = None,
+        clear_security: bool = False,
+    ) -> bool:
+        """Finalize generation `gen` as stopped/errored if still current, returning True if applied."""
+        if gen != self._session_gen:
+            if log_message:
+                self._append_log_unlocked(log_source, log_message)
+            return False
+        self._cancel_active_assessment_unlocked(source="chat", session_gen=gen)
+        self._clear_session_transient_unlocked(
+            status=status,
+            set_last_error=set_last_error,
+            last_error=last_error,
+            clear_security=clear_security,
+            reset_step=True,
+            rotate_tool_token=True,
+            clear_pending_approvals=True,
+            finalize_streaming=True,
+        )
+        self._state_seq += 1
+        self._dirty = True
+        if log_message:
+            self._append_log_unlocked(log_source, log_message)
+        self._emit_domain_unlocked("state")
+        return True
+
+    def session_thread_preamble_unlocked(
+        self, gen: int
+    ) -> tuple[dict, tuple[str, ...]] | None:
+        """Snapshot session flags and known redaction secrets when generation `gen` is current."""
+        if not self.is_gen_active_unlocked(gen):
+            return None
+        return dict(self._session["flags"]), self._all_known_secrets_unlocked()
+
+    def update_scope_cache_unlocked(
+        self, gen: int, content: str, mtime_ns: int | None, size: int | None
+    ) -> bool:
+        """Update cached scope content/stat metadata for current generation `gen` and emit scope."""
+        if gen != self._session_gen:
+            return False
+        self._scope_mtime_ns = mtime_ns
+        self._scope_size = size
+        self._scope["content"] = content
+        self._state_seq += 1
+        self._emit_domain_unlocked("scope")
+        return True
+
+    def update_docker_health_unlocked(self, docker_probe: dict) -> None:
+        """Store fresh Docker health probe and host capability metadata and emit health."""
+        self._health["docker"] = docker_probe
+        if "unprivileged_userns_disabled" in docker_probe:
+            self._host_caps["unprivileged_userns_disabled"] = bool(
+                docker_probe["unprivileged_userns_disabled"]
+            )
+        self._state_seq += 1
+        self._emit_domain_unlocked("health")
+
+    def attach_ipc_volume_unlocked(self, gen: int, ipc_vol: str) -> bool:
+        if not self.is_gen_active_unlocked(gen):
+            return False
+        self._ipc_volume = ipc_vol
+        return True
+
+    def attach_shell_container_unlocked(self, gen: int, shell_cid: str) -> bool:
+        if not self.is_gen_active_unlocked(gen):
+            return False
+        self._shell_cid = shell_cid
+        return True
+
+    def snapshot_launch_flags_unlocked(
+        self, gen: int, provider: str
+    ) -> tuple[dict, str, tuple[str, ...]] | None:
+        """Capture latest flags, key override, and secrets right before client container launch."""
+        if not self.is_gen_active_unlocked(gen):
+            return None
+        live_flags = dict(self._session["flags"])
+        self._pending_bypass_override = None
+        key_value, source = self._effective_api_key_unlocked(provider)
+        key_override = key_value if source in ("session", "saved") else ""
+        return live_flags, key_override, self._all_known_secrets_unlocked()
+
+    def attach_browser_security_unlocked(
+        self, gen: int, eff_sec: str, vnc_dir: object | None
+    ) -> bool:
+        """Bind effective sandbox mode and optional VNC socket directory for current generation."""
+        if not self.is_gen_active_unlocked(gen):
+            return False
+        self._session["effective_security"] = eff_sec
+        self._vnc_socket_dir = vnc_dir
+        self._session["browser_enabled"] = vnc_dir is not None and eff_sec != "seccomp"
+        self._session["browser_takeover"] = False
+        self._session["active_tool"] = None
+        self._state_seq += 1
+        self._emit_domain_unlocked("session_status")
+        return True
+
+    def attach_client_process_unlocked(
+        self, gen: int, client_proc: subprocess.Popen, client_name: str
+    ) -> bool:
+        if not self.is_gen_active_unlocked(gen):
+            return False
+        self._client_proc = client_proc
+        self._client_name = client_name
+        return True
+
+    def session_exit_snapshot_unlocked(self, gen: int) -> tuple[bool, str, str]:
+        still_current = gen == self._session_gen and not self._shutdown_event.is_set()
+        return (
+            still_current,
+            str(self._session.get("status") or ""),
+            str(self._session.get("last_error") or "").strip(),
+        )
+
+    def mark_apparmor_broken_unlocked(self) -> None:
+        self._docker_apparmor_ok = False
+
+    def detach_matching_handles_unlocked(
+        self,
+        gen: int,
+        *,
+        res_proc=None,
+        res_cname: str | None = None,
+        res_scid: str | None = None,
+        res_vol: str | None = None,
+        res_vnc=None,
+    ) -> None:
+        """Detach matching container handles and WS sockets before resource teardown."""
+        if self._client_proc is res_proc:
+            self._client_proc = None
+        if self._client_name == res_cname:
+            self._client_name = None
+        if self._shell_cid == res_scid:
+            self._shell_cid = None
+        if self._ipc_volume == res_vol:
+            self._ipc_volume = None
+        if res_vnc is not None and self._vnc_socket_dir is res_vnc:
+            self._vnc_socket_dir = None
+            self.close_all_ws_connections_unlocked()
+        if gen == self._session_gen:
+            self._session["browser_enabled"] = False
+            self._session["browser_takeover"] = False
+            self._session["active_tool"] = None
+
+    def release_session_handles_unlocked(
+        self,
+        gen: int,
+        *,
+        res_proc=None,
+        res_cname: str | None = None,
+        res_scid: str | None = None,
+        res_vol: str | None = None,
+        res_vnc=None,
+    ) -> None:
+        """Clear matching container handles, WS sockets, and worker tracking for `gen`."""
+        self.detach_matching_handles_unlocked(
+            gen,
+            res_proc=res_proc,
+            res_cname=res_cname,
+            res_scid=res_scid,
+            res_vol=res_vol,
+            res_vnc=res_vnc,
+        )
+        self._active_resources.pop(gen, None)
+        self._session_threads.pop(gen, None)
+
+    def try_begin_build_unlocked(self, log_message: str) -> tuple[int, str | None]:
+        """Mark Docker image build active under `self._lock`, or return conflict/shutdown status."""
+        if self._shutdown_event.is_set():
+            return 503, "Сервер завершает работу"
+        if self._session["status"] in ("starting", "running"):
+            return 409, "Остановите активную сессию перед сборкой образа"
+        if self._health["docker"].get("building"):
+            return 409, "Сборка образа уже выполняется"
+        self._health["docker"]["building"] = True
+        self._state_seq += 1
+        self._append_log_unlocked("build", log_message)
+        self._emit_domain_unlocked("health")
+        return 200, None
+
+    def finish_build_unlocked(self) -> None:
+        """Mark Docker build finished under `self._lock` and emit health update."""
+        self._health["docker"]["building"] = False
+        self._state_seq += 1
+        self._emit_domain_unlocked("health")
+
+    def session_flags_snapshot_unlocked(self) -> dict:
+        """Return a shallow copy of current session flags under `self._lock`."""
+        return dict(self._session["flags"])
+
+    def is_building_or_busy_unlocked(self) -> bool:
+        """Return True if a Docker build is currently in progress under `self._lock`."""
+        return bool(self._health["docker"].get("building"))
 
     def stop_session(self) -> dict:
         return self._session_supervisor.stop_session()
@@ -2520,7 +2347,15 @@ class AppController:
             if active_prov not in VALID_PROVIDERS:
                 active_prov = "aimlapi"
             eff_key, _ = self._effective_api_key_unlocked(active_prov)
-            if not eff_key:
+            cur_flags = self._session["flags"]
+            active_url = resolve_base_url(
+                active_prov, str(cur_flags.get("base_url") or "")
+            )
+            allows_empty = allows_empty_api_key_for_url(
+                active_url,
+                local_llm_uds=bool(cur_flags.get("local_llm_uds")) or env_local_llm_uds(),
+            )
+            if not eff_key and not allows_empty:
                 env_name = provider_env_key_name(active_prov)
                 return 400, {
                     "error": (
@@ -2534,10 +2369,11 @@ class AppController:
                 return 409, {"error": "Дождитесь завершения текущего шага"}
             snap_gen = self._session_gen
             snap_proc = self._client_proc
+            secrets_tuple = self._all_persisted_redact_secrets_unlocked()
             user_msg = {
                 "id": str(uuid.uuid4()),
                 "role": "user",
-                "content": text,
+                "content": redact_secret(text, extra_secrets=secrets_tuple),
                 "ts": now_iso(),
             }
             trimmed = self._append_message_unlocked(user_msg)
@@ -2592,7 +2428,6 @@ class AppController:
             self._cancel_active_assessment_unlocked(
                 source="chat", session_gen=snap_gen
             )
-            self._assessment_cancel_event.set()
         ok, err = self._send_rpc_cmd(
             {"cmd": "cancel"},
             expected_gen=snap_gen,
@@ -2760,51 +2595,7 @@ class AppController:
         return 200, self.get_state()
 
     def new_chat(self) -> tuple[int, dict]:
-        if not self.persist_state():
-            return 500, {"error": SAVE_ERROR}
-        archive_record: dict | None = None
-        with self._lock:
-            status = self._session["status"]
-            snap_gen = self._session_gen
-            snap_proc = self._client_proc
-            if status == "running":
-                if self._turn_busy_unlocked():
-                    return 409, {"error": "Нельзя очистить чат во время выполнения запроса"}
-                send_to_container = True
-            else:
-                send_to_container = False
-                if (self._messages or self._llm_history) and self._history is not None:
-                    secrets_tuple = self._all_persisted_redact_secrets_unlocked()
-                    archive_record = self._build_active_session_record_unlocked(
-                        secrets_tuple
-                    )
-                new_id = str(uuid.uuid4())
-                if archive_record is not None:
-                    self._sessions_cache[archive_record["id"]] = build_session_summary(
-                        archive_record,
-                        active_session_id=new_id,
-                        extra_secrets=secrets_tuple,
-                    )
-                    self._queue_archive_unlocked(archive_record)
-                self._reset_active_session_unlocked(new_id=new_id)
-                self._dirty = True
-                self._state_seq += 1
-                self._emit_domain_unlocked("state")
-
-        if send_to_container:
-            ok, err = self._send_rpc_cmd(
-                {"cmd": "new"},
-                expected_gen=snap_gen,
-                expected_proc=snap_proc,
-            )
-            if not ok:
-                with self._lock:
-                    if self._session_gen != snap_gen:
-                        return 409, {"error": "Сессия перезапущена или остановлена"}
-                return 500, {"error": err or "Ошибка отправки /new"}
-        elif not self.persist_state():
-            return 500, {"error": SAVE_ERROR}
-        return 200, {"ok": True}
+        return session_state_ops.new_chat(self)
 
     # ------------------------------------------------------------------
     # Background docker build (delegated to runners.py)

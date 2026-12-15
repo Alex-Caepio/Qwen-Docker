@@ -39,7 +39,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /vnc /etc/chromium/policies/managed \
     && chown 10001:10001 /vnc \
-    && printf '{"URLBlocklist": ["file://*"]}\n' > /etc/chromium/policies/managed/qwen.json \
+    && printf '{"URLBlocklist": ["file://*", "view-source:*", "chrome://*", "devtools://*"], "WebRtcIPHandling": "disable_non_proxied_udp", "DnsOverHttpsMode": "off"}\n' > /etc/chromium/policies/managed/qwen.json \
     && chmod 0644 /etc/chromium/policies/managed/qwen.json \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} + || true
 COPY requirements-shell.txt requirements.txt ./

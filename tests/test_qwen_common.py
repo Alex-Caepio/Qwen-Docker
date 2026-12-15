@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 import qwen_common
@@ -421,3 +423,184 @@ class TestSharedSecurityPrimitives:
         assert headers == [("Host", " app.example.test"), ("Authorization", " Bearer sec")]
         assert body == '{"u":1}'
         assert qwen_common.parse_raw_http_head("\nGET / HTTP/1.1\n\n", allow_leading_empty_lines=False) is None
+
+    def test_scope_fail_closed_h1_boundary_canonical_ip_and_strict_raw_http_head(self):
+        """Fails closed on unparseable SCOPE.md bullets, stops ## sections at # H1, canonicalizes IPs, and rejects smuggled raw HTTP heads."""
+        import urllib.parse
+
+        # Comment-only allowed-targets remains unrestricted; unparseable non-comment lines fail closed
+        assert qwen_common.scope_target_section_is_active("## Разрешённые цели\n# - https://other.example\n") is False
+        assert qwen_common.scope_target_section_is_active("## Разрешённые цели\n") is False
+        assert qwen_common.scope_target_section_is_active("## Разрешённые цели\n- https://ok.example\n") is True
+        assert qwen_common.scope_target_section_is_active("## Разрешённые цели\n- bare.example\n") is True
+        assert qwen_common.parse_scope_target_entries("## Разрешённые цели\n- bare.example\n") == []
+        assert qwen_common.scope_target_section_is_active("## Allowed targets\n* https://ok.example\n") is True
+
+        # Top-level # heading closes ## Разрешённые цели so trailing bullets aren't absorbed
+        h1_scope = (
+            "## Разрешённые цели\n"
+            "- https://main.example/api\n"
+            "# Notes\n"
+            "- https://extra.example/secret\n"
+        )
+        h1_entries = qwen_common.parse_scope_target_entries(h1_scope)
+        assert [e.hostname for e in h1_entries] == ["main.example"]
+
+        # Canonical IPv4-mapped IPv6 and full/compressed IPv6 origin normalization
+        assert qwen_common.normalized_url_origin(urllib.parse.urlsplit("https://[::ffff:1.2.3.4]/x")) == (
+            "https",
+            "1.2.3.4",
+            443,
+        )
+        assert qwen_common.normalized_url_origin(
+            urllib.parse.urlsplit("http://[0:0:0:0:0:0:0:1]:8080/a")
+        ) == ("http", "::1", 8080)
+        v6_entries = qwen_common.parse_scope_target_entries("## Allowed targets\n- https://1.2.3.4/app\n")
+        assert qwen_common.url_in_scope_targets(
+            urllib.parse.urlsplit("https://[::ffff:1.2.3.4]:443/app/items"), v6_entries
+        ) is True
+
+        # strict=True rejects bare CR, obs-fold, whitespace before ':', VT/LS, and bad request lines
+        for bad_raw in (
+            "GET / HTTP/1.1\rHost: app.example\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: app.example\r\n  X-Fold: 1\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost : evil.example\r\n\r\n",
+            "GET / HTTP/1.1\vHost: evil.example\r\n\r\n",
+            "GET / HTTP/1.1\u2028Host: evil.example\r\n\r\n",
+            "GET  / HTTP/1.1\r\nHost: app.example\r\n\r\n",
+            "GET / NOTHTTP/1.1\r\nHost: app.example\r\n\r\n",
+        ):
+            assert qwen_common.parse_raw_http_head(bad_raw, allow_leading_empty_lines=False, strict=True) is None
+        # Backward-compatible strict=False retains lenient behavior when explicitly requested
+        assert qwen_common.parse_raw_http_head("GET / HTTP/1.1\r\nHost: app.example\r\n\r\n", strict=True) is not None
+
+    def test_wave4_scope_negative_exclusions_and_obfuscated_metadata_ips(self):
+        """Wave 4: SCOPE.md Out-of-Scope exclusions (even with empty allowlist) and obfuscated metadata IP checks."""
+        import urllib.parse
+
+        # 1) Non-canonical / obfuscated metadata & SSRF IPs detected by is_metadata_host_or_ip()
+        assert qwen_common.is_metadata_host_or_ip("2852039166") is True  # 169.254.169.254
+        assert qwen_common.is_metadata_host_or_ip("0xa9fea9fe") is True
+        assert qwen_common.is_metadata_host_or_ip("0251.0376.0251.0376") is True
+        assert qwen_common.is_metadata_host_or_ip("0") is True  # 0.0.0.0
+        assert qwen_common.is_metadata_host_or_ip("0x7f000001") is False  # loopback handled by not lit[1]
+        assert qwen_common.is_metadata_host_or_ip("0x08080808") is False
+
+        # 2) ## Исключённые цели / ## Out of Scope parsing + fail-closed + CONNECT vs URL visibility
+        scope_excl = (
+            "## Разрешённые цели\n"
+            "- https://app.example\n"
+            "## Исключённые цели\n"
+            "- https://app.example/logout\n"
+            "- https://billing.example\n"
+            "- https://app.example/admin?action=delete\n"
+        )
+        excl = qwen_common.parse_scope_excluded_entries(scope_excl)
+        assert qwen_common.scope_excluded_section_is_active(scope_excl) is True
+        assert qwen_common.url_excluded_by_scope(urllib.parse.urlsplit("https://app.example/logout"), excl) is True
+        assert qwen_common.url_excluded_by_scope(urllib.parse.urlsplit("https://app.example/logout/confirm"), excl) is True
+        assert qwen_common.url_excluded_by_scope(urllib.parse.urlsplit("https://app.example/logout2"), excl) is False
+        assert qwen_common.url_excluded_by_scope(urllib.parse.urlsplit("https://app.example/admin?action=delete"), excl) is True
+        assert qwen_common.url_excluded_by_scope(urllib.parse.urlsplit("https://app.example/admin?action=view"), excl) is False
+
+        # CONNECT blocks origin-wide (root path) exclusions but lets /logout host proceed to URL guards
+        assert qwen_common.connect_excluded_by_scope("billing.example", 443, excl) is True
+        assert qwen_common.connect_excluded_by_scope("app.example", 443, excl) is False
+
+        # Unparseable non-comment exclusion line fails closed
+        bad_excl = "## Out of Scope\n- bare-invalid-entry\n"
+        assert qwen_common.scope_excluded_section_is_active(bad_excl) is True
+        assert qwen_common.url_excluded_by_scope(urllib.parse.urlsplit("https://anything.example/"), [], active_section=True) is True
+        assert qwen_common.connect_excluded_by_scope("anything.example", 443, [], active_section=True) is True
+
+    def test_redaction_resists_redos_and_preserves_embedded_url_delimiters(self):
+        """Redaction handles 65KB alphanumeric/backslash runs in linear time while redacting delimited URLs."""
+        plain_65k = "A" * 65000
+        with_url_65k = f"{plain_65k} https://user:secret@example.com/path"
+        url_long_path = f"https://user:secret@example.com/{plain_65k}?token=tokval"
+        malformed_65k = f"{plain_65k}[bad"
+        malformed_creds = f"https://user:secret@[{plain_65k}?token=tokval"
+        unclosed_bs = 'password="' + "\\" * 200
+        unclosed_auth_bs = 'Authorization="' + "\\" * 200
+
+        t0 = time.monotonic()
+        res_plain = qwen_common.redact_secret(plain_65k)
+        res_url = qwen_common.redact_secret(with_url_65k)
+        res_cred = qwen_common.redact_url_credentials(url_long_path)
+        res_malformed = qwen_common.redact_url_credentials(malformed_65k)
+        res_malformed_creds = qwen_common.redact_url_credentials(malformed_creds)
+        res_bs = qwen_common.redact_secret(unclosed_bs)
+        res_auth_bs = qwen_common.redact_secret(unclosed_auth_bs)
+        elapsed = time.monotonic() - t0
+
+        assert res_plain == plain_65k
+        assert res_url == f"{plain_65k} https://***@example.com/path"
+        assert "user:secret" not in res_cred and "tokval" not in res_cred
+        assert res_cred.startswith("https://***@example.com/")
+        assert res_malformed == malformed_65k
+        assert "user:secret" not in res_malformed_creds and "tokval" not in res_malformed_creds
+        assert "***@[" in res_malformed_creds
+        assert res_bs == unclosed_bs
+        assert res_auth_bs == unclosed_auth_bs
+        assert elapsed < 0.1
+
+        for sample in (
+            "url=https://u:secret@h.example/p?token=tokval",
+            "foo:http://u:secret@h.example/p",
+            '"https://u:secret@h.example/p"',
+            "view-source:http://u:secret@h.example/p",
+        ):
+            scrubbed = qwen_common.redact_secret(sample)
+            assert "secret" not in scrubbed
+            assert "tokval" not in scrubbed
+            assert "***@h.example/p" in scrubbed
+
+        escaped_json = '{"password": "sec\\"ret\\\\val", "Authorization": "key\\"1\\\\2", "ok": 1}'
+        scrubbed_json = qwen_common.redact_secret(escaped_json)
+        assert "sec" not in scrubbed_json and "key" not in scrubbed_json
+        assert '"password": "***"' in scrubbed_json
+        assert '"Authorization": "***"' in scrubbed_json
+        assert '"ok": 1' in scrubbed_json
+
+    def test_wave7_validate_custom_headers_core_bounds_and_security(self):
+        """validate_custom_headers_core enforces header count/byte bounds, duplicates, and reserved names."""
+        cleaned, err_code, detail = qwen_common.validate_custom_headers_core(
+            {"X-Custom-Token": "abc", "Accept": "application/json"}
+        )
+        assert err_code is None and detail == ""
+        assert cleaned == {"x-custom-token": "abc", "accept": "application/json"}
+
+        # Case-insensitive duplicate rejection
+        dup_cleaned, dup_code, dup_detail = qwen_common.validate_custom_headers_core(
+            {"X-Test": "1", "x-test": "2"}
+        )
+        assert dup_cleaned is None and dup_code == "duplicate" and dup_detail == "x-test"
+
+        # Header count cap (default 16)
+        too_many = {f"X-H-{i}": "v" for i in range(17)}
+        _, count_code, count_detail = qwen_common.validate_custom_headers_core(too_many)
+        assert count_code == "too_many" and count_detail == "16"
+
+        # Total header byte cap (default 8192)
+        too_large = {f"X-Big-{i}": "a" * 1800 for i in range(5)}
+        _, size_code, size_detail = qwen_common.validate_custom_headers_core(too_large)
+        assert size_code == "too_large" and size_detail == "8192"
+
+        # Disallowed transport / forwarding / malformed headers
+        for bad_hdr, exp_code in (
+            ("Content-Length", "disallowed"),
+            ("Transfer-Encoding", "disallowed"),
+            ("Connection", "disallowed"),
+            ("Proxy-Authorization", "disallowed"),
+            ("X-Qwen-Bypass", "disallowed"),
+            ("Bad Header", "invalid_name"),
+            ("X-Evil:inject", "invalid_name"),
+        ):
+            _, got_code, _ = qwen_common.validate_custom_headers_core({bad_hdr: "val"})
+            assert got_code == exp_code, f"expected {exp_code} for {bad_hdr!r}, got {got_code!r}"
+
+        # Control characters in values are rejected
+        _, ctl_code, _ = qwen_common.validate_custom_headers_core(
+            {"X-Good": "val\r\nInjected: 1"}
+        )
+        assert ctl_code == "invalid_value"

@@ -1,36 +1,33 @@
 import {
   MAX_ASSETS,
   MAX_CHECKS,
+  findMatchingAsset,
+  formatAssessmentProgressText,
   normalizeChatAssessmentEvent,
   sanitizeNonSecretUrl,
 } from "./assessment_helpers.js";
-import {
-  POLL_INTERVAL_HIDDEN_MS,
-  POLL_INTERVAL_VISIBLE_MS,
-  SSE_CONNECT_TIMEOUT_MS,
-  SSE_HEARTBEAT_TIMEOUT_MS,
-  SSE_TRANSIENT_BACKOFF_MS,
-} from "./constants.js";
+import { createSseSyncClient, ensureCookielessTabToken } from "./sse_client.js";
 import {
   buildApiHeaders,
+  buildAuthorizedHeaders,
   captureCsrfToken,
   clearAuthTokens,
   getAuthToken,
   isCookielessMode,
-  openFetchSseConnection,
   readJsonResponse,
+  recoverCookieRejectionAuth,
   requestAuthTokenFromTabs,
+  requestJsonWithSessionError,
   setCookielessMode,
   setMemoryAuthToken,
   subscribeTabAssessmentEvents,
-  verifyCookieRejection,
 } from "./transport.js";
 
 /**
  * Create the live SSE/BroadcastChannel sync, watchdog, auth recovery, and lifecycle controller
  * for the standalone /assessment page.
  * @param {object} ctx
- * @returns {{cleanup: () => void, syncReady: Promise<void>, handleAuthError: (detail?: string) => void, isUnloading: () => boolean}}
+ * @returns {{cleanup: () => void, syncReady: Promise<void>, handleAuthError: (detail?: string) => void, importChatAssessments: () => Promise<number>, isUnloading: () => boolean}}
  */
 export function createAssessmentSyncController({
   el,
@@ -46,21 +43,16 @@ export function createAssessmentSyncController({
   loadScopeViewer,
   renderScopeViewer,
   isBusy,
+  onProgress = null,
 }) {
   const seenChatRunIds = new Set();
   const seenStartedRunIds = new Set();
-  let sseHandle = null;
-  let sseRetryTimer = null;
-  let sseWatchdogTimer = null;
-  let sseHeartbeatTimer = null;
-  let sseConnected = false;
-  let sseTransientRetries = 0;
+  const seenProgressKeyByRun = new Map();
+  const seenProgressSeqByRun = new Map();
   let sseUnloading = false;
   let authBannerVisible = false;
   let attemptedTabRecovery = false;
   let unsubscribeTabSync = null;
-  let pollTimer = null;
-  let pollActive = false;
   let pollInFlight = false;
   let lastPollStateSeq = 0;
   let lastPollAt = 0;
@@ -79,46 +71,11 @@ export function createAssessmentSyncController({
     if (banner) banner.hidden = true;
   };
 
-  const clearSseWatchdogs = () => {
-    if (sseWatchdogTimer !== null) {
-      clearTimeout(sseWatchdogTimer);
-      sseWatchdogTimer = null;
-    }
-    if (sseHeartbeatTimer !== null) {
-      clearTimeout(sseHeartbeatTimer);
-      sseHeartbeatTimer = null;
-    }
-  };
-
-  const stopAssessmentPolling = () => {
-    pollActive = false;
-    if (pollTimer !== null) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
-  };
-
-  const closeAssessmentSse = () => {
-    sseConnected = false;
-    clearSseWatchdogs();
-    if (sseRetryTimer !== null) {
-      clearTimeout(sseRetryTimer);
-      sseRetryTimer = null;
-    }
-    if (sseHandle) {
-      try {
-        sseHandle.close();
-      } catch (_) {
-        /* ignore */
-      }
-      sseHandle = null;
-    }
-  };
+  let resetSyncClient = () => {};
 
   const handleAuthError = (detail = "") => {
     clearAuthTokens();
-    stopAssessmentPolling();
-    closeAssessmentSse();
+    resetSyncClient();
     showAuthBanner(
       detail ||
         "Сессионный токен недействителен или cookie заблокированы. Откройте ссылку из терминала или введите токен:"
@@ -128,72 +85,58 @@ export function createAssessmentSyncController({
   const tryRecoverTabToken = async () => {
     if (attemptedTabRecovery) return "";
     attemptedTabRecovery = true;
-    const tok = await requestAuthTokenFromTabs({ timeoutMs: 200 });
-    if (tok) {
-      setMemoryAuthToken(tok, { persist: false });
-      return tok;
-    }
-    return "";
+    return ensureCookielessTabToken({
+      isCookieless: () => true,
+      getToken: () => "",
+      requestTabToken: requestAuthTokenFromTabs,
+      setToken: setMemoryAuthToken,
+      isAborted: () => sseUnloading,
+      timeoutMs: 200,
+    });
   };
 
-  const recordChatAssessment = (payload) => {
+  const recordChatAssessment = (payload, { quiet = false } = {}) => {
     if (payload.status === "cancelled" || payload.cancelled === true) {
       const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
       if (runId) {
         if (seenChatRunIds.size >= 500) seenChatRunIds.clear();
         seenChatRunIds.add(runId);
       }
-      message("sync", "Проверка из чата отменена.", false);
-      return;
+      if (!quiet) message("sync", "Проверка из чата отменена.", false);
+      return false;
     }
     const runId = typeof payload.run_id === "string" ? payload.run_id.trim() : "";
-    if (runId && seenChatRunIds.has(runId)) return;
+    if (runId && seenChatRunIds.has(runId)) return false;
     if (runId) {
       if (seenChatRunIds.size >= 500) seenChatRunIds.clear();
       seenChatRunIds.add(runId);
     }
     const normalized = normalizeChatAssessmentEvent(payload);
-    if (!normalized) return;
+    if (!normalized) return false;
 
     if (normalized.outcomes.length === 0 && normalized.findings.length === 0) {
-      const errNote = payload.error ? `: ${payload.error}` : "";
-      message(
-        "sync",
-        `Проверка из чата завершена (${payload.status || "error"})${errNote}.`,
-        payload.status === "error"
-      );
-      return;
+      if (!quiet) {
+        const errNote = payload.error ? `: ${payload.error}` : "";
+        message(
+          "sync",
+          `Проверка из чата завершена (${payload.status || "error"})${errNote}.`,
+          payload.status === "error"
+        );
+      }
+      return false;
     }
 
     const report = getReport();
     const assetId = getAssetId();
     let targetAsset = normalized.url
-      ? report.assets.find((a) => {
-          try {
-            return (
-              /^https?:\/\//i.test(a?.name || "") &&
-              new URL(a.name).origin.toLowerCase() === normalized.origin.toLowerCase()
-            );
-          } catch {
-            return false;
-          }
-        }) ||
-        report.assets.find((a) => {
-          try {
-            const parsed = new URL(normalized.url);
-            const cleaned = String(a?.name || "").trim().toLowerCase().replace(/\/+$/, "");
-            return cleaned === parsed.host.toLowerCase() || (!parsed.port && cleaned === parsed.hostname.toLowerCase());
-          } catch {
-            return false;
-          }
-        })
+      ? findMatchingAsset(report.assets, normalized.url, assetId)
       : report.assets.find((item) => item.id === assetId) || null;
 
     let createdAsset = false;
     if (!targetAsset) {
       if (report.assets.length >= MAX_ASSETS) {
-        message("sync", `Результаты чата не записаны: достигнут лимит активов (${MAX_ASSETS}).`, true);
-        return;
+        if (!quiet) message("sync", `Результаты чата не записаны: достигнут лимит активов (${MAX_ASSETS}).`, true);
+        return false;
       }
       targetAsset = {
         id: crypto.randomUUID(),
@@ -208,15 +151,15 @@ export function createAssessmentSyncController({
     try {
       added = addFindings(normalized.findings, targetAsset.id, "active");
     } catch (error) {
-      message("sync", error.message, true);
-      return;
+      if (!quiet) message("sync", error.message, true);
+      return false;
     }
 
     if (report.checks.length >= MAX_CHECKS) {
-      message("sync", `История проверок заполнена (${MAX_CHECKS}).`, true);
+      if (!quiet) message("sync", `История проверок заполнена (${MAX_CHECKS}).`, true);
       save();
       render();
-      return;
+      return false;
     }
 
     report.checks.push({
@@ -235,10 +178,103 @@ export function createAssessmentSyncController({
     }
     save();
     render();
-    message(
-      "sync",
-      `Синхронизация из чата (${targetAsset.name}): запросов ${normalized.requests}, срабатываний ${normalized.findings.length}, новых находок ${added}.`
-    );
+    if (!quiet) {
+      message(
+        "sync",
+        `Синхронизация из чата (${targetAsset.name}): запросов ${normalized.requests}, срабатываний ${normalized.findings.length}, новых находок ${added}.`
+      );
+    }
+    return true;
+  };
+
+  let importChatInFlight = false;
+  const parseToolJson = (raw) => {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+    if (typeof raw !== "string" || !raw.trim().startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const toIsoTimestamp = (rawTs) => {
+    if (typeof rawTs === "string" && rawTs.trim()) return rawTs.trim();
+    if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+      const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
+      return new Date(ms).toISOString();
+    }
+    return undefined;
+  };
+  const importChatAssessments = async () => {
+    if (sseUnloading || importChatInFlight) return 0;
+    const btn = el("import-chat");
+    importChatInFlight = true;
+    if (btn) btn.disabled = true;
+    message("sync", "Загрузка проверок из истории чата…");
+    try {
+      const stateData = await requestJsonWithSessionError("/api/state", {
+        method: "GET",
+        credentials: "same-origin",
+        headers: buildAuthorizedHeaders({}, { includeCsrf: false }),
+      });
+      if (sseUnloading) return 0;
+      captureCsrfToken(stateData);
+      const msgs = Array.isArray(stateData?.messages) ? stateData.messages : [];
+      const callArgsById = new Map();
+      for (const m of msgs) {
+        if (!m || typeof m !== "object" || !Array.isArray(m.tool_calls)) continue;
+        for (const tc of m.tool_calls) {
+          const fn = tc?.function || tc;
+          if (fn?.name !== "assessment_run") continue;
+          const args = parseToolJson(fn?.arguments);
+          if (tc?.id && args) callArgsById.set(String(tc.id), args);
+        }
+      }
+      const existingCheckKeys = new Set(
+        (getReport().checks || []).map((c) => `${c?.at || ""}|${c?.summary || ""}`)
+      );
+      let importedCount = 0;
+      for (const m of msgs) {
+        if (!m || m.role !== "tool" || m.name !== "assessment_run") continue;
+        const resultObj = parseToolJson(m.content);
+        if (!resultObj || resultObj.cancelled === true || resultObj.status === "cancelled") continue;
+        const args = parseToolJson(m.arguments) || (m.tool_call_id ? callArgsById.get(String(m.tool_call_id)) : null) || {};
+        const merged = {
+          ...args,
+          ...resultObj,
+          source: "chat",
+          run_id: resultObj.run_id || m.tool_call_id || m.id || "",
+          ...(toIsoTimestamp(resultObj.timestamp || m.ts || m.timestamp)
+            ? { timestamp: toIsoTimestamp(resultObj.timestamp || m.ts || m.timestamp) }
+            : {}),
+        };
+        const preview = normalizeChatAssessmentEvent(merged);
+        if (!preview) continue;
+        const dedupKey = `${preview.at}|${preview.summary}`;
+        if (existingCheckKeys.has(dedupKey)) continue;
+        if (recordChatAssessment(merged, { quiet: true })) {
+          existingCheckKeys.add(dedupKey);
+          importedCount += 1;
+        }
+      }
+      message(
+        "sync",
+        importedCount > 0
+          ? `Импортировано проверок из чата: ${importedCount}.`
+          : "Новых проверок из чата в текущей истории не найдено."
+      );
+      return importedCount;
+    } catch (error) {
+      if (!sseUnloading) {
+        message("sync", error.message, true);
+        if (error?.status === 401 || error?.status === 403) handleAuthError(error.message);
+      }
+      return 0;
+    } finally {
+      importChatInFlight = false;
+      if (btn) btn.disabled = false;
+    }
   };
 
   const handleSyncEvent = (eventName, payload) => {
@@ -269,7 +305,44 @@ export function createAssessmentSyncController({
       }
       return;
     }
+    if (eventName === "assessment_progress") {
+      if (runId) {
+        const seq = Number(payload.state_seq);
+        if (Number.isFinite(seq) && seq > 0) {
+          const prevSeq = seenProgressSeqByRun.get(runId) || 0;
+          if (seq < prevSeq) return;
+          seenProgressSeqByRun.set(runId, seq);
+        }
+        const sig = [
+          Number(payload.completed) || 0,
+          Number(payload.total) || 0,
+          Number(payload.requests) || 0,
+          Number(payload.findings_count) || 0,
+          typeof payload.check === "string" ? payload.check : "",
+          typeof payload.check_status === "string" ? payload.check_status : "",
+        ].join("|");
+        if (seenProgressKeyByRun.get(runId) === sig) return;
+        if (seenProgressKeyByRun.size >= 500) {
+          seenProgressKeyByRun.clear();
+          seenProgressSeqByRun.clear();
+        }
+        seenProgressKeyByRun.set(runId, sig);
+      }
+      const progressSummary = formatAssessmentProgressText(payload, { includeMode: true });
+      onProgress?.({ ...payload, summary: progressSummary, finished: false });
+      if (payload.source === "chat") {
+        message("sync", `Чат выполняет проверку${urlLabel}: ${progressSummary || "выполняется…"}`);
+      } else if (!isBusy()) {
+        message("sync", `Другая вкладка выполняет проверку${urlLabel}: ${progressSummary || "выполняется…"}`);
+      }
+      return;
+    }
     if (eventName === "assessment_finished") {
+      if (runId) {
+        seenProgressKeyByRun.delete(runId);
+        seenProgressSeqByRun.delete(runId);
+      }
+      onProgress?.({ ...payload, finished: true });
       if (payload.source === "chat") {
         recordChatAssessment(payload);
       } else if (!isBusy()) {
@@ -284,13 +357,8 @@ export function createAssessmentSyncController({
     }
   };
 
-  const getAssessmentPollDelay = () =>
-    typeof document !== "undefined" && document.hidden
-      ? POLL_INTERVAL_HIDDEN_MS
-      : POLL_INTERVAL_VISIBLE_MS;
-
   const pollAssessmentOnce = async () => {
-    if (sseUnloading || authBannerVisible || pollInFlight) return;
+    if (sseUnloading || authBannerVisible || pollInFlight) return false;
     pollInFlight = true;
     try {
       const path =
@@ -303,19 +371,19 @@ export function createAssessmentSyncController({
         headers: buildApiHeaders({}, { includeAuth: true, includeCsrf: false }),
       });
       lastPollAt = Date.now();
-      if (sseUnloading || authBannerVisible) return;
+      if (sseUnloading || authBannerVisible) return false;
       if (res.status === 401 || res.status === 403) {
         const recovered = await tryRecoverTabToken();
-        if (sseUnloading) return;
+        if (sseUnloading) return false;
         if (recovered) {
           connectAssessmentSse({ forceHeaderAuth: isCookielessMode() });
         } else {
           handleAuthError();
         }
-        return;
+        return false;
       }
       const { data } = await readJsonResponse(res);
-      if (!res.ok || !data || typeof data !== "object") return;
+      if (!res.ok || !data || typeof data !== "object") return false;
       captureCsrfToken(data);
       const seq = Number(data.state_seq);
       if (Number.isFinite(seq) && seq > 0) {
@@ -324,249 +392,107 @@ export function createAssessmentSyncController({
       if (!data.unchanged && data.scope && typeof data.scope === "object" && el("scope-viewer")?.open) {
         renderScopeViewer(data.scope);
       }
+      return true;
     } catch (_) {
       lastPollAt = Date.now();
+      return false;
     } finally {
       pollInFlight = false;
     }
   };
 
-  const scheduleNextAssessmentPoll = (delayMs = getAssessmentPollDelay()) => {
-    if (pollTimer !== null) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
-    if (!pollActive || sseUnloading || authBannerVisible) return;
-    pollTimer = setTimeout(async () => {
-      pollTimer = null;
-      if (!pollActive || sseUnloading || authBannerVisible) return;
-      await pollAssessmentOnce();
-      if (pollActive && !sseUnloading && !authBannerVisible) {
-        scheduleNextAssessmentPoll(getAssessmentPollDelay());
+  const sseClient = createSseSyncClient({
+    path: "/api/events",
+    events: [
+      "snapshot",
+      "state",
+      "heartbeat",
+      "resync",
+      "assessment_started",
+      "assessment_progress",
+      "assessment_finished",
+      "scope",
+    ],
+    steadyRetryIntervalMs: 4000,
+    exhaustBackoffOnFallback: false,
+    shouldRun: () => !sseUnloading && !authBannerVisible,
+    getToken: getAuthToken,
+    isCookieless: isCookielessMode,
+    buildSseHeaders: () =>
+      buildApiHeaders({ Accept: "text/event-stream", "Cache-Control": "no-cache" }, { includeAuth: true, includeCsrf: false }),
+    pollOnce: pollAssessmentOnce,
+    isPollInFlight: () => pollInFlight,
+    shouldImmediateFallbackFetch: (checkStateNow) =>
+      Boolean(checkStateNow) || Date.now() - lastPollAt >= 800,
+    onBeforeConnectedEvent: ({ useFetchStream }) => {
+      if (!useFetchStream && isCookielessMode()) {
+        setCookielessMode(false);
       }
-    }, delayMs);
-  };
-
-  const startAssessmentPolling = ({ immediate = false } = {}) => {
-    if (sseUnloading || authBannerVisible) return;
-    const wasActive = pollActive;
-    pollActive = true;
-    if (immediate) {
-      if (pollTimer !== null) {
-        clearTimeout(pollTimer);
-        pollTimer = null;
-      }
-      void pollAssessmentOnce().then(() => {
-        if (pollActive && !sseUnloading && !authBannerVisible) {
-          scheduleNextAssessmentPoll(getAssessmentPollDelay());
-        }
-      });
-      return;
-    }
-    if (!wasActive || pollTimer === null) {
-      scheduleNextAssessmentPoll(getAssessmentPollDelay());
-    }
-  };
-
-  const scheduleSseReconnect = ({ forceHeaderAuth = false, fallbackImmediate = false } = {}) => {
-    if (sseUnloading || authBannerVisible || sseRetryTimer !== null) return;
-    const inBackoffExhausted = sseTransientRetries >= SSE_TRANSIENT_BACKOFF_MS.length;
-    const delay = inBackoffExhausted
-      ? 4000
-      : SSE_TRANSIENT_BACKOFF_MS[sseTransientRetries++];
-    if (inBackoffExhausted || fallbackImmediate) {
-      startAssessmentPolling({ immediate: fallbackImmediate || Date.now() - lastPollAt >= 800 });
-    }
-    sseRetryTimer = setTimeout(() => {
-      sseRetryTimer = null;
-      if (!sseUnloading && !authBannerVisible) {
-        connectAssessmentSse({ forceHeaderAuth: forceHeaderAuth || isCookielessMode() });
-      }
-    }, delay);
-  };
-
-  const resetHeartbeatWatchdog = (handle, useFetchAuth) => {
-    if (sseHeartbeatTimer !== null) {
-      clearTimeout(sseHeartbeatTimer);
-      sseHeartbeatTimer = null;
-    }
-    if (sseHandle !== handle || sseUnloading) return;
-    sseHeartbeatTimer = setTimeout(() => {
-      sseHeartbeatTimer = null;
-      if (sseHandle !== handle || sseUnloading) return;
-      closeAssessmentSse();
-      scheduleSseReconnect({
-        forceHeaderAuth: useFetchAuth || isCookielessMode(),
-        fallbackImmediate: true,
-      });
-    }, SSE_HEARTBEAT_TIMEOUT_MS);
-  };
-
-  const markAssessmentSseActivity = (handle, useFetchAuth) => {
-    if (sseHandle !== handle || sseUnloading) return;
-    sseConnected = true;
-    sseTransientRetries = 0;
-    attemptedTabRecovery = false;
-    stopAssessmentPolling();
-    if (sseWatchdogTimer !== null) {
-      clearTimeout(sseWatchdogTimer);
-      sseWatchdogTimer = null;
-    }
-    hideAuthBanner();
-    resetHeartbeatWatchdog(handle, useFetchAuth);
-  };
-
-  const connectAssessmentSse = ({ forceHeaderAuth = false } = {}) => {
-    if (sseUnloading) return;
-    closeAssessmentSse();
-    const token = getAuthToken();
-    const useFetchStream = Boolean(token && (forceHeaderAuth || isCookielessMode()));
-
-    if (useFetchStream) {
-      const abortCtrl = new AbortController();
-      const handle = {
-        close() {
-          abortCtrl.abort();
-        },
-      };
-      sseHandle = handle;
-      sseWatchdogTimer = setTimeout(() => {
-        sseWatchdogTimer = null;
-        if (sseHandle !== handle || sseConnected || sseUnloading) return;
-        closeAssessmentSse();
-        scheduleSseReconnect({ forceHeaderAuth: true, fallbackImmediate: true });
-      }, SSE_CONNECT_TIMEOUT_MS);
-      openFetchSseConnection({
-        path: "/api/events",
-        signal: abortCtrl.signal,
-        shouldContinue: () => sseHandle === handle && !sseUnloading && !abortCtrl.signal.aborted,
-        onOpen: () => markAssessmentSseActivity(handle, true),
-        onComment: () => markAssessmentSseActivity(handle, true),
-        onEvent: (eventName, rawData) => {
-          if (sseHandle !== handle) return;
-          markAssessmentSseActivity(handle, true);
-          if (eventName === "snapshot" || eventName === "state") {
-            try {
-              const parsed = JSON.parse(rawData);
-              captureCsrfToken(parsed);
-              const seq = Number(parsed?.state_seq);
-              if (Number.isFinite(seq) && seq > 0) lastPollStateSeq = seq;
-            } catch (_) {
-              /* ignore */
-            }
-            return;
-          }
-          if (eventName === "resync") {
-            void loadAssessmentCatalog();
-            if (el("scope-viewer")?.open) void loadScopeViewer({ quiet: true });
-            return;
-          }
-          if (eventName === "assessment_started" || eventName === "assessment_finished" || eventName === "scope") {
-            try {
-              handleSyncEvent(eventName, JSON.parse(rawData));
-            } catch (_) {
-              /* ignore */
-            }
-          }
-        },
-        onUnauthorized: async () => {
-          if (sseHandle !== handle || sseUnloading) return;
-          const recovered = await tryRecoverTabToken();
-          if (sseHandle !== handle || sseUnloading) return;
-          if (recovered) {
-            connectAssessmentSse({ forceHeaderAuth: true });
-          } else {
-            handleAuthError();
-          }
-        },
-        onFallback: () => {
-          if (sseHandle === handle) {
-            closeAssessmentSse();
-            scheduleSseReconnect({ forceHeaderAuth: true, fallbackImmediate: true });
-          }
-        },
-        onDisconnect: () => {
-          if (sseHandle === handle) {
-            closeAssessmentSse();
-            scheduleSseReconnect({ forceHeaderAuth: true });
-          }
-        },
-      });
-      return;
-    }
-
-    if (typeof EventSource !== "function") {
-      startAssessmentPolling({ immediate: true });
-      return;
-    }
-    const source = new EventSource("/api/events");
-    const handle = {
-      close() {
-        source.onerror = null;
-        source.close();
-      },
-    };
-    sseHandle = handle;
-    sseWatchdogTimer = setTimeout(() => {
-      sseWatchdogTimer = null;
-      if (sseHandle !== handle || sseConnected || sseUnloading) return;
-      closeAssessmentSse();
-      scheduleSseReconnect({ forceHeaderAuth: false, fallbackImmediate: true });
-    }, SSE_CONNECT_TIMEOUT_MS);
-    source.addEventListener("open", () => markAssessmentSseActivity(handle, false));
-    for (const evName of ["snapshot", "state"]) {
-      source.addEventListener(evName, (ev) => {
-        if (sseHandle !== handle) return;
-        markAssessmentSseActivity(handle, false);
+      attemptedTabRecovery = false;
+      hideAuthBanner();
+    },
+    onEvent: (eventName, rawData) => {
+      if (eventName === "snapshot" || eventName === "state") {
         try {
-          const parsed = JSON.parse(ev.data);
+          const parsed = JSON.parse(rawData);
           captureCsrfToken(parsed);
           const seq = Number(parsed?.state_seq);
           if (Number.isFinite(seq) && seq > 0) lastPollStateSeq = seq;
         } catch (_) {
           /* ignore */
         }
-      });
-    }
-    source.addEventListener("heartbeat", () => markAssessmentSseActivity(handle, false));
-    source.addEventListener("resync", () => {
-      if (sseHandle !== handle) return;
-      markAssessmentSseActivity(handle, false);
-      void loadAssessmentCatalog();
-      if (el("scope-viewer")?.open) void loadScopeViewer({ quiet: true });
-    });
-    for (const evName of ["assessment_started", "assessment_finished", "scope"]) {
-      source.addEventListener(evName, (ev) => {
-        if (sseHandle !== handle) return;
-        markAssessmentSseActivity(handle, false);
+        return;
+      }
+      if (eventName === "resync") {
+        void loadAssessmentCatalog();
+        if (el("scope-viewer")?.open) void loadScopeViewer({ quiet: true });
+        return;
+      }
+      if (
+        eventName === "assessment_started" ||
+        eventName === "assessment_progress" ||
+        eventName === "assessment_finished" ||
+        eventName === "scope"
+      ) {
         try {
-          handleSyncEvent(evName, JSON.parse(ev.data));
+          handleSyncEvent(eventName, JSON.parse(rawData));
         } catch (_) {
           /* ignore */
         }
-      });
-    }
-    source.onerror = async () => {
-      if (sseHandle !== handle || sseUnloading) return;
-      closeAssessmentSse();
-      const check = await verifyCookieRejection();
+      }
+    },
+    onUnauthorizedFetch: async () => {
+      const recovered = await tryRecoverTabToken();
       if (sseUnloading) return;
-      if (check.rejected) {
-        setCookielessMode(true);
-        const existing = getAuthToken();
-        const recovered = existing || (await tryRecoverTabToken());
-        if (sseUnloading) return;
-        if (recovered) {
-          if (existing) setMemoryAuthToken(existing, { persist: true });
+      if (recovered) {
+        connectAssessmentSse({ forceHeaderAuth: true });
+      } else {
+        handleAuthError();
+      }
+    },
+    onSourceErrorBeforeConnect: async () => {
+      const recovery = await recoverCookieRejectionAuth({
+        timeoutMs: 200,
+        recoverTabToken: tryRecoverTabToken,
+      });
+      if (sseUnloading) return true;
+      if (recovery.rejected) {
+        if (recovery.token) {
           connectAssessmentSse({ forceHeaderAuth: true });
         } else {
           handleAuthError();
         }
-        return;
+        return true;
       }
-      scheduleSseReconnect({ forceHeaderAuth: false });
-    };
-  };
+      return false;
+    },
+  });
+
+  resetSyncClient = () => sseClient.reset();
+
+  function connectAssessmentSse({ forceHeaderAuth = false } = {}) {
+    sseClient.connect({ forceHeaderAuth });
+  }
 
   el("reauth-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -613,8 +539,7 @@ export function createAssessmentSyncController({
 
   const onPageHide = () => {
     sseUnloading = true;
-    stopAssessmentPolling();
-    closeAssessmentSse();
+    sseClient.reset();
   };
   const onPageShow = (ev) => {
     if (ev?.persisted || sseUnloading) {
@@ -635,15 +560,16 @@ export function createAssessmentSyncController({
   const onVisibilityChange = () => {
     if (sseUnloading || authBannerVisible || typeof document === "undefined") return;
     if (document.hidden) {
-      if (pollActive) {
-        scheduleNextAssessmentPoll(POLL_INTERVAL_HIDDEN_MS);
+      if (sseClient.isPolling()) {
+        sseClient.scheduleNextPoll(sseClient.getPollIntervalMs());
       }
       return;
     }
-    if (pollActive) {
-      startAssessmentPolling({ immediate: Date.now() - lastPollAt >= 800 });
+    if (sseClient.isPolling()) {
+      sseClient.startPolling({ immediate: Date.now() - lastPollAt >= 800 });
     }
-    if (enableLiveSync && !sseHandle && !sseRetryTimer) {
+    if (enableLiveSync && !sseClient.hasActiveSource() && !sseUnloading && !authBannerVisible) {
+      sseClient.clearRetryTimer();
       connectAssessmentSse({ forceHeaderAuth: Boolean(getAuthToken() && isCookielessMode()) });
     }
   };
@@ -694,6 +620,7 @@ export function createAssessmentSyncController({
     cleanup,
     syncReady,
     handleAuthError,
+    importChatAssessments,
     isUnloading: () => sseUnloading,
   };
 }

@@ -36,6 +36,15 @@ profile qwen-browser flags=(attach_disconnected,mediate_deleted) {
   deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
   deny @{PROC}/sysrq-trigger rwklx,
   deny @{PROC}/kcore rwklx,
+  deny @{PROC}/kallsyms r,
+  deny @{PROC}/keys r,
+  deny @{PROC}/kmsg rwklx,
+  deny @{PROC}/iomem r,
+  deny @{PROC}/ioports r,
+  deny @{PROC}/slabinfo r,
+  deny @{PROC}/vmallocinfo r,
+  deny @{PROC}/pagetypeinfo r,
+  deny @{PROC}/timer_list r,
 
   deny mount,
 
@@ -47,6 +56,12 @@ profile qwen-browser flags=(attach_disconnected,mediate_deleted) {
   deny /sys/firmware/** rwklx,
   deny /sys/devices/virtual/powercap/** rwklx,
   deny /sys/kernel/security/** rwklx,
+  deny /sys/kernel/debug/** rwklx,
+  deny /sys/kernel/tracing/** rwklx,
+
+  deny /dev/mem rwklx,
+  deny /dev/kmem rwklx,
+  deny /dev/port rwklx,
 
   # Host (privileged) processes and dockerd may send signals to container processes.
   signal (receive) peer=unconfined,

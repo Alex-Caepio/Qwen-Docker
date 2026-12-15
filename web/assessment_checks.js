@@ -40,8 +40,30 @@ function parseJson(input, format) {
   }
 }
 
+function extractFinalHttpHeaderBlock(input) {
+  const normalized = input.trimStart();
+  const blocks = normalized.split(/\r?\n\r?\n/);
+  let idx = 0;
+  while (idx + 1 < blocks.length) {
+    const firstLine = blocks[idx].split(/\r?\n/, 1)[0];
+    const m = /^HTTP\/[1-3](?:\.\d)?[\t ]+([1-5]\d{2})(?:[\t ]+(.*))?$/i.exec(firstLine);
+    const nextFirstLine = blocks[idx + 1].split(/\r?\n/, 1)[0];
+    if (!m || !/^HTTP\/[1-3](?:\.\d)?[\t ]+[1-5]\d{2}(?:[\t ]|$)/i.test(nextFirstLine)) {
+      break;
+    }
+    const st = Number(m[1]);
+    const reason = String(m[2] || "");
+    if (st < 200 || (st === 200 && /\bconnection established\b/i.test(reason))) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  return blocks[idx] || "";
+}
+
 function checkHttp(input) {
-  const [head] = input.trimStart().split(/\r?\n\r?\n/, 1);
+  const head = extractFinalHttpHeaderBlock(input);
   const [statusLine, ...lines] = head.split(/\r?\n/);
   const match = /^HTTP\/[1-3](?:\.\d)?[\t ]+([1-5]\d{2})(?:[\t ]|$)/i.exec(statusLine);
   if (!match) {
@@ -83,6 +105,34 @@ function checkHttp(input) {
           { owasp_api: "API8:2023", cwe: "CWE-693" }
         )
       );
+    } else {
+      const unsafeTokens = [];
+      for (const policy of policies) {
+        for (const directive of String(policy || "").split(";")) {
+          const dirMatch = /^\s*(default-src|script-src|script-src-elem)\s+(.+)$/i.exec(directive);
+          if (!dirMatch) continue;
+          const dirName = dirMatch[1].toLowerCase();
+          const vals = dirMatch[2].trim().split(/\s+/);
+          for (const tok of vals) {
+            const lower = tok.toLowerCase();
+            if (lower === "'unsafe-inline'" || lower === "'unsafe-eval'" || lower === "*") {
+              unsafeTokens.push(`${dirName}: ${tok}`);
+            }
+          }
+        }
+      }
+      if (unsafeTokens.length) {
+        findings.push(
+          finding(
+            "http.csp-weak",
+            "medium",
+            "Ослабленная директива Content Security Policy",
+            `В CSP обнаружены небезопасные источники скриптов: ${[...new Set(unsafeTokens)].slice(0, 6).join(", ")}.`,
+            "Уберите 'unsafe-inline', 'unsafe-eval' и wildcard (*) из script-src/default-src; используйте nonce или строгие хэши.",
+            { owasp_api: "API8:2023", cwe: "CWE-693" }
+          )
+        );
+      }
     }
 
     const frameOptions = headers.get("x-frame-options") || [];
@@ -117,9 +167,78 @@ function checkHttp(input) {
     );
   }
 
+  const hstsValues = headers.get("strict-transport-security") || [];
+  if (!hstsValues.some((value) => /\bmax-age\s*=\s*[1-9]\d*/i.test(value))) {
+    findings.push(
+      finding(
+        "http.hsts",
+        "low",
+        "Отсутствует заголовок Strict-Transport-Security (HSTS)",
+        "В заголовках ответа нет Strict-Transport-Security с ненулевым max-age.",
+        "Для HTTPS-сервисов настройте Strict-Transport-Security (например, max-age=31536000; includeSubDomains).",
+        { owasp_api: "API8:2023", cwe: "CWE-319" }
+      )
+    );
+  }
+
+  const referrerValues = headers.get("referrer-policy") || [];
+  if (hasBody && contentType && !referrerValues.some(Boolean)) {
+    findings.push(
+      finding(
+        "http.referrer-policy",
+        "low",
+        "Отсутствует заголовок Referrer-Policy",
+        "В HTTP-ответе не указан заголовок Referrer-Policy для ограничения утечки URL/параметров.",
+        "Установите Referrer-Policy: strict-origin-when-cross-origin или no-referrer.",
+        { owasp_api: "API8:2023", cwe: "CWE-116" }
+      )
+    );
+  }
+
+  const acaoValues = headers.get("access-control-allow-origin") || [];
+  const acacValues = headers.get("access-control-allow-credentials") || [];
+  const hasWildcardAcao = acaoValues.some((v) => v.trim() === "*");
+  const hasNullAcao = acaoValues.some((v) => v.trim().toLowerCase() === "null");
+  const allowsCredentials = acacValues.some((v) => v.trim().toLowerCase() === "true");
+  if (hasWildcardAcao && allowsCredentials) {
+    findings.push(
+      finding(
+        "http.cors-wildcard-credentials",
+        "high",
+        "Опасный CORS: Access-Control-Allow-Origin: * с Allow-Credentials",
+        "Заголовок Access-Control-Allow-Origin: * сочетается с Access-Control-Allow-Credentials: true.",
+        "Не сочетайте wildcard (*) с учётными данными; задайте явный белый список доверенных Origin.",
+        { owasp_api: "API8:2023", cwe: "CWE-942" }
+      )
+    );
+  } else if (hasNullAcao) {
+    findings.push(
+      finding(
+        "http.cors-null-origin",
+        "medium",
+        "CORS разрешает небезопасный Origin: null",
+        "Заголовок Access-Control-Allow-Origin допускает значение null, что открывает доступ из sandboxed iframe и data: URI.",
+        "Исключите null из разрешённых Origin и используйте точный список доверенных доменов.",
+        { owasp_api: "API8:2023", cwe: "CWE-942" }
+      )
+    );
+  }
+
   const cookies = (headers.get("set-cookie") || []).map((value) => value.split(";").slice(1));
   const missingSecure = cookies.filter((attrs) => !attrs.some((attr) => /^secure$/i.test(attr.trim()))).length;
   const missingHttpOnly = cookies.filter((attrs) => !attrs.some((attr) => /^httponly$/i.test(attr.trim()))).length;
+  let missingSameSite = 0;
+  let unsafeSameSiteNone = 0;
+  for (const attrs of cookies) {
+    const trimmed = attrs.map((a) => a.trim());
+    const hasSecure = trimmed.some((a) => /^secure$/i.test(a));
+    const ssAttr = trimmed.find((a) => /^samesite\s*=/i.test(a));
+    if (!ssAttr) {
+      missingSameSite += 1;
+    } else if (/^samesite\s*=\s*none$/i.test(ssAttr) && !hasSecure) {
+      unsafeSameSiteNone += 1;
+    }
+  }
   if (missingSecure) {
     findings.push(
       finding(
@@ -141,6 +260,18 @@ function checkHttp(input) {
         `Строк Set-Cookie без флага HttpOnly: ${missingHttpOnly} из ${cookies.length}.`,
         "Установите HttpOnly для сессионных cookie и других cookie, которым не нужен доступ из JavaScript.",
         { owasp_api: "API8:2023", cwe: "CWE-1004" }
+      )
+    );
+  }
+  if (unsafeSameSiteNone || missingSameSite) {
+    findings.push(
+      finding(
+        "http.cookie-samesite",
+        unsafeSameSiteNone ? "medium" : "low",
+        "Cookie без корректного атрибута SameSite",
+        `Строк Set-Cookie с проблемой SameSite: отсутствует=${missingSameSite}, SameSite=None без Secure=${unsafeSameSiteNone} (из ${cookies.length}).`,
+        "Укажите SameSite=Lax или SameSite=Strict (а для SameSite=None обязательно добавьте Secure).",
+        { owasp_api: "API8:2023", cwe: "CWE-1275" }
       )
     );
   }
@@ -191,7 +322,9 @@ function checkDocker(input) {
       host.CapAdd.some(
         (capability) =>
           typeof capability === "string" &&
-          /^(?:CAP_)?(?:ALL|SYS_ADMIN|SYS_MODULE|SYS_PTRACE|NET_ADMIN)$/i.test(capability)
+          /^(?:CAP_)?(?:ALL|SYS_ADMIN|SYS_MODULE|SYS_PTRACE|SYS_RAWIO|SYS_CHROOT|DAC_OVERRIDE|DAC_READ_SEARCH|NET_ADMIN|BPF|PERFMON)$/i.test(
+            capability.trim()
+          )
       )
     ) {
       findings.push(
@@ -205,10 +338,10 @@ function checkDocker(input) {
         )
       );
     }
+    const secOpts = Array.isArray(host.SecurityOpt) ? host.SecurityOpt : [];
     if (
-      Array.isArray(host.SecurityOpt) &&
-      host.SecurityOpt.some(
-        (option) => typeof option === "string" && /^(?:apparmor|seccomp)[=:]unconfined$/i.test(option)
+      secOpts.some(
+        (option) => typeof option === "string" && /^(?:apparmor|seccomp)[=:]unconfined$/i.test(option.trim())
       )
     ) {
       findings.push(
@@ -223,21 +356,48 @@ function checkDocker(input) {
       );
     }
     if (
-      Array.isArray(mounts) &&
-      mounts.some(
-        (mount) =>
-          isObject(mount) &&
-          [mount.Source, mount.Destination].some(
-            (path) => typeof path === "string" && /(?:^|\/)docker\.sock$/.test(path)
-          )
+      !secOpts.some(
+        (option) =>
+          typeof option === "string" &&
+          /^no-new-privileges(?:[:=](?:true|1))?$/i.test(option.trim())
       )
     ) {
+      findings.push(
+        finding(
+          "docker.no-new-privileges",
+          "low",
+          "Не задан флаг no-new-privileges",
+          `${prefix} В HostConfig.SecurityOpt отсутствует запрет повышения привилегий (no-new-privileges).`,
+          "Добавьте --security-opt no-new-privileges:true для блокировки эскалации через setuid/setgid и capabilities файлов.",
+          { cwe: "CWE-250" }
+        )
+      );
+    }
+    const binds = Array.isArray(host.Binds) ? host.Binds : [];
+    const hasSocketMount =
+      (Array.isArray(mounts) &&
+        mounts.some(
+          (mount) =>
+            isObject(mount) &&
+            [mount.Source, mount.Destination].some(
+              (path) => typeof path === "string" && /(?:^|\/)docker\.sock$/.test(path.trim())
+            )
+        )) ||
+      binds.some(
+        (bind) =>
+          typeof bind === "string" &&
+          bind
+            .split(":")
+            .slice(0, 2)
+            .some((part) => /(?:^|\/)docker\.sock$/.test(part.trim()))
+      );
+    if (hasSocketMount) {
       findings.push(
         finding(
           "docker.daemon-socket",
           "high",
           "Возможно монтирование сокета Docker",
-          `${prefix} В Mounts обнаружен путь, оканчивающийся на docker.sock.`,
+          `${prefix} В Mounts или HostConfig.Binds обнаружен путь, оканчивающийся на docker.sock.`,
           "Проверьте назначение пути и уберите прямой доступ к сокету Docker из контейнеров, которым он не нужен.",
           { cwe: "CWE-732" }
         )
@@ -255,13 +415,18 @@ function checkDocker(input) {
         )
       );
     }
-    if (typeof config.User === "string" && (config.User === "" || /^(?:root|0+)(?::.*)?$/.test(config.User))) {
+    const rawUser = config.User;
+    const isMissingOrRootUser =
+      rawUser === undefined ||
+      rawUser === null ||
+      (typeof rawUser === "string" && (rawUser.trim() === "" || /^(?:root|0+)(?::.*)?$/i.test(rawUser.trim())));
+    if (isMissingOrRootUser) {
       findings.push(
         finding(
           "docker.root-user",
           "medium",
           "Контейнер настроен на запуск от root",
-          `${prefix} Config.User пуст или явно указывает root / UID 0.`,
+          `${prefix} Config.User отсутствует, пуст или явно указывает root / UID 0.`,
           "Задайте выделенного непривилегированного пользователя в образе или конфигурации запуска.",
           { cwe: "CWE-250" }
         )
@@ -335,13 +500,83 @@ function checkDependencies(input) {
   return findings;
 }
 
+function stripPythonCommentsPreserveLines(input) {
+  let out = "";
+  let quote = "";
+  let triple = false;
+  let escapeNext = false;
+  let inComment = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inComment) {
+      if (ch === "\n") {
+        inComment = false;
+        out += "\n";
+      } else {
+        out += ch === "\r" ? "\r" : " ";
+      }
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (escapeNext) {
+        escapeNext = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escapeNext = true;
+        continue;
+      }
+      if (triple) {
+        if (input.slice(i, i + 3) === quote.repeat(3)) {
+          out += quote + quote;
+          i += 2;
+          quote = "";
+          triple = false;
+        }
+      } else if (ch === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (input.slice(i, i + 3) === ch.repeat(3)) {
+        quote = ch;
+        triple = true;
+        out += ch.repeat(3);
+        i += 2;
+      } else {
+        quote = ch;
+        triple = false;
+        out += ch;
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function lineNumberAtOffset(text, offset) {
+  let line = 1;
+  for (let i = 0; i < offset; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
 function checkSource(input) {
   const rules = [
     {
       id: "source.python.debug",
       severity: "medium",
       cwe: "CWE-489",
-      pattern: /\b(?:app|application)\.run\s*\([^#\n)]*\bdebug\s*=\s*True\b/,
+      pattern: /\b(?:app|application)\.run\s*\([^)]{0,2000}\bdebug\s*=\s*True\b/g,
       title: "Возможен запуск Python-приложения с включённым debug",
       recommendation: "Проверьте контекст запуска и отключите отладчик для развёрнутых экземпляров.",
     },
@@ -349,7 +584,7 @@ function checkSource(input) {
       id: "source.python.tls-verification",
       severity: "medium",
       cwe: "CWE-295",
-      pattern: /\b(?:verify\s*=\s*False|ssl\._create_unverified_context\s*\()/,
+      pattern: /\b(?:verify\s*=\s*False|ssl\._create_unverified_context\s*\()/g,
       title: "Возможное отключение проверки TLS-сертификатов",
       recommendation: "Проверьте вызов и настройте доверие к нужному CA с включённой проверкой сертификата.",
     },
@@ -357,21 +592,51 @@ function checkSource(input) {
       id: "source.python.bind-all-interfaces",
       severity: "info",
       cwe: "CWE-1327",
-      pattern: /\b(?:app|application)\.run\s*\([^#\n)]*\bhost\s*=\s*(['"])0\.0\.0\.0\1/,
+      pattern: /\b(?:app|application)\.run\s*\([^)]{0,2000}\bhost\s*=\s*(['"])0\.0\.0\.0\1/g,
       title: "Приложение может слушать все IPv4-интерфейсы",
       recommendation: "Проверьте, какие интерфейсы нужны для развёрнувания, и ограничьте доступ настройками сети.",
     },
+    {
+      id: "source.python.subprocess-shell",
+      severity: "medium",
+      cwe: "CWE-78",
+      pattern: /\bsubprocess\.(?:run|Popen|call|check_call|check_output)\s*\([^)]{0,2000}\bshell\s*=\s*True\b/g,
+      title: "Запуск подпроцесса с shell=True",
+      recommendation: "Передавайте список аргументов с shell=False для исключения командной инъекции.",
+    },
+    {
+      id: "source.python.unsafe-yaml",
+      severity: "high",
+      cwe: "CWE-502",
+      pattern: /\byaml\.load\s*\((?![^)]{0,2000}\bLoader\s*=\s*(?:yaml\.)?C?SafeLoader\b)[^)]{0,2000}\)/g,
+      title: "Небезопасная десериализация YAML через yaml.load",
+      recommendation: "Используйте yaml.safe_load(...) или явно укажите Loader=yaml.SafeLoader.",
+    },
+    {
+      id: "source.python.unsafe-eval-pickle",
+      severity: "medium",
+      cwe: "CWE-502",
+      pattern: /\b(?:(?:pickle|cPickle)\.(?:loads|load)|eval|exec)\s*\(/g,
+      title: "Вызов eval/exec или небезопасной десериализации pickle",
+      recommendation: "Избегайте eval/exec и pickle для ненадёжных данных; используйте ast.literal_eval или JSON.",
+    },
   ];
-  const lines = input.split(/\r?\n/);
+  const cleaned = stripPythonCommentsPreserveLines(input);
   return rules.flatMap(({ id, severity, cwe, pattern, title, recommendation }) => {
+    pattern.lastIndex = 0;
     let total = 0;
     const sample = [];
-    lines.forEach((line, index) => {
-      if (!line.trimStart().startsWith("#") && pattern.test(line)) {
-        total += 1;
-        if (sample.length < 10) sample.push(index + 1);
+    const seenLines = new Set();
+    let match;
+    while ((match = pattern.exec(cleaned)) !== null) {
+      total += 1;
+      const lineNo = lineNumberAtOffset(cleaned, match.index);
+      if (!seenLines.has(lineNo) && sample.length < 10) {
+        seenLines.add(lineNo);
+        sample.push(lineNo);
       }
-    });
+      if (match.index === pattern.lastIndex) pattern.lastIndex += 1;
+    }
     if (!total) return [];
     return [
       finding(

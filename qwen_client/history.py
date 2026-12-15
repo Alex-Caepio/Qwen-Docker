@@ -10,6 +10,8 @@ import re
 from qwen_common import DEFAULT_CLOUD_MAX_TOKENS, decode_utf8_bounded
 from qwen_client.config import HISTORY_COMPACT_PREFIX
 
+HISTORY_RECAP_PREFIX = "[сводка предыдущих шагов]\n"
+
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_LEADING_THINK_RE = re.compile(
     r"^\s*<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL
@@ -45,6 +47,30 @@ def _truncate_utf8_chars(text: str, max_bytes: int) -> str:
     if len(raw) <= max_bytes:
         return text
     return decode_utf8_bounded(raw[:max_bytes], truncated=True)
+
+
+def _truncate_utf8_head_tail(text: str, max_bytes: int) -> str:
+    """Truncate text keeping 60% head and 40% tail UTF-8 bytes without splitting multi-byte chars."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    sep = "\n...\n"
+    sep_bytes = len(sep.encode("utf-8"))
+    if max_bytes <= sep_bytes + 48:
+        return _truncate_utf8_chars(text, max_bytes)
+    avail = max_bytes - sep_bytes
+    head_budget = int(avail * 0.6)
+    tail_budget = avail - head_budget
+    head_text = decode_utf8_bounded(raw[:head_budget], truncated=True)
+    tail_raw = raw[-tail_budget:] if tail_budget > 0 else b""
+    start = 0
+    while start < len(tail_raw) and start < 3 and (tail_raw[start] & 0xC0) == 0x80:
+        start += 1
+    tail_text = decode_utf8_bounded(tail_raw[start:], truncated=False)
+    combined = f"{head_text}{sep}{tail_text}"
+    if _utf8_len(combined) > max_bytes:
+        return _truncate_utf8_chars(combined, max_bytes)
+    return combined
 
 
 def _count_text_chars(text: str) -> tuple[int, int]:
@@ -116,6 +142,48 @@ def _normalize_token_scale(token_scale: float | None) -> float:
     return min(5.0, val)
 
 
+DEFAULT_CLOUD_TOKEN_CEILING = 131072
+
+_MODEL_CTX_SUFFIX_RE = re.compile(
+    r"(?:^|[-_/:@])(\d+)\s*(k|m)(?=$|[-_/:@])",
+    re.IGNORECASE,
+)
+_KNOWN_MODEL_CONTEXT_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"gemini-(?:1\.5|2(?:\.\d+)?|3(?:\.\d+)?)(?:$|[.-])"), 1_000_000),
+    (re.compile(r"gpt-4\.1(?:$|[.-])"), 1_000_000),
+    (re.compile(r"qwen-long(?:$|[.-])"), 1_000_000),
+    (
+        re.compile(r"claude-(?:3(?:[.-]|$)|4(?:[.-]|$)|sonnet-4|opus-4|haiku-4)"),
+        200_000,
+    ),
+    (re.compile(r"(?:^|[^a-z0-9])(?:o1|o3|o4|gpt-5)(?:$|[.-])"), 200_000),
+    (re.compile(r"gpt-4\.5(?:$|[.-])"), 128_000),
+    (re.compile(r"gpt-4(?:o|-turbo)(?:$|[.-])"), 128_000),
+    (re.compile(r"gpt-3\.5-turbo(?:$|[.-])"), 16_384),
+    (re.compile(r"gpt-4(?=$|-\d{4}(?:$|[-_]))"), 8_192),
+)
+
+
+def infer_model_context_limit(model_name: str | None) -> int | None:
+    """Infer context window size in tokens from explicit model name tags or known model families."""
+    raw = str(model_name or "").strip().lower()
+    if not raw:
+        return None
+    suffix_matches = list(_MODEL_CTX_SUFFIX_RE.finditer(raw))
+    for match in reversed(suffix_matches):
+        num = int(match.group(1))
+        unit = match.group(2).lower()
+        if unit == "m" and 1 <= num <= 16:
+            return num * 1_000_000
+        if unit == "k" and 2 <= num <= 4096:
+            return num * 1024 if (num & (num - 1)) == 0 else num * 1000
+    tail = raw.rsplit("/", 1)[-1]
+    for pattern, limit in _KNOWN_MODEL_CONTEXT_RULES:
+        if pattern.search(tail) or pattern.search(raw):
+            return limit
+    return None
+
+
 def _effective_limits(
     history_limit: int,
     *,
@@ -123,12 +191,24 @@ def _effective_limits(
     token_limit: int | None = None,
     max_tokens: int | None = None,
     token_scale: float = 1.0,
+    model_name: str | None = None,
+    model_context_limit: int | None = None,
 ) -> tuple[int, int]:
-    """Return (effective_byte_limit, effective_token_limit) accounting for tool schemas, max_tokens, and calibration."""
+    """Return (effective_byte_limit, effective_token_limit) accounting for tool schemas, max_tokens, model context, and calibration."""
     tools_bytes = _estimate_tools_bytes(tools)
     tools_tokens = _estimate_tools_tokens(tools)
     raw_limit = int(history_limit)
     scale = _normalize_token_scale(token_scale)
+
+    resolved_context: int | None = None
+    if (
+        isinstance(model_context_limit, int)
+        and not isinstance(model_context_limit, bool)
+        and model_context_limit >= 256
+    ):
+        resolved_context = int(model_context_limit)
+    elif model_name:
+        resolved_context = infer_model_context_limit(model_name)
 
     if raw_limit >= 100000:
         effective_byte_limit = max(1024, raw_limit - tools_bytes)
@@ -136,10 +216,21 @@ def _effective_limits(
         cloud_window = max(120000, raw_limit // 2)
         cloud_token_cap = max(4096, cloud_window - out_reserve - tools_tokens)
         default_cloud_tok = max(1024, (effective_byte_limit * 9) // 10)
-        token_ceiling = max(105000, raw_limit // 3)
+        token_ceiling = min(DEFAULT_CLOUD_TOKEN_CEILING, max(105000, raw_limit // 3))
         if token_limit is not None:
             scaled_limit = max(64, int(int(token_limit) / scale)) if scale > 1.0 else int(token_limit)
             effective_token_limit = max(64, scaled_limit - tools_tokens)
+        elif resolved_context is not None:
+            eff_out = (
+                min(out_reserve, max(0, resolved_context - 512))
+                if max_tokens is not None
+                else min(out_reserve, max(0, resolved_context // 2))
+            )
+            context_prompt_cap = max(512, resolved_context - eff_out - tools_tokens)
+            base_token_limit = min(context_prompt_cap, default_cloud_tok)
+            effective_token_limit = (
+                max(64, int(base_token_limit / scale)) if scale > 1.0 else base_token_limit
+            )
         else:
             base_token_limit = min(token_ceiling, cloud_token_cap, default_cloud_tok)
             effective_token_limit = (
@@ -159,6 +250,10 @@ def _effective_limits(
             512,
             (effective_byte_limit * 9) // 10 - extra_tools_tokens - out_reserve,
         )
+        if resolved_context is not None:
+            eff_out = min(out_reserve, max(0, resolved_context - 512))
+            context_prompt_cap = max(512, resolved_context - eff_out - tools_tokens)
+            base_token_limit = min(base_token_limit, context_prompt_cap)
         effective_token_limit = (
             max(64, int(base_token_limit / scale)) if scale > 1.0 else base_token_limit
         )
@@ -248,7 +343,11 @@ def _shrink_message_content(
     if cur_bytes <= min_bytes:
         return False
     raw = content[len(HISTORY_COMPACT_PREFIX) :] if already else content
-    compacted = HISTORY_COMPACT_PREFIX + _truncate_utf8_chars(raw, keep_bytes)
+    if msg.get("role") in ("tool", "assistant") and keep_bytes >= 120:
+        truncated_body = _truncate_utf8_head_tail(raw, keep_bytes)
+    else:
+        truncated_body = _truncate_utf8_chars(raw, keep_bytes)
+    compacted = HISTORY_COMPACT_PREFIX + truncated_body
     if _utf8_len(compacted) >= cur_bytes:
         return False
     msg["content"] = compacted
@@ -373,6 +472,163 @@ def _progressive_shrink_index(
     return changed
 
 
+def _compact_one_line(text: str, max_chars: int = 96) -> str:
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max(0, max_chars - 1)] + "…"
+
+
+def _extract_dropped_recap_lines(dropped_msgs: list) -> list[str]:
+    """Build concise deduplicated recap bullets from Stage 5 evicted messages."""
+    prior_lines: list[str] = []
+    goals: list[str] = []
+    tools_used: list[str] = []
+    findings: list[str] = []
+    conclusions: list[str] = []
+
+    for msg in dropped_msgs:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        raw_content = msg.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        if content.startswith(HISTORY_RECAP_PREFIX):
+            for ln in content[len(HISTORY_RECAP_PREFIX) :].splitlines():
+                cleaned = ln.strip()
+                if cleaned:
+                    prior_lines.append(cleaned)
+            continue
+        if role == "user":
+            if content in (
+                "Принято.",
+                "Продолжай с учётом сводки.",
+                "Продолжай с места остановки, не повторяя уже написанное.",
+            ):
+                continue
+            snippet = _compact_one_line(content, 88)
+            if snippet:
+                goals.append(snippet)
+        elif role == "assistant":
+            if content == "Принято.":
+                continue
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                tname = str(fn.get("name") or "").strip()
+                if not tname:
+                    continue
+                args = fn.get("arguments")
+                arg_obj = None
+                if isinstance(args, dict):
+                    arg_obj = args
+                elif isinstance(args, str) and args.strip().startswith("{"):
+                    try:
+                        parsed = json.loads(args)
+                        if isinstance(parsed, dict):
+                            arg_obj = parsed
+                    except ValueError:
+                        arg_obj = None
+                detail = ""
+                if isinstance(arg_obj, dict):
+                    if isinstance(arg_obj.get("url"), str) and arg_obj["url"]:
+                        detail = arg_obj["url"]
+                    elif isinstance(arg_obj.get("command"), str) and arg_obj["command"]:
+                        detail = arg_obj["command"]
+                    elif isinstance(arg_obj.get("mode"), str) and arg_obj["mode"]:
+                        detail = arg_obj["mode"]
+                label = (
+                    f"{tname}({_compact_one_line(detail, 56)})"
+                    if detail
+                    else tname
+                )
+                tools_used.append(label)
+            stripped = content.lstrip()
+            if stripped.startswith(HISTORY_COMPACT_PREFIX):
+                stripped = stripped[len(HISTORY_COMPACT_PREFIX) :]
+            lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+            if lines:
+                conclusions.append(_compact_one_line(lines[-1], 96))
+        elif role == "tool":
+            stripped = content.lstrip()
+            if stripped.startswith(HISTORY_COMPACT_PREFIX):
+                stripped = stripped[len(HISTORY_COMPACT_PREFIX) :]
+            if stripped.startswith("{"):
+                try:
+                    obj = json.loads(stripped)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict):
+                    raw_findings = obj.get("findings")
+                    if isinstance(raw_findings, list):
+                        for item in raw_findings[:4]:
+                            if isinstance(item, dict) and isinstance(item.get("title"), str):
+                                findings.append(_compact_one_line(item["title"], 84))
+                    if isinstance(obj.get("error"), str) and obj["error"].strip():
+                        findings.append(f"err: {_compact_one_line(obj['error'], 72)}")
+
+    ordered: list[str] = list(dict.fromkeys(prior_lines))
+    uniq_goals = list(dict.fromkeys(goals))
+    if uniq_goals:
+        ordered.append("Цели: " + "; ".join(uniq_goals[-3:]))
+    uniq_tools = list(dict.fromkeys(tools_used))
+    if uniq_tools:
+        ordered.append("Вызовы: " + ", ".join(uniq_tools[-6:]))
+    uniq_findings = list(dict.fromkeys(findings))
+    if uniq_findings:
+        ordered.append("Находки: " + "; ".join(uniq_findings[-4:]))
+    uniq_concl = list(dict.fromkeys(conclusions))
+    if uniq_concl:
+        ordered.append("Итоги: " + "; ".join(uniq_concl[-2:]))
+    return ordered[:10]
+
+
+def _fit_stage5_recap_pair(
+    h: list,
+    tracker: _IncrementalHistoryBudget,
+    *,
+    lines: list[str],
+    insert_idx: int,
+    pair_roles: tuple[str, str],
+    ack_text: str,
+    effective_limit: int,
+    effective_token_limit: int,
+) -> None:
+    """Insert a compact, alternating-role recap pair only when budget slack safely fits it."""
+    if not lines:
+        return
+    slack_bytes = effective_limit - tracker.total_bytes
+    if slack_bytes < 260:
+        return
+    max_recap_bytes = min(1400, max(160, slack_bytes // 2))
+    raw_recap = HISTORY_RECAP_PREFIX + "\n".join(lines)
+    recap_text = _truncate_utf8_chars(raw_recap, max_recap_bytes)
+    if len(recap_text) <= len(HISTORY_RECAP_PREFIX):
+        return
+    r1, r2 = pair_roles
+    pair = [
+        {"role": r1, "content": recap_text},
+        {"role": r2, "content": ack_text},
+    ]
+    cand = list(h)
+    cand[insert_idx:insert_idx] = pair
+    if not _history_over_budget(cand, effective_limit, effective_token_limit):
+        h[insert_idx:insert_idx] = pair
+        return
+    # Retry once with tighter recap cap (180B) if token budget was tight.
+    tighter = _truncate_utf8_chars(raw_recap, 220)
+    if len(tighter) <= len(HISTORY_RECAP_PREFIX):
+        return
+    pair[0]["content"] = tighter
+    cand2 = list(h)
+    cand2[insert_idx:insert_idx] = pair
+    if not _history_over_budget(cand2, effective_limit, effective_token_limit):
+        h[insert_idx:insert_idx] = pair
+
+
 def _compact_history_if_needed(
     h,
     history_limit: int,
@@ -381,6 +637,9 @@ def _compact_history_if_needed(
     token_limit: int | None = None,
     max_tokens: int | None = None,
     token_scale: float = 1.0,
+    allow_recap: bool = True,
+    model_name: str | None = None,
+    model_context_limit: int | None = None,
 ):
     """Compact older messages oldest-first when history exceeds byte or token budget."""
     if not h:
@@ -392,6 +651,8 @@ def _compact_history_if_needed(
         token_limit=token_limit,
         max_tokens=max_tokens,
         token_scale=token_scale,
+        model_name=model_name,
+        model_context_limit=model_context_limit,
     )
     tracker = _IncrementalHistoryBudget(h)
 
@@ -469,6 +730,8 @@ def _compact_history_if_needed(
                     return h
 
     # Stage 5: drop oldest complete conversation turns after h[0] while preserving valid roles.
+    dropped_msgs: list = []
+    stage5_branch: str = ""
     while len(h) > 2 and tracker.over_budget(effective_limit, effective_token_limit):
         last_user_idx = _find_last_user_idx(h)
 
@@ -478,6 +741,8 @@ def _compact_history_if_needed(
                 if isinstance(h[idx], dict) and h[idx].get("role") == "user":
                     next_user_idx = idx
                     break
+            dropped_msgs.extend(h[1:next_user_idx])
+            stage5_branch = "turns"
             del h[1:next_user_idx]
             tracker.delete_slice(1, next_user_idx)
             continue
@@ -492,10 +757,38 @@ def _compact_history_if_needed(
             while cut < len(h) and isinstance(h[cut], dict) and h[cut].get("role") == "tool":
                 cut += 1
             if cut < len(h):
+                dropped_msgs.extend(h[2:cut])
+                if not stage5_branch:
+                    stage5_branch = "steps"
                 del h[2:cut]
                 tracker.delete_slice(2, cut)
                 continue
         break
+
+    if allow_recap and dropped_msgs and not tracker.over_budget(effective_limit, effective_token_limit):
+        recap_lines = _extract_dropped_recap_lines(dropped_msgs)
+        if stage5_branch == "turns":
+            _fit_stage5_recap_pair(
+                h,
+                tracker,
+                lines=recap_lines,
+                insert_idx=1,
+                pair_roles=("user", "assistant"),
+                ack_text="Принято.",
+                effective_limit=effective_limit,
+                effective_token_limit=effective_token_limit,
+            )
+        elif stage5_branch == "steps" and len(h) >= 3:
+            _fit_stage5_recap_pair(
+                h,
+                tracker,
+                lines=recap_lines,
+                insert_idx=2,
+                pair_roles=("assistant", "user"),
+                ack_text="Продолжай с учётом сводки.",
+                effective_limit=effective_limit,
+                effective_token_limit=effective_token_limit,
+            )
 
     # Single-turn deadlock recovery: preserve [assistant(tool_calls) -> tool] pairing and h[1] until last resort.
     if tracker.over_budget(effective_limit, effective_token_limit):
@@ -643,6 +936,7 @@ def _format_openai_messages(messages) -> list[dict]:
 
 
 __all__ = [
+    "DEFAULT_CLOUD_TOKEN_CEILING",
     "_compact_history_if_needed",
     "_effective_limits",
     "_estimate_tokens",
@@ -651,4 +945,5 @@ __all__ = [
     "_history_bytes",
     "_strip_think_blocks",
     "ensure_valid_history_tail",
+    "infer_model_context_limit",
 ]

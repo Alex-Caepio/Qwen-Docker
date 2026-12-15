@@ -59,7 +59,7 @@ export const LLM_PROVIDER_META = {
   },
 };
 
-export const VALID_SECURITY_MODES = ["auto", "apparmor", "unconfined", "seccomp"];
+const VALID_SECURITY_MODES = ["auto", "apparmor", "unconfined", "seccomp"];
 
 export function normalizeProvider(value) {
   const p = String(value || "").trim().toLowerCase();

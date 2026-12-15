@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 from pathlib import Path
 import re
 
@@ -49,6 +50,7 @@ WS_TICKET_TTL_SECONDS = 30.0
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 MAX_OPENAPI_SPEC_BYTES = 512 * 1024
+MAX_SCAN_INGEST_BYTES = 512 * 1024
 DEFAULT_CHAT_ASSESSMENT_RPM = 12
 CHAT_ASSESSMENT_WINDOW_SECONDS = 60.0
 
@@ -60,7 +62,7 @@ SHELL_WATCH_FILES = (
     "start",
 )
 
-CLIENT_WATCH_FILES = (
+_STATIC_CLIENT_WATCH_FILES = (
     "Dockerfile",
     "requirements-shell.txt",
     "requirements.txt",
@@ -69,29 +71,84 @@ CLIENT_WATCH_FILES = (
     "start",
     "package.json",
     "package-lock.json",
-    "qwen_client/__init__.py",
-    "qwen_client/app.py",
-    "qwen_client/approval.py",
-    "qwen_client/assessment_bounds.py",
-    "qwen_client/assessment_public.py",
-    "qwen_client/assessment_tools.py",
-    "qwen_client/browser_proxy.py",
-    "qwen_client/config.py",
-    "qwen_client/history.py",
-    "qwen_client/http_transport.py",
-    "qwen_client/loop_guard.py",
-    "qwen_client/mcp_tools.py",
-    "qwen_client/providers.py",
-    "qwen_client/raw_http_guard.py",
-    "qwen_client/redaction.py",
-    "qwen_client/rpc.py",
-    "qwen_client/rpc_protocol.py",
-    "qwen_client/scope_policy.py",
-    "qwen_client/ssrf_guard.py",
-    "qwen_client/tool_guardrails.py",
 )
 
+
+_WATCH_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _discover_client_watch_files(base_dir: Path = BASE_DIR) -> tuple[str, ...]:
+    """Build client watch file list, dynamically discovering qwen_client source files."""
+    entries = list(_STATIC_CLIENT_WATCH_FILES)
+    client_dir = base_dir / "qwen_client"
+    if client_dir.is_dir():
+        discovered = []
+        for fpath in client_dir.rglob("*"):
+            if (
+                "__pycache__" in fpath.parts
+                or fpath.suffix in (".pyc", ".pyo", ".pyd")
+                or not fpath.is_file()
+            ):
+                continue
+            rel = fpath.relative_to(base_dir).as_posix()
+            if rel not in entries:
+                discovered.append(rel)
+        entries.extend(sorted(discovered))
+    return tuple(entries)
+
+
+CLIENT_WATCH_FILES = _discover_client_watch_files()
+
 WATCH_FILES = tuple(dict.fromkeys((*SHELL_WATCH_FILES, *CLIENT_WATCH_FILES)))
+
+
+def discover_watch_files_for_target(
+    base_dir: Path, target: str | None = None
+) -> tuple[str, ...]:
+    """Return ordered relative watch paths matching qwen-ui for shell, client, or single image."""
+    if target == "shell":
+        return SHELL_WATCH_FILES
+    if target == "client":
+        return _discover_client_watch_files(base_dir)
+    return tuple(dict.fromkeys((*SHELL_WATCH_FILES, *_discover_client_watch_files(base_dir))))
+
+
+def normalize_watch_sha256(raw: object) -> str:
+    """Normalize a 64-hex SHA-256 label value, returning empty string if invalid."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().lower()
+    return cleaned if _WATCH_SHA256_RE.fullmatch(cleaned) else ""
+
+
+def _sha256_file_hex(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_watch_sha256(
+    base_dir: Path, watch_files: tuple[str, ...] | list[str]
+) -> str:
+    """Compute deterministic manifest SHA-256 matching qwen-ui:compute_watch_sha256()."""
+    manifest_lines: list[str] = []
+    for rel in watch_files:
+        fpath = base_dir / rel
+        if not fpath.is_file():
+            continue
+        try:
+            digest = _sha256_file_hex(fpath)
+        except OSError:
+            continue
+        manifest_lines.append(f"{digest} {rel}\n")
+    if not manifest_lines:
+        return hashlib.sha256(b"\n").hexdigest()
+    return hashlib.sha256("".join(manifest_lines).encode("utf-8")).hexdigest()
 
 COMMON_DOCKER_FLAGS = (
     "--init",
@@ -136,11 +193,11 @@ LOGIN_RESOURCE_FLAGS = (
 
 VALID_SECURITY_MODES = ("auto", "apparmor", "unconfined", "seccomp")
 VALID_CLIENT_NETWORKS = ("bridge", "host")
+# Security flags such as bypass_permissions are intentionally excluded so they never auto-restore.
 SAFE_PERSISTED_FLAG_KEYS: tuple[str, ...] = (
     "network",
     "login",
     "security",
-    "bypass_permissions",
     "require_apparmor",
     "host_network",
     "local_llm_uds",
@@ -348,6 +405,14 @@ RULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "api.openapi-exposed": ("API9:2023", "CWE-200"),
     "api.openapi-drift": ("API9:2023", "CWE-1059"),
     "api.undocumented-fields": ("API3:2023", "CWE-200"),
+}
+EXTRA_RULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "active.hsts": ("API8:2023", "CWE-319"),
+    "active.cookie-flags": ("API8:2023", "CWE-614"),
+    "active.referrer-policy": ("API8:2023", "CWE-116"),
+    "scanner.nuclei": ("API8:2023", "CWE-200"),
+    "scanner.ffuf": ("API9:2023", "CWE-538"),
+    "scanner.httpx": ("API9:2023", "CWE-200"),
 }
 SCENARIO_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "headers": ("API8:2023", "CWE-693"),

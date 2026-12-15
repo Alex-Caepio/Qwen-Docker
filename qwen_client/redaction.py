@@ -12,6 +12,7 @@ import urllib.parse
 import httpx
 
 from qwen_common import (
+    _CUSTOM_HEADER_WORD_RE,
     _SENSITIVE_HEADER_NAMES,
     _SENSITIVE_QUERY_KEYS,
     SECRET_HEADER_WORDS as _SECRET_HEADER_WORDS,
@@ -27,9 +28,9 @@ from qwen_client.config import _sanitize_text
 
 _SENSITIVE_HEADER_LOWER = _SENSITIVE_HEADER_NAMES
 _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS = frozenset(
-    {"url", "request_method", "parameter_location", "content_type", "body", "raw_request"}
+    {"url", "request_method", "parameter_location", "content_type", "body", "json_body", "raw_request"}
 )
-_CUSTOM_HEADER_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_AUTH_SCHEME_VALUE_RE = re.compile(r"^\s*(Bearer|Basic|Token|ApiKey|Api-Key)\s+\S", re.IGNORECASE)
 _SECRET_COOKIE_WORDS = frozenset(
     _SECRET_HEADER_WORDS | {"sid", "sess", "sessid", "jsessionid", "phpsessid"}
 )
@@ -341,12 +342,81 @@ def collect_url_secrets(out: list[str], url_val: object) -> None:
         collect_query_secrets(out, parsed.query)
 
 
+def collect_body_secrets(
+    out: list[str], body: object, *, _depth: int = 0
+) -> None:
+    """Recursively collect credentials and tokens from JSON, dict/list, or form-encoded bodies."""
+    if _depth > 8 or body is None:
+        return
+    if isinstance(body, dict):
+        for k, v in body.items():
+            key_str = str(k) if isinstance(k, str) else ""
+            kl = key_str.strip().lower()
+            if key_str and _is_secret_field_key(key_str):
+                if kl == "cookie":
+                    collect_cookie_value_secrets(out, v)
+                elif kl in ("authorization", "auth"):
+                    collect_auth_value_secrets(out, v)
+                elif isinstance(v, str) and _should_extract_bare_secret(
+                    v, min_len=4, allow_alpha_word=True
+                ):
+                    out.append(v.strip())
+            if isinstance(v, (dict, list, tuple)):
+                collect_body_secrets(out, v, _depth=_depth + 1)
+        return
+    if isinstance(body, (list, tuple)):
+        for item in body:
+            if isinstance(item, (dict, list, tuple, str)):
+                collect_body_secrets(out, item, _depth=_depth + 1)
+        return
+    if not isinstance(body, str):
+        return
+    cleaned = body.strip()
+    if not cleaned:
+        return
+    if cleaned[0] in ("{", "["):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, (dict, list)):
+                collect_body_secrets(out, parsed, _depth=_depth + 1)
+                return
+        except ValueError:
+            pass
+    if "=" in cleaned and "\n" not in cleaned and "<" not in cleaned[:32]:
+        for k, v in urllib.parse.parse_qsl(cleaned, keep_blank_values=False):
+            if _is_secret_field_key(k) and _should_extract_bare_secret(
+                v, min_len=4, allow_alpha_word=True
+            ):
+                out.append(v.strip())
+
+
+def _is_secret_field_key(raw_key: str) -> bool:
+    """Return True if a dict/body field name indicates credentials, tokens, passwords, or secrets."""
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        return False
+    low = raw_key.strip().lower()
+    if is_secret_query_param(raw_key) or is_secret_header_name(raw_key):
+        return True
+    return any(tok in low for tok in ("password", "passwd", "secret", "private_key", "privatekey"))
+
+
+def _mask_secret_field_scalar(raw_val: str, scrubbed: str) -> str:
+    """Mask non-empty scalar string under a sensitive dict key while preserving auth scheme prefix."""
+    cleaned = raw_val.strip()
+    if not cleaned or cleaned in ("***", "[REDACTED]") or scrubbed != raw_val:
+        return scrubbed
+    m_auth = _AUTH_SCHEME_VALUE_RE.match(raw_val)
+    if m_auth:
+        return f"{m_auth.group(1)} ***"
+    return "***"
+
+
 def collect_raw_request_secrets(out: list[str], raw_http: object) -> None:
-    """Collect sensitive headers and request-line query secrets from a raw HTTP request."""
+    """Collect sensitive headers, request-line query secrets, and body credentials from raw_request."""
     parsed_raw = parse_raw_http_head(raw_http, allow_leading_empty_lines=True)
     if parsed_raw is None:
         return
-    _req_line, _method, target, headers, _body = parsed_raw
+    _req_line, _method, target, headers, body = parsed_raw
     if target:
         try:
             q_str = urllib.parse.urlsplit(target).query
@@ -362,6 +432,8 @@ def collect_raw_request_secrets(out: list[str], raw_http: object) -> None:
             collect_cookie_value_secrets(out, hdr_val)
         else:
             collect_auth_value_secrets(out, hdr_val)
+    if body:
+        collect_body_secrets(out, body)
 
 
 def collect_custom_header_secrets(out: list[str], hdrs: object) -> None:
@@ -396,6 +468,8 @@ def extract_assessment_secrets(raw_args) -> tuple[str, ...]:
     collect_cookie_value_secrets(found, args.get("cookie"))
     collect_raw_request_secrets(found, args.get("raw_request"))
     collect_custom_header_secrets(found, args.get("custom_headers"))
+    collect_body_secrets(found, args.get("body"))
+    collect_body_secrets(found, args.get("json_body"))
     for acct_key in ("owner", "other"):
         acct = args.get(acct_key)
         if not isinstance(acct, dict):
@@ -409,6 +483,8 @@ def extract_assessment_secrets(raw_args) -> tuple[str, ...]:
                 collect_raw_request_secrets(found, val)
             elif key == "custom_headers":
                 collect_custom_header_secrets(found, val)
+            elif key in ("body", "json_body"):
+                collect_body_secrets(found, val)
             elif key == "url":
                 collect_url_secrets(found, val)
             elif key not in _ASSESSMENT_NON_SECRET_ACCOUNT_KEYS and isinstance(val, str):
@@ -422,6 +498,8 @@ def extract_assessment_secrets(raw_args) -> tuple[str, ...]:
         collect_raw_request_secrets(found, setup.get("raw_request"))
         collect_custom_header_secrets(found, setup.get("custom_headers"))
         collect_custom_header_secrets(found, setup.get("headers"))
+        collect_body_secrets(found, setup.get("body"))
+        collect_body_secrets(found, setup.get("json_body"))
         collect_url_secrets(found, setup.get("url"))
     for url_key in ("url", "readback_url", "other_url", "openapi_url"):
         collect_url_secrets(found, args.get(url_key))
@@ -453,23 +531,27 @@ def build_redaction_secrets(extra_secrets=()) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
-def redact_arg_value(val, secrets: tuple[str, ...]):
-    """Recursively redact secrets and URL credentials in tool argument payloads for logs/RPC."""
+def redact_arg_value(val, secrets: tuple[str, ...], *, _key_hint: str = ""):
+    """Recursively redact secrets, key-contextual scalar fields, and URL credentials in tool arguments."""
     if isinstance(val, str):
-        return redact_secret(val, extra_secrets=secrets)
+        scrubbed = redact_secret(val, extra_secrets=secrets)
+        if _key_hint and _is_secret_field_key(_key_hint):
+            return _mask_secret_field_scalar(val, scrubbed)
+        return scrubbed
     if isinstance(val, dict):
         out: dict = {}
         for k, v in val.items():
+            key_hint = str(k) if isinstance(k, str) else ""
             if k == "_raw":
                 raw_val = redact_secret(str(v or ""), extra_secrets=secrets)
                 out[k] = _sanitize_text(raw_val)[:200]
             else:
-                out[k] = redact_arg_value(v, secrets)
+                out[k] = redact_arg_value(v, secrets, _key_hint=key_hint)
         return out
     if isinstance(val, list):
-        return [redact_arg_value(item, secrets) for item in val]
+        return [redact_arg_value(item, secrets, _key_hint=_key_hint) for item in val]
     if isinstance(val, tuple):
-        return [redact_arg_value(item, secrets) for item in val]
+        return [redact_arg_value(item, secrets, _key_hint=_key_hint) for item in val]
     return val
 
 
@@ -521,6 +603,7 @@ __all__ = [
     "_tool_start_args",
     "build_redaction_secrets",
     "collect_auth_value_secrets",
+    "collect_body_secrets",
     "collect_cookie_value_secrets",
     "collect_custom_header_secrets",
     "collect_query_secrets",

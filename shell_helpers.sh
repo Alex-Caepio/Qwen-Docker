@@ -150,6 +150,6 @@ qwen_print_apparmor_load_hint() {
     elif [[ "$restrict_userns" -eq 0 && -f "$script_dir/qwen-browser-aa3.apparmor" ]]; then
         echo "Для AppArmor 3.x выполните: sudo apparmor_parser -r -W \"$script_dir/qwen-browser-aa3.apparmor\"" >&2
     else
-        echo "Примечание: qwen-browser.apparmor требует AppArmor 4.0+ (abi/4.0 отсутствует на этом хосте)." >&2
+        echo "Примечание: qwen-browser.apparmor требует AppArmor 4.0+ (abi/4.0 отсутствует; userns ограничен без AppArmor 4)." >&2
     fi
 }

@@ -7,7 +7,7 @@ import uuid
 
 from . import chat_usage
 from .chat_history import HistoryError
-from .constants import MAX_SAVED_SESSIONS, now_utc_iso
+from .constants import MAX_SAVED_SESSIONS, VALID_PROVIDERS, now_utc_iso, validate_model_name
 from .session_store import build_session_summary, clean_single_line, validate_session_id
 from .sqlite_history import PinLimitReached, SQLiteHistory
 
@@ -27,8 +27,8 @@ class ChatSettings:
             current = chat_usage.summarize(ctrl._messages, flags)
             model = chat_usage.model_key(flags)
         history = ctrl._history
-        sqlite = isinstance(history, SQLiteHistory)
-        others, settings = history.usage(sid) if isinstance(history, SQLiteHistory) else ([], {})
+        sqlite = ctrl.is_sqlite_history()
+        others, settings = history.usage(sid) if sqlite and history is not None else ([], {})
         result = chat_usage.report(current, others, settings, now_utc_iso()[:10])
         try:
             storage_bytes = history.path.stat().st_size if sqlite and history is not None else None
@@ -40,12 +40,21 @@ class ChatSettings:
 
     def set_rates(self, body: dict) -> tuple[int, dict]:
         ctrl = self._controller
-        if not isinstance(ctrl._history, SQLiteHistory):
+        if not ctrl.is_sqlite_history():
             return 409, {"error": "Для тарифов требуется SQLite"}
-        with ctrl._lock:
-            model = chat_usage.model_key(ctrl._session["flags"])
-        if model != body.get("model"):
-            return 409, {"error": "Модель изменилась. Откройте настройки заново."}
+        raw_model = body.get("model")
+        if not isinstance(raw_model, str) or "/" not in raw_model or len(raw_model) > 256:
+            return 400, {"error": "Укажите корректный ключ модели (provider/model)."}
+        provider, model_part = raw_model.split("/", 1)
+        model_clean = model_part.strip()
+        if (
+            provider not in VALID_PROVIDERS
+            or not model_clean
+            or model_clean != model_part
+            or not validate_model_name(model_clean)
+        ):
+            return 400, {"error": "Укажите корректный ключ модели (provider/model)."}
+        model = f"{provider}/{model_clean}"
         try:
             ctrl._history.save_rates(model, chat_usage.validate_rates(body))
             return 200, self.usage_report()
@@ -56,7 +65,7 @@ class ChatSettings:
 
     def set_retention(self, days: object) -> tuple[int, dict]:
         ctrl = self._controller
-        if not isinstance(ctrl._history, SQLiteHistory):
+        if not ctrl.is_sqlite_history():
             return 409, {"error": "Для срока хранения требуется SQLite"}
         if type(days) is not int or days not in (0, 7, 30, 90, 365):
             return 400, {"error": "Некорректный срок хранения"}
@@ -67,18 +76,10 @@ class ChatSettings:
                     active_sid = ctrl._active_session_id
                 removed = ctrl._history.set_retention(days, active_sid)
                 post_rev = ctrl._history.revision()
+            ctrl.apply_session_cache_update(
+                pre_rev=pre_rev, post_rev=post_rev, pruned=removed
+            )
             with ctrl._lock:
-                rev_synced = ctrl._history_revision == pre_rev
-                for sid in removed:
-                    ctrl._sessions_cache.pop(sid, None)
-                    ctrl._labels.pop(sid, None)
-                if rev_synced:
-                    ctrl._history_revision = post_rev
-            if not rev_synced:
-                ctrl._sync_sessions_cache_from_disk()
-            with ctrl._lock:
-                ctrl._state_seq += 1
-                ctrl._emit_domain_unlocked("sessions")
                 return 200, {"ok": True, "removed": len(removed), "sessions": ctrl._build_sessions_snapshot_unlocked()}
         except HistoryError as exc:
             return 500, {"error": str(exc)}
@@ -87,7 +88,7 @@ class ChatSettings:
         ctrl = self._controller
         if confirm is not True:
             return 400, {"error": "Подтвердите удаление истории"}
-        if not isinstance(ctrl._history, SQLiteHistory):
+        if not ctrl.is_sqlite_history():
             return 409, {"error": "Очистка базы доступна только для SQLite"}
         with ctrl._lifecycle_lock, ctrl._persist_lock, ctrl._lock:
             if ctrl._session["status"] != "stopped" or ctrl._pending_approval:
@@ -96,25 +97,21 @@ class ChatSettings:
                 ctrl._history.clear_history()
             except HistoryError as exc:
                 return 500, {"error": str(exc)}
-            ctrl._history_revision = ctrl._history.revision()
-            ctrl._reset_active_session_unlocked()
-            ctrl._sessions_cache.clear()
-            ctrl._labels.clear()
-            ctrl._pending_deletes.clear()
-            ctrl._pending_archives.clear()
-            ctrl._logs.clear()
-            ctrl._dirty = False
-            ctrl._session["save_status"] = "idle"
-            ctrl._state_seq += 1
-            ctrl._emit_domain_unlocked("state")
-            return 200, {"ok": True, "state": ctrl._snapshot_unlocked()}
+            vacuum_warn = getattr(ctrl._history, "last_vacuum_warning", None)
+            snap = ctrl.reset_cleared_history(
+                new_rev=ctrl._history.revision(), warning=vacuum_warn
+            )
+            res_payload: dict = {"ok": True, "state": snap}
+            if vacuum_warn:
+                res_payload["warning"] = vacuum_warn
+            return 200, res_payload
 
     def search_sessions(self, query: object, *, include_snippets: object = False) -> tuple[int, dict]:
         ctrl = self._controller
         if not isinstance(query, str) or not query.strip() or len(query) > 256:
             return 400, {"error": "Укажите строку поиска от 1 до 256 символов"}
         want_snippets = bool(include_snippets)
-        if not isinstance(ctrl._history, SQLiteHistory):
+        if not ctrl.is_sqlite_history():
             return 200, ({"ids": [], "snippets": {}} if want_snippets else {"ids": []})
         cleaned = query.strip()
         try:
@@ -129,7 +126,7 @@ class ChatSettings:
 
     def organize_session(self, body: dict) -> tuple[int, dict]:
         ctrl = self._controller
-        if not isinstance(ctrl._history, SQLiteHistory):
+        if not ctrl.is_sqlite_history():
             return 409, {"error": "Для организации диалогов требуется SQLite"}
         sid = validate_session_id(body.get("id"))
         fields = {key: value for key, value in body.items() if key != "id"}
@@ -153,22 +150,16 @@ class ChatSettings:
             except HistoryError as exc:
                 return 500, {"error": str(exc)}
             post_rev = ctrl._history.revision()
+        ctrl.apply_session_cache_update(
+            pre_rev=pre_rev, post_rev=post_rev, label_update=(sid, fields)
+        )
         with ctrl._lock:
-            rev_synced = ctrl._history_revision == pre_rev
-            ctrl._labels.setdefault(sid, {}).update(fields)
-            if rev_synced:
-                ctrl._history_revision = post_rev
-        if not rev_synced:
-            ctrl._sync_sessions_cache_from_disk()
-        with ctrl._lock:
-            ctrl._state_seq += 1
-            ctrl._emit_domain_unlocked("sessions")
             return 200, {"ok": True, "sessions": ctrl._build_sessions_snapshot_unlocked()}
 
     def branch_text(self, body: dict) -> tuple[int, dict]:
         """Save an edited transcript as a separate local chat, without sending a prompt."""
         ctrl = self._controller
-        if not isinstance(ctrl._history, SQLiteHistory):
+        if not ctrl.is_sqlite_history():
             return 409, {"error": "Для копирования диалога требуется SQLite"}
         text = body.get("text")
         index = body.get("index")
@@ -209,15 +200,11 @@ class ChatSettings:
             except HistoryError as exc:
                 return 500, {"error": str(exc)}
             post_rev = ctrl._history.revision()
+        ctrl.apply_session_cache_update(
+            pre_rev=pre_rev,
+            post_rev=post_rev,
+            upsert_summary=(sid, summary),
+            default_labels=(sid, {"pinned": False, "archived": False, "folder": "", "tags": ""}),
+        )
         with ctrl._lock:
-            rev_synced = ctrl._history_revision == pre_rev
-            if rev_synced:
-                ctrl._sessions_cache[sid] = summary
-                ctrl._labels.setdefault(sid, {"pinned": False, "archived": False, "folder": "", "tags": ""})
-                ctrl._history_revision = post_rev
-        if not rev_synced:
-            ctrl._sync_sessions_cache_from_disk()
-        with ctrl._lock:
-            ctrl._state_seq += 1
-            ctrl._emit_domain_unlocked("sessions")
             return 200, {"ok": True, "id": sid, "sessions": ctrl._build_sessions_snapshot_unlocked()}

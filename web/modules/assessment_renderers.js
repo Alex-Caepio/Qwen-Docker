@@ -5,16 +5,17 @@ import {
   SEVERITY_BADGES,
   SOURCES,
   STATUSES,
-  buildDiagnosticsDetailItems,
-  formatComparisonRowCells,
-  formatComparisonSummary,
-  formatDiagnosticsSummary,
-  formatSpecSummaryDetailItems,
+  filterAssessmentFindings,
+  formatComparisonDetailsSpec,
+  formatDiagnosticsDetailsSpec,
+  formatOutcomeSummaryEntry,
+  formatSpecDetailsSpec,
   formatSpecSummaryText,
-  getAssessmentResultStatusMeta,
   getRetestScenario,
   parseScopeSections,
+  sanitizeComparison,
   sanitizeFindingTag,
+  sanitizeSpecSummary,
 } from "./assessment_helpers.js";
 
 /**
@@ -45,7 +46,7 @@ export function appendClassificationTags(container, { owaspApi = "", cwe = "" } 
  * @param {object} [opts]
  * @returns {HTMLDetailsElement|null}
  */
-export function createDefinitionGridElement(
+function createDefinitionGridElement(
   items,
   { detailsClass = "assessment-diag-details", summaryText = "Детали" } = {}
 ) {
@@ -74,13 +75,12 @@ export function createDefinitionGridElement(
  * @param {object} [opts]
  * @returns {HTMLDetailsElement|null}
  */
-export function createDiagnosticsDetailsElement(diag, { detailsClass = "assessment-diag-details" } = {}) {
-  const items = buildDiagnosticsDetailItems(diag);
-  if (!items.length) return null;
-  const summaryText = formatDiagnosticsSummary(diag);
-  return createDefinitionGridElement(items, {
+function createDiagnosticsDetailsElement(diag, { detailsClass = "assessment-diag-details" } = {}) {
+  const spec = formatDiagnosticsDetailsSpec(diag);
+  if (!spec) return null;
+  return createDefinitionGridElement(spec.items, {
     detailsClass,
-    summaryText: summaryText ? `Диагностика: ${summaryText}` : "Диагностика",
+    summaryText: spec.summaryText,
   });
 }
 
@@ -90,7 +90,7 @@ export function createDiagnosticsDetailsElement(diag, { detailsClass = "assessme
  * @param {object} [opts]
  * @returns {HTMLDetailsElement|null}
  */
-export function createComparisonDetailsElement(
+function createComparisonDetailsElement(
   comparison,
   {
     detailsClass = "assessment-diag-details",
@@ -98,26 +98,26 @@ export function createComparisonDetailsElement(
     tableClass = "assessment-cmp-table",
   } = {}
 ) {
-  if (!Array.isArray(comparison) || comparison.length === 0) return null;
+  const spec = formatComparisonDetailsSpec(comparison);
+  if (!spec) return null;
   const details = document.createElement("details");
   details.className = detailsClass;
   const sumEl = document.createElement("summary");
-  sumEl.textContent = `Таблица сравнения ответов (${comparison.length})`;
+  sumEl.textContent = spec.tableTitle;
   const wrap = document.createElement("div");
   if (wrapClass) wrap.className = wrapClass;
   const table = document.createElement("table");
   if (tableClass) table.className = tableClass;
   const thead = document.createElement("thead");
   const headTr = document.createElement("tr");
-  for (const label of ["Роль", "Метод", "URL", "HTTP", "Байт", "SHA-256"]) {
+  for (const label of spec.headers) {
     const th = document.createElement("th");
     th.textContent = label;
     headTr.append(th);
   }
   thead.append(headTr);
   const tbody = document.createElement("tbody");
-  comparison.forEach((entry, idx) => {
-    const cells = formatComparisonRowCells(entry, idx);
+  for (const cells of spec.rows) {
     const tr = document.createElement("tr");
     const roleTd = document.createElement("td");
     roleTd.textContent = cells.role;
@@ -139,7 +139,7 @@ export function createComparisonDetailsElement(
     if (cells.shaFull) shaTd.title = cells.shaFull;
     tr.append(roleTd, methodTd, urlTd, statusTd, bytesTd, shaTd);
     tbody.append(tr);
-  });
+  }
   table.append(thead, tbody);
   wrap.append(table);
   details.append(sumEl, wrap);
@@ -152,13 +152,145 @@ export function createComparisonDetailsElement(
  * @param {object} [opts]
  * @returns {HTMLDetailsElement|null}
  */
-export function createSpecDetailsElement(specSummary, { detailsClass = "assessment-diag-details" } = {}) {
-  const extraRows = formatSpecSummaryDetailItems(specSummary);
-  if (!extraRows.length) return null;
-  return createDefinitionGridElement(extraRows, {
+function createSpecDetailsElement(specSummary, { detailsClass = "assessment-diag-details" } = {}) {
+  const spec = formatSpecDetailsSpec(specSummary);
+  if (!spec || !spec.items.length) return null;
+  return createDefinitionGridElement(spec.items, {
     detailsClass,
-    summaryText: "Детали OpenAPI",
+    summaryText: spec.detailsTitle,
   });
+}
+
+/**
+ * Append shared comparison headline and collapsible details table into a target container.
+ * @param {Element} container
+ * @param {unknown} rawComparison
+ * @param {object} [opts]
+ * @returns {boolean}
+ */
+export function appendComparisonSummaryBlock(
+  container,
+  rawComparison,
+  {
+    summaryTag = "div",
+    summaryClass = "assessment-outcome-detail",
+    summaryPrefix = "Сводка сравнения: ",
+    summaryOpts = { includeMethod: false, roleFallbackPrefix: "Запись", roleSeparator: " " },
+    detailsClass = "assessment-diag-details",
+    wrapClass = "assessment-cmp-wrap",
+    tableClass = "assessment-cmp-table",
+  } = {}
+) {
+  const safeCmp = sanitizeComparison(rawComparison);
+  const spec = formatComparisonDetailsSpec(safeCmp, summaryOpts);
+  if (!spec) return false;
+  if (spec.summaryHeadline) {
+    const summaryEl = document.createElement(summaryTag);
+    summaryEl.className = summaryClass;
+    summaryEl.textContent = `${summaryPrefix}${spec.summaryHeadline}`;
+    container.append(summaryEl);
+  }
+  const details = createComparisonDetailsElement(safeCmp, {
+    detailsClass,
+    wrapClass,
+    tableClass,
+  });
+  if (details) container.append(details);
+  return true;
+}
+
+/**
+ * Append shared OpenAPI spec_summary headline and collapsible schema details into a container.
+ * @param {Element} container
+ * @param {unknown} rawSpecSummary
+ * @param {object} [opts]
+ * @returns {boolean}
+ */
+export function appendSpecSummaryBlock(
+  container,
+  rawSpecSummary,
+  {
+    summaryTag = "div",
+    summaryClass = "assessment-outcome-detail",
+    prefix = "OpenAPI: ",
+    hideUnknownCount = false,
+    detailsClass = "assessment-diag-details",
+  } = {}
+) {
+  const safeSpec = sanitizeSpecSummary(rawSpecSummary);
+  if (!safeSpec) return false;
+  const specEl = document.createElement(summaryTag);
+  specEl.className = summaryClass;
+  if (prefix === "OpenAPI: " && !hideUnknownCount) {
+    specEl.textContent = formatSpecSummaryText(safeSpec);
+  } else {
+    const title = safeSpec.title ? String(safeSpec.title) : "OpenAPI";
+    const ver = safeSpec.api_version ? ` v${safeSpec.api_version}` : "";
+    const hasCount = Number.isFinite(Number(safeSpec.endpoint_count));
+    const countSuffix = hasCount
+      ? ` · endpoints: ${Number(safeSpec.endpoint_count)}`
+      : hideUnknownCount
+        ? ""
+        : " · endpoints: —";
+    specEl.textContent = `${prefix}${title}${ver}${countSuffix}`;
+  }
+  container.append(specEl);
+  const details = createSpecDetailsElement(safeSpec, { detailsClass });
+  if (details) container.append(details);
+  return true;
+}
+
+/**
+ * Render an outcomes table (Проверка / Статус / Детали) shared by chat tool cards.
+ * @param {Array} results
+ * @param {object} [opts]
+ * @returns {HTMLDivElement|null}
+ */
+export function createAssessmentOutcomesTableElement(
+  results,
+  { detailsClass = "approval-json-details", wrapClass = "md-table-wrap" } = {}
+) {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const tableWrap = document.createElement("div");
+  tableWrap.className = wrapClass;
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["Проверка", "Статус", "Детали"]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody = document.createElement("tbody");
+  for (const item of results) {
+    if (!item || typeof item !== "object") continue;
+    const entry = formatOutcomeSummaryEntry(item);
+    const tr = document.createElement("tr");
+    const nameTd = document.createElement("td");
+    nameTd.textContent = entry.scenarioLabel;
+
+    const statusTd = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = `badge ${entry.statusMeta.badgeCls}`;
+    badge.textContent = entry.statusMeta.label;
+    statusTd.append(badge);
+    appendClassificationTags(statusTd, { owaspApi: entry.owaspApi, cwe: entry.cwe });
+
+    const detailTd = document.createElement("td");
+    const detailSpan = document.createElement("span");
+    detailSpan.textContent = entry.detail;
+    detailTd.append(detailSpan);
+
+    const diagDetails = createDiagnosticsDetailsElement(entry.diagnostics, { detailsClass });
+    if (diagDetails) detailTd.append(diagDetails);
+
+    tr.append(nameTd, statusTd, detailTd);
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  tableWrap.append(table);
+  return tableWrap;
 }
 
 /**
@@ -167,7 +299,7 @@ export function createSpecDetailsElement(specSummary, { detailsClass = "assessme
  * @param {unknown} value
  * @returns {string}
  */
-export function formatAssessmentTimestamp(dateFormat, value) {
+function formatAssessmentTimestamp(dateFormat, value) {
   if (typeof value !== "string" && typeof value !== "number") return "—";
   const dt = new Date(value);
   if (Number.isNaN(dt.getTime())) {
@@ -183,32 +315,32 @@ export function formatAssessmentTimestamp(dateFormat, value) {
  * @returns {HTMLLIElement}
  */
 export function buildOutcomeRowElement(result) {
+  const entry = formatOutcomeSummaryEntry(result);
   const item = document.createElement("li");
   item.className = "assessment-outcome-item";
   const head = document.createElement("div");
   head.className = "assessment-outcome-head";
 
   const scenarioSpan = document.createElement("span");
-  scenarioSpan.textContent = `${ACTIVE_SCENARIOS[result.scenario] || result.scenario}: `;
-  const statusMeta = getAssessmentResultStatusMeta(result.status);
+  scenarioSpan.textContent = `${entry.scenarioLabel === "—" ? "" : entry.scenarioLabel}: `;
   const statusBadge = document.createElement("span");
-  statusBadge.className = `badge ${statusMeta.badgeCls}`;
-  statusBadge.textContent = statusMeta.label;
+  statusBadge.className = `badge ${entry.statusMeta.badgeCls}`;
+  statusBadge.textContent = entry.statusMeta.label;
   head.append(scenarioSpan, statusBadge);
 
-  if (result.detail) {
+  if (entry.detail) {
     const detailSpan = document.createElement("span");
     detailSpan.className = "assessment-outcome-detail";
-    detailSpan.textContent = ` · ${result.detail}`;
+    detailSpan.textContent = ` · ${entry.detail}`;
     head.append(detailSpan);
   }
   appendClassificationTags(head, {
-    owaspApi: result.diagnostics?.owasp_api,
-    cwe: result.diagnostics?.cwe,
+    owaspApi: entry.owaspApi,
+    cwe: entry.cwe,
   });
   item.append(head);
 
-  const diagEl = createDiagnosticsDetailsElement(result.diagnostics);
+  const diagEl = createDiagnosticsDetailsElement(entry.diagnostics);
   if (diagEl) item.append(diagEl);
   return item;
 }
@@ -221,17 +353,7 @@ export function buildOutcomeRowElement(result) {
 export function buildComparisonRowElement(comparison) {
   const cmpRow = document.createElement("li");
   cmpRow.className = "assessment-outcome-item";
-  const summaryEl = document.createElement("div");
-  summaryEl.className = "assessment-outcome-detail";
-  summaryEl.textContent = `Сводка сравнения: ${formatComparisonSummary(comparison, {
-    includeMethod: false,
-    roleFallbackPrefix: "Запись",
-    roleSeparator: " ",
-  })}`;
-  cmpRow.append(summaryEl);
-
-  const details = createComparisonDetailsElement(comparison);
-  if (details) cmpRow.append(details);
+  appendComparisonSummaryBlock(cmpRow, comparison);
   return cmpRow;
 }
 
@@ -243,13 +365,7 @@ export function buildComparisonRowElement(comparison) {
 export function buildSpecSummaryElement(specSummary) {
   const specRow = document.createElement("li");
   specRow.className = "assessment-outcome-item";
-  const summaryEl = document.createElement("div");
-  summaryEl.className = "assessment-outcome-detail";
-  summaryEl.textContent = formatSpecSummaryText(specSummary);
-  specRow.append(summaryEl);
-
-  const details = createSpecDetailsElement(specSummary);
-  if (details) specRow.append(details);
+  appendSpecSummaryBlock(specRow, specSummary);
   return specRow;
 }
 
@@ -347,7 +463,7 @@ export function syncApiCheckCheckboxesFromCatalog(el, catalog) {
  * @param {object} ctx
  * @returns {HTMLLIElement}
  */
-export function buildFindingRowElement(
+function buildFindingRowElement(
   finding,
   {
     index = 0,
@@ -448,14 +564,15 @@ export function renderAssessmentReportView({
   const owaspFilterEl = el("owasp-filter");
   const sourceFilterEl = el("source-filter");
   const statusFilterEl = el("status-filter");
+  const searchFilterEl = el("search-filter");
 
   const asset = report.assets.find((item) => item.id === assetId);
   assetSelect.replaceChildren(...report.assets.map(({ name, id }) => new Option(name, id)));
   if (!asset) assetSelect.append(new Option("Нет активов", ""));
   assetSelect.value = assetId;
-  assetSelect.disabled = !asset;
-  el("rename-asset").disabled = !asset;
-  el("delete-asset").disabled = !asset;
+  assetSelect.disabled = !asset || Boolean(assessmentBusy);
+  el("rename-asset").disabled = !asset || Boolean(assessmentBusy);
+  el("delete-asset").disabled = !asset || Boolean(assessmentBusy);
   el("scope-note").hidden = !asset?.scope;
   el("scope-note").textContent = asset?.scope || "";
   el("check-fields").disabled = !asset;
@@ -464,10 +581,13 @@ export function renderAssessmentReportView({
   if (el("api-fields")) el("api-fields").disabled = !asset;
   el("manual").hidden = !asset;
   el("import").disabled = !asset;
+  if (el("scan-submit")) el("scan-submit").disabled = !asset || Boolean(assessmentBusy);
+  if (el("replay-send")) el("replay-send").disabled = Boolean(assessmentBusy);
+  if (el("open-report")) el("open-report").disabled = Boolean(assessmentBusy);
   el("export").disabled = !hasReportData;
   el("export-sarif").disabled = !hasReportData;
   el("export-html").disabled = !hasReportData;
-  el("reset-draft").disabled = !hasReportData;
+  el("reset-draft").disabled = !hasReportData || Boolean(assessmentBusy);
   el("format").textContent = CHECKS[kindSelect.value]?.[1] || "";
 
   const allFindings = report.findings.filter((item) => item.assetId === assetId);
@@ -506,14 +626,21 @@ export function renderAssessmentReportView({
   }
   if (sourceFilterEl) sourceFilterEl.value = filters.source;
   if (statusFilterEl) statusFilterEl.value = filters.status;
+  if (searchFilterEl) searchFilterEl.value = String(filters.query || "");
 
-  const visibleFindings = allFindings.filter((item) => {
-    if (filters.severity !== "all" && item.severity !== filters.severity) return false;
-    if (filters.owasp !== "all" && item.owasp_api !== filters.owasp) return false;
-    if (filters.source !== "all" && item.source !== filters.source) return false;
-    if (filters.status !== "all" && item.status !== filters.status) return false;
-    return true;
-  });
+  const visibleFindings = filterAssessmentFindings(allFindings, assetId, filters);
+
+  const visibleCountEl = el("visible-count");
+  if (visibleCountEl) {
+    visibleCountEl.textContent =
+      visibleFindings.length === allFindings.length
+        ? `Показано: ${visibleFindings.length}`
+        : `Показано: ${visibleFindings.length} из ${allFindings.length}`;
+  }
+  const bulkDisabled = visibleFindings.length === 0 || Boolean(assessmentBusy);
+  if (el("bulk-status")) el("bulk-status").disabled = bulkDisabled;
+  if (el("bulk-apply")) el("bulk-apply").disabled = bulkDisabled;
+  if (el("bulk-delete")) el("bulk-delete").disabled = bulkDisabled;
 
   el("findings").replaceChildren(
     ...visibleFindings.map((finding, index) =>
@@ -531,7 +658,8 @@ export function renderAssessmentReportView({
     filters.severity !== "all" ||
     filters.owasp !== "all" ||
     filters.source !== "all" ||
-    filters.status !== "all";
+    filters.status !== "all" ||
+    Boolean(String(filters.query || "").trim());
   el("findings-empty").textContent = !asset
     ? "Сначала добавьте актив."
     : allFindings.length === 0
@@ -576,4 +704,186 @@ export function renderAssessmentReportView({
     })
   );
   el("history-empty").hidden = checks.length > 0;
+}
+
+function normalizeReplayHeaderPairs(rawHeaders) {
+  if (Array.isArray(rawHeaders)) {
+    return rawHeaders
+      .filter((entry) => Array.isArray(entry) && entry.length >= 2)
+      .map(([k, v]) => [String(k), String(v ?? "")]);
+  }
+  if (rawHeaders && typeof rawHeaders === "object") {
+    return Object.entries(rawHeaders).map(([k, v]) => [String(k), String(v ?? "")]);
+  }
+  return [];
+}
+
+/**
+ * Render HTTP Repeater response details, redirects, structured diff, and body preview safely.
+ * @param {Element|null} container
+ * @param {object|null} res
+ */
+export function renderAssessmentReplayResult(container, res) {
+  if (!container) return;
+  if (!res || typeof res !== "object") {
+    container.hidden = true;
+    container.replaceChildren();
+    return;
+  }
+
+  const nodes = [];
+  const pills = document.createElement("div");
+  pills.className = "assessment-actions";
+  const statusNum = Number(res.status) || 0;
+  const statusCls =
+    statusNum >= 500
+      ? "badge badge-red"
+      : statusNum >= 400
+        ? "badge badge-amber"
+        : statusNum >= 200 && statusNum < 300
+          ? "badge badge-ok"
+          : "badge badge-neutral";
+  const addPill = (text, cls = "badge badge-neutral") => {
+    const s = document.createElement("span");
+    s.className = cls;
+    s.textContent = text;
+    pills.appendChild(s);
+  };
+  addPill(`HTTP ${statusNum || "—"}${res.reason ? ` ${res.reason}` : ""}`, statusCls);
+  if (Number.isFinite(Number(res.elapsed_ms))) {
+    addPill(`${Math.round(Number(res.elapsed_ms))} мс`);
+  }
+  if (Number.isFinite(Number(res.body_bytes))) {
+    addPill(`${Number(res.body_bytes)} Б`);
+  }
+  if (res.truncated) {
+    addPill("обрезано", "badge badge-amber");
+  }
+  if (typeof res.body_sha256 === "string" && res.body_sha256) {
+    const shaPill = document.createElement("span");
+    shaPill.className = "badge badge-neutral mono";
+    shaPill.textContent = `sha256:${res.body_sha256.slice(0, 12)}`;
+    shaPill.title = res.body_sha256;
+    pills.appendChild(shaPill);
+  }
+  nodes.push(pills);
+
+  if (Array.isArray(res.redirects) && res.redirects.length > 0) {
+    const redirDetails = document.createElement("details");
+    redirDetails.className = "assessment-diag-details";
+    redirDetails.open = true;
+    const redirSum = document.createElement("summary");
+    redirSum.textContent = `Цепочка редиректов (${res.redirects.length})`;
+    const list = document.createElement("ol");
+    list.className = "assessment-outcome-list";
+    for (const hop of res.redirects) {
+      if (!hop || typeof hop !== "object") continue;
+      const li = document.createElement("li");
+      li.className = "mono assessment-outcome-detail";
+      li.textContent = `#${hop.hop ?? "?"} [${hop.status ?? "—"}] ${hop.url || ""}${hop.location ? ` -> ${hop.location}` : ""}`;
+      list.appendChild(li);
+    }
+    redirDetails.append(redirSum, list);
+    nodes.push(redirDetails);
+  }
+
+  if (res.diff && typeof res.diff === "object") {
+    const diffDetails = document.createElement("details");
+    diffDetails.className = "assessment-diag-details";
+    diffDetails.open = true;
+    const diffSum = document.createElement("summary");
+    const statusFlag = res.diff.status_changed ? "статус изменён" : "статус совпадает";
+    diffSum.textContent = `Сравнение с Baseline (${statusFlag})`;
+    diffDetails.append(diffSum);
+
+    const headerChanges = res.diff.header_changes;
+    const headerItems = Array.isArray(headerChanges)
+      ? headerChanges.map((item) =>
+          typeof item === "string" ? item : JSON.stringify(item)
+        )
+      : headerChanges && typeof headerChanges === "object"
+        ? Object.entries(headerChanges).map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+        : [];
+    if (headerItems.length > 0) {
+      const hTitle = document.createElement("p");
+      hTitle.className = "assessment-hint";
+      hTitle.textContent = "Изменения заголовков:";
+      const hList = document.createElement("ul");
+      hList.className = "assessment-scope-list";
+      for (const txt of headerItems) {
+        const li = document.createElement("li");
+        li.textContent = txt;
+        hList.appendChild(li);
+      }
+      diffDetails.append(hTitle, hList);
+    }
+
+    const jsonDiff = res.diff.json_diff;
+    const jsonLines = Array.isArray(jsonDiff)
+      ? jsonDiff.map((item) => (typeof item === "string" ? item : JSON.stringify(item)))
+      : jsonDiff && typeof jsonDiff === "object"
+        ? Object.entries(jsonDiff).map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+        : [];
+    if (jsonLines.length > 0) {
+      const jPre = document.createElement("pre");
+      jPre.className = "assessment-replay-pre mono";
+      jPre.tabIndex = 0;
+      jPre.textContent = jsonLines.join("\n");
+      diffDetails.append(jPre);
+    }
+
+    const bodyDiff = res.diff.body_diff;
+    const diffLineArr = Array.isArray(bodyDiff)
+      ? bodyDiff.map((l) => String(l))
+      : typeof bodyDiff === "string" && bodyDiff
+        ? bodyDiff.split(/\r?\n/)
+        : [];
+    if (diffLineArr.length > 0) {
+      const dPre = document.createElement("pre");
+      dPre.className = "assessment-replay-pre mono";
+      dPre.tabIndex = 0;
+      for (const line of diffLineArr) {
+        const span = document.createElement("span");
+        if (line.startsWith("+") && !line.startsWith("+++")) {
+          span.className = "assessment-diff-line-add";
+        } else if (line.startsWith("-") && !line.startsWith("---")) {
+          span.className = "assessment-diff-line-del";
+        }
+        span.textContent = line;
+        dPre.append(span);
+      }
+      diffDetails.append(dPre);
+    }
+    nodes.push(diffDetails);
+  }
+
+  const headerPairs = normalizeReplayHeaderPairs(res.headers);
+  if (headerPairs.length > 0) {
+    const hdrDetails = document.createElement("details");
+    hdrDetails.className = "assessment-diag-details";
+    const hdrSum = document.createElement("summary");
+    hdrSum.textContent = `Заголовки ответа (${headerPairs.length})`;
+    const grid = document.createElement("dl");
+    grid.className = "assessment-diag-grid";
+    for (const [k, v] of headerPairs) {
+      const dt = document.createElement("dt");
+      dt.className = "mono";
+      dt.textContent = k;
+      const dd = document.createElement("dd");
+      dd.className = "mono";
+      dd.textContent = v;
+      grid.append(dt, dd);
+    }
+    hdrDetails.append(hdrSum, grid);
+    nodes.push(hdrDetails);
+  }
+
+  const bodyPre = document.createElement("pre");
+  bodyPre.className = "assessment-replay-pre mono";
+  bodyPre.tabIndex = 0;
+  bodyPre.textContent = String(res.body_preview || "") || "(пустое тело ответа)";
+  nodes.push(bodyPre);
+
+  container.replaceChildren(...nodes);
+  container.hidden = false;
 }

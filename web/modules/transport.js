@@ -1,14 +1,16 @@
 import {
   DEFAULT_STATE,
-  POLL_INTERVAL_HIDDEN_MS,
-  POLL_INTERVAL_VISIBLE_MS,
-  SSE_CONNECT_TIMEOUT_MS,
-  SSE_HEARTBEAT_TIMEOUT_MS,
   SSE_RETRY_INTERVAL_MS,
-  SSE_TRANSIENT_BACKOFF_MS,
   TOKEN_STORAGE_KEY,
 } from "./constants.js";
 import { els } from "./dom.js";
+import {
+  createSseFrameParser,
+  createSseSyncClient,
+  ensureCookielessTabToken,
+  openFetchSseConnection as openRawFetchSseConnection,
+  resolveCookieRejectionAuth,
+} from "./sse_client.js";
 import { showToast } from "./utils.js";
 import {
   appendLog,
@@ -21,6 +23,9 @@ import {
 } from "./state.js";
 
 const TAB_SYNC_CHANNEL_NAME = "qwen-ui-tab-sync";
+const SCAN_HANDOFF_PREFIX = "qwen-ui-scan-handoff-";
+const MAX_SCAN_HANDOFF_BYTES = 512 * 1024;
+const pendingScanHandoffs = new Map();
 
 let memoryAuthToken = "";
 let memoryCsrfToken = "";
@@ -30,17 +35,9 @@ let syncChannel = null;
 let syncChannelListener = null;
 const syncAssessmentListeners = new Set();
 
-let sseSource = null;
 let sseStatus = "connecting"; // connecting | connected | fallback | disconnected
-let sseConnected = false;
-let sseTransientRetries = 0;
-let sseWatchdogId = null;
-let sseHeartbeatTimerId = null;
-let sseRetryTimerId = null;
 let resyncFallbackTimerId = null;
 let initialFetchBackupTimerId = null;
-let pollTimerId = null;
-let pollActive = false;
 let stateFetchPromise = null;
 let lastStateOk = null;
 let lastStateFetchAt = 0;
@@ -111,8 +108,32 @@ function ensureSyncChannel() {
         return;
       }
       if (
+        msg.type === "scan-handoff-request" &&
+        typeof msg.requestId === "string" &&
+        msg.requestId &&
+        typeof msg.id === "string" &&
+        msg.id
+      ) {
+        const entry = pendingScanHandoffs.get(msg.id);
+        if (entry) {
+          try {
+            ch.postMessage({
+              type: "scan-handoff-response",
+              requestId: msg.requestId,
+              id: msg.id,
+              handoff: entry,
+            });
+          } catch (_) {
+            /* ignore closed channel */
+          }
+        }
+        return;
+      }
+      if (
         msg.type === "sse-assessment-event" &&
-        (msg.eventName === "assessment_started" || msg.eventName === "assessment_finished") &&
+        (msg.eventName === "assessment_started" ||
+          msg.eventName === "assessment_progress" ||
+          msg.eventName === "assessment_finished") &&
         msg.payload &&
         typeof msg.payload === "object"
       ) {
@@ -231,6 +252,126 @@ export function subscribeTabAssessmentEvents(listener) {
   return () => syncAssessmentListeners.delete(listener);
 }
 
+export function publishScanHandoff({ id = "", tool = "auto", content = "", url = "", persistSession = true } = {}) {
+  const cleanContent = String(content || "").slice(0, MAX_SCAN_HANDOFF_BYTES);
+  if (!cleanContent.trim()) return "";
+  const handoffId =
+    String(id || "").trim() ||
+    (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const entry = {
+    id: handoffId,
+    tool: ["auto", "nuclei", "ffuf", "httpx"].includes(tool) ? tool : "auto",
+    content: cleanContent,
+    url: String(url || ""),
+    createdAt: Date.now(),
+  };
+  if (pendingScanHandoffs.size >= 8) {
+    const oldestKey = pendingScanHandoffs.keys().next().value;
+    if (oldestKey) pendingScanHandoffs.delete(oldestKey);
+  }
+  pendingScanHandoffs.set(handoffId, entry);
+  ensureSyncChannel();
+  if (persistSession) {
+    persistScanHandoffSession(handoffId);
+  }
+  return handoffId;
+}
+
+export function persistScanHandoffSession(id) {
+  const entry = pendingScanHandoffs.get(String(id || "").trim());
+  if (!entry || typeof sessionStorage === "undefined") return false;
+  try {
+    sessionStorage.setItem(`${SCAN_HANDOFF_PREFIX}${entry.id}`, JSON.stringify(entry));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+export async function consumeScanHandoff(id, { timeoutMs = 250 } = {}) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return null;
+  if (pendingScanHandoffs.has(cleanId)) {
+    const found = pendingScanHandoffs.get(cleanId);
+    pendingScanHandoffs.delete(cleanId);
+    try {
+      sessionStorage?.removeItem?.(`${SCAN_HANDOFF_PREFIX}${cleanId}`);
+    } catch (_) {
+      /* ignore */
+    }
+    return found;
+  }
+  if (typeof sessionStorage !== "undefined") {
+    try {
+      const raw = sessionStorage.getItem(`${SCAN_HANDOFF_PREFIX}${cleanId}`);
+      if (raw) {
+        sessionStorage.removeItem(`${SCAN_HANDOFF_PREFIX}${cleanId}`);
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && typeof parsed.content === "string") {
+          return parsed;
+        }
+      }
+    } catch (_) {
+      /* ignore storage errors */
+    }
+  }
+  const ch = ensureSyncChannel();
+  if (!ch) return null;
+  const requestId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `scan-req-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return new Promise((resolve) => {
+    let settled = false;
+    let timerId = null;
+    const usesAddListener = typeof ch.addEventListener === "function";
+    let chainedPrev = null;
+    let chainedWrapper = null;
+    const finish = (handoff) => {
+      if (settled) return;
+      settled = true;
+      if (timerId !== null) clearTimeout(timerId);
+      if (usesAddListener && typeof ch.removeEventListener === "function") {
+        ch.removeEventListener("message", onResponse);
+      } else if (chainedWrapper && ch.onmessage === chainedWrapper) {
+        ch.onmessage = chainedPrev;
+      }
+      resolve(handoff);
+    };
+    const onResponse = (event) => {
+      const msg = event?.data;
+      if (
+        msg &&
+        msg.type === "scan-handoff-response" &&
+        msg.requestId === requestId &&
+        msg.id === cleanId &&
+        msg.handoff &&
+        typeof msg.handoff.content === "string"
+      ) {
+        finish(msg.handoff);
+      }
+    };
+    if (usesAddListener) {
+      ch.addEventListener("message", onResponse);
+    } else {
+      chainedPrev = ch.onmessage;
+      chainedWrapper = (ev) => {
+        if (typeof chainedPrev === "function") chainedPrev(ev);
+        onResponse(ev);
+      };
+      ch.onmessage = chainedWrapper;
+    }
+    timerId = setTimeout(() => finish(null), Math.max(0, Number(timeoutMs) || 0));
+    try {
+      ch.postMessage({ type: "scan-handoff-request", requestId, id: cleanId });
+    } catch (_) {
+      finish(null);
+    }
+  });
+}
+
 function broadcastAssessmentSseEvent(eventName, payload) {
   const ch = ensureSyncChannel();
   if (!ch || !payload || typeof payload !== "object") return;
@@ -274,15 +415,14 @@ export function initAuthToken() {
     return;
   }
 
-  if (cookielessMode) {
-    try {
-      const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
-      if (saved) memoryAuthToken = saved;
-    } catch (_) {
-      /* ignore storage errors */
+  try {
+    const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    if (saved) {
+      memoryAuthToken = saved;
+      cookielessMode = true;
     }
-  } else {
-    clearSessionStorageToken();
+  } catch (_) {
+    /* ignore storage errors */
   }
   ensureSyncChannel();
 }
@@ -546,7 +686,7 @@ export function submitReauthToken(rawToken) {
   }
   authInvalidated = false;
   store.authFailed = false;
-  sseTransientRetries = 0;
+  sseClient.resetTransientRetries();
   transportCallbacks.onRenderAuthBanner();
   stopPolling();
   clearSseRetryTimer();
@@ -570,6 +710,54 @@ export async function apiGet(path, { skipAuthHeader = false } = {}) {
   }
   captureCsrfToken(data);
   return data;
+}
+
+/**
+ * Fetch a binary attachment endpoint using active tab token or cookie+CSRF credentials.
+ * @param {string} path
+ * @param {{defaultFilename?: string}} [opts]
+ * @returns {Promise<{blob: Blob, filename: string}>}
+ */
+export async function apiDownloadBlob(path, { defaultFilename = "download.bin" } = {}) {
+  let didPrefetchState = false;
+  if (!getAuthToken() && !memoryCsrfToken && !authInvalidated) {
+    didPrefetchState = true;
+    await fetchState({ quiet: true });
+    if (authInvalidated) {
+      const err = new Error("Требуется авторизация (403)");
+      err.status = 403;
+      throw err;
+    }
+  }
+  const sendGet = async () =>
+    fetch(path, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: buildApiHeaders({}, { includeAuth: true, includeCsrf: true }),
+    });
+
+  let res = await sendGet();
+  if (res.status === 403 && !didPrefetchState && !authInvalidated) {
+    const prevCsrf = memoryCsrfToken;
+    await fetchState({ quiet: true });
+    if (!authInvalidated && memoryCsrfToken && memoryCsrfToken !== prevCsrf) {
+      res = await sendGet();
+    }
+  }
+  if (!res.ok) {
+    const { data, text } = await readJsonResponse(res);
+    const err = buildApiError(res, data, text);
+    if (res.status === 401 || res.status === 403) {
+      handleAuthFailure();
+    }
+    throw err;
+  }
+  const disposition = res.headers?.get?.("content-disposition") || "";
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const rawName = match?.[1] ? match[1].trim() : "";
+  const safeName = rawName.replace(/[\\/\r\n]/g, "_") || defaultFilename;
+  const blob = await res.blob();
+  return { blob, filename: safeName };
 }
 
 export async function apiPost(path, body = {}) {
@@ -683,7 +871,7 @@ export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
       }
       if (sseStatus === "disconnected") {
         setSseStatus("fallback");
-        if (!sseSource && !isPageUnloading && !authInvalidated) {
+        if (!sseClient.hasActiveSource() && !isPageUnloading && !authInvalidated) {
           connectSSE({ silent: true });
         }
       }
@@ -695,7 +883,7 @@ export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
         handleAuthFailure();
         return false;
       }
-      if (sseStatus === "fallback" || sseStatus === "disconnected" || (sseStatus === "connecting" && !sseConnected)) {
+      if (sseStatus === "fallback" || sseStatus === "disconnected" || (sseStatus === "connecting" && !sseClient.isConnected())) {
         setSseStatus("disconnected");
       }
       if (!quiet || (prevStatus === "fallback" && sseStatus === "disconnected")) {
@@ -709,7 +897,7 @@ export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
   return stateFetchPromise;
 }
 
-export function setSseStatus(status) {
+function setSseStatus(status) {
   sseStatus = status;
   if (!els.sseIndicator) return;
   els.sseIndicator.classList.remove(
@@ -750,33 +938,6 @@ function clearInitialFetchBackup() {
   }
 }
 
-function clearSseWatchdog() {
-  if (sseWatchdogId !== null) {
-    clearTimeout(sseWatchdogId);
-    sseWatchdogId = null;
-  }
-}
-
-function clearSseHeartbeatWatchdog() {
-  if (sseHeartbeatTimerId !== null) {
-    clearTimeout(sseHeartbeatTimerId);
-    sseHeartbeatTimerId = null;
-  }
-}
-
-function resetSseHeartbeatWatchdog(source) {
-  clearSseHeartbeatWatchdog();
-  if (isPageUnloading || authInvalidated || sseSource !== source) return;
-  sseHeartbeatTimerId = setTimeout(() => {
-    sseHeartbeatTimerId = null;
-    if (sseSource !== source || isPageUnloading || authInvalidated) return;
-    enterFallbackMode({
-      checkStateNow: true,
-      forceHeaderAuth: source?.kind === "fetch" || cookielessMode,
-    });
-  }, SSE_HEARTBEAT_TIMEOUT_MS);
-}
-
 function clearResyncFallbackTimer() {
   if (resyncFallbackTimerId !== null) {
     clearTimeout(resyncFallbackTimerId);
@@ -785,213 +946,27 @@ function clearResyncFallbackTimer() {
 }
 
 function clearSseRetryTimer() {
-  if (sseRetryTimerId !== null) {
-    clearTimeout(sseRetryTimerId);
-    sseRetryTimerId = null;
-  }
+  sseClient.clearRetryTimer();
 }
 
-export function closeSSE() {
-  clearSseWatchdog();
-  clearSseHeartbeatWatchdog();
+function closeSSE() {
   clearResyncFallbackTimer();
-  if (sseSource) {
-    try {
-      if (typeof sseSource.close === "function") {
-        sseSource.close();
-      }
-    } catch (_) {
-      /* ignore */
-    }
-    sseSource = null;
-  }
-}
-
-function getPollIntervalMs() {
-  return typeof document !== "undefined" && document.hidden
-    ? POLL_INTERVAL_HIDDEN_MS
-    : POLL_INTERVAL_VISIBLE_MS;
+  sseClient.close();
 }
 
 export function stopPolling() {
-  pollActive = false;
-  if (pollTimerId !== null) {
-    clearTimeout(pollTimerId);
-    pollTimerId = null;
-  }
+  sseClient.stopPolling();
 }
 
-export function scheduleNextPoll(delayMs = getPollIntervalMs()) {
-  if (pollTimerId !== null) {
-    clearTimeout(pollTimerId);
-    pollTimerId = null;
-  }
-  if (!pollActive || isPageUnloading || authInvalidated) return;
-  pollTimerId = setTimeout(async () => {
-    pollTimerId = null;
-    if (!pollActive || isPageUnloading || authInvalidated) return;
-    await fetchState({ quiet: true, useSinceSeq: true });
-    if (pollActive && !isPageUnloading && !authInvalidated) {
-      scheduleNextPoll(getPollIntervalMs());
-    }
-  }, delayMs);
+export function scheduleNextPoll(delayMs = sseClient.getPollIntervalMs()) {
+  sseClient.scheduleNextPoll(delayMs);
 }
 
 export function startPolling({ immediate = false } = {}) {
-  if (isPageUnloading || authInvalidated) return;
-  const wasActive = pollActive;
-  pollActive = true;
-  if (immediate && !stateFetchPromise) {
-    if (pollTimerId !== null) {
-      clearTimeout(pollTimerId);
-      pollTimerId = null;
-    }
-    fetchState({ quiet: true, useSinceSeq: true }).then(() => {
-      if (pollActive && !isPageUnloading && !authInvalidated) {
-        scheduleNextPoll(getPollIntervalMs());
-      }
-    });
-    return;
-  }
-  if (!wasActive || pollTimerId === null) {
-    scheduleNextPoll(getPollIntervalMs());
-  }
+  sseClient.startPolling({ immediate });
 }
 
-function scheduleSseRetry({ forceHeaderAuth = false } = {}) {
-  clearSseRetryTimer();
-  if (isPageUnloading || authInvalidated) return;
-  sseRetryTimerId = setTimeout(() => {
-    sseRetryTimerId = null;
-    if (isPageUnloading || authInvalidated || sseConnected) return;
-    connectSSE({ silent: true, forceHeaderAuth: forceHeaderAuth || cookielessMode });
-  }, SSE_RETRY_INTERVAL_MS);
-}
-
-function markSseConnected(source) {
-  sseConnected = true;
-  sseTransientRetries = 0;
-  clearInitialFetchBackup();
-  clearSseWatchdog();
-  clearSseRetryTimer();
-  stopPolling();
-  setSseStatus("connected");
-  resetSseHeartbeatWatchdog(source);
-}
-
-function handleSseDisconnect({ forceHeaderAuth = false, silent = false } = {}) {
-  if (isPageUnloading || authInvalidated) return;
-  const wasConnected = sseConnected;
-  closeSSE();
-  sseConnected = false;
-
-  if (sseTransientRetries < SSE_TRANSIENT_BACKOFF_MS.length) {
-    const delay = SSE_TRANSIENT_BACKOFF_MS[sseTransientRetries];
-    sseTransientRetries += 1;
-    if (!silent || wasConnected) {
-      setSseStatus("connecting");
-    }
-    clearSseRetryTimer();
-    sseRetryTimerId = setTimeout(() => {
-      sseRetryTimerId = null;
-      if (isPageUnloading || authInvalidated || sseConnected) return;
-      connectSSE({ silent: true, forceHeaderAuth: forceHeaderAuth || cookielessMode });
-    }, delay);
-    return;
-  }
-
-  enterFallbackMode({ checkStateNow: true, forceHeaderAuth });
-}
-
-function enterFallbackMode({ checkStateNow = false, forceHeaderAuth = false } = {}) {
-  closeSSE();
-  sseTransientRetries = SSE_TRANSIENT_BACKOFF_MS.length;
-  const shouldFetchNow =
-    !stateFetchPromise &&
-    (checkStateNow || Date.now() - lastStateFetchAt >= 1000);
-  sseConnected = false;
-  const nextStatus = lastStateOk === false ? "disconnected" : "fallback";
-  setSseStatus(nextStatus);
-  startPolling({ immediate: shouldFetchNow });
-  scheduleSseRetry({ forceHeaderAuth });
-}
-
-export function createSseFrameParser({ onEvent, onComment } = {}) {
-  let rawBuffer = "";
-  let lineBuffer = "";
-  let eventName = "";
-  let dataLines = [];
-
-  const dispatchFrame = () => {
-    if (dataLines.length === 0) {
-      eventName = "";
-      return;
-    }
-    const name = eventName || "message";
-    const data = dataLines.join("\n");
-    eventName = "";
-    dataLines = [];
-    if (typeof onEvent === "function") {
-      onEvent(name, data);
-    }
-  };
-
-  const processLine = (line) => {
-    if (line === "") {
-      dispatchFrame();
-      return;
-    }
-    if (line.startsWith(":")) {
-      if (typeof onComment === "function") {
-        onComment(line.slice(1));
-      }
-      return;
-    }
-    const colonIdx = line.indexOf(":");
-    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-    let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
-    if (value.startsWith(" ")) {
-      value = value.slice(1);
-    }
-    if (field === "event") {
-      eventName = value;
-    } else if (field === "data") {
-      dataLines.push(value);
-    }
-  };
-
-  return {
-    push(chunk, { flush = false } = {}) {
-      if (chunk) {
-        rawBuffer += chunk;
-      }
-      if (!rawBuffer && !flush) return;
-
-      let ready = rawBuffer;
-      if (!flush && rawBuffer.endsWith("\r")) {
-        ready = rawBuffer.slice(0, -1);
-        rawBuffer = "\r";
-      } else {
-        rawBuffer = "";
-      }
-
-      if (ready) {
-        lineBuffer += ready.replace(/\r\n?/g, "\n");
-        let nlIdx;
-        while ((nlIdx = lineBuffer.indexOf("\n")) !== -1) {
-          const line = lineBuffer.slice(0, nlIdx);
-          lineBuffer = lineBuffer.slice(nlIdx + 1);
-          processLine(line);
-        }
-      }
-
-      if (flush && lineBuffer.length > 0) {
-        processLine(lineBuffer);
-        lineBuffer = "";
-      }
-    },
-  };
-}
+export { createSseFrameParser, ensureCookielessTabToken };
 
 const INCREMENTAL_SSE_EVENTS = new Set([
   "health",
@@ -1000,6 +975,7 @@ const INCREMENTAL_SSE_EVENTS = new Set([
   "message",
   "sessions",
   "assessment_started",
+  "assessment_progress",
   "assessment_finished",
 ]);
 
@@ -1020,7 +996,11 @@ function dispatchSseEvent(eventName, rawData) {
       const data = JSON.parse(rawData);
       captureCsrfToken(data);
       applyIncrementalEvent(eventName, data);
-      if (eventName === "assessment_started" || eventName === "assessment_finished") {
+      if (
+        eventName === "assessment_started" ||
+        eventName === "assessment_progress" ||
+        eventName === "assessment_finished"
+      ) {
         broadcastAssessmentSseEvent(eventName, data);
       }
     } catch (_) {
@@ -1091,177 +1071,42 @@ export async function verifyCookieRejection() {
   }
 }
 
-export async function openFetchSseConnection({
-  path = "/api/events",
-  signal,
-  shouldContinue = () => !signal?.aborted,
-  onOpen,
-  onComment,
-  onEvent,
-  onUnauthorized,
-  onFallback,
-  onDisconnect,
+export async function recoverCookieRejectionAuth({
+  timeoutMs = 200,
+  recoverTabToken = async () => {
+    const tok = await requestAuthTokenFromTabs({ timeoutMs });
+    if (tok) {
+      setMemoryAuthToken(tok, { persist: false });
+      return tok;
+    }
+    return "";
+  },
 } = {}) {
-  let reader = null;
-  try {
-    const res = await fetch(path, {
-      method: "GET",
-      credentials: "same-origin",
-      headers: buildApiHeaders(
-        { Accept: "text/event-stream", "Cache-Control": "no-cache" },
-        { includeAuth: true, includeCsrf: false }
-      ),
-      ...(signal ? { signal } : {}),
-    });
-    if (!shouldContinue()) return;
-    if (res.status === 401 || res.status === 403) {
-      onUnauthorized?.(res.status);
-      return;
-    }
-    if (!res.ok || !res.body || typeof res.body.getReader !== "function") {
-      onFallback?.(res.status);
-      return;
-    }
-
-    onOpen?.();
-    reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    const parser = createSseFrameParser({
-      onComment: (c) => {
-        if (!shouldContinue()) return;
-        onComment?.(c);
-      },
-      onEvent: (eventName, dataStr) => {
-        if (!shouldContinue()) return;
-        onEvent?.(eventName, dataStr);
-      },
-    });
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (!shouldContinue()) {
-        try {
-          await reader.cancel();
-        } catch (_) {
-          /* ignore */
-        }
-        return;
-      }
-      if (done) {
-        parser.push(decoder.decode(), { flush: true });
-        break;
-      }
-      if (value) {
-        parser.push(decoder.decode(value, { stream: true }), { flush: false });
-      }
-    }
-
-    if (shouldContinue()) {
-      onDisconnect?.();
-    }
-  } catch (_) {
-    if (signal?.aborted || !shouldContinue()) {
-      return;
-    }
-    onDisconnect?.();
-  } finally {
-    if (reader) {
-      try {
-        reader.releaseLock();
-      } catch (_) {
-        /* ignore */
-      }
-    }
-  }
-}
-
-async function connectFetchSSE(handle, abortCtrl, onConnectedEvent) {
-  const shouldContinue = () =>
-    sseSource === handle && !isPageUnloading && !authInvalidated && !abortCtrl.signal.aborted;
-  await openFetchSseConnection({
-    path: "/api/events",
-    signal: abortCtrl.signal,
-    shouldContinue,
-    onOpen: onConnectedEvent,
-    onComment: onConnectedEvent,
-    onEvent: (eventName, dataStr) => {
-      onConnectedEvent();
-      dispatchSseEvent(eventName, dataStr);
-    },
-    onUnauthorized: () => handleAuthFailure(),
-    onFallback: () => enterFallbackMode({ checkStateNow: true, forceHeaderAuth: true }),
-    onDisconnect: () => handleSseDisconnect({ forceHeaderAuth: true, silent: true }),
+  return resolveCookieRejectionAuth({
+    probe: verifyCookieRejection,
+    setCookieless: setCookielessMode,
+    getToken: getAuthToken,
+    persistToken: (tok) => setMemoryAuthToken(tok, { persist: true }),
+    recoverTabToken,
   });
 }
 
-export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
-  if (isPageUnloading || authInvalidated) return;
-  closeSSE();
-  clearSseRetryTimer();
-  sseConnected = false;
+export function openFetchSseConnection(opts = {}) {
+  return openRawFetchSseConnection({
+    ...opts,
+    buildHeaders:
+      opts.buildHeaders ||
+      (() =>
+        buildApiHeaders(
+          { Accept: "text/event-stream", "Cache-Control": "no-cache" },
+          { includeAuth: true, includeCsrf: false }
+        )),
+  });
+}
 
-  const token = getAuthToken();
-  const useHeaderStream = Boolean(token && (forceHeaderAuth || cookielessMode));
-
-  if (!silent) {
-    setSseStatus("connecting");
-  }
-
-  let handle;
-  const onConnectedEvent = () => {
-    if (sseSource !== handle || isPageUnloading || authInvalidated) return;
-    if (store.authFailed) {
-      store.authFailed = false;
-      transportCallbacks.onRenderAuthBanner();
-    }
-    if (!useHeaderStream) {
-      cookielessMode = false;
-      clearSessionStorageToken();
-    }
-    if (!sseConnected) {
-      markSseConnected(handle);
-    } else {
-      resetSseHeartbeatWatchdog(handle);
-    }
-  };
-
-  if (useHeaderStream) {
-    const abortCtrl = new AbortController();
-    handle = {
-      kind: "fetch",
-      close() {
-        abortCtrl.abort();
-      },
-    };
-    sseSource = handle;
-    sseWatchdogId = setTimeout(() => {
-      sseWatchdogId = null;
-      if (sseSource !== handle || sseConnected || isPageUnloading || authInvalidated) return;
-      enterFallbackMode({ checkStateNow: true, forceHeaderAuth: true });
-    }, SSE_CONNECT_TIMEOUT_MS);
-    connectFetchSSE(handle, abortCtrl, onConnectedEvent);
-    return;
-  }
-
-  const source = new EventSource("/api/events");
-  handle = {
-    kind: "eventsource",
-    close() {
-      source.onerror = null;
-      source.close();
-    },
-  };
-  sseSource = handle;
-
-  sseWatchdogId = setTimeout(() => {
-    sseWatchdogId = null;
-    if (sseSource !== handle || sseConnected || isPageUnloading || authInvalidated) return;
-    enterFallbackMode({ checkStateNow: true });
-  }, SSE_CONNECT_TIMEOUT_MS);
-
-  source.addEventListener("open", onConnectedEvent);
-
-  for (const eventName of [
+const sseClient = createSseSyncClient({
+  path: "/api/events",
+  events: [
     "snapshot",
     "state",
     "health",
@@ -1275,29 +1120,66 @@ export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
     "heartbeat",
     "resync",
     "assessment_started",
+    "assessment_progress",
     "assessment_finished",
-  ]) {
-    source.addEventListener(eventName, (ev) => {
-      if (sseSource !== handle || isPageUnloading || authInvalidated) return;
-      onConnectedEvent();
-      dispatchSseEvent(eventName, ev.data);
-    });
-  }
-
-  source.onerror = async () => {
-    if (sseSource !== handle || isPageUnloading || authInvalidated) return;
-    if (!sseConnected && getAuthToken()) {
-      const check = await verifyCookieRejection();
-      if (sseSource !== handle || isPageUnloading || authInvalidated) return;
-      if (check.rejected) {
-        cookielessMode = true;
-        persistCookielessToken(getAuthToken());
-        connectSSE({ silent, forceHeaderAuth: true });
-        return;
-      }
+  ],
+  steadyRetryIntervalMs: SSE_RETRY_INTERVAL_MS,
+  exhaustBackoffOnFallback: true,
+  shouldRun: () => !isPageUnloading && !authInvalidated,
+  getToken: getAuthToken,
+  isCookieless: () => cookielessMode,
+  buildSseHeaders: () =>
+    buildApiHeaders(
+      { Accept: "text/event-stream", "Cache-Control": "no-cache" },
+      { includeAuth: true, includeCsrf: false }
+    ),
+  pollOnce: () => fetchState({ quiet: true, useSinceSeq: true }),
+  isPollInFlight: () => Boolean(stateFetchPromise),
+  shouldImmediateFallbackFetch: (checkStateNow) =>
+    Boolean(checkStateNow) || Date.now() - lastStateFetchAt >= 1000,
+  onBeforeConnectedEvent: ({ useFetchStream }) => {
+    if (store.authFailed) {
+      store.authFailed = false;
+      transportCallbacks.onRenderAuthBanner();
     }
-    handleSseDisconnect({ forceHeaderAuth: false, silent });
-  };
+    if (!useFetchStream) {
+      cookielessMode = false;
+      clearSessionStorageToken();
+    }
+  },
+  onConnected: () => {
+    clearInitialFetchBackup();
+  },
+  onStatusChange: (status) => {
+    if (status === "fallback") {
+      setSseStatus(lastStateOk === false ? "disconnected" : "fallback");
+    } else {
+      setSseStatus(status);
+    }
+  },
+  onEvent: (eventName, rawData) => {
+    dispatchSseEvent(eventName, rawData);
+  },
+  onUnauthorizedFetch: () => handleAuthFailure(),
+  onSourceErrorBeforeConnect: async ({ silent, isCurrent }) => {
+    const recovery = await recoverCookieRejectionAuth({ timeoutMs: 200 });
+    if (!isCurrent()) return true;
+    if (recovery.rejected) {
+      if (recovery.token) {
+        connectSSE({ silent, forceHeaderAuth: true });
+      } else {
+        handleAuthFailure(
+          "Сессионный токен не найден в текущей вкладке. Введите токен из терминала или откройте рабочую область по ссылке запуска:"
+        );
+      }
+      return true;
+    }
+    return false;
+  },
+});
+
+export function connectSSE({ silent = false, forceHeaderAuth = false } = {}) {
+  sseClient.connect({ silent, forceHeaderAuth });
 }
 
 export function startInitialSync() {
@@ -1316,7 +1198,7 @@ export function handleSseIndicatorClick() {
   const wasAuthFailed = authInvalidated || store.authFailed;
   authInvalidated = false;
   store.authFailed = false;
-  sseTransientRetries = 0;
+  sseClient.resetTransientRetries();
   transportCallbacks.onRenderAuthBanner();
   stopPolling();
   clearSseRetryTimer();
@@ -1324,7 +1206,7 @@ export function handleSseIndicatorClick() {
   if (wasAuthFailed && !getAuthToken()) {
     setSseStatus("connecting");
     fetchState({ quiet: false }).then((ok) => {
-      if (ok && !sseSource && !isPageUnloading && !authInvalidated) {
+      if (ok && !sseClient.hasActiveSource() && !isPageUnloading && !authInvalidated) {
         connectSSE({ silent: false });
       } else if (!ok && (authInvalidated || store.authFailed)) {
         els.reauthTokenInput?.focus();
@@ -1336,7 +1218,7 @@ export function handleSseIndicatorClick() {
   connectSSE({ silent: false });
 }
 
-export function teardownSseOnPageHide() {
+function teardownSseOnPageHide() {
   isPageUnloading = true;
   clearInitialFetchBackup();
   transportCallbacks.onCancelStreamingFlush();
@@ -1350,15 +1232,15 @@ export function bindLifecycleEvents() {
   document.addEventListener("visibilitychange", () => {
     if (isPageUnloading || authInvalidated) return;
     if (!document.hidden) {
-      if (pollActive) {
+      if (sseClient.isPolling()) {
         startPolling({ immediate: Date.now() - lastStateFetchAt >= 800 });
       }
-      if ((sseStatus === "fallback" || sseStatus === "disconnected") && !sseSource) {
+      if ((sseStatus === "fallback" || sseStatus === "disconnected") && !sseClient.hasActiveSource()) {
         clearSseRetryTimer();
         connectSSE({ silent: true });
       }
-    } else if (pollActive) {
-      scheduleNextPoll(POLL_INTERVAL_HIDDEN_MS);
+    } else if (sseClient.isPolling()) {
+      scheduleNextPoll(sseClient.getPollIntervalMs());
     }
   });
 
@@ -1375,10 +1257,10 @@ export function bindLifecycleEvents() {
   });
 }
 
-export function getTransportDebugState() {
+function getTransportDebugState() {
   return {
     sseStatus,
-    sseConnected,
+    sseConnected: sseClient.isConnected(),
     cookielessMode,
     authInvalidated,
     hasCsrfToken: Boolean(memoryCsrfToken),
@@ -1388,9 +1270,7 @@ export function getTransportDebugState() {
 export function resetTransportStateForTest() {
   clearInitialFetchBackup();
   clearResyncFallbackTimer();
-  closeSSE();
-  stopPolling();
-  clearSseRetryTimer();
+  sseClient.reset();
   if (syncChannel) {
     try {
       if (typeof syncChannel.removeEventListener === "function" && syncChannelListener) {
@@ -1406,13 +1286,12 @@ export function resetTransportStateForTest() {
     syncChannelListener = null;
   }
   syncAssessmentListeners.clear();
+  pendingScanHandoffs.clear();
   memoryAuthToken = "";
   memoryCsrfToken = "";
   cookielessMode = false;
   authInvalidated = false;
   sseStatus = "connecting";
-  sseConnected = false;
-  sseTransientRetries = 0;
   stateFetchPromise = null;
   lastStateOk = null;
   lastStateFetchAt = 0;

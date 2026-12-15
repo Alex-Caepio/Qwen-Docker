@@ -42,7 +42,7 @@ export function initTheme({ toggleBtn = els.themeToggleBtn } = {}) {
  * @param {object} [opts]
  * @returns {string}
  */
-export function applyTheme(theme, toggleBtn = els.themeToggleBtn, { persist = true } = {}) {
+function applyTheme(theme, toggleBtn = els.themeToggleBtn, { persist = true } = {}) {
   const normalized = theme === "light" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", normalized);
   const nextLabel = normalized === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
@@ -353,7 +353,7 @@ export function isBrowserViewportTarget(el) {
   return false;
 }
 
-export function isInteractiveTarget(el, { allowButtons = [], allowContainers = [] } = {}) {
+function isInteractiveTarget(el, { allowButtons = [], allowContainers = [] } = {}) {
   if (!el || typeof el !== "object") return false;
   if (isEditableTarget(el)) return true;
   if (typeof el.closest !== "function") return false;
@@ -440,5 +440,210 @@ export function bindDialogBackdropClose(dialog, returnValue = "cancel") {
     if (shouldClose && dialog.open && typeof dialog.close === "function") {
       dialog.close(returnValue);
     }
+  });
+}
+
+let modalSyncCallback = null;
+
+/**
+ * Register a callback invoked whenever an accessible <dialog> opens or closes.
+ * @param {Function|null} fn
+ */
+export function registerModalSyncCallback(fn) {
+  modalSyncCallback = typeof fn === "function" ? fn : null;
+}
+
+function createAccessibleDialogShell({ id, title, message, role = "dialog" }) {
+  document.getElementById(id)?.remove?.();
+  const dialog = document.createElement("dialog");
+  dialog.id = id;
+  dialog.className = "qwen-dialog";
+  dialog.setAttribute("role", role);
+  dialog.setAttribute("aria-labelledby", `${id}-title`);
+  if (message) dialog.setAttribute("aria-describedby", `${id}-message`);
+
+  const header = document.createElement("div");
+  header.className = "qwen-dialog-header";
+  const heading = document.createElement("h3");
+  heading.id = `${id}-title`;
+  heading.textContent = title;
+  const closeIcon = document.createElement("button");
+  closeIcon.type = "button";
+  closeIcon.className = "icon-btn";
+  closeIcon.setAttribute("aria-label", "Закрыть");
+  closeIcon.textContent = "×";
+  header.append(heading, closeIcon);
+
+  const body = document.createElement("div");
+  body.className = "qwen-dialog-body";
+  const msgEl = document.createElement("p");
+  msgEl.id = `${id}-message`;
+  msgEl.className = "qwen-dialog-message";
+  msgEl.textContent = String(message || "");
+  body.appendChild(msgEl);
+
+  dialog.append(header, body);
+  return { dialog, body, closeIcon };
+}
+
+/**
+ * Open an accessible non-blocking confirmation <dialog> (delegating to mocked window.confirm in unit tests if set).
+ * @param {string|{title?: string, message: string, confirmLabel?: string, cancelLabel?: string, danger?: boolean}} opts
+ * @returns {Promise<boolean>}
+ */
+export function openConfirmDialog(opts) {
+  const cfg = typeof opts === "string" ? { message: opts } : opts || {};
+  const msg = String(cfg.message || "");
+  if (
+    typeof window !== "undefined" &&
+    typeof window.confirm === "function" &&
+    window.confirm.__qwenMockOverride
+  ) {
+    return Promise.resolve(Boolean(window.confirm(msg)));
+  }
+  const probe = typeof document !== "undefined" ? document.createElement?.("dialog") : null;
+  if (!probe || typeof probe.showModal !== "function" || !document.body) {
+    if (typeof window !== "undefined" && typeof window.confirm === "function") {
+      return Promise.resolve(Boolean(window.confirm(msg)));
+    }
+    return Promise.resolve(true);
+  }
+
+  const prevActive = document.activeElement;
+  const { dialog, body, closeIcon } = createAccessibleDialogShell({
+    id: "qwen-confirm-dialog",
+    title: cfg.title || "Подтвердите действие",
+    message: msg,
+    role: "alertdialog",
+  });
+  const footer = document.createElement("div");
+  footer.className = "qwen-dialog-footer";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.id = "qwen-dialog-cancel";
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn btn-ghost btn-sm";
+  cancelBtn.textContent = cfg.cancelLabel || "Отмена";
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.id = "qwen-dialog-confirm";
+  confirmBtn.type = "button";
+  confirmBtn.className = `btn ${cfg.danger ? "btn-danger-outline" : "btn-primary"} btn-sm`;
+  confirmBtn.textContent = cfg.confirmLabel || "Подтвердить";
+  footer.append(cancelBtn, confirmBtn);
+  body.appendChild(footer);
+  bindDialogBackdropClose(dialog, "cancel");
+
+  return new Promise((resolve) => {
+    const closeWith = (val) => dialog.close(val);
+    closeIcon.addEventListener("click", () => closeWith("cancel"));
+    cancelBtn.addEventListener("click", () => closeWith("cancel"));
+    confirmBtn.addEventListener("click", () => closeWith("confirm"));
+    dialog.addEventListener(
+      "close",
+      () => {
+        const accepted = dialog.returnValue === "confirm";
+        dialog.remove?.();
+        modalSyncCallback?.();
+        if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+          prevActive.focus();
+        }
+        resolve(accepted);
+      },
+      { once: true }
+    );
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    modalSyncCallback?.();
+    if (cfg.danger) cancelBtn.focus?.();
+    else confirmBtn.focus?.();
+  });
+}
+
+/**
+ * Open an accessible non-blocking text prompt <dialog> (delegating to mocked window.prompt in unit tests if set).
+ * @param {string|{title?: string, message: string, defaultValue?: string, maxlength?: number, placeholder?: string, confirmLabel?: string, cancelLabel?: string}} opts
+ * @param {string} [legacyDefault]
+ * @returns {Promise<string|null>}
+ */
+export function openPromptDialog(opts, legacyDefault = "") {
+  const cfg =
+    typeof opts === "string" ? { message: opts, defaultValue: legacyDefault } : opts || {};
+  const msg = String(cfg.message || "");
+  const initialVal = String(cfg.defaultValue ?? "");
+  if (
+    typeof window !== "undefined" &&
+    typeof window.prompt === "function" &&
+    window.prompt.__qwenMockOverride
+  ) {
+    return Promise.resolve(window.prompt(msg, initialVal));
+  }
+  const probe = typeof document !== "undefined" ? document.createElement?.("dialog") : null;
+  if (!probe || typeof probe.showModal !== "function" || !document.body) {
+    if (typeof window !== "undefined" && typeof window.prompt === "function") {
+      return Promise.resolve(window.prompt(msg, initialVal));
+    }
+    return Promise.resolve(null);
+  }
+
+  const prevActive = document.activeElement;
+  const { dialog, body, closeIcon } = createAccessibleDialogShell({
+    id: "qwen-prompt-dialog",
+    title: cfg.title || "Ввод значения",
+    message: msg,
+    role: "dialog",
+  });
+  const form = document.createElement("form");
+  form.className = "qwen-dialog-form";
+  const input = document.createElement("input");
+  input.id = "qwen-dialog-input";
+  input.type = "text";
+  input.className = "text-input qwen-dialog-input";
+  input.value = initialVal;
+  if (cfg.maxlength) input.setAttribute("maxlength", String(cfg.maxlength));
+  if (cfg.placeholder) input.placeholder = String(cfg.placeholder);
+
+  const footer = document.createElement("div");
+  footer.className = "qwen-dialog-footer";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.id = "qwen-dialog-cancel";
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn btn-ghost btn-sm";
+  cancelBtn.textContent = cfg.cancelLabel || "Отмена";
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.id = "qwen-dialog-confirm";
+  confirmBtn.type = "submit";
+  confirmBtn.className = "btn btn-primary btn-sm";
+  confirmBtn.textContent = cfg.confirmLabel || "Сохранить";
+  footer.append(cancelBtn, confirmBtn);
+  form.append(input, footer);
+  body.appendChild(form);
+  bindDialogBackdropClose(dialog, "cancel");
+
+  return new Promise((resolve) => {
+    closeIcon.addEventListener("click", () => dialog.close("cancel"));
+    cancelBtn.addEventListener("click", () => dialog.close("cancel"));
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      dialog.close("confirm");
+    });
+    dialog.addEventListener(
+      "close",
+      () => {
+        const result = dialog.returnValue === "confirm" ? input.value : null;
+        dialog.remove?.();
+        modalSyncCallback?.();
+        if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+          prevActive.focus();
+        }
+        resolve(result);
+      },
+      { once: true }
+    );
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    modalSyncCallback?.();
+    input.focus?.();
+    input.select?.();
   });
 }

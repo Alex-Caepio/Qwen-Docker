@@ -21,28 +21,117 @@ from qwen_client import rpc as qrpc  # noqa: E402
 from qwen_client import rpc_protocol as qrp  # noqa: E402
 
 
+class _EmitList(list):
+    """Event-notifying list recorder replacing polling waits in RPC tests."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ev: asyncio.Event | None = None
+
+    def _wake(self) -> None:
+        ev = self._ev
+        loop = self._loop
+        if ev is None or loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def append(self, item) -> None:
+        super().append(item)
+        self._wake()
+
+    def clear(self) -> None:
+        super().clear()
+        self._wake()
+
+    async def wait_until(self, predicate, *, timeout: float = 1.5) -> None:
+        if predicate(self):
+            return
+        loop = asyncio.get_running_loop()
+        if self._ev is None or self._loop is not loop:
+            self._loop = loop
+            self._ev = asyncio.Event()
+        deadline = loop.time() + timeout
+        while not predicate(self):
+            rem = deadline - loop.time()
+            if rem <= 0:
+                raise AssertionError(f"Timed out waiting for event; emitted={list(self)!r}")
+            self._ev.clear()
+            if predicate(self):
+                return
+            await asyncio.wait_for(self._ev.wait(), timeout=rem)
+
+
 class _PipeReader:
-    """Async line reader driven by test-pushed JSON commands."""
+    """Event-driven async line reader driven by test-pushed JSON commands."""
 
     def __init__(self, initial: list[dict] | None = None) -> None:
         self._lines = [json.dumps(obj) + "\n" for obj in (initial or [])]
         self._closed = False
+        self._wake: asyncio.Event | None = None
+        self._idle: asyncio.Event | None = None
+        self._idle_reads = 0
 
     def push(self, obj: dict) -> None:
         self._lines.append(json.dumps(obj) + "\n")
+        if self._idle is not None:
+            self._idle.clear()
+        if self._wake is not None:
+            self._wake.set()
 
     def close_eof(self) -> None:
         self._closed = True
+        if self._idle is not None:
+            self._idle.set()
+        if self._wake is not None:
+            self._wake.set()
+
+    async def wait_idle(self, timeout: float = 1.5) -> None:
+        target = self._idle_reads + 1
+        if not self._lines and self._idle_reads >= 1:
+            # Wait for the active line already popped or currently queued to cycle back to empty read
+            pass
+        if self._idle is None:
+            self._idle = asyncio.Event()
+        deadline = asyncio.get_running_loop().time() + timeout
+        while self._lines or (self._idle_reads < target and not self._closed):
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise AssertionError("Timed out waiting for pipe reader idle")
+            self._idle.clear()
+            if not self._lines and (self._idle_reads >= target or self._closed):
+                return
+            await asyncio.wait_for(self._idle.wait(), timeout=rem)
 
     async def readline(self) -> str:
+        if self._wake is None:
+            self._wake = asyncio.Event()
         while not self._lines:
             if self._closed:
+                if self._idle is not None:
+                    self._idle.set()
                 return ""
-            await asyncio.sleep(0.01)
+            self._idle_reads += 1
+            if self._idle is not None:
+                self._idle.set()
+            self._wake.clear()
+            if self._lines or self._closed:
+                break
+            await self._wake.wait()
         return self._lines.pop(0)
 
     def close(self) -> None:
-        self._closed = True
+        self.close_eof()
 
 
 def _base_cfg(**overrides) -> dict:
@@ -60,12 +149,12 @@ def _base_cfg(**overrides) -> dict:
 
 
 async def _wait_for_event(emitted: list[dict], predicate, timeout: float = 1.5) -> None:
-    steps = max(1, int(timeout / 0.01))
-    for _ in range(steps):
-        if predicate(emitted):
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"Timed out waiting for event; emitted={emitted!r}")
+    if isinstance(emitted, _EmitList):
+        await emitted.wait_until(predicate, timeout=timeout)
+        return
+    if predicate(emitted):
+        return
+    raise AssertionError(f"Expected _EmitList or satisfied predicate; emitted={emitted!r}")
 
 
 class TestRpcHistoryHelpers:
@@ -285,7 +374,7 @@ class TestRpcSetHistoryAndHistoryState:
 
     def test_set_history_invalid_payload_emits_error_and_preserves_state(self, monkeypatch):
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         pipe = _PipeReader(
@@ -348,7 +437,7 @@ class TestRpcSetHistoryAndHistoryState:
         monkeypatch.setattr(qconfig, "SCOPE_PATH", scope_file)
         monkeypatch.setattr(client, "_read_scope", qconfig._read_scope)
 
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         api_secret = "sk-live-restore-98765"
@@ -488,7 +577,7 @@ class TestRpcSetHistoryAndHistoryState:
 
     def test_set_history_invalid_session_state_and_restored_token_limit_compaction(self, monkeypatch):
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         seen_tokens: list[int] = []
@@ -581,7 +670,7 @@ class TestRpcSetHistoryAndHistoryState:
 
     def test_step0_error_after_set_history_preserves_restored_history(self, monkeypatch):
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
@@ -641,7 +730,7 @@ class TestRpcSetHistoryAndHistoryState:
 
     def test_history_state_on_cancel_empty_prompt_and_new_command(self, monkeypatch):
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         in_chat = asyncio.Event()
@@ -651,9 +740,7 @@ class TestRpcSetHistoryAndHistoryState:
             if last_u == "cancel me":
                 on_delta("Partial text ")
                 in_chat.set()
-                while cancel_event is None or not cancel_event.is_set():
-                    await asyncio.sleep(0.01)
-                raise asyncio.CancelledError()
+                await asyncio.Future()
             return {"role": "assistant", "content": "fresh ok"}
 
         async def _scenario():
@@ -715,7 +802,7 @@ class TestRpcSetHistoryAndHistoryState:
 
     def test_set_history_queued_mid_turn_runs_only_between_turns(self, monkeypatch):
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         turn1_started = asyncio.Event()
@@ -750,7 +837,7 @@ class TestRpcSetHistoryAndHistoryState:
 
             # Send set_history while turn 1 is still blocked
             pipe.push({"cmd": "set_history", "history": [{"role": "user", "content": "replaced"}]})
-            await asyncio.sleep(0.05)
+            await pipe.wait_idle()
             assert not any(e.get("event") == "history_synced" for e in emitted)
 
             release_turn1.set()
@@ -776,7 +863,7 @@ class TestRpcSetHistoryAndHistoryState:
 
     def test_history_state_emitted_on_non_eof_tool_quit_and_skipped_on_eof_or_quit(self, monkeypatch):
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         registry = {"bash": (None, {"type": "function", "function": {"name": "bash"}})}
@@ -879,7 +966,7 @@ class TestRpcSetHistoryAndHistoryState:
 
     def test_set_api_key_before_set_history_redacts_restored_messages(self, monkeypatch):
         monkeypatch.setattr(client, "_read_scope", lambda: "")
-        emitted: list[dict] = []
+        emitted = _EmitList()
         monkeypatch.setattr(qrpc, "_emit", emitted.append)
 
         dyn_key = "sk-dynamic-rpc-key-7777"

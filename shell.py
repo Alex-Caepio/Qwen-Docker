@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
 import math
 import os
+import re
 import resource
 import selectors
 import signal
@@ -225,21 +227,131 @@ def _kill_all_active_pgids() -> None:
 atexit.register(_kill_all_active_pgids)
 
 
+def _enable_child_subreaper() -> bool:
+    """Best-effort Linux PR_SET_CHILD_SUBREAPER so detached setsid descendants reparent to shell.py."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = getattr(libc, "prctl", None)
+        if prctl is None:
+            return False
+        # PR_SET_CHILD_SUBREAPER = 36 on Linux
+        return prctl(36, 1, 0, 0, 0) == 0
+    except Exception:
+        return False
+
+
+def _read_proc_ppid_map() -> dict[int, list[int]]:
+    """Return mapping parent_pid -> [child_pids] from /proc when available."""
+    children: dict[int, list[int]] = {}
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                try:
+                    with open(os.path.join(entry.path, "stat"), "r", encoding="utf-8", errors="replace") as f:
+                        stat_text = f.read()
+                except OSError:
+                    continue
+                rparen = stat_text.rfind(")")
+                if rparen == -1:
+                    continue
+                rest = stat_text[rparen + 2 :].split()
+                if len(rest) < 2:
+                    continue
+                try:
+                    ppid = int(rest[1])
+                except ValueError:
+                    continue
+                children.setdefault(ppid, []).append(pid)
+    except OSError:
+        return {}
+    return children
+
+
+def _snapshot_direct_children(parent_pid: int) -> set[int]:
+    """Return current direct child PIDs of parent_pid."""
+    return set(_read_proc_ppid_map().get(parent_pid, ()))
+
+
+def _collect_descendant_pids(
+    root_pid: int | None,
+    *,
+    extra_direct_children: set[int] | None = None,
+) -> set[int]:
+    """Collect live descendant PIDs rooted at root_pid and any newly reparented children."""
+    tree = _read_proc_ppid_map()
+    if not tree and not extra_direct_children:
+        return set()
+    seeds: list[int] = []
+    if root_pid is not None and root_pid > 0:
+        seeds.append(root_pid)
+    if extra_direct_children:
+        seeds.extend(extra_direct_children)
+    seen: set[int] = set()
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        for child in tree.get(cur, ()):
+            if child not in seen and child != os.getpid():
+                seen.add(child)
+                stack.append(child)
+    if extra_direct_children:
+        seen.update(p for p in extra_direct_children if p != os.getpid())
+    if root_pid is not None:
+        seen.discard(root_pid)
+    return seen
+
+
+def _reap_child_zombies(pids: set[int] | None = None) -> None:
+    """Non-blocking waitpid reap for exited child/subreaper descendants."""
+    for pid in sorted(pids or ()):
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            pass
+    # Also drain any reparented zombies when running as subreaper (ignore ECHILD/errors).
+    while True:
+        try:
+            waited_pid, _ = os.waitpid(-1, os.WNOHANG)
+        except OSError:
+            break
+        if waited_pid <= 0:
+            break
+
+
 def _terminate_process_group(
     proc: subprocess.Popen,
     pgid: int | None,
     *,
-    grace: float = KILL_GRACE_SECONDS,
+    grace: float | None = None,
+    pre_children: set[int] | None = None,
 ) -> None:
-    """Terminate the entire child process group gracefully with SIGTERM, then SIGKILL."""
-    if proc.poll() is not None and not _pgid_alive(pgid):
+    """Terminate the entire child process group plus any detached descendants cleanly."""
+    eff_grace = KILL_GRACE_SECONDS if grace is None else grace
+    descendants = _collect_descendant_pids(
+        getattr(proc, "pid", None),
+        extra_direct_children=(
+            (_snapshot_direct_children(os.getpid()) - pre_children)
+            if pre_children is not None
+            else None
+        ),
+    )
+    if proc.poll() is not None and not _pgid_alive(pgid) and not descendants:
+        _reap_child_zombies()
         return
-    deadline = time.monotonic() + max(0.0, float(grace))
+    deadline = time.monotonic() + max(0.0, float(eff_grace))
     if pgid is not None and pgid > 0:
         _kill_pgid(pgid, signal.SIGTERM)
     else:
         try:
             proc.terminate()
+        except OSError:
+            pass
+    for dpid in descendants:
+        try:
+            os.kill(dpid, signal.SIGTERM)
         except OSError:
             pass
 
@@ -269,9 +381,74 @@ def _terminate_process_group(
         while _pgid_alive(pgid) and time.monotonic() < kill_deadline:
             time.sleep(0.01)
 
+    if pre_children is not None:
+        descendants.update(
+            _snapshot_direct_children(os.getpid()) - pre_children
+        )
+    descendants.discard(getattr(proc, "pid", -1))
+    for dpid in descendants:
+        try:
+            os.kill(dpid, signal.SIGKILL)
+        except OSError:
+            pass
+    _reap_child_zombies(descendants)
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\_-])"
+)
+_UNSAFE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _sanitize_control_chars(text: str) -> str:
+    """Strip ANSI escape sequences and non-printable control/NUL bytes while keeping tabs/newlines."""
+    if not text:
+        return text
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    return _UNSAFE_CTRL_RE.sub("", cleaned)
+
+
+def _split_utf8_and_ansi_tail(raw: bytes) -> tuple[str, bytes]:
+    """Decode complete UTF-8 prefix and hold back up to 256B of incomplete UTF-8 or ANSI escape tail."""
+    if not raw:
+        return "", b""
+    n = len(raw)
+    idx = n - 1
+    cont = 0
+    while idx >= 0 and cont < 3 and (raw[idx] & 0xC0) == 0x80:
+        idx -= 1
+        cont += 1
+    utf8_tail = b""
+    decode_part = raw
+    if idx >= 0:
+        lead = raw[idx]
+        expected = 1
+        if 0xC2 <= lead <= 0xDF:
+            expected = 2
+        elif 0xE0 <= lead <= 0xEF:
+            expected = 3
+        elif 0xF0 <= lead <= 0xF4:
+            expected = 4
+        if expected > 1 and (n - idx) < expected:
+            decode_part = raw[:idx]
+            utf8_tail = raw[idx:]
+
+    text = decode_part.decode("utf-8", errors="replace")
+    if "\x1b" not in text:
+        return text, utf8_tail
+
+    last_end = 0
+    for match in _ANSI_ESCAPE_RE.finditer(text):
+        last_end = match.end()
+    esc_idx = text.find("\x1b", last_end)
+    if esc_idx != -1 and (len(text) - esc_idx) <= 256:
+        held = text[esc_idx:].encode("utf-8") + utf8_tail
+        return text[:esc_idx], held
+    return text, utf8_tail
+
 
 class _BoundedOutputBuffer:
-    """Lock-safe bounded capture keeping head and tail slices when output exceeds max_bytes."""
+    """Lock-safe bounded capture stripping ANSI/control bytes before head+tail byte budgeting."""
 
     def __init__(self, max_bytes: int | None = None) -> None:
         resolved = _resolve_max_output_bytes() if max_bytes is None else max_bytes
@@ -281,28 +458,53 @@ class _BoundedOutputBuffer:
         self._lock = threading.Lock()
         self._head = bytearray()
         self._tail = bytearray()
+        self._pending = bytearray()
         self._overflowed = False
         self.total_bytes = 0
+
+    def _append_clean_bytes_unlocked(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_bytes += len(chunk)
+        if not self._overflowed:
+            self._head.extend(chunk)
+            if len(self._head) > self._max_bytes:
+                self._overflowed = True
+                if self._tail_limit > 0:
+                    self._tail.extend(self._head[-self._tail_limit :])
+                del self._head[self._head_limit :]
+        elif self._tail_limit > 0:
+            self._tail.extend(chunk)
+            if len(self._tail) > self._tail_limit:
+                del self._tail[: -self._tail_limit]
+
+    def _flush_pending_unlocked(self) -> None:
+        if not self._pending:
+            return
+        raw_tail = bytes(self._pending)
+        self._pending.clear()
+        clean_text = _sanitize_control_chars(decode_utf8_bounded(raw_tail, truncated=True))
+        if clean_text:
+            self._append_clean_bytes_unlocked(clean_text.encode("utf-8"))
 
     def append(self, chunk: bytes) -> None:
         if not chunk:
             return
         with self._lock:
-            self.total_bytes += len(chunk)
-            if not self._overflowed:
-                self._head.extend(chunk)
-                if len(self._head) > self._max_bytes:
-                    self._overflowed = True
-                    if self._tail_limit > 0:
-                        self._tail.extend(self._head[-self._tail_limit :])
-                    del self._head[self._head_limit :]
-            elif self._tail_limit > 0:
-                self._tail.extend(chunk)
-                if len(self._tail) > self._tail_limit:
-                    del self._tail[: -self._tail_limit]
+            combined = bytes(self._pending) + chunk if self._pending else chunk
+            self._pending.clear()
+            text, held = _split_utf8_and_ansi_tail(combined)
+            if held:
+                self._pending.extend(held)
+            if not text:
+                return
+            cleaned = _sanitize_control_chars(text)
+            if cleaned:
+                self._append_clean_bytes_unlocked(cleaned.encode("utf-8"))
 
     def snapshot_bytes(self) -> tuple[bytes, bytes, bool, int]:
         with self._lock:
+            self._flush_pending_unlocked()
             return (
                 bytes(self._head),
                 bytes(self._tail),
@@ -313,15 +515,15 @@ class _BoundedOutputBuffer:
     def render(self) -> tuple[str, bool]:
         head_raw, tail_raw, overflowed, total = self.snapshot_bytes()
         if not overflowed:
-            return decode_utf8_bounded(head_raw, truncated=False), False
+            return _sanitize_control_chars(decode_utf8_bounded(head_raw, truncated=False)), False
 
-        head_text = decode_utf8_bounded(head_raw, truncated=True)
+        head_text = _sanitize_control_chars(decode_utf8_bounded(head_raw, truncated=True))
         # Skip up to 3 leading UTF-8 continuation bytes if tail_raw cut mid-char.
         start = 0
         while start < len(tail_raw) and start < 3 and (tail_raw[start] & 0xC0) == 0x80:
             start += 1
         tail_trimmed = tail_raw[start:]
-        tail_text = decode_utf8_bounded(tail_trimmed, truncated=True)
+        tail_text = _sanitize_control_chars(decode_utf8_bounded(tail_trimmed, truncated=True))
         shown = len(head_raw) + len(tail_trimmed)
         marker = f"[truncated: shown {shown}/{total} bytes]"
         parts = [p for p in (head_text.rstrip("\n"), marker, tail_text.lstrip("\n")) if p]
@@ -458,6 +660,9 @@ def bash(command: str) -> str:
             except (OSError, ValueError):
                 pass
 
+    _enable_child_subreaper()
+    pre_children = _snapshot_direct_children(os.getpid())
+
     try:
         proc = subprocess.Popen(
             ["bash", "-c", command],
@@ -487,13 +692,13 @@ def bash(command: str) -> str:
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _terminate_process_group(proc, pgid)
+        _terminate_process_group(proc, pgid, pre_children=pre_children)
         returncode = 124
     except BaseException:
-        _terminate_process_group(proc, pgid, grace=1.0)
+        _terminate_process_group(proc, pgid, grace=1.0, pre_children=pre_children)
         raise
     finally:
-        _terminate_process_group(proc, pgid, grace=0.5)
+        _terminate_process_group(proc, pgid, grace=0.5, pre_children=pre_children)
         reader_thread.join(timeout=0.2)
         if reader_thread.is_alive():
             stop_reader()

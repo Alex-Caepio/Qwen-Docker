@@ -205,6 +205,7 @@ class _AsyncStdinDispatcher:
         self._prompt_seqs: dict[int, int] = {}
         self._pending_assessments: dict[str, asyncio.Future[tuple[int, dict]]] = {}
         self._pending_kinds: dict[str, str] = {}
+        self._cancelled_assessments: set[str] = set()
 
     @property
     def takeover_state(self) -> dict:
@@ -253,6 +254,7 @@ class _AsyncStdinDispatcher:
     ) -> None:
         """Remove a pending assessment future if still registered."""
         self._discard_pending(request_id, fut, kind="assessment")
+        self._cancelled_assessments.discard(request_id)
 
     def register_catalog(
         self, request_id: str
@@ -266,9 +268,23 @@ class _AsyncStdinDispatcher:
         """Remove a pending catalog future if still registered."""
         self._discard_pending(request_id, fut, kind="catalog")
 
+    def emit_assessment_cancel(self, request_id: str) -> bool:
+        """Emit assessment_cancel at most once per request_id."""
+        if not isinstance(request_id, str) or not request_id:
+            return False
+        if request_id in self._cancelled_assessments:
+            return False
+        if len(self._cancelled_assessments) >= 256:
+            self._cancelled_assessments.clear()
+        self._cancelled_assessments.add(request_id)
+        _rpc_emit({"event": "assessment_cancel", "request_id": request_id})
+        return True
+
     def _cancel_pending_assessments(self) -> None:
-        """Cancel and clear all pending assessment and catalog futures."""
-        for fut in list(self._pending_assessments.values()):
+        """Cancel and clear all pending assessment and catalog futures, notifying host on active runs."""
+        for req_id, fut in list(self._pending_assessments.items()):
+            if self._pending_kinds.get(req_id) == "assessment":
+                self.emit_assessment_cancel(req_id)
             if not fut.done():
                 fut.cancel()
         self._pending_assessments.clear()

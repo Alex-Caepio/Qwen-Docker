@@ -5,6 +5,22 @@
 import { normalizeSecurityMode } from "./constants.js";
 import { store } from "./state.js";
 
+export function readDockerSecurityContext(dockerHealth = store.state.health.docker) {
+  const docker = dockerHealth ?? {};
+  const dockerReady = Boolean(docker.ok && docker.image_exists);
+  const apparmorEnabled = docker.apparmor_enabled !== false;
+  const apparmorLoaded = apparmorEnabled && Boolean(docker.apparmor_loaded);
+  const restrictUserns = Boolean(docker.apparmor_restrict_userns);
+  const usernsDisabled = Boolean(docker.unprivileged_userns_disabled);
+  return {
+    dockerReady,
+    apparmorEnabled,
+    apparmorLoaded,
+    restrictUserns,
+    usernsDisabled,
+  };
+}
+
 export function isApparmorMissing(dockerHealth = store.state.health.docker) {
   return Boolean(
     dockerHealth &&
@@ -16,12 +32,13 @@ export function isApparmorMissing(dockerHealth = store.state.health.docker) {
 }
 
 export function getApparmorBannerState(dockerHealth, securityModeOverride) {
-  const docker = dockerHealth ?? store.state.health.docker ?? {};
-  const dockerReady = Boolean(docker.ok && docker.image_exists);
-  const apparmorEnabled = docker.apparmor_enabled !== false;
-  const apparmorLoaded = apparmorEnabled && Boolean(docker.apparmor_loaded);
-  const restrictUserns = Boolean(docker.apparmor_restrict_userns);
-  const usernsDisabled = Boolean(docker.unprivileged_userns_disabled);
+  const {
+    dockerReady,
+    apparmorEnabled,
+    apparmorLoaded,
+    restrictUserns,
+    usernsDisabled,
+  } = readDockerSecurityContext(dockerHealth ?? store.state.health.docker);
   const securityMode = normalizeSecurityMode(
     securityModeOverride !== undefined ? securityModeOverride : store.draftFlags.security
   );
@@ -158,11 +175,13 @@ export function getApparmorBannerState(dockerHealth, securityModeOverride) {
 
 export function getSecurityHint(securityMode, dockerHealth) {
   const mode = normalizeSecurityMode(securityMode);
-  const apparmorEnabled = !dockerHealth || dockerHealth.apparmor_enabled !== false;
-  const apparmorLoaded = apparmorEnabled && Boolean(dockerHealth && dockerHealth.apparmor_loaded);
-  const restrictUserns = Boolean(dockerHealth && dockerHealth.apparmor_restrict_userns);
-  const usernsDisabled = Boolean(dockerHealth && dockerHealth.unprivileged_userns_disabled);
-  const dockerReady = Boolean(dockerHealth && dockerHealth.ok && dockerHealth.image_exists);
+  const {
+    dockerReady,
+    apparmorEnabled,
+    apparmorLoaded,
+    restrictUserns,
+    usernsDisabled,
+  } = readDockerSecurityContext(dockerHealth);
 
   if (usernsDisabled) {
     return {

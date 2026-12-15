@@ -49,7 +49,7 @@ from qwen_client.ssrf_guard import (
     hosts_match as _hosts_match,
     parse_valid_http_url as _parse_valid_http_url,
     resolve_host_ips as _resolve_host_ips,
-    split_http_url as _split_http_url,
+    split_tool_http_url as _split_http_url,
     strip_host_port as _strip_host_port,
 )
 

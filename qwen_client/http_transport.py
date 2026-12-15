@@ -357,7 +357,11 @@ def _classify_stream_error(
     delay_fn,
 ) -> tuple[float, str]:
     """Return (retry_delay, reason) for retryable failures before stream output, else raise."""
-    has_partial = bool(state.get("streamed_any") or state.get("tool_calls"))
+    has_partial = bool(
+        state.get("streamed_any")
+        or state.get("tool_calls")
+        or state.get("reasoning_parts")
+    )
     if isinstance(exc, httpx.HTTPStatusError):
         resp = getattr(exc, "response", None)
         eff_status = getattr(exc, "effective_status", None)

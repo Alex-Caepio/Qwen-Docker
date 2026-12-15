@@ -112,6 +112,7 @@ function matchesSingleSelector(el, rawSel) {
     const present =
       el.attributes.has(name) ||
       (name === "hidden" && el.hidden) ||
+      (name === "open" && Boolean(el.open)) ||
       (name === "disabled" && el.disabled) ||
       (name === "href" && Boolean(el.href)) ||
       (name === "type" && Boolean(el.type)) ||
@@ -176,6 +177,7 @@ class MockElement {
     this.disabled = false;
     this.hidden = false;
     this.open = false;
+    this.returnValue = "";
     this.inert = false;
     this.isContentEditable = false;
     this._tabIndex = 0;
@@ -183,7 +185,25 @@ class MockElement {
     this.scrollTop = 0;
     this.scrollHeight = 0;
     this.clientHeight = 0;
-    this.style = {};
+    const styleProps = new Map();
+    this.style = {
+      setProperty(k, v) {
+        const key = String(k);
+        const val = String(v ?? "");
+        styleProps.set(key, val);
+        this[key] = val;
+      },
+      removeProperty(k) {
+        const key = String(k);
+        const prev = styleProps.get(key) || "";
+        styleProps.delete(key);
+        delete this[key];
+        return prev;
+      },
+      getPropertyValue(k) {
+        return styleProps.get(String(k)) || "";
+      },
+    };
     this.listeners = new Map();
     this._customValidityOk = null;
     this.files = [];
@@ -436,6 +456,21 @@ class MockElement {
     }
   }
 
+  showModal() {
+    this.open = true;
+    this.returnValue = "";
+  }
+
+  close(returnValue = "") {
+    this.returnValue = String(returnValue ?? "");
+    this.open = false;
+    this.dispatchEvent({ type: "close", target: this });
+  }
+
+  setPointerCapture() {}
+
+  releasePointerCapture() {}
+
   reset() {
     for (const ctrl of this.querySelectorAll("input, textarea, select")) {
       if (ctrl.type === "checkbox") ctrl.checked = false;
@@ -468,6 +503,29 @@ class MockElement {
     this.dispatchEvent({ type: "submit", cancelable: true });
   }
 
+  getBoundingClientRect() {
+    if (this._boundingRect) return { ...this._boundingRect };
+    if (this.tagName === "CANVAS") {
+      return { left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300, x: 0, y: 0 };
+    }
+    if (this.id === "topbar" || this.tagName === "HEADER") {
+      return { left: 0, top: 0, right: 1200, bottom: 64, width: 1200, height: 64, x: 0, y: 0 };
+    }
+    if (this.id === "browser-pane") {
+      return { left: 720, top: 64, right: 1200, bottom: 664, width: 480, height: 600, x: 720, y: 64 };
+    }
+    if (this.tagName === "DIALOG") {
+      return { left: 100, right: 500, top: 100, bottom: 400, width: 400, height: 300, x: 100, y: 100 };
+    }
+    return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };
+  }
+
+  async requestFullscreen() {
+    if (!this.ownerDocument) return;
+    this.ownerDocument.fullscreenElement = this;
+    this.ownerDocument.dispatchEvent({ type: "fullscreenchange", target: this });
+  }
+
   querySelectorAll(selector) {
     const matches = [];
     const directScope = String(selector).trim().startsWith(":scope >");
@@ -486,6 +544,18 @@ class MockElement {
 
   querySelector(selector) {
     return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+class MockHTMLCanvasElement extends MockElement {
+  constructor(ownerDocument = null) {
+    super("canvas", ownerDocument);
+  }
+
+  toBlob(callback, type = "image/png") {
+    if (typeof callback === "function") {
+      callback(new Blob([new Uint8Array([137, 80, 78, 71])], { type: type || "image/png" }));
+    }
   }
 }
 
@@ -511,13 +581,18 @@ function createStorageMock() {
   };
 }
 
-export function installMockDom({
-  elementSpecs = [],
-  search = "",
-  cookieEnabled = true,
-  confirmFn = () => true,
-  promptFn = () => null,
-} = {}) {
+export function installMockDom(options = {}) {
+  const {
+    elementSpecs = [],
+    search = "",
+    cookieEnabled = true,
+  } = options;
+  const hasExplicitConfirm = Object.hasOwn(options, "confirmFn");
+  const hasExplicitPrompt = Object.hasOwn(options, "promptFn");
+  let confirmImpl = hasExplicitConfirm ? options.confirmFn : () => true;
+  let promptImpl = hasExplicitPrompt ? options.promptFn : () => null;
+  let confirmOverridden = Boolean(hasExplicitConfirm);
+  let promptOverridden = Boolean(hasExplicitPrompt);
   const prevDescriptors = {
     document: Object.getOwnPropertyDescriptor(globalThis, "document"),
     window: Object.getOwnPropertyDescriptor(globalThis, "window"),
@@ -527,20 +602,31 @@ export function installMockDom({
     Option: Object.getOwnPropertyDescriptor(globalThis, "Option"),
     EventSource: Object.getOwnPropertyDescriptor(globalThis, "EventSource"),
     BroadcastChannel: Object.getOwnPropertyDescriptor(globalThis, "BroadcastChannel"),
+    ResizeObserver: Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver"),
+    HTMLCanvasElement: Object.getOwnPropertyDescriptor(globalThis, "HTMLCanvasElement"),
     fetch: Object.getOwnPropertyDescriptor(globalThis, "fetch"),
   };
 
   const byId = new Map();
   const docListeners = new Map();
   const winListeners = new Map();
+  const resizeObservers = new Set();
 
   const doc = {
     hidden: false,
+    fullscreenElement: null,
     activeElement: null,
     documentElement: null,
     body: null,
     createElement(tag) {
-      return new MockElement(tag, doc);
+      return String(tag || "").toLowerCase() === "canvas"
+        ? new MockHTMLCanvasElement(doc)
+        : new MockElement(tag, doc);
+    },
+    async exitFullscreen() {
+      if (!doc.fullscreenElement) return;
+      doc.fullscreenElement = null;
+      doc.dispatchEvent({ type: "fullscreenchange", target: doc });
     },
     createTextNode(text) {
       return new MockTextNode(text);
@@ -549,7 +635,17 @@ export function installMockDom({
       return new MockDocumentFragment();
     },
     getElementById(id) {
-      return byId.get(id) || null;
+      if (byId.has(id)) return byId.get(id);
+      const findId = (node) => {
+        if (!node || node.nodeType !== 1) return null;
+        if (node.id === id) return node;
+        for (const child of node.childNodes || []) {
+          const hit = findId(child);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return findId(doc.body);
     },
     querySelector(sel) {
       return doc.body.querySelector(sel);
@@ -579,7 +675,7 @@ export function installMockDom({
   doc.activeElement = doc.body;
 
   const registerEl = (id, tag = "div", parent = doc.body, opts = {}) => {
-    const el = new MockElement(tag, doc);
+    const el = doc.createElement(tag);
     el.id = id;
     if (opts.type) el.type = opts.type;
     if (opts.name) el.name = opts.name;
@@ -617,8 +713,6 @@ export function installMockDom({
         historyCalls.push({ state, title, url });
       },
     },
-    confirm: confirmFn,
-    prompt: promptFn,
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, []);
       winListeners.get(type).push(fn);
@@ -640,6 +734,36 @@ export function installMockDom({
       visibility: "visible",
     }),
   };
+  Object.defineProperty(win, "confirm", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (typeof confirmImpl === "function" && confirmOverridden) {
+        confirmImpl.__qwenMockOverride = true;
+      }
+      return confirmImpl;
+    },
+    set(fn) {
+      confirmImpl = fn;
+      confirmOverridden = typeof fn === "function";
+      if (confirmOverridden) confirmImpl.__qwenMockOverride = true;
+    },
+  });
+  Object.defineProperty(win, "prompt", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (typeof promptImpl === "function" && promptOverridden) {
+        promptImpl.__qwenMockOverride = true;
+      }
+      return promptImpl;
+    },
+    set(fn) {
+      promptImpl = fn;
+      promptOverridden = typeof fn === "function";
+      if (promptOverridden) promptImpl.__qwenMockOverride = true;
+    },
+  });
 
   globalThis.document = doc;
   globalThis.window = win;
@@ -709,6 +833,33 @@ export function installMockDom({
     }
     close() {}
   };
+  globalThis.HTMLCanvasElement = MockHTMLCanvasElement;
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(callback) {
+      this._callback = callback;
+      this._targets = new Set();
+      resizeObservers.add(this);
+    }
+    observe(target) {
+      if (target) this._targets.add(target);
+    }
+    unobserve(target) {
+      this._targets.delete(target);
+    }
+    disconnect() {
+      this._targets.clear();
+      resizeObservers.delete(this);
+    }
+    _trigger(entries = null) {
+      const list =
+        entries ||
+        Array.from(this._targets, (target) => ({
+          target,
+          contentRect: target.getBoundingClientRect(),
+        }));
+      this._callback?.(list, this);
+    }
+  };
 
   return {
     doc,
@@ -719,6 +870,7 @@ export function installMockDom({
     sessionStore,
     historyCalls,
     bcChannels,
+    resizeObservers,
     restore() {
       for (const chSet of bcChannels.values()) {
         for (const ch of [...chSet]) ch.close();
@@ -743,7 +895,7 @@ export function installWorkbenchElements(env) {
     ["header-phase-pill", "div", "topbar", { hidden: true }],
     ["header-phase-label", "span", "header-phase-pill"],
     ["header-phase-timer", "span", "header-phase-pill"],
-    ["toggle-browser-btn", "button", "topbar", { attrs: { "aria-pressed": "false" } }],
+    ["toggle-browser-btn", "button", "topbar", { attrs: { "aria-pressed": "false", "aria-controls": "browser-pane" } }],
     ["browser-badge", "span", "toggle-browser-btn", { hidden: true }],
     ["session-status-pill", "div", "topbar"],
     ["session-status-text", "span", "session-status-pill"],
@@ -852,17 +1004,32 @@ export function installWorkbenchElements(env) {
     ["cancel-turn-btn", "button", "phase-banner", { hidden: true }],
 
     ["browser-pane", "aside", "app-shell", { hidden: true, attrs: { class: "browser-pane" } }],
+    ["browser-splitter", "div", "browser-pane", { attrs: { role: "separator", tabindex: "0" } }],
     ["browser-pane-status-text", "span", "browser-pane"],
     ["browser-pane-activity", "span", "browser-pane"],
     ["browser-takeover-btn", "button", "browser-pane", { attrs: { "aria-pressed": "false" } }],
+    ["browser-nav-back-btn", "button", "browser-pane", { disabled: true }],
+    ["browser-nav-forward-btn", "button", "browser-pane", { disabled: true }],
+    ["browser-nav-reload-btn", "button", "browser-pane", { disabled: true }],
+    ["browser-paste-btn", "button", "browser-pane", { attrs: { "aria-expanded": "false", "aria-controls": "browser-paste-popover" } }],
+    ["browser-copy-remote-btn", "button", "browser-pane", { hidden: true }],
+    ["browser-snapshot-btn", "button", "browser-pane"],
+    ["browser-scale-btn", "button", "browser-pane", { attrs: { "aria-pressed": "false" } }],
+    ["browser-fullscreen-btn", "button", "browser-pane", { attrs: { "aria-pressed": "false" } }],
     ["browser-hide-input-btn", "button", "browser-pane", { attrs: { "aria-pressed": "false" } }],
     ["browser-release-focus-btn", "button", "browser-pane"],
     ["browser-close-btn", "button", "browser-pane"],
+    ["browser-paste-popover", "div", "browser-pane", { hidden: true }],
+    ["browser-paste-input", "textarea", "browser-paste-popover"],
+    ["browser-paste-send-btn", "button", "browser-paste-popover"],
+    ["browser-paste-clipboard-btn", "button", "browser-paste-popover"],
+    ["browser-paste-close-btn", "button", "browser-paste-popover"],
     ["browser-viewport-wrap", "div", "browser-pane"],
     ["browser-canvas", "canvas", "browser-viewport-wrap", { attrs: { tabindex: "0" } }],
     ["browser-offline-overlay", "div", "browser-viewport-wrap"],
     ["browser-offline-title", "strong", "browser-offline-overlay"],
     ["browser-offline-sub", "p", "browser-offline-overlay"],
+    ["browser-reconnect-btn", "button", "browser-offline-overlay", { hidden: true }],
     ["browser-privacy-overlay", "div", "browser-viewport-wrap", { hidden: true }],
     ["browser-pane-hint", "span", "browser-pane"],
     ["browser-pane-resolution", "span", "browser-pane"],

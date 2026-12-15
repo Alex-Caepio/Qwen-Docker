@@ -7,7 +7,12 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING
 
-from .constants import CLIENT_IMAGE_NAME, SHELL_IMAGE_NAME
+from .constants import (
+    CLIENT_IMAGE_NAME,
+    SHELL_IMAGE_NAME,
+    compute_watch_sha256,
+    discover_watch_files_for_target,
+)
 
 if TYPE_CHECKING:
     from .controller import AppController
@@ -58,22 +63,15 @@ class BuildRunner:
         if not ctrl._lifecycle_lock.acquire(blocking=False):
             return 409, {"error": "Выполняется запуск или остановка сессии"}
         try:
+            suffix = " (--no-cache)" if no_cache else ""
+            if len(builds) == 1:
+                msg = f"Запуск сборки образа {builds[0][1]}{suffix}..."
+            else:
+                msg = f"Запуск сборки образов {builds[0][1]} и {builds[1][1]}{suffix}..."
             with ctrl._lock:
-                if ctrl._shutdown_event.is_set():
-                    return 503, {"error": "Сервер завершает работу"}
-                if ctrl._session["status"] in ("starting", "running"):
-                    return 409, {"error": "Остановите активную сессию перед сборкой образа"}
-                if ctrl._health["docker"].get("building"):
-                    return 409, {"error": "Сборка образа уже выполняется"}
-                ctrl._health["docker"]["building"] = True
-                ctrl._state_seq += 1
-                suffix = " (--no-cache)" if no_cache else ""
-                if len(builds) == 1:
-                    msg = f"Запуск сборки образа {builds[0][1]}{suffix}..."
-                else:
-                    msg = f"Запуск сборки образов {builds[0][1]} и {builds[1][1]}{suffix}..."
-                ctrl._append_log_unlocked("build", msg)
-                ctrl._emit_domain_unlocked("health")
+                st, err = ctrl.try_begin_build_unlocked(msg)
+                if st != 200:
+                    return st, {"error": err}
         finally:
             ctrl._lifecycle_lock.release()
 
@@ -100,6 +98,10 @@ class BuildRunner:
                 cmd = ["docker", "build"]
                 if no_cache:
                     cmd.append("--no-cache")
+                watch_files = discover_watch_files_for_target(ctrl.base_dir, target_name)
+                watch_sha = compute_watch_sha256(ctrl.base_dir, watch_files)
+                if watch_sha:
+                    cmd.extend(["--label", f"qwen.watch_sha256={watch_sha}"])
                 if target_name:
                     ctrl.append_log(
                         "build", f"Сборка target={target_name} ({image_tag})..."
@@ -154,9 +156,7 @@ class BuildRunner:
         finally:
             with ctrl._lock:
                 self._proc = None
-                ctrl._health["docker"]["building"] = False
-                ctrl._state_seq += 1
-                ctrl._emit_domain_unlocked("health")
+                ctrl.finish_build_unlocked()
             if not ctrl._shutdown_event.is_set():
                 ctrl.refresh_health()
 

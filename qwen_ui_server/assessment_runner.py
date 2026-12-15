@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import difflib
 import hashlib
 import http.client
 import json
@@ -10,7 +11,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -38,12 +39,14 @@ from .constants import (
     PARAMETER_LOCATIONS,
     PARAMETER_SCENARIOS,
     PARAMETER_SCENARIO_ORDER,
+    EXTRA_RULE_CLASSIFICATION,
     RULE_CLASSIFICATION,
     SCENARIOS,
     SCENARIO_CLASSIFICATION,
     SUPPORTED_METHODS,
 )
 from .http_client import (
+    is_loopback_host,
     NoRedirectHandler,
     RequestCancelledError,
     SAFE_REPLAY_HEADERS,
@@ -76,6 +79,7 @@ from .scope_policy import (
     ResponseTooLarge,
     ScopePolicy,
     build_scope_ip_validator,
+    emit_assessment_progress,
     get_current_ip_validator,
     is_safe_path,
     mutation_allowed,
@@ -109,6 +113,117 @@ from .setup_vars import (
 _MAX_DETAIL_CHARS = 240
 _NoRedirect = NoRedirectHandler
 
+_SQL_ERROR_SIGNATURES = (
+    "sql syntax",
+    "mysql syntax",
+    "check the manual that corresponds to your",
+    "mariadb server version",
+    "mysqli_sql_exception",
+    "warning: mysql",
+    "sqlite error",
+    "sqlite3.operationalerror",
+    "sqlite3::sqlexception",
+    "sqlite_error",
+    "unrecognized token:",
+    "psycopg2.errors",
+    "postgresql error",
+    "pg_query()",
+    "pg::syntaxerror",
+    "syntax error at or near",
+    "unterminated quoted string",
+    "psqlexception",
+    "ora-01756",
+    "ora-00933",
+    "ora-00921",
+    "quoted string not properly terminated",
+    "unclosed quotation mark",
+    "incorrect syntax near",
+    "odbc sql server driver",
+    "microsoft ole db provider for sql server",
+    "system.data.sqlclient.sqlexception",
+    "sqlstate[",
+    "pdoexception",
+    "java.sql.sqlexception",
+)
+
+
+def _eval_cors_headers(
+    headers,
+    expected_origin: str,
+    *,
+    allow_uncredentialed: bool = False,
+) -> tuple[str, str] | None:
+    """Inspect CORS response headers for arbitrary reflection, null origin, or wildcard+credentials."""
+    if not headers:
+        return None
+    acao = (headers.get("access-control-allow-origin") or "").strip()
+    if not acao:
+        return None
+    acac = (headers.get("access-control-allow-credentials") or "").strip().lower() == "true"
+    if expected_origin != "null" and acao == expected_origin:
+        if acac:
+            return (
+                "medium",
+                "Access-Control-Allow-Origin отражает пробный Origin, Access-Control-Allow-Credentials: true.",
+            )
+        if allow_uncredentialed:
+            return (
+                "low",
+                f"Access-Control-Allow-Origin отражает обходной Origin ({expected_origin}) из-за слабой проверки домена.",
+            )
+    if acao == "*" and acac:
+        return (
+            "medium",
+            "Access-Control-Allow-Origin: * используется вместе с Access-Control-Allow-Credentials: true.",
+        )
+    if acao.lower() == "null":
+        if acac:
+            return (
+                "medium",
+                "Access-Control-Allow-Origin: null разрешён вместе с Access-Control-Allow-Credentials: true.",
+            )
+        return (
+            "low",
+            "Access-Control-Allow-Origin разрешает ненадёжный Origin: null.",
+        )
+    return None
+
+
+def _is_meaningful_equivalent_access(resp_a, resp_b) -> bool:
+    """Return True when both 2xx responses carry equivalent meaningful non-empty payloads."""
+    st_a, h_a, b_a = resp_a
+    st_b, h_b, b_b = resp_b
+    if not (200 <= st_a < 300 and 200 <= st_b < 300):
+        return False
+    if st_a == 204 or st_b == 204:
+        return False
+    if not (_is_meaningful_response(h_a, b_a) and _is_meaningful_response(h_b, b_b)):
+        return False
+    return _responses_equivalent(
+        st_a, h_a, b_a,
+        st_b, h_b, b_b,
+        allow_empty_2xx=False,
+        allow_json_sniff=True,
+    )
+
+
+def _access_equivalent_severity(resp_a, resp_b) -> str | None:
+    """Return 'medium' for meaningful matching 2xx bodies, 'info' for empty 2xx/204, or None."""
+    st_a, h_a, b_a = resp_a
+    st_b, h_b, b_b = resp_b
+    if not (200 <= st_a < 300 and 200 <= st_b < 300):
+        return None
+    if _is_meaningful_equivalent_access(resp_a, resp_b):
+        return "medium"
+    if _responses_equivalent(
+        st_a, h_a, b_a,
+        st_b, h_b, b_b,
+        allow_empty_2xx=True,
+        allow_json_sniff=True,
+    ):
+        return "info"
+    return None
+
 # Backward-compatible private aliases preserved for existing tests and callers.
 _url = validate_target_url
 _private_header = validate_private_header
@@ -126,7 +241,205 @@ _strip_volatile_json = strip_volatile_json
 _decode_json_body = decode_json_body
 _is_meaningful_response = is_meaningful_response
 _responses_equivalent = responses_equivalent
-_finding = build_finding
+def _finding(
+    rule: str,
+    severity: str,
+    title: str,
+    evidence: str,
+    recommendation: str,
+    *,
+    owasp_api: str | None = None,
+    cwe: str | None = None,
+) -> dict:
+    """Build finding with primary RULE_CLASSIFICATION or passive EXTRA_RULE_CLASSIFICATION tags."""
+    extra_owasp, extra_cwe = EXTRA_RULE_CLASSIFICATION.get(rule, ("", ""))
+    return build_finding(
+        rule,
+        severity,
+        title,
+        evidence,
+        recommendation,
+        owasp_api=owasp_api if owasp_api is not None else (extra_owasp or None),
+        cwe=cwe if cwe is not None else (extra_cwe or None),
+    )
+
+
+_WEAK_REFERRER_POLICIES = frozenset({"unsafe-url", "no-referrer-when-downgrade"})
+_KNOWN_REFERRER_POLICIES = frozenset({
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "origin",
+    "origin-when-cross-origin",
+    "same-origin",
+    "strict-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+})
+_CSP_SCRIPT_DIRECTIVES = frozenset({
+    "default-src",
+    "script-src",
+    "script-src-elem",
+    "script-src-attr",
+})
+
+
+def _header_values(headers, name: str) -> list[str]:
+    """Return all non-empty header values for a case-insensitive header name."""
+    if not headers:
+        return []
+    if hasattr(headers, "get_all"):
+        raw = headers.get_all(name)
+    elif isinstance(headers, dict):
+        name_l = name.lower()
+        raw = [v for k, v in headers.items() if str(k).lower() == name_l]
+    else:
+        val = headers.get(name)
+        raw = [val] if val else []
+    return [str(v).strip() for v in (raw or []) if str(v).strip()]
+
+
+def _collect_passive_header_findings(parsed, path: str, status: int, headers) -> list[dict]:
+    """Inspect a baseline HTTP response passively without spending extra request budget."""
+    findings: list[dict] = []
+    ct_header = headers.get("content-type", "") if headers else ""
+    ct_lower = str(ct_header).lower()
+    if status < 400 and "text/html" in ct_lower:
+        csp_values = [v.lower() for v in _header_values(headers, "content-security-policy")]
+        if not csp_values:
+            findings.append(_finding(
+                "active.csp", "medium", "HTML без Content Security Policy",
+                f"GET {path}: HTTP {status}; заголовок Content-Security-Policy отсутствует.",
+                "Настройте Content Security Policy для HTML-страниц.",
+            ))
+        else:
+            unsafe_hits: list[str] = []
+            for policy_raw in csp_values:
+                for directive in policy_raw.split(";"):
+                    tokens = directive.strip().split()
+                    if not tokens or tokens[0] not in _CSP_SCRIPT_DIRECTIVES:
+                        continue
+                    d_name = tokens[0]
+                    for tok in tokens[1:]:
+                        if tok in ("'unsafe-inline'", "'unsafe-eval'", "*"):
+                            label = f"{d_name} {tok}"
+                            if label not in unsafe_hits:
+                                unsafe_hits.append(label)
+            if unsafe_hits:
+                findings.append(_finding(
+                    "active.csp", "medium", "Ослабленный Content-Security-Policy (unsafe/wildcard)",
+                    f"GET {path}: HTTP {status}; небезопасные директивы CSP ({', '.join(unsafe_hits[:4])}).",
+                    "Уберите 'unsafe-inline', 'unsafe-eval' и '*' из default-src/script-src; используйте nonce или hash.",
+                ))
+        if (
+            not headers.get("x-frame-options")
+            and not any("frame-ancestors" in v for v in csp_values)
+        ):
+            findings.append(_finding(
+                "active.frame", "low", "HTML можно встраивать без ограничений",
+                f"GET {path}: отсутствуют X-Frame-Options и frame-ancestors.",
+                "Ограничьте встраивание через frame-ancestors.",
+            ))
+        effective_rp = ""
+        for rp_raw in _header_values(headers, "referrer-policy"):
+            for tok in rp_raw.split(","):
+                cand = tok.strip().lower()
+                if cand in _KNOWN_REFERRER_POLICIES:
+                    effective_rp = cand
+        if not effective_rp or effective_rp in _WEAK_REFERRER_POLICIES:
+            rp_detail = (
+                "заголовок Referrer-Policy отсутствует."
+                if not effective_rp
+                else f"задан небезопасный Referrer-Policy: {effective_rp}."
+            )
+            findings.append(_finding(
+                "active.referrer-policy", "low", "Слабый или отсутствующий Referrer-Policy для HTML",
+                f"GET {path}: HTTP {status}; {rp_detail}",
+                "Установите Referrer-Policy: strict-origin-when-cross-origin или no-referrer.",
+            ))
+    if (
+        status < 400
+        and ct_header
+        and str(headers.get("x-content-type-options", "")).lower() != "nosniff"
+    ):
+        findings.append(_finding(
+            "active.nosniff", "low", "Не задан X-Content-Type-Options: nosniff",
+            f"GET {path}: HTTP {status}; заголовок nosniff отсутствует.",
+            "Установите X-Content-Type-Options: nosniff.",
+        ))
+    is_https = parsed.scheme == "https"
+    if status < 400 and is_https and not is_loopback_host(parsed.hostname or ""):
+        hsts_vals = _header_values(headers, "strict-transport-security")
+        hsts_valid = False
+        for hval in hsts_vals:
+            for part in hval.split(";"):
+                k, _, v = part.strip().partition("=")
+                if k.strip().lower() == "max-age":
+                    raw_age = v.strip().strip('"').strip("'")
+                    if raw_age.isdigit() and int(raw_age) > 0:
+                        hsts_valid = True
+                        break
+            if hsts_valid:
+                break
+        if not hsts_valid:
+            hsts_detail = (
+                "заголовок Strict-Transport-Security отсутствует."
+                if not hsts_vals
+                else "Strict-Transport-Security не задаёт положительный max-age."
+            )
+            findings.append(_finding(
+                "active.hsts", "medium", "Отсутствует или отключён HSTS для HTTPS",
+                f"GET {path}: HTTP {status}; {hsts_detail}",
+                "Установите Strict-Transport-Security: max-age=31536000; includeSubDomains.",
+            ))
+    set_cookies = _header_values(headers, "set-cookie")
+    if set_cookies:
+        cookie_issues: list[tuple[str, list[str]]] = []
+        has_critical_missing = False
+        for sc in set_cookies:
+            parts = sc.split(";")
+            nv = parts[0].strip()
+            if not nv:
+                continue
+            # Never log cookie values: extract only the sanitized cookie name before '='.
+            raw_name = nv.split("=", 1)[0].strip() if "=" in nv else "<invalid>"
+            cookie_name = re.sub(r"[\x00-\x1f\x7f\r\n]+", "", raw_name)[:64] or "<unnamed>"
+            has_httponly = False
+            has_secure = False
+            samesite_val = ""
+            for attr in parts[1:]:
+                a = attr.strip()
+                if not a:
+                    continue
+                a_key, has_eq, a_val = a.partition("=")
+                a_key_l = a_key.strip().lower()
+                if a_key_l == "httponly":
+                    has_httponly = True
+                elif a_key_l == "secure":
+                    has_secure = True
+                elif a_key_l == "samesite" and has_eq:
+                    samesite_val = a_val.strip().lower()
+            missing: list[str] = []
+            if not has_httponly:
+                missing.append("HttpOnly")
+                has_critical_missing = True
+            if (is_https or samesite_val == "none") and not has_secure:
+                missing.append("Secure")
+                has_critical_missing = True
+            if samesite_val not in ("lax", "strict", "none"):
+                missing.append("SameSite")
+            if missing:
+                cookie_issues.append((cookie_name, missing))
+        if cookie_issues:
+            summary = "; ".join(f"{name} (без {', '.join(flags)})" for name, flags in cookie_issues[:5])
+            extra = f" (+{len(cookie_issues) - 5})" if len(cookie_issues) > 5 else ""
+            findings.append(_finding(
+                "active.cookie-flags",
+                "medium" if has_critical_missing else "low",
+                "Cookie без защитных флагов",
+                f"GET {path}: HTTP {status}; Set-Cookie без флагов: {summary}{extra}.",
+                "Добавьте HttpOnly, Secure (для HTTPS) и SameSite=Lax/Strict для чувствительных cookie.",
+            ))
+    return findings
 _diff_json_nodes = diff_json_nodes
 _json_key_diff = json_key_diff
 _build_diagnostics = build_diagnostics
@@ -430,7 +743,7 @@ def _response_socket(response):
     return None
 
 
-def _fetch(
+def _fetch_impl(
     client,
     url: str,
     method: str = "GET",
@@ -442,6 +755,7 @@ def _fetch(
     overall_deadline: float | None = None,
     cancel_event: threading.Event | None = None,
     max_bytes: int = MAX_RESPONSE_BYTES,
+    truncate_on_limit: bool = False,
 ):
     if cancel_event is not None and cancel_event.is_set():
         raise AssessmentCancelled("Проверка отменена")
@@ -452,7 +766,7 @@ def _fetch(
     remaining = effective_deadline - started
     if remaining <= 0:
         raise AssessmentTimedOut("Превышен лимит времени проверки")
-    sock_timeout = 5.0 if remaining >= 5.0 else max(0.05, remaining)
+    sock_timeout = max(0.05, remaining)
     byte_limit = min(max(1024, int(max_bytes)), MAX_OPENAPI_BYTES)
     request = Request(url, data=body, headers=headers or {}, method=method)
     try:
@@ -470,7 +784,14 @@ def _fetch(
         if isinstance(reason, TimeoutError):
             raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
         raise
+    wire_truncated = False
     with response:
+        status_code = response.getcode()
+        reason_text = str(
+            getattr(response, "reason", None)
+            or getattr(response, "msg", None)
+            or http.client.responses.get(status_code, "")
+        )
         chunks = bytearray()
         if read_body:
             raw_sock = _response_socket(response)
@@ -482,7 +803,7 @@ def _fetch(
                 if remaining_read <= 0:
                     raise AssessmentTimedOut("Превышен лимит времени ответа цели")
                 if raw_sock is not None:
-                    chunk_timeout = min(5.0, max(0.05, remaining_read))
+                    chunk_timeout = max(0.05, remaining_read)
                     try:
                         raw_sock.settimeout(chunk_timeout)
                     except OSError:
@@ -495,14 +816,457 @@ def _fetch(
                     raise AssessmentTimedOut("Превышен лимит времени ответа цели") from exc
                 if not chunk:
                     break
-                chunks.extend(chunk)
-                if len(chunks) > byte_limit:
+                if len(chunks) + len(chunk) > byte_limit:
+                    if truncate_on_limit:
+                        take = max(0, byte_limit - len(chunks))
+                        if take:
+                            chunks.extend(chunk[:take])
+                        wire_truncated = True
+                        break
                     limit_kib = byte_limit // 1024
                     raise ResponseTooLarge(f"Ответ цели превышает {limit_kib} КиБ")
-        return response.getcode(), response.headers, bytes(chunks)
+                chunks.extend(chunk)
+        return status_code, response.headers, bytes(chunks), reason_text, wire_truncated
+
+
+def _fetch(
+    client,
+    url: str,
+    method: str = "GET",
+    headers: dict | None = None,
+    *,
+    read_body: bool = True,
+    body: bytes | None = None,
+    request_deadline: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+    overall_deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+):
+    status, headers_out, body_out, _, _ = _fetch_impl(
+        client,
+        url,
+        method,
+        headers,
+        read_body=read_body,
+        body=body,
+        request_deadline=request_deadline,
+        overall_deadline=overall_deadline,
+        cancel_event=cancel_event,
+        max_bytes=max_bytes,
+        truncate_on_limit=False,
+    )
+    return status, headers_out, body_out
 
 
 fetch_http = _fetch
+
+
+_REPLAY_METHODS = frozenset(SUPPORTED_METHODS) | {"HEAD", "OPTIONS"}
+_REPLAY_MAX_REDIRECT_HOPS = 3
+_MAX_REPLAY_PREVIEW_CHARS = 32768
+_MAX_DIFF_LINES = 200
+
+
+def _prepare_replay_request(
+    data: dict, parsed
+) -> tuple[str, dict[str, str], bytes | None]:
+    """Validate HTTP Repeater inputs against size, header smuggling, and HTTPS credential rules."""
+    raw = data.get("raw_request", "")
+    raw_body_arg = data.get("body")
+    raw_json_arg = data.get("json_body")
+    if raw is None:
+        raw = ""
+    if not isinstance(raw, str):
+        raise AssessmentInputError("Поле raw_request должно быть строкой.")
+
+    req_headers: dict[str, str] = {}
+    body_text = ""
+    content_type = ""
+    authorization = data.get("authorization", "") or ""
+    cookie = data.get("cookie", "") or ""
+
+    if raw:
+        if raw_body_arg or raw_json_arg not in (None, ""):
+            raise AssessmentInputError("Передайте либо raw_request, либо body/json_body.")
+        if len(raw.encode("utf-8")) > MAX_REQUEST_BYTES or "\x00" in raw:
+            raise AssessmentInputError("Скопированный запрос должен быть текстом до 16 КиБ.")
+        idx_crlf = raw.find("\r\n\r\n")
+        idx_lf = raw.find("\n\n")
+        if idx_crlf == -1 and idx_lf == -1:
+            raise AssessmentInputError("В скопированном запросе нужна пустая строка перед телом.")
+        parsed_head = parse_raw_http_head(raw, allow_leading_empty_lines=False)
+        if parsed_head is None:
+            raise AssessmentInputError(
+                "Поддерживаются только GET, POST, PUT, PATCH, DELETE, HEAD и OPTIONS в формате HTTP/1.x."
+            )
+        request_line, _, _, header_pairs, body_text = parsed_head
+        head_end = idx_crlf if (idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf)) else idx_lf
+        head_lines = raw[:head_end].replace("\r\n", "\n").split("\n")
+        first = re.fullmatch(
+            r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\S+) HTTP/1\.[01]",
+            request_line,
+        )
+        if not first:
+            raise AssessmentInputError(
+                "Поддерживаются только GET, POST, PUT, PATCH, DELETE, HEAD и OPTIONS в формате HTTP/1.x."
+            )
+        method, target = first.groups()
+        expected = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+        if target != expected:
+            raise AssessmentInputError("Путь и query скопированного запроса должны совпадать с URL цели.")
+        if len(header_pairs) != len(head_lines) - 1:
+            raise AssessmentInputError("Некорректный заголовок скопированного запроса.")
+        fields: dict[str, str] = {}
+        raw_extra_headers: dict[str, str] = {}
+        for raw_key, raw_val in header_pairs:
+            if not re.fullmatch(r"[A-Za-z0-9-]+", raw_key):
+                raise AssessmentInputError("Некорректный заголовок скопированного запроса.")
+            key = raw_key.lower()
+            value = raw_val.lstrip(" \t")
+            if key in fields or any(ord(char) < 32 for char in value):
+                raise AssessmentInputError("Повторяющийся или некорректный HTTP-заголовок.")
+            fields[key] = value
+            if key not in ("host", "content-length", "content-type", "authorization", "cookie"):
+                raw_extra_headers[raw_key] = value
+        target_scheme, target_host, target_port = _origin(parsed)
+        if _normalize_host_header(fields.get("host", ""), target_scheme) != (target_host, target_port):
+            raise AssessmentInputError("Host скопированного запроса должен совпадать с URL цели.")
+        if "transfer-encoding" in fields:
+            raise AssessmentInputError("Transfer-Encoding не поддерживается.")
+        if "content-length" in fields:
+            try:
+                length = int(fields["content-length"])
+            except ValueError as exc:
+                raise AssessmentInputError("Некорректный Content-Length.") from exc
+            if length != len(body_text.encode("utf-8")):
+                raise AssessmentInputError("Content-Length не совпадает с телом запроса.")
+        content_type = fields.get("content-type", "")
+        authorization = authorization or fields.get("authorization", "")
+        cookie = cookie or fields.get("cookie", "")
+        if raw_extra_headers:
+            try:
+                req_headers.update(validate_custom_headers(raw_extra_headers))
+            except ValueError as exc:
+                raise AssessmentInputError(str(exc)) from exc
+    else:
+        raw_method = data.get("method", data.get("request_method", "GET"))
+        if raw_method is None or raw_method == "":
+            method = "GET"
+        elif isinstance(raw_method, str):
+            method = raw_method.strip().upper()
+        else:
+            raise AssessmentInputError("Некорректный HTTP-метод запроса.")
+        if method not in _REPLAY_METHODS:
+            raise AssessmentInputError(
+                "Поддерживаются только методы GET, POST, PUT, PATCH, DELETE, HEAD и OPTIONS."
+            )
+        if raw_json_arg not in (None, "") and raw_body_arg not in (None, ""):
+            raise AssessmentInputError("Передайте либо body, либо json_body.")
+        if raw_json_arg not in (None, ""):
+            if isinstance(raw_json_arg, (dict, list)):
+                body_text = json.dumps(raw_json_arg, ensure_ascii=False, separators=(",", ":"))
+            elif isinstance(raw_json_arg, str):
+                body_text = raw_json_arg
+            else:
+                raise AssessmentInputError("Поле json_body должно быть JSON-объектом, массивом или строкой.")
+            content_type = "application/json"
+        elif raw_body_arg is not None:
+            if not isinstance(raw_body_arg, str):
+                raise AssessmentInputError("Тело запроса должно быть текстом до 16 КиБ.")
+            body_text = raw_body_arg
+
+    try:
+        custom_headers = validate_custom_headers(data.get("custom_headers"))
+    except ValueError as exc:
+        raise AssessmentInputError(str(exc)) from exc
+    req_headers.update(custom_headers)
+
+    if data.get("content_type"):
+        content_type = str(data.get("content_type"))
+    if content_type:
+        req_headers["content-type"] = _private_header(content_type, "Content-Type")
+    if authorization:
+        req_headers["authorization"] = _private_header(authorization, "Authorization")
+    if cookie:
+        req_headers["cookie"] = _private_header(cookie, "Cookie")
+
+    body_bytes = body_text.encode("utf-8") if body_text else None
+    if body_bytes is not None and len(body_bytes) > MAX_REQUEST_BYTES:
+        raise AssessmentInputError("Тело запроса должно быть текстом до 16 КиБ.")
+    if method in ("GET", "HEAD") and body_bytes:
+        raise AssessmentInputError(f"Метод {method} не может содержать тело запроса.")
+
+    if any(
+        k in ("authorization", "cookie") or is_sensitive_header_name(k)
+        for k in req_headers
+    ):
+        if parsed.scheme != "https" and not is_local_or_private_http_host(parsed.hostname):
+            raise AssessmentInputError(
+                "Учётные данные можно отправлять только по HTTPS или на локальный/приватный адрес."
+            )
+
+    wire_headers: dict[str, str] = {}
+    for k, v in req_headers.items():
+        header_title = "-".join(part.capitalize() for part in k.split("-"))
+        wire_headers[header_title] = v
+    return method, wire_headers, body_bytes
+
+
+def _headers_to_dict(headers) -> dict[str, str]:
+    """Normalize HTTP response headers to a clean dict preserving all key casing."""
+    if not headers:
+        return {}
+    out: dict[str, str] = {}
+    if isinstance(headers, dict):
+        items = list(headers.items())
+    elif isinstance(headers, list):
+        items = [(k, v) for pair in headers if isinstance(pair, (list, tuple)) and len(pair) == 2 for k, v in (pair,)]
+    elif hasattr(headers, "items"):
+        items = list(headers.items())
+    else:
+        return {}
+    buckets: dict[str, tuple[str, list[str]]] = {}
+    for raw_k, raw_v in items:
+        k = str(raw_k or "").strip()
+        if not k:
+            continue
+        k_low = k.lower()
+        val = str(raw_v or "").strip()
+        if k_low not in buckets:
+            buckets[k_low] = (k, [val])
+        else:
+            buckets[k_low][1].append(val)
+    for k_low, (orig_k, vals) in buckets.items():
+        sep = "\n" if k_low == "set-cookie" else ", "
+        out[orig_k] = sep.join(vals)
+    return out
+
+
+def _build_replay_diff(
+    baseline: object,
+    cur_status: int,
+    cur_headers: dict[str, str],
+    cur_body_text: str,
+) -> dict | None:
+    """Compute structural header, status, text, and JSON diffs against an optional baseline."""
+    if baseline is None:
+        return None
+    if not isinstance(baseline, dict):
+        raise AssessmentInputError("Поле baseline должно быть JSON-объектом.")
+    raw_b_status = baseline.get("status")
+    if raw_b_status is not None and (isinstance(raw_b_status, bool) or not isinstance(raw_b_status, int)):
+        raise AssessmentInputError("Поле baseline.status должно быть целым числом.")
+    b_headers_raw = _headers_to_dict(baseline.get("headers") or {})
+    b_body_raw = baseline.get("body_preview", "")
+    if b_body_raw is None:
+        b_body_raw = ""
+    if not isinstance(b_body_raw, str):
+        raise AssessmentInputError("Поле baseline.body_preview должно быть строкой.")
+    if len(b_body_raw.encode("utf-8")) > MAX_RESPONSE_BYTES:
+        raise AssessmentInputError("Поле baseline.body_preview превышает допустимый размер 128 КиБ.")
+
+    b_norm = {k.lower(): (k, v) for k, v in b_headers_raw.items()}
+    c_norm = {k.lower(): (k, v) for k, v in cur_headers.items()}
+    header_changes: list[dict[str, str]] = []
+    for k_low in sorted(set(b_norm) | set(c_norm)):
+        if k_low not in b_norm:
+            orig_k, after_v = c_norm[k_low]
+            header_changes.append({"header": orig_k, "kind": "added", "before": "", "after": after_v})
+        elif k_low not in c_norm:
+            orig_k, before_v = b_norm[k_low]
+            header_changes.append({"header": orig_k, "kind": "removed", "before": before_v, "after": ""})
+        elif b_norm[k_low][1] != c_norm[k_low][1]:
+            orig_k, after_v = c_norm[k_low]
+            header_changes.append({
+                "header": orig_k,
+                "kind": "changed",
+                "before": b_norm[k_low][1],
+                "after": after_v,
+            })
+
+    b_lines = b_body_raw.splitlines()
+    c_lines = cur_body_text.splitlines()
+    body_diff = list(
+        difflib.unified_diff(
+            b_lines,
+            c_lines,
+            fromfile="baseline",
+            tofile="current",
+            lineterm="",
+        )
+    )[:_MAX_DIFF_LINES]
+
+    json_diff: dict[str, list[str]] | None = None
+    try:
+        b_json = json.loads(b_body_raw)
+        c_json = json.loads(cur_body_text)
+    except (ValueError, TypeError):
+        b_json = None
+        c_json = None
+    if isinstance(b_json, (dict, list)) and isinstance(c_json, (dict, list)):
+        added: set[str] = set()
+        removed: set[str] = set()
+        changed: set[str] = set()
+        diff_json_nodes(b_json, c_json, added=added, removed=removed, changed=changed)
+        json_diff = {
+            "added": sorted(k for k in added if k)[:50],
+            "removed": sorted(k for k in removed if k)[:50],
+            "changed": sorted(k for k in changed if k)[:50],
+        }
+
+    return {
+        "status_changed": (raw_b_status != cur_status) if raw_b_status is not None else False,
+        "header_changes": header_changes[:50],
+        "body_diff": body_diff,
+        "json_diff": json_diff,
+    }
+
+
+def run_http_replay(
+    data: dict,
+    scope_text: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+) -> dict:
+    """Execute a bounded single or multi-hop redirect-inspected HTTP request for Replay/Diff."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise AssessmentCancelled("Проверка отменена")
+    if not isinstance(data, dict):
+        raise AssessmentInputError("Тело запроса должно быть JSON-объектом.")
+    inspect_redirects = data.get("inspect_redirects", False)
+    if not isinstance(inspect_redirects, bool):
+        raise AssessmentInputError("Поле inspect_redirects должно быть булевым.")
+
+    policy = parse_scope_policy(scope_text)
+    cur_url = data.get("url")
+    cur_parsed = validate_target_url(cur_url)
+    if not target_in_scope(cur_parsed, policy):
+        raise AssessmentInputError(
+            "URL цели вне разрешённого scope (раздел «Разрешённые цели» SCOPE.md или исключён)."
+        )
+    validate_target_ip_literal(cur_parsed, policy)
+
+    cur_method, cur_headers, cur_body = _prepare_replay_request(data, cur_parsed)
+    cur_origin = url_origin(cur_parsed)
+    auth_stripped = False
+    started = time.monotonic()
+    overall_deadline = started + max(0.5, float(deadline_seconds)) * (
+        2.0 if inspect_redirects else 1.0
+    )
+
+    redirects: list[dict] = []
+    with scoped_ip_policy(policy, cur_parsed) as ip_validator, open_http_client() as client:
+        try:
+            status, headers, body, reason, wire_truncated = _fetch_impl(
+                client,
+                cur_url,
+                cur_method,
+                cur_headers,
+                read_body=(cur_method != "HEAD"),
+                body=cur_body,
+                request_deadline=deadline_seconds,
+                overall_deadline=overall_deadline,
+                cancel_event=cancel_event,
+                max_bytes=MAX_RESPONSE_BYTES,
+                truncate_on_limit=True,
+            )
+            for hop in range(1, _REPLAY_MAX_REDIRECT_HOPS + 1):
+                if not inspect_redirects or status not in (301, 302, 303, 307, 308):
+                    break
+                loc_vals = _header_values(headers, "location")
+                if not loc_vals:
+                    break
+                raw_loc = loc_vals[0]
+                joined = urljoin(cur_url, raw_loc)
+                try:
+                    sp_next = urlsplit(joined)
+                    clean_next = urlunsplit((sp_next.scheme, sp_next.netloc, sp_next.path, sp_next.query, ""))
+                    next_parsed = validate_target_url(clean_next)
+                    if not target_in_scope(next_parsed, policy):
+                        raise AssessmentInputError(
+                            "Целевой URL редиректа вне разрешённого scope (SCOPE.md)."
+                        )
+                    validate_target_ip_literal(next_parsed, policy)
+                except (AssessmentInputError, SSRFBlockedError, ValueError) as exc:
+                    redirects.append({
+                        "hop": hop,
+                        "url": safe_obs_url(joined) or raw_loc[:256],
+                        "status": int(status),
+                        "location": raw_loc[:512],
+                        "blocked": str(exc)[:256],
+                    })
+                    break
+
+                redirects.append({
+                    "hop": hop,
+                    "url": safe_obs_url(clean_next),
+                    "status": int(status),
+                    "location": raw_loc[:512],
+                })
+                next_origin = url_origin(next_parsed)
+                if next_origin != cur_origin:
+                    auth_stripped = True
+                if auth_stripped:
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+                        and not is_sensitive_header_name(k)
+                    }
+                if status in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                    cur_method = "GET"
+                    cur_body = None
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if k.lower() not in ("content-type", "content-length")
+                    }
+                cur_url = clean_next
+                cur_parsed = next_parsed
+                cur_origin = next_origin
+                ip_validator.update(next_parsed)
+                status, headers, body, reason, wire_truncated = _fetch_impl(
+                    client,
+                    cur_url,
+                    cur_method,
+                    cur_headers,
+                    read_body=(cur_method != "HEAD"),
+                    body=cur_body,
+                    request_deadline=deadline_seconds,
+                    overall_deadline=overall_deadline,
+                    cancel_event=cancel_event,
+                    max_bytes=MAX_RESPONSE_BYTES,
+                    truncate_on_limit=True,
+                )
+        except SSRFBlockedError as exc:
+            raise AssessmentInputError(str(exc)) from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            if isinstance(exc, (AssessmentCancelled, AssessmentTimedOut, AssessmentInputError)):
+                raise
+            raise AssessmentInputError(_format_fetch_error(exc)) from exc
+
+    elapsed_ms = int(round((time.monotonic() - started) * 1000))
+    resp_headers = _headers_to_dict(headers)
+    body_bytes = len(body)
+    body_sha256 = hashlib.sha256(body).hexdigest()
+    body_text = body.decode("utf-8", "replace")
+    body_preview = body_text[:_MAX_REPLAY_PREVIEW_CHARS]
+    truncated = bool(wire_truncated or len(body_text) > _MAX_REPLAY_PREVIEW_CHARS)
+    diff = _build_replay_diff(data.get("baseline"), int(status), resp_headers, body_preview)
+
+    return {
+        "status": int(status),
+        "reason": reason[:128],
+        "elapsed_ms": elapsed_ms,
+        "headers": resp_headers,
+        "body_preview": body_preview,
+        "body_bytes": body_bytes,
+        "body_sha256": body_sha256,
+        "truncated": truncated,
+        "redirects": redirects,
+        "diff": diff,
+    }
 
 
 def get_assessment_catalog() -> dict:
@@ -724,94 +1488,53 @@ def run_assessment(
                 finally:
                     baseline_duration_ms = int(round((time.monotonic() - b_started) * 1000))
 
-        for scenario in scenarios:
+        total_scenarios = len(scenarios)
+        for sc_idx, scenario in enumerate(scenarios):
             sc_owasp, sc_cwe = _scenario_tags(scenario, [])
+            sc_method = _scenario_method(scenario)
+            skip_outcome: tuple[str, str, int] | None = None
             if aborted_detail:
-                results.append({
-                    "scenario": scenario,
-                    "status": "error",
-                    "detail": aborted_detail,
-                    "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
-                        path=path,
-                        status=None,
-                        headers=None,
-                        body=None,
-                        duration_ms=0,
-                        owasp_api=sc_owasp,
-                        cwe=sc_cwe,
-                    ),
-                })
-                continue
-            if cancel_event is not None and cancel_event.is_set():
+                skip_outcome = ("error", aborted_detail, 0)
+            elif cancel_event is not None and cancel_event.is_set():
                 aborted_detail = "Проверка отменена"
-                results.append({
-                    "scenario": scenario,
-                    "status": "error",
-                    "detail": aborted_detail,
-                    "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
-                        path=path,
-                        status=None,
-                        headers=None,
-                        body=None,
-                        duration_ms=0,
-                        owasp_api=sc_owasp,
-                        cwe=sc_cwe,
-                    ),
-                })
-                continue
-            if time.monotonic() > overall_deadline:
+                skip_outcome = ("error", aborted_detail, 0)
+            elif time.monotonic() > overall_deadline:
                 aborted_detail = "Превышен общий лимит времени проверки"
+                skip_outcome = ("error", aborted_detail, 0)
+            elif scenario in baseline_scenarios and baseline is None:
+                skip_outcome = ("error", baseline_error, baseline_duration_ms)
+            elif scenario != "headers" and requests >= MAX_HTTP_REQUESTS:
+                skip_outcome = (
+                    "inconclusive",
+                    f"Достигнут лимит {MAX_HTTP_REQUESTS} запросов за один запуск проверки.",
+                    0,
+                )
+            if skip_outcome is not None:
+                skip_status, skip_detail, skip_dur = skip_outcome
                 results.append({
                     "scenario": scenario,
-                    "status": "error",
-                    "detail": aborted_detail,
+                    "status": skip_status,
+                    "detail": skip_detail,
                     "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
+                        method=sc_method,
                         path=path,
                         status=None,
                         headers=None,
                         body=None,
-                        duration_ms=0,
+                        duration_ms=skip_dur,
                         owasp_api=sc_owasp,
                         cwe=sc_cwe,
                     ),
                 })
-                continue
-            if scenario in baseline_scenarios and baseline is None:
-                results.append({
-                    "scenario": scenario,
-                    "status": "error",
-                    "detail": baseline_error,
-                    "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
-                        path=path,
-                        status=None,
-                        headers=None,
-                        body=None,
-                        duration_ms=baseline_duration_ms,
-                        owasp_api=sc_owasp,
-                        cwe=sc_cwe,
-                    ),
-                })
-                continue
-            if scenario != "headers" and requests >= MAX_HTTP_REQUESTS:
-                results.append({
-                    "scenario": scenario,
-                    "status": "inconclusive",
-                    "detail": f"Достигнут лимит {MAX_HTTP_REQUESTS} запросов за один запуск проверки.",
-                    "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
-                        path=path,
-                        status=None,
-                        headers=None,
-                        body=None,
-                        duration_ms=0,
-                        owasp_api=sc_owasp,
-                        cwe=sc_cwe,
-                    ),
-                })
+                if total_scenarios > 1:
+                    emit_assessment_progress(
+                        completed=sc_idx + 1,
+                        total=total_scenarios,
+                        check=scenario,
+                        check_status=skip_status,
+                        findings_count=len(findings),
+                        requests=requests,
+                    )
                 continue
             sc_started = time.monotonic()
             last_resp = None
@@ -822,57 +1545,51 @@ def run_assessment(
                 if scenario == "headers":
                     status, headers, _ = baseline
                     last_resp = baseline
-                    if status < 400 and "text/html" in headers.get("content-type", "").lower():
-                        raw_csp = (
-                            headers.get_all("content-security-policy")
-                            if hasattr(headers, "get_all")
-                            else ([headers.get("content-security-policy")] if headers.get("content-security-policy") else [])
-                        )
-                        csp_values = [str(v).lower() for v in (raw_csp or []) if str(v).strip()]
-                        if not csp_values:
-                            findings.append(_finding(
-                                "active.csp", "medium", "HTML без Content Security Policy",
-                                f"GET {path}: HTTP {status}; заголовок Content-Security-Policy отсутствует.",
-                                "Настройте Content Security Policy для HTML-страниц.",
-                            ))
-                        if (
-                            not headers.get("x-frame-options")
-                            and not any("frame-ancestors" in v for v in csp_values)
-                        ):
-                            findings.append(_finding(
-                                "active.frame", "low", "HTML можно встраивать без ограничений",
-                                f"GET {path}: отсутствуют X-Frame-Options и frame-ancestors.",
-                                "Ограничьте встраивание через frame-ancestors.",
-                            ))
-                    if (
-                        status < 400
-                        and headers.get("content-type")
-                        and headers.get("x-content-type-options", "").lower() != "nosniff"
-                    ):
-                        findings.append(_finding(
-                            "active.nosniff", "low", "Не задан X-Content-Type-Options: nosniff",
-                            f"GET {path}: HTTP {status}; заголовок nosniff отсутствует.",
-                            "Установите X-Content-Type-Options: nosniff.",
-                        ))
+                    findings.extend(_collect_passive_header_findings(parsed, path, status, headers))
                 elif scenario == "cors":
-                    requests += 1
                     origin = f"https://audit-{probe_id}.invalid"
-                    last_resp = fetch(
-                        url, "OPTIONS",
-                        {"Origin": origin, "Access-Control-Request-Method": "GET"},
-                        read_body=False,
-                    )
-                    status, headers, _ = last_resp
-                    if (
-                        status < 400
-                        and headers.get("access-control-allow-origin") == origin
-                        and headers.get("access-control-allow-credentials", "").lower() == "true"
-                    ):
-                        findings.append(_finding(
-                            "active.cors", "medium", "CORS отражает чужой Origin с credentials",
-                            f"OPTIONS {path}: HTTP {status}; Access-Control-Allow-Origin отражает пробный Origin, Access-Control-Allow-Credentials: true.",
-                            "Разрешайте только доверенные Origin и проверьте необходимость credentials.",
-                        ))
+                    target_host = (parsed.hostname or "").strip().lower().rstrip(".")
+                    remaining_after = sum(1 for item in scenarios[sc_idx + 1:] if item != "headers")
+                    cors_attempts = [("OPTIONS", origin, {"Origin": origin, "Access-Control-Request-Method": "GET"})]
+                    bypass_origins: set[str] = set()
+                    spare_after = MAX_HTTP_REQUESTS - (requests + 1) - remaining_after
+                    if spare_after > 0:
+                        cors_attempts.append(("GET", origin, {"Origin": origin}))
+                    if spare_after > 1:
+                        cors_attempts.append(("GET", "null", {"Origin": "null"}))
+                    if target_host:
+                        prefix_origin = f"https://evil.{target_host}"
+                        suffix_origin = f"https://{target_host}.invalid"
+                        if spare_after > 2:
+                            cors_attempts.append(("GET", prefix_origin, {"Origin": prefix_origin}))
+                            bypass_origins.add(prefix_origin)
+                        if spare_after > 3:
+                            cors_attempts.append(("GET", suffix_origin, {"Origin": suffix_origin}))
+                            bypass_origins.add(suffix_origin)
+                    for probe_method, probe_origin, probe_headers in cors_attempts:
+                        requests += 1
+                        sc_method = probe_method
+                        last_resp = fetch(url, probe_method, probe_headers, read_body=False)
+                        status, headers, _ = last_resp
+                        cors_hit = (
+                            _eval_cors_headers(
+                                headers,
+                                probe_origin,
+                                allow_uncredentialed=(probe_origin in bypass_origins),
+                            )
+                            if status < 400
+                            else None
+                        )
+                        if cors_hit is not None:
+                            sev, msg = cors_hit
+                            findings.append(_finding(
+                                "active.cors",
+                                sev,
+                                "Небезопасная политика CORS",
+                                f"{probe_method} {path}: HTTP {status}; {msg}",
+                                "Разрешайте только доверенные Origin, не возвращайте null и не сочетайте wildcard (*) с credentials.",
+                            ))
+                            break
                 elif scenario == "reflection":
                     marker = f"<qwen-audit-{probe_id}>"
                     requests += 1
@@ -928,16 +1645,11 @@ def run_assessment(
                     bvp_baseline = baseline
                     bvp_probe = last_resp
                     status, _, response_body = last_resp
-                    baseline_text = baseline[2].decode("utf-8", "replace")
-                    probe_text = response_body.decode("utf-8", "replace")
-                    errors = (
-                        "sql syntax", "sqlite error", "sqlite3.operationalerror",
-                        "psycopg2.errors", "postgresql error", "mysql syntax",
-                        "ora-01756", "unclosed quotation mark",
-                    )
+                    baseline_lower = baseline[2].decode("utf-8", "replace").lower()
+                    probe_lower = response_body.decode("utf-8", "replace").lower()
                     if any(
-                        term in probe_text.lower() and term not in baseline_text.lower()
-                        for term in errors
+                        term in probe_lower and term not in baseline_lower
+                        for term in _SQL_ERROR_SIGNATURES
                     ):
                         findings.append(_finding(
                             "active.sql-error", "medium", "После кавычки раскрыта ошибка SQL",
@@ -964,8 +1676,12 @@ def run_assessment(
                 elif scenario == "template":
                     requests += 1
                     marker = f"qwen-{probe_id}-"
-                    probe = f"{marker}{{{{7*13}}}}-end"
-                    expected = f"{marker}91-end".encode()
+                    probe = f"{marker}j{{{{7*13}}}}j-{marker}e${{7*13}}e-{marker}r<%= 7*13 %>r"
+                    expected_tokens = (
+                        f"{marker}j91j".encode(),
+                        f"{marker}e91e".encode(),
+                        f"{marker}r91r".encode(),
+                    )
                     target = _mutate_query(url, parameter, probe) if location == "query" else url
                     payload = _mutate_body(request_body_template, location, parameter, probe) if location in ("json", "form") else None
                     last_resp = fetch(target, body=payload)
@@ -974,8 +1690,7 @@ def run_assessment(
                     status, headers, response_body = last_resp
                     if (
                         status < 400
-                        and expected in response_body
-                        and expected not in baseline[2]
+                        and any(tok in response_body and tok not in baseline[2] for tok in expected_tokens)
                     ):
                         findings.append(_finding(
                             "active.template", "medium", "Возможно вычисление шаблона на сервере",
@@ -1010,7 +1725,7 @@ def run_assessment(
                     "status": "finding" if len(findings) > before else "clear",
                     "detail": f"Находок: {len(findings) - before}",
                     "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
+                        method=sc_method,
                         path=path,
                         status=last_resp[0] if last_resp else None,
                         headers=last_resp[1] if last_resp else None,
@@ -1029,7 +1744,7 @@ def run_assessment(
                     "status": "error",
                     "detail": aborted_detail,
                     "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
+                        method=sc_method,
                         path=path,
                         status=None,
                         headers=None,
@@ -1045,7 +1760,7 @@ def run_assessment(
                     "status": "error",
                     "detail": _format_fetch_error(exc),
                     "diagnostics": _build_diagnostics(
-                        method=_scenario_method(scenario),
+                        method=sc_method,
                         path=path,
                         status=None,
                         headers=None,
@@ -1055,6 +1770,15 @@ def run_assessment(
                         cwe=sc_cwe,
                     ),
                 })
+            if total_scenarios > 1:
+                emit_assessment_progress(
+                    completed=sc_idx + 1,
+                    total=total_scenarios,
+                    check=scenario,
+                    check_status=results[-1]["status"],
+                    findings_count=len(findings),
+                    requests=requests,
+                )
     return _scrub_setup_secrets_output(
         {"results": results, "findings": findings, "requests": requests, "method": method},
         setup_secrets,
@@ -1287,6 +2011,19 @@ def run_access_comparison(
             detail = f"Ошибка запроса {err_idx}: {format_fetch_error(exc)}."[:_MAX_DETAIL_CHARS]
             return None, detail
 
+    expected_steps = 2 + (1 if include_unauth else 0) + (2 if has_cross_url else 0)
+
+    def _emit_step_progress(step_role: str, step_status: str) -> None:
+        done_steps = len(observations)
+        emit_assessment_progress(
+            completed=done_steps,
+            total=max(done_steps, expected_steps),
+            check=step_role,
+            check_status=step_status,
+            findings_count=len(findings),
+            requests=requests_made,
+        )
+
     with scoped_ip_policy(policy, *scope_targets), open_http_client() as client:
         # 1. Primary comparison on owner_url: owner vs other
         for index, tmpl in enumerate((owner_tmpl, other_tmpl)):
@@ -1306,35 +2043,43 @@ def run_access_comparison(
                     "sha256": hashlib.sha256(resp_body).hexdigest(),
                 }
             )
+            if index == 0:
+                _emit_step_progress(tmpl["label"], "clear")
 
         owner_resp = captured_responses[0]
         other_resp = captured_responses[1]
         same_sha256 = observations[0]["sha256"] == observations[1]["sha256"]
-        same = _responses_equivalent(
+        same_raw = _responses_equivalent(
             owner_resp[0], owner_resp[1], owner_resp[2],
             other_resp[0], other_resp[1], other_resp[2],
             allow_empty_2xx=True, allow_json_sniff=True,
         )
+        same_sev = _access_equivalent_severity(owner_resp, other_resp)
+        same = same_sev is not None
+        meaningful_same = same_sev == "medium"
         accessible = all(200 <= item["status"] < 300 for item in observations[:2])
         both_empty = observations[0]["bytes"] == 0 and observations[1]["bytes"] == 0
 
-        if accessible and same:
+        if accessible and same_sev is not None:
             title = (
                 "Обе роли получают одинаковый ответ защищённой функции"
                 if access_kind == "function"
                 else "Обе учётные записи получают одинаковый объект"
             )
             if both_empty:
-                match_reason = f"одинаковый HTTP {observations[0]['status']} без тела (0 байт)"
+                match_reason = f"одинаковый пустой HTTP {observations[0]['status']} (0 байт; без полезной нагрузки)"
+            elif not meaningful_same:
+                match_reason = f"одинаковый пустой JSON/ответ HTTP {observations[0]['status']} (без полезной нагрузки)"
             elif same_sha256:
                 match_reason = "HTTP 2xx и одинаковый SHA-256 тела"
             else:
                 match_reason = "HTTP 2xx и структурно эквивалентный JSON-ответ"
             findings.append(_finding(
-                rule, "medium", title,
+                rule, same_sev, title,
                 f"{method_label} {owner_parsed.path or '/'}: обе сессии получили {match_reason}. Проверьте, ограничен ли доступ к {'функции' if access_kind == 'function' else 'объекту'}.",
                 "Проверьте авторизацию на уровне функции или объекта и подтвердите доступ с независимых учётных записей.",
             ))
+        _emit_step_progress(other_tmpl["label"], "finding" if (accessible and same) else "clear")
 
         # 2. Optional unauthenticated baseline check
         unauth_matched = False
@@ -1371,24 +2116,18 @@ def run_access_comparison(
                     "sha256": hashlib.sha256(u_body).hexdigest(),
                 }
             )
-            if (
-                200 <= owner_resp[0] < 300
-                and 200 <= u_status < 300
-                and _responses_equivalent(
-                    owner_resp[0], owner_resp[1], owner_resp[2],
-                    u_status, u_headers, u_body,
-                    allow_empty_2xx=True, allow_json_sniff=True,
-                )
-            ):
+            unauth_sev = _access_equivalent_severity(owner_resp, resp_unauth)
+            if unauth_sev is not None:
                 unauth_matched = True
                 findings.append(_finding(
-                    rule, "medium",
+                    rule, unauth_sev,
                     "Ресурс доступен без аутентификации",
                     f"{owner_tmpl['method']} {owner_parsed.path or '/'}: запрос без учётных данных получил HTTP {u_status}, эквивалентный ответу владельца.",
                     "Требуйте аутентификацию и проверяйте права доступа перед выдачей ресурса.",
                     owasp_api="API2:2023",
                     cwe="CWE-287",
                 ))
+            _emit_step_progress("unauth", "finding" if unauth_matched else "clear")
 
         # 3. Optional cross-ID BOLA comparison when other_url != owner_url
         cross_bola_matched = False
@@ -1418,6 +2157,7 @@ def run_access_comparison(
                     "sha256": hashlib.sha256(o_own_b).hexdigest(),
                 }
             )
+            _emit_step_progress("other_own", "clear")
 
             owner_headers, owner_body = _build_access_request(owner_tmpl)
             resp_owner_on_other, err_detail = _run_step(
@@ -1442,22 +2182,16 @@ def run_access_comparison(
                     "sha256": hashlib.sha256(ow_o_b).hexdigest(),
                 }
             )
-            if (
-                200 <= o_own_st < 300
-                and 200 <= ow_o_st < 300
-                and _responses_equivalent(
-                    o_own_st, o_own_h, o_own_b,
-                    ow_o_st, ow_o_h, ow_o_b,
-                    allow_empty_2xx=True, allow_json_sniff=True,
-                )
-            ):
+            cross_sev = _access_equivalent_severity(resp_other_own, resp_owner_on_other)
+            if cross_sev is not None:
                 cross_bola_matched = True
                 findings.append(_finding(
-                    rule, "medium",
+                    rule, cross_sev,
                     "Перекрёстный доступ к чужому идентификатору (Cross-ID BOLA)",
                     f"{owner_tmpl['method']} {other_parsed.path or '/'}: первая запись получила HTTP {ow_o_st}, эквивалентный ответу владельца ресурса.",
                     "Привязывайте проверку владения объекта к текущей сессии для каждого идентификатора.",
                 ))
+            _emit_step_progress("owner_on_other", "finding" if cross_bola_matched else "clear")
 
         # 4. Safe HTTP verb tampering for access_kind="function" when primary access was denied
         verb_tamper_matched = False
@@ -1492,23 +2226,26 @@ def run_access_comparison(
                     "sha256": hashlib.sha256(a_b).hexdigest(),
                 }
             )
-            if 200 <= a_st < 300 and (
-                alt_method == "HEAD"
-                or _responses_equivalent(
-                    owner_resp[0], owner_resp[1], owner_resp[2],
-                    a_st, a_h, a_b,
-                    allow_empty_2xx=True, allow_json_sniff=True,
+            if alt_method == "HEAD":
+                alt_sev = (
+                    "medium"
+                    if (200 <= a_st < 300 and a_st != 204 and _is_meaningful_response(owner_resp[1], owner_resp[2]))
+                    else ("info" if 200 <= a_st < 300 else None)
                 )
-            ):
+            else:
+                alt_sev = _access_equivalent_severity(owner_resp, resp_alt)
+            alt_matched = alt_sev is not None
+            if alt_sev is not None:
                 verb_tamper_matched = True
                 verb_matched_resp = resp_alt
                 findings.append(_finding(
-                    "active.function-access", "medium",
+                    "active.function-access", alt_sev,
                     "Обход проверки функции сменой HTTP-метода",
                     f"{alt_method} {owner_parsed.path or '/'}: вторая роль получила HTTP {a_st} вместо HTTP {other_resp[0]} на {other_tmpl['method']}.",
                     "Применяйте проверку прав ко всем HTTP-методам маршрута и отклоняйте неподдерживаемые глаголы.",
                 ))
-            elif other_tmpl["method"] != "POST" and mutation_allowed(owner_parsed, policy):
+            _emit_step_progress("other_verb_alt", "finding" if alt_matched else "clear")
+            if not alt_matched and other_tmpl["method"] != "POST" and mutation_allowed(owner_parsed, policy):
                 ov_headers, ov_body = _build_access_request(other_tmpl)
                 ov_headers["X-HTTP-Method-Override"] = owner_tmpl["method"]
                 resp_ov, err_detail = _run_step(
@@ -1528,19 +2265,17 @@ def run_access_comparison(
                         "sha256": hashlib.sha256(ov_b).hexdigest(),
                     }
                 )
-                if 200 <= ov_st < 300 and _responses_equivalent(
-                    owner_resp[0], owner_resp[1], owner_resp[2],
-                    ov_st, ov_h, ov_b,
-                    allow_empty_2xx=True, allow_json_sniff=True,
-                ):
+                ov_sev = _access_equivalent_severity(owner_resp, resp_ov)
+                if ov_sev is not None:
                     verb_tamper_matched = True
                     verb_matched_resp = resp_ov
                     findings.append(_finding(
-                        "active.function-access", "medium",
+                        "active.function-access", ov_sev,
                         "Обход проверки функции через X-HTTP-Method-Override",
                         f"POST (X-HTTP-Method-Override: {owner_tmpl['method']}) {owner_parsed.path or '/'}: вторая роль получила HTTP {ov_st} вместо HTTP {other_resp[0]}.",
                         "Отключите небезопасное переопределение метода или выполняйте авторизацию после определения итогового метода.",
                     ))
+                _emit_step_progress("other_method_override", "finding" if verb_tamper_matched else "clear")
 
     diag_resp = other_resp
     diag_baseline = owner_resp
@@ -1560,11 +2295,11 @@ def run_access_comparison(
             diag_probe = verb_matched_resp
 
     match_label = (
-        "пустые 2xx совпали"
-        if both_empty and same
+        "пустые или без полезной нагрузки 2xx"
+        if accessible and same_raw and not meaningful_same
         else (
             "SHA-256 совпали"
-            if same_sha256
+            if same and same_sha256
             else ("JSON совпал структурно" if same else "ответы различаются")
         )
     )

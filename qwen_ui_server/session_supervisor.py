@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import secrets
 import subprocess
 import threading
 from typing import TYPE_CHECKING
@@ -21,7 +20,6 @@ from .constants import (
     SHELL_IMAGE_NAME,
     VALID_PROVIDERS,
     VALID_SECURITY_MODES,
-    history_limit_for_provider,
     redact_secret,
     resolve_base_url,
     resolve_model,
@@ -45,7 +43,6 @@ from .docker_ops import (
     start_loopback_uds_relay,
 )
 from .host_probe import resolve_runtime_images
-from .session_store import build_session_summary, compute_history_bytes
 
 if TYPE_CHECKING:
     from .controller import AppController
@@ -99,8 +96,26 @@ class SessionSupervisor:
     def __init__(self, ctrl: AppController) -> None:
         self._ctrl = ctrl
 
-    def resolve_security_mode(self, security: str, apparmor_loaded: bool) -> str:
-        return resolve_security_mode(self._ctrl.base_dir, security, apparmor_loaded)
+    def resolve_security_mode(
+        self,
+        security: str,
+        apparmor_loaded: bool,
+        *,
+        unprivileged_userns_disabled: bool | None = None,
+    ) -> str:
+        if unprivileged_userns_disabled is None:
+            with self._ctrl._lock:
+                eff_userns_disabled = bool(
+                    self._ctrl._host_caps.get("unprivileged_userns_disabled", False)
+                )
+        else:
+            eff_userns_disabled = bool(unprivileged_userns_disabled)
+        return resolve_security_mode(
+            self._ctrl.base_dir,
+            security,
+            apparmor_loaded,
+            unprivileged_userns_disabled=eff_userns_disabled,
+        )
 
     def sandbox_recovery_hint(self, eff_sec: str | None = None) -> str:
         ctrl = self._ctrl
@@ -139,6 +154,7 @@ class SessionSupervisor:
         uds_listen_port: int | None = None,
         vnc_socket_dir: str | Path | None = None,
         blocked_ui_port: int | None = None,
+        unprivileged_userns_disabled: bool | None = None,
     ) -> list[str]:
         ctrl = self._ctrl
         with ctrl._lock:
@@ -155,6 +171,11 @@ class SessionSupervisor:
             caps["selinux_enforcing"]
             if selinux_enforcing is None
             else bool(selinux_enforcing)
+        )
+        userns_disabled = (
+            bool(caps.get("unprivileged_userns_disabled", False))
+            if unprivileged_userns_disabled is None
+            else bool(unprivileged_userns_disabled)
         )
         img = client_image or cached_client_img or resolve_runtime_images()[0]
         extra_kw: dict = {}
@@ -179,6 +200,7 @@ class SessionSupervisor:
             uds_socket_dir=uds_socket_dir,
             uds_target_port=uds_target_port,
             uds_listen_port=uds_listen_port,
+            unprivileged_userns_disabled=userns_disabled,
             log_fn=ctrl.append_log,
             **extra_kw,
         )
@@ -188,49 +210,15 @@ class SessionSupervisor:
 
         ctrl = self._ctrl
         with ctrl._lock:
-            prev_gen = ctrl._session_gen
-            ctrl._session_gen += 1
-            ctrl._assessment_tool_token = secrets.token_urlsafe(24)
-            cancel_chat = getattr(ctrl, "_cancel_active_assessment_unlocked", None)
-            if callable(cancel_chat):
-                cancel_chat(source="chat", session_gen=prev_gen)
-            res = ctrl._active_resources.pop(prev_gen, None)
-            prev_thread = ctrl._session_threads.pop(prev_gen, None)
-            client_proc = ctrl._client_proc
-            client_name = ctrl._client_name
-            shell_cid = ctrl._shell_cid
-            ipc_vol = ctrl._ipc_volume
-            ctrl._client_proc = None
-            ctrl._client_name = None
-            ctrl._shell_cid = None
-            ctrl._ipc_volume = None
-            ctrl._vnc_socket_dir = None
-            ctrl.close_all_ws_connections_unlocked()
-            ctrl._pending_bypass_override = None
-            ctrl._session["browser_takeover"] = False
-            ctrl._session["active_tool"] = None
-            if reset_status:
-                ctrl._session["status"] = "stopped"
-                ctrl._session["phase"] = "idle"
-                ctrl._session["effective_security"] = None
-                ctrl._session["browser_enabled"] = False
-                ctrl._session["tools"] = []
-                ctrl._session["mcp_servers"] = {}
-                eff_history = ctrl._effective_llm_history_unlocked()
-                prev_hb = int(ctrl._session.get("history_bytes") or 0)
-                ctrl._session["history_bytes"] = (
-                    prev_hb
-                    if (prev_hb > 0 and eff_history)
-                    else compute_history_bytes(eff_history)
-                )
-                ctrl._session["step"] = 0
-                ctrl._session["step_limit_reached"] = False
-                ctrl._pending_approval = None
-                ctrl._pending_args_by_id.clear()
-                ctrl._streaming_msg_by_id.clear()
-                ctrl._finalize_streaming_messages_unlocked()
-                ctrl._state_seq += 1
-                ctrl._dirty = True
+            (
+                _prev_gen,
+                res,
+                prev_thread,
+                client_proc,
+                client_name,
+                shell_cid,
+                ipc_vol,
+            ) = ctrl.detach_session_for_stop_unlocked(reset_status=reset_status)
 
         if res is not None:
             res.cleanup_once(log_fn=ctrl.append_log)
@@ -389,15 +377,14 @@ class SessionSupervisor:
                 return 503, "Сервер завершает работу"
 
             with ctrl._lock:
-                if ctrl._health["docker"].get("building"):
+                if ctrl.is_building_or_busy_unlocked():
                     return 409, "Дождитесь завершения сборки образа"
                 if isinstance(req_flags, dict) and "preserve_messages" in req_flags:
                     raw_pm = req_flags.get("preserve_messages")
                     if raw_pm is not None and not isinstance(raw_pm, bool):
                         return 400, "Поле preserve_messages должно быть булевым"
-                new_flags, err = ctrl._validate_session_flags(
-                    ctrl._session["flags"], req_flags
-                )
+                cur_flags = ctrl.session_flags_snapshot_unlocked()
+                new_flags, err = ctrl._validate_session_flags(cur_flags, req_flags)
                 if err is not None or new_flags is None:
                     return 400, err
 
@@ -406,7 +393,6 @@ class SessionSupervisor:
                 if new_url_raw:
                     resolved_new = resolve_base_url(prov, new_url_raw)
                     default_url = resolve_base_url(prov, "")
-                    cur_flags = ctrl._session["flags"]
                     cur_configured = (
                         resolve_base_url(
                             prov, str(cur_flags.get("base_url") or "").strip()
@@ -439,83 +425,20 @@ class SessionSupervisor:
             if ctrl._shutdown_event.is_set():
                 return 503, "Сервер завершает работу"
 
-            archive_record: dict | None = None
             with ctrl._lock:
-                if ctrl._health["docker"].get("building"):
+                started = ctrl.prepare_session_start_unlocked(
+                    new_flags=new_flags,
+                    effective_preserve_messages=effective_preserve_messages,
+                    res_factory=SessionResources,
+                    thread_factory=lambda gen, res: threading.Thread(
+                        target=ctrl._run_session_thread,
+                        args=(gen, res),
+                        daemon=True,
+                    ),
+                )
+                if started is None:
                     return 409, "Дождитесь завершения сборки образа"
-                ctrl._session_gen += 1
-                gen = ctrl._session_gen
-                res = SessionResources(gen)
-                ctrl._active_resources[gen] = res
-                ctrl._pending_bypass_override = None
-
-                ctrl._session["status"] = "starting"
-                ctrl._session["phase"] = "idle"
-                ctrl._session["flags"] = dict(new_flags)
-                ctrl._session["effective_security"] = None
-                ctrl._session["history_limit"] = (
-                    new_flags["history_limit"]
-                    if new_flags.get("history_limit") is not None
-                    else history_limit_for_provider(
-                        str(new_flags.get("provider") or "aimlapi")
-                    )
-                )
-                ctrl._session["step"] = 0
-                ctrl._session["max_steps"] = (
-                    new_flags["max_steps"]
-                    if new_flags.get("max_steps") is not None
-                    else ctrl._resolve_host_max_steps()
-                )
-                ctrl._session["step_limit_reached"] = False
-                ctrl._session["browser_enabled"] = False
-                ctrl._session["browser_takeover"] = False
-                ctrl._session["active_tool"] = None
-                ctrl._vnc_socket_dir = None
-                ctrl.close_all_ws_connections_unlocked()
-                ctrl._session["tools"] = []
-                ctrl._session["mcp_servers"] = {}
-                ctrl._session["last_error"] = None
-                if effective_preserve_messages:
-                    ctrl._finalize_streaming_messages_unlocked()
-                    eff_history = ctrl._effective_llm_history_unlocked()
-                    ctrl._preserve_history_on_start = bool(eff_history or ctrl._messages)
-                    prev_hb = int(ctrl._session.get("history_bytes") or 0)
-                    ctrl._session["history_bytes"] = (
-                        prev_hb
-                        if (prev_hb > 0 and eff_history)
-                        else compute_history_bytes(eff_history)
-                    )
-                else:
-                    if (ctrl._messages or ctrl._llm_history) and ctrl._history is not None:
-                        secrets_tuple = ctrl._all_persisted_redact_secrets_unlocked()
-                        archive_record = ctrl._build_active_session_record_unlocked(
-                            secrets_tuple
-                        )
-                    new_id = str(uuid.uuid4())
-                    if archive_record is not None:
-                        ctrl._sessions_cache[archive_record["id"]] = build_session_summary(
-                            archive_record,
-                            active_session_id=new_id,
-                            extra_secrets=secrets_tuple,
-                        )
-                        ctrl._queue_archive_unlocked(archive_record)
-                    ctrl._reset_active_session_unlocked(new_id=new_id)
-                ctrl._sync_active_session_meta_unlocked()
-                ctrl._pending_approval = None
-                ctrl._pending_args_by_id.clear()
-                ctrl._scope["dirty_since_session"] = False
-
-                ctrl._sync_llm_health_for_flags_unlocked(new_flags)
-                ctrl._state_seq += 1
-                ctrl._dirty = True
-
-                t = threading.Thread(
-                    target=ctrl._run_session_thread,
-                    args=(gen, res),
-                    daemon=True,
-                )
-                ctrl._session_threads[gen] = t
-                ctrl._emit_domain_unlocked("state")
+                _gen, _res, t = started
 
             ctrl.persist_state()
             t.start()
@@ -538,29 +461,13 @@ class SessionSupervisor:
     def fail_session(self, gen: int, message: str) -> None:
         ctrl = self._ctrl
         with ctrl._lock:
-            ctrl._append_log_unlocked("session", f"Ошибка: {message}")
-            if gen == ctrl._session_gen:
-                ctrl._assessment_tool_token = secrets.token_urlsafe(24)
-                cancel_chat = getattr(ctrl, "_cancel_active_assessment_unlocked", None)
-                if callable(cancel_chat):
-                    cancel_chat(source="chat", session_gen=gen)
-                ctrl._session["status"] = "error"
-                ctrl._session["phase"] = "idle"
-                ctrl._session["step"] = 0
-                ctrl._session["last_error"] = message
-                ctrl._vnc_socket_dir = None
-                ctrl.close_all_ws_connections_unlocked()
-                ctrl._session["browser_enabled"] = False
-                ctrl._session["browser_takeover"] = False
-                ctrl._session["active_tool"] = None
-                ctrl._pending_approval = None
-                ctrl._pending_bypass_override = None
-                ctrl._pending_args_by_id.clear()
-                ctrl._streaming_msg_by_id.clear()
-                ctrl._finalize_streaming_messages_unlocked()
-                ctrl._state_seq += 1
-                ctrl._dirty = True
-                ctrl._emit_domain_unlocked("state")
+            ctrl.finish_session_unlocked(
+                gen,
+                status="error",
+                log_message=f"Ошибка: {message}",
+                set_last_error=True,
+                last_error=message,
+            )
         ctrl.persist_state()
 
     def redact_session_line(
@@ -574,8 +481,7 @@ class SessionSupervisor:
         with res._lock:
             if res.aborted:
                 return True
-        with ctrl._lock:
-            return gen != ctrl._session_gen or ctrl._shutdown_event.is_set()
+        return not ctrl.is_gen_active(gen)
 
     def run_session_thread(self, gen: int, res: SessionResources) -> None:
         from . import controller as ctrl_mod
@@ -591,10 +497,10 @@ class SessionSupervisor:
                 if res.aborted:
                     return
             with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+                preamble = ctrl.session_thread_preamble_unlocked(gen)
+                if preamble is None:
                     return
-                flags = dict(ctrl._session["flags"])
-                extra_secrets = ctrl._all_known_secrets_unlocked()
+                flags, extra_secrets = preamble
 
             provider = str(flags.get("provider") or "aimlapi").strip().lower()
             if provider not in VALID_PROVIDERS:
@@ -615,19 +521,18 @@ class SessionSupervisor:
                 return
             if created_scope:
                 with ctrl._lock:
-                    if gen != ctrl._session_gen:
+                    if not ctrl.update_scope_cache_unlocked(gen, content, mtime_ns, size):
                         return
-                    ctrl._scope_mtime_ns = mtime_ns
-                    ctrl._scope_size = size
-                    ctrl._scope["content"] = content
-                    ctrl._state_seq += 1
-                    ctrl._emit_domain_unlocked("scope")
 
-            docker_probe = ctrl._probe_docker()
+            if (
+                "_probe_docker" in ctrl.__dict__
+                or type(ctrl)._probe_docker is not ctrl_mod.AppController._probe_docker
+            ):
+                docker_probe = ctrl._probe_docker()
+            else:
+                docker_probe = ctrl._health_coordinator.probe_docker(max_age=2.0)
             with ctrl._lock:
-                ctrl._health["docker"] = docker_probe
-                ctrl._state_seq += 1
-                ctrl._emit_domain_unlocked("health")
+                ctrl.update_docker_health_unlocked(docker_probe)
             if not docker_probe.get("ok"):
                 ctrl._fail_session(
                     gen, docker_probe.get("detail") or "Docker недоступен"
@@ -679,9 +584,8 @@ class SessionSupervisor:
                 return
 
             with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+                if not ctrl.attach_ipc_volume_unlocked(gen, ipc_vol):
                     return
-                ctrl._ipc_volume = ipc_vol
 
             net_mode = "bridge" if flags.get("network") else "none"
             default_client_img, default_shell_img = resolve_runtime_images()
@@ -718,9 +622,8 @@ class SessionSupervisor:
                     return
                 res.shell_cid = shell_name
             with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+                if not ctrl.attach_shell_container_unlocked(gen, shell_name):
                     return
-                ctrl._shell_cid = shell_name
 
             shell_res = ctrl_mod.subprocess.run(
                 shell_cmd,
@@ -747,15 +650,12 @@ class SessionSupervisor:
                 return
 
             with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+                if not ctrl.attach_shell_container_unlocked(gen, shell_cid):
                     return
-                ctrl._shell_cid = shell_cid
-                # Re-read live flags right before spawning client (captures bypass toggle while starting).
-                live_flags = dict(ctrl._session["flags"])
-                ctrl._pending_bypass_override = None
-                key_value, source = ctrl._effective_api_key_unlocked(provider)
-                key_override = key_value if source in ("session", "saved") else ""
-                extra_secrets = ctrl._all_known_secrets_unlocked()
+                snap = ctrl.snapshot_launch_flags_unlocked(gen, provider)
+                if snap is None:
+                    return
+                live_flags, key_override, extra_secrets = snap
 
             apparmor_loaded = bool(docker_probe.get("apparmor_loaded"))
             if live_flags.get("login"):
@@ -868,17 +768,8 @@ class SessionSupervisor:
                 )
 
             with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+                if not ctrl.attach_browser_security_unlocked(gen, eff_sec, vnc_dir):
                     return
-                ctrl._session["effective_security"] = eff_sec
-                ctrl._vnc_socket_dir = vnc_dir
-                ctrl._session["browser_enabled"] = (
-                    vnc_dir is not None and eff_sec != "seccomp"
-                )
-                ctrl._session["browser_takeover"] = False
-                ctrl._session["active_tool"] = None
-                ctrl._state_seq += 1
-                ctrl._emit_domain_unlocked("session_status")
 
             eff_model = resolve_model(provider, str(live_flags.get("model") or ""))
             ctrl.append_log(
@@ -905,9 +796,8 @@ class SessionSupervisor:
                 if res.aborted:
                     return
                 res.client_name = client_name
-            with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
-                    return
+            if not ctrl.is_gen_active(gen):
+                return
             client_proc = ctrl_mod.subprocess.Popen(
                 client_cmd,
                 stdin=subprocess.PIPE,
@@ -935,10 +825,8 @@ class SessionSupervisor:
                 )
                 return
             with ctrl._lock:
-                if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
+                if not ctrl.attach_client_process_unlocked(gen, client_proc, client_name):
                     return
-                ctrl._client_proc = client_proc
-                ctrl._client_name = client_name
 
             sandbox_hint_logged = False
 
@@ -979,9 +867,8 @@ class SessionSupervisor:
             saw_rpc_error = False
             try:
                 for raw_line in client_proc.stdout:
-                    with ctrl._lock:
-                        if gen != ctrl._session_gen or ctrl._shutdown_event.is_set():
-                            break
+                    if not ctrl.is_gen_active(gen):
+                        break
                     line = raw_line.strip()
                     if not line:
                         continue
@@ -1005,22 +892,16 @@ class SessionSupervisor:
                             ctrl._redact_session_line(line, eff_key, extra_secrets),
                         )
             except (OSError, ValueError):
-                with ctrl._lock:
-                    tearing_down = (
-                        gen != ctrl._session_gen or ctrl._shutdown_event.is_set()
-                    )
-                if not tearing_down:
+                if ctrl.is_gen_active(gen):
                     raise
 
             rc = client_proc.wait()
             err_thread.join(timeout=1.5)
 
             with ctrl._lock:
-                still_current = (
-                    gen == ctrl._session_gen and not ctrl._shutdown_event.is_set()
+                still_current, cur_status, cur_last_error = (
+                    ctrl.session_exit_snapshot_unlocked(gen)
                 )
-                cur_status = ctrl._session["status"]
-                cur_last_error = str(ctrl._session.get("last_error") or "").strip()
             was_starting = cur_status == "starting"
             was_error = cur_status == "error"
             if still_current:
@@ -1030,7 +911,7 @@ class SessionSupervisor:
                     tail_lower = "\n".join(tail_list).lower()
                     if eff_sec == "apparmor" and "apparmor" in tail_lower:
                         with ctrl._lock:
-                            ctrl._docker_apparmor_ok = False
+                            ctrl.mark_apparmor_broken_unlocked()
                     if was_error and rc == 0 and cur_last_error and not tail_txt:
                         msg = cur_last_error
                     else:
@@ -1064,32 +945,12 @@ class SessionSupervisor:
                     ctrl._fail_session(gen, msg)
                 else:
                     with ctrl._lock:
-                        if gen == ctrl._session_gen:
-                            ctrl._assessment_tool_token = secrets.token_urlsafe(24)
-                            cancel_chat = getattr(
-                                ctrl, "_cancel_active_assessment_unlocked", None
-                            )
-                            if callable(cancel_chat):
-                                cancel_chat(source="chat", session_gen=gen)
-                            ctrl._session["status"] = "stopped"
-                            ctrl._session["phase"] = "idle"
-                            ctrl._session["step"] = 0
-                            ctrl._session["effective_security"] = None
-                            ctrl._vnc_socket_dir = None
-                            ctrl.close_all_ws_connections_unlocked()
-                            ctrl._session["browser_enabled"] = False
-                            ctrl._session["browser_takeover"] = False
-                            ctrl._session["active_tool"] = None
-                            ctrl._pending_approval = None
-                            ctrl._pending_args_by_id.clear()
-                            ctrl._streaming_msg_by_id.clear()
-                            ctrl._finalize_streaming_messages_unlocked()
-                            ctrl._state_seq += 1
-                            ctrl._dirty = True
-                            ctrl._append_log_unlocked(
-                                "session", "Контейнер клиента завершил работу."
-                            )
-                            ctrl._emit_domain_unlocked("state")
+                        ctrl.finish_session_unlocked(
+                            gen,
+                            status="stopped",
+                            clear_security=True,
+                            log_message="Контейнер клиента завершил работу.",
+                        )
                     ctrl.persist_state()
         except Exception as exc:
             ctrl._fail_session(
@@ -1104,24 +965,23 @@ class SessionSupervisor:
                 res_vol = res.ipc_volume
                 res_vnc = getattr(res, "vnc_socket_dir", None)
             with ctrl._lock:
-                if ctrl._client_proc is res_proc:
-                    ctrl._client_proc = None
-                if ctrl._client_name == res_cname:
-                    ctrl._client_name = None
-                if ctrl._shell_cid == res_scid:
-                    ctrl._shell_cid = None
-                if ctrl._ipc_volume == res_vol:
-                    ctrl._ipc_volume = None
-                if res_vnc is not None and ctrl._vnc_socket_dir is res_vnc:
-                    ctrl._vnc_socket_dir = None
-                    ctrl.close_all_ws_connections_unlocked()
-                if gen == ctrl._session_gen:
-                    ctrl._session["browser_enabled"] = False
-                    ctrl._session["browser_takeover"] = False
-                    ctrl._session["active_tool"] = None
+                ctrl.detach_matching_handles_unlocked(
+                    gen,
+                    res_proc=res_proc,
+                    res_cname=res_cname,
+                    res_scid=res_scid,
+                    res_vol=res_vol,
+                    res_vnc=res_vnc,
+                )
             res.cleanup_once(log_fn=ctrl.append_log)
             if err_thread is not None and err_thread.is_alive():
                 err_thread.join(timeout=1.5)
             with ctrl._lock:
-                ctrl._active_resources.pop(gen, None)
-                ctrl._session_threads.pop(gen, None)
+                ctrl.release_session_handles_unlocked(
+                    gen,
+                    res_proc=res_proc,
+                    res_cname=res_cname,
+                    res_scid=res_scid,
+                    res_vol=res_vol,
+                    res_vnc=res_vnc,
+                )

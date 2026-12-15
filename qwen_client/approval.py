@@ -32,7 +32,7 @@ from qwen_client.rpc_protocol import (
     set_assessment_dispatcher,
     set_assessment_secrets,
 )
-from qwen_client.scope_policy import get_read_scope_fn
+from qwen_client.scope_policy import get_policy_scope_fn
 
 MAX_ASSESSMENT_RUNS_PER_TURN = resolve_positive_int_env(
     "QWEN_MAX_ASSESSMENT_RUNS", DEFAULT_MAX_ASSESSMENT_RUNS_PER_TURN
@@ -198,12 +198,83 @@ async def invoke_wait_for_approval(
     return res, False
 
 
+_MAX_PREVIEW_STRING_CHARS = 1024
+_MAX_PREVIEW_CONTAINER_ITEMS = 32
+_MAX_PREVIEW_JSON_BYTES = 4096
+
+
+def _cap_preview_value(
+    val,
+    *,
+    max_str: int = _MAX_PREVIEW_STRING_CHARS,
+    max_items: int = _MAX_PREVIEW_CONTAINER_ITEMS,
+    _depth: int = 0,
+):
+    """Bound preview strings and container sizes for non-assessment approval/tool_start logs."""
+    if isinstance(val, str):
+        if len(val) <= max_str:
+            return val
+        return val[:max_str] + "...[truncated]"
+    if _depth >= 6:
+        if isinstance(val, (dict, list, tuple)):
+            return "...[truncated]"
+        return val
+    if isinstance(val, dict):
+        out: dict = {}
+        for idx, (k, v) in enumerate(val.items()):
+            if idx >= max_items:
+                out["_truncated_keys"] = f"...[{len(val) - max_items} more keys]"
+                break
+            out[k] = _cap_preview_value(
+                v, max_str=max_str, max_items=max_items, _depth=_depth + 1
+            )
+        return out
+    if isinstance(val, (list, tuple)):
+        items = [
+            _cap_preview_value(
+                item, max_str=max_str, max_items=max_items, _depth=_depth + 1
+            )
+            for item in val[:max_items]
+        ]
+        if len(val) > max_items:
+            items.append(f"...[{len(val) - max_items} more items]")
+        return items
+    return val
+
+
+def _cap_preview_dict(preview: dict) -> dict:
+    """Ensure redacted preview dict fits within _MAX_PREVIEW_JSON_BYTES."""
+    capped = _cap_preview_value(preview)
+    if not isinstance(capped, dict):
+        return preview
+    try:
+        serialized = json.dumps(capped, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return {"_truncated": True, "_raw": str(capped)[:512] + "...[truncated]"}
+    if len(serialized.encode("utf-8", errors="replace")) <= _MAX_PREVIEW_JSON_BYTES:
+        return capped
+    tighter = _cap_preview_value(preview, max_str=256, max_items=12)
+    try:
+        tight_json = json.dumps(tighter, ensure_ascii=False)
+    except (TypeError, ValueError):
+        tight_json = str(tighter)
+    if (
+        isinstance(tighter, dict)
+        and len(tight_json.encode("utf-8", errors="replace")) <= _MAX_PREVIEW_JSON_BYTES
+    ):
+        return tighter
+    return {
+        "_truncated": True,
+        "preview": tight_json[: _MAX_PREVIEW_JSON_BYTES - 128] + "...[truncated]",
+    }
+
+
 def _safe_public_args(name: str, raw_or_parsed, secrets: tuple[str, ...]) -> dict:
     if name == "assessment_run":
         return public_assessment_args(raw_or_parsed)
     if isinstance(raw_or_parsed, dict):
-        return redact_arg_value(raw_or_parsed, secrets)
-    return tool_start_args(raw_or_parsed, precomputed_secrets=secrets)
+        return _cap_preview_dict(redact_arg_value(raw_or_parsed, secrets))
+    return _cap_preview_dict(tool_start_args(raw_or_parsed, precomputed_secrets=secrets))
 
 
 def _validate_assessment_delay(args: dict) -> str | None:
@@ -395,8 +466,10 @@ async def handle_tool_call(
             is_error = True
         else:
             safe_args = _safe_public_args(n, args, secrets)
-            active_scope = get_read_scope_fn()() if scope_text is None else scope_text
-            url_error = validate_tool_target_url(n, args, scope_text=active_scope)
+            active_scope = get_policy_scope_fn()() if scope_text is None else scope_text
+            url_error = await asyncio.to_thread(
+                validate_tool_target_url, n, args, scope_text=active_scope
+            )
             max_assessment_runs = (
                 _resolve_max_assessment_runs_per_turn()
                 if (n == "assessment_run" and turn_state is not None)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import hashlib
 import json
 import re
 from typing import Iterable
@@ -17,12 +18,9 @@ _CONSOLE_COUNT_RE = re.compile(r"Console:\s*\d+\s+errors?,\s*\d+\s+warnings?")
 _PLAYWRIGHT_SNAPSHOT_TS_RE = re.compile(r"page-\d{4}-\d{2}-\d{2}T[\d-]+Z\.yml")
 _PLAYWRIGHT_CONSOLE_TS_RE = re.compile(r"console-\d{4}-\d{2}-\d{2}T[\d-]+Z\.log")
 _HTTP_ERR_STATUS_RE = re.compile(r'"status"\s*:\s*(?:400|405|422|429|5\d\d)\b')
-_FAILURE_HINT_RE = re.compile(
+_TOOL_INFRA_FAILURE_RE = re.compile(
     r"(?:"
     r"\[MCP error\]"
-    r"|SQL logic error"
-    r"|syntax error"
-    r"|unrecognized token"
     r"|Connection refused"
     r"|ECONNREFUSED"
     r"|ETIMEDOUT"
@@ -30,6 +28,10 @@ _FAILURE_HINT_RE = re.compile(
     r"|Gateway Time-?out"
     r"|Traceback \(most recent call last\)"
     r")",
+    re.IGNORECASE,
+)
+_SQL_DIAGNOSTIC_RE = re.compile(
+    r"(?:SQL logic error|syntax error|unrecognized token)",
     re.IGNORECASE,
 )
 
@@ -172,11 +174,16 @@ def normalize_tool_output(tool_name: str, output: str) -> str:
         text = _PLAYWRIGHT_CONSOLE_TS_RE.sub("console-<ts>.log", text)
     text = _JSON_SHORT_KEY_RE.sub(r"\1_\3", text)
     text = re.sub(r"\s+", " ", text).strip()
-    return text[:1200]
+    if len(text) <= 1200:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{text[:600]}...[{len(text)}:{digest}]...{text[-400:]}"
 
 
-def is_failure_or_error_output(output: str, is_error: bool) -> bool:
-    """Return True if a tool result represents an execution error, rejection, or HTTP 4xx/5xx failure."""
+def is_failure_or_error_output(
+    output: str, is_error: bool, *, tool_name: str = ""
+) -> bool:
+    """Return True if a tool result represents an execution error, rejection, or browser failure."""
     if is_error:
         return True
     text = str(output or "")
@@ -184,7 +191,13 @@ def is_failure_or_error_output(output: str, is_error: bool) -> bool:
     if stripped.startswith(("Ошибка:", "[MCP error]", "Отказано")):
         return True
     head = text.split("\n### Ran Playwright code", 1)[0]
-    if _HTTP_ERR_STATUS_RE.search(head) or _FAILURE_HINT_RE.search(head):
+    if _TOOL_INFRA_FAILURE_RE.search(head):
+        return True
+    # Security scanners (assessment_run) and shell HTTP probes expect target 4xx/5xx/SQL diagnostics as data, not tool failures.
+    if tool_name == "browser_evaluate":
+        if _HTTP_ERR_STATUS_RE.search(head) or _SQL_DIAGNOSTIC_RE.search(head):
+            return True
+    elif tool_name == "" and (_HTTP_ERR_STATUS_RE.search(head) or _SQL_DIAGNOSTIC_RE.search(head)):
         return True
     return False
 
@@ -410,7 +423,8 @@ class ToolLoopGuard:
             for name, (out, _err) in zip(sig.tool_names, tool_results)
         )
         has_failure = any(
-            is_failure_or_error_output(out, is_err) for out, is_err in tool_results
+            is_failure_or_error_output(out, is_err, tool_name=name)
+            for name, (out, is_err) in zip(sig.tool_names, tool_results)
         )
         has_malformed_err = sig.has_malformed or any(
             _is_malformed_args_output(out) for out, _err in tool_results

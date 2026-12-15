@@ -17,6 +17,50 @@ class KeyStoreError(Exception):
     """A credential operation failed. Never expose a backend exception to the UI."""
 
 
+class KeyStoreUnavailableError(KeyStoreError):
+    """Secret storage backend/D-Bus service is unavailable on this host."""
+
+
+def _is_unavailable_backend_exc(exc: BaseException) -> bool:
+    """Detect headless/missing D-Bus or missing keyring backend errors vs locked keychains."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__
+        mod_name = type(cur).__module__ or ""
+        msg = str(cur).lower()
+        if isinstance(cur, (ImportError, NotImplementedError)):
+            return True
+        if cls_name in (
+            "NoKeyringError",
+            "InitError",
+            "SecretServiceNotAvailableException",
+        ):
+            return True
+        if "dbus" in mod_name.lower() or "jeepney" in mod_name.lower():
+            return "locked" not in msg and "unlock" not in msg
+        if cls_name in ("GError", "Error") and "gi" in mod_name.lower():
+            domain = str(getattr(cur, "domain", "") or "").lower()
+            if any(
+                marker in msg
+                for marker in (
+                    "autolaunch",
+                    "dbus_session_bus_address",
+                    "serviceunknown",
+                    "was not provided by any .service",
+                    "cannot connect",
+                    "connection refused",
+                    "connection closed",
+                    "no such file or directory",
+                    "not supported",
+                )
+            ) or "spawn" in domain:
+                return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class PasswordBackend(Protocol):
     def get_password(self, service: str, username: str) -> str | None: ...
     def set_password(self, service: str, username: str, password: str) -> None: ...
@@ -38,6 +82,14 @@ class _LibSecret:
             {"service": Secret.SchemaAttributeType.STRING, "username": Secret.SchemaAttributeType.STRING},
         )
 
+    def probe(self) -> None:
+        try:
+            self.secret.Service.get_sync(self.secret.ServiceFlags.NONE, None)
+        except Exception as exc:
+            if _is_unavailable_backend_exc(exc):
+                raise KeyStoreUnavailableError() from None
+            raise
+
     def get_password(self, service, username):
         return self.secret.password_lookup_sync(self.schema, {"service": service, "username": username}, None)
 
@@ -58,15 +110,27 @@ def system_key_store() -> KeyStore | None:
     try:
         if sys.platform.startswith("linux"):
             try:
-                return KeyStore(_LibSecret())
-            except (ImportError, ValueError, OSError):
+                lib = _LibSecret()
+                lib.probe()
+                return KeyStore(lib)
+            except KeyStoreUnavailableError:
+                return None
+            except Exception as exc:
+                if _is_unavailable_backend_exc(exc):
+                    pass
+                elif not isinstance(exc, (ImportError, ValueError, OSError, RuntimeError)):
+                    return None
                 from keyring.backends.SecretService import Keyring
         elif sys.platform == "darwin":
             from keyring.backends.macOS import Keyring
         else:
             return None
-        return KeyStore(Keyring())
-    except (ImportError, RuntimeError, OSError):
+        backend = Keyring()
+        probe_fn = getattr(backend, "get_preferred_collection", None)
+        if callable(probe_fn):
+            probe_fn()
+        return KeyStore(backend)
+    except Exception:
         return None
 
 
@@ -90,19 +154,31 @@ class KeyStore:
             if not key or not validate_api_key(key) or not isinstance(endpoint, str) or len(endpoint) != 64:
                 raise KeyStoreError()
             return key, endpoint
-        except Exception:
+        except KeyStoreUnavailableError:
+            raise
+        except Exception as exc:
+            if _is_unavailable_backend_exc(exc):
+                raise KeyStoreUnavailableError() from None
             raise KeyStoreError() from None
 
     def save(self, provider: str, key: str, endpoint: str) -> None:
         try:
             entry = json.dumps({"key": key, "endpoint": endpoint})
             self.backend.set_password(_SERVICE, provider, entry)
-        except Exception:
+        except KeyStoreUnavailableError:
+            raise
+        except Exception as exc:
+            if _is_unavailable_backend_exc(exc):
+                raise KeyStoreUnavailableError() from None
             raise KeyStoreError() from None
 
     def clear(self, provider: str) -> None:
         try:
             if self.backend.get_password(_SERVICE, provider) is not None:
                 self.backend.delete_password(_SERVICE, provider)
-        except Exception:
+        except KeyStoreUnavailableError:
+            raise
+        except Exception as exc:
+            if _is_unavailable_backend_exc(exc):
+                raise KeyStoreUnavailableError() from None
             raise KeyStoreError() from None
