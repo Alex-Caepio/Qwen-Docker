@@ -6,6 +6,8 @@ import base64
 import binascii
 import copy
 from dataclasses import dataclass, field
+import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -96,6 +98,22 @@ _RATE_LIMIT_HEADERS = frozenset(
         "retry-after",
     }
 )
+_RATE_LIMIT_JSON_KEYS = frozenset(
+    {
+        "ratelimit",
+        "rate_limit",
+        "ratelimit_limit",
+        "ratelimit_remaining",
+        "rate_limit_limit",
+        "rate_limit_remaining",
+        "x_ratelimit_limit",
+        "x_ratelimit_remaining",
+        "x_rate_limit_limit",
+        "x_rate_limit_remaining",
+        "retry_after",
+        "retryafter",
+    }
+)
 _PAGINATION_PARAM_NAMES = frozenset(
     {"limit", "per_page", "page_size", "pagesize", "size", "count", "take", "max"}
 )
@@ -133,7 +151,31 @@ _SSRF_DIFF_SIGNATURES = (
     "name or service not known",
     "econnrefused",
 )
-_OPENAPI_CANDIDATE_PATHS = ("/openapi.json", "/swagger.json", "/v3/api-docs")
+_SSRF_FETCH_ERROR_SIGNATURES = (
+    "name or service not known",
+    "nodename nor servname",
+    "getaddrinfo",
+    "could not resolve",
+    "eai_again",
+    "connection refused",
+    "econnrefused",
+    "failed to fetch",
+    "network is unreachable",
+    "timed out",
+    "bad gateway",
+)
+_OPENAPI_CANDIDATE_PATHS = (
+    "/openapi.json",
+    "/swagger.json",
+    "/v3/api-docs",
+    "/openapi.yaml",
+    "/openapi.yml",
+    "/swagger.yaml",
+    "/v2/api-docs",
+    "/swagger/v1/swagger.json",
+)
+_CREATED_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_OPENAPI_PROBE_REQUESTS = 4
 _GRAPHQL_INTROSPECTION_QUERY = "query QwenAuditSchema { __schema { queryType { name } } }"
 _GRAPHQL_TYPE_FALLBACK_QUERY = 'query QwenAuditType { __type(name: "Query") { name fields { name } } }'
 _GRAPHQL_BATCH_ALIAS_QUERY = (
@@ -348,11 +390,11 @@ def validate_extra_fields(raw_extra) -> tuple[bool, dict]:
     return True, cleaned
 
 
-def unsigned_jwt(authorization: str, *, alg_value: str = "none") -> str:
-    """Build an alg=none/None test token preserving payload without keeping credentials."""
-    match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", authorization, re.I)
+def _unsigned_raw_jwt(token: str, *, alg_value: str = "none") -> str:
+    """Build an alg=none/None raw JWT string preserving payload and removing signature."""
+    match = re.fullmatch(r"([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", token)
     if not match:
-        raise AssessmentInputError("Для JWT-пробы нужен подписанный Bearer JWT из трёх частей.")
+        raise AssessmentInputError("Для JWT-пробы нужен подписанный JWT из трёх частей.")
     header_part, payload_part, _ = match.groups()
     try:
         header = json.loads(base64.urlsafe_b64decode(header_part + "=" * (-len(header_part) % 4)))
@@ -364,7 +406,99 @@ def unsigned_jwt(authorization: str, *, alg_value: str = "none") -> str:
     unsigned_header = base64.urlsafe_b64encode(
         json.dumps({"alg": alg_value, "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
     ).rstrip(b"=").decode()
-    return f"Bearer {unsigned_header}.{payload_part}."
+    return f"{unsigned_header}.{payload_part}."
+
+
+def unsigned_jwt(authorization: str, *, alg_value: str = "none") -> str:
+    """Build an alg=none/None test token preserving payload without keeping credentials."""
+    match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)", authorization, re.I)
+    if not match:
+        raise AssessmentInputError("Для JWT-пробы нужен подписанный Bearer JWT из трёх частей.")
+    return f"Bearer {_unsigned_raw_jwt(match.group(1), alg_value=alg_value)}"
+
+
+def unsigned_raw_jwt(token: str, *, alg_value: str = "none") -> str:
+    """Public wrapper building an unsigned three-part JWT string from a raw token."""
+    return _unsigned_raw_jwt(token, alg_value=alg_value)
+
+
+def _b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _jwt_header_injection_variants(raw_token: str) -> tuple[tuple[str, str], ...]:
+    """Craft bounded kid path-traversal and embedded JWK probes preserving JWT claims."""
+    match = re.fullmatch(r"([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", raw_token.strip())
+    if not match:
+        return ()
+    header_part, payload_part, _ = match.groups()
+    try:
+        header = json.loads(base64.urlsafe_b64decode(header_part + "=" * (-len(header_part) % 4)))
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        return ()
+    if not isinstance(header, dict):
+        return ()
+
+    variants: list[tuple[str, str]] = []
+    # 1. kid traversal to /dev/null (empty HMAC key)
+    kid_header = {**header, "alg": "HS256", "typ": "JWT", "kid": "../../../../../../dev/null"}
+    kid_input = f"{_b64u_encode(json.dumps(kid_header, separators=(',', ':')).encode('utf-8'))}.{payload_part}"
+    kid_sig = _b64u_encode(hmac.new(b"", kid_input.encode("ascii"), hashlib.sha256).digest())
+    variants.append(("kid-traversal", f"{kid_input}.{kid_sig}"))
+
+    # 2. Embedded self-signed oct JWK header
+    jwk_secret = b"qwen-audit-jwk-secret"
+    jwk_header = {
+        **header,
+        "alg": "HS256",
+        "typ": "JWT",
+        "jwk": {"kty": "oct", "kid": "qwen-audit", "k": _b64u_encode(jwk_secret)},
+    }
+    jwk_header.pop("jku", None)
+    jwk_input = f"{_b64u_encode(json.dumps(jwk_header, separators=(',', ':')).encode('utf-8'))}.{payload_part}"
+    jwk_sig = _b64u_encode(hmac.new(jwk_secret, jwk_input.encode("ascii"), hashlib.sha256).digest())
+    variants.append(("jwk-header", f"{jwk_input}.{jwk_sig}"))
+    return tuple(variants)
+
+
+def _split_cookie_pairs(cookie_header: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for part in str(cookie_header or "").split(";"):
+        chunk = part.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        name, raw_val = chunk.split("=", 1)
+        clean_name = name.strip()
+        if clean_name:
+            pairs.append((clean_name, raw_val.strip()))
+    return pairs
+
+
+def extract_cookie_jwt(cookie_header: str) -> tuple[str, str] | None:
+    """Locate the first signed three-part JWT carried in a Cookie header."""
+    for name, raw_val in _split_cookie_pairs(cookie_header):
+        unquoted = raw_val[1:-1] if len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"' else raw_val
+        if re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", unquoted):
+            try:
+                _unsigned_raw_jwt(unquoted, alg_value="none")
+                return name, unquoted
+            except AssessmentInputError:
+                continue
+    return None
+
+
+def rewrite_cookie_header(cookie_header: str, target_name: str, replacement: str | None) -> str:
+    """Replace or drop a specific cookie inside a Cookie header while preserving peers."""
+    kept: list[str] = []
+    replaced = False
+    for name, raw_val in _split_cookie_pairs(cookie_header):
+        if name == target_name and not replaced:
+            replaced = True
+            if replacement is not None:
+                kept.append(f"{name}={replacement}")
+            continue
+        kept.append(f"{name}={raw_val}")
+    return "; ".join(kept)
 
 
 def resolve_ssrf_target(
@@ -431,16 +565,67 @@ def count_json_items(decoded) -> int:
     return 0
 
 
-def resolve_mass_assignment_path(json_body: dict, field: str) -> str:
-    """Select root or nested audit marker field path without overwriting scalar inputs."""
+def resolve_mass_assignment_path(
+    json_body: dict,
+    field: str,
+    *,
+    allow_existing: bool = False,
+) -> str:
+    """Select root or nested audit marker field path, honoring optional existing-key testing."""
     if not field:
         return MARKER_FIELD
     val, ok = nested_get(json_body, field)
     if ok:
         if isinstance(val, dict):
             return f"{field}.{MARKER_FIELD}"
+        if allow_existing and not isinstance(val, list):
+            return field
         return MARKER_FIELD
     return field
+
+
+def _extract_created_id_url(base_url: str, base_parsed, decoded_body, policy: ScopePolicy) -> str:
+    """Derive a scoped child resource URL from a created JSON id when Location is absent."""
+    if not isinstance(decoded_body, dict):
+        return ""
+    containers = [decoded_body]
+    for env in JSON_ENVELOPE_KEYS:
+        child = decoded_body.get(env)
+        if isinstance(child, dict):
+            containers.append(child)
+    raw_id = None
+    for container in containers:
+        if "id" in container:
+            raw_id = container.get("id")
+            break
+    if isinstance(raw_id, bool) or raw_id is None:
+        return ""
+    if isinstance(raw_id, int):
+        if raw_id < 0:
+            return ""
+        cid = str(raw_id)
+    elif isinstance(raw_id, str) and _CREATED_ID_RE.fullmatch(raw_id.strip()):
+        cid = raw_id.strip()
+    else:
+        return ""
+    base_p = (base_parsed.path or "/").rstrip("/")
+    if not base_p.strip("/"):
+        return ""
+    path_segments = [seg for seg in base_p.split("/") if seg]
+    if cid in path_segments:
+        return ""
+    cand_url = urlunsplit((base_parsed.scheme, base_parsed.netloc, f"{base_p}/{cid}", "", ""))
+    try:
+        cand_parsed = validate_target_url(cand_url)
+    except AssessmentInputError:
+        return ""
+    if (
+        url_origin(cand_parsed) != url_origin(base_parsed)
+        or not target_in_scope(cand_parsed, policy)
+        or not (cand_parsed.path or "/").startswith(base_p + "/")
+    ):
+        return ""
+    return cand_url
 
 
 def make_api_finding(
@@ -556,7 +741,12 @@ def run_graphql_schema_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
     type_checked = False
     suggest_found = False
     batch_found = False
-    if not out.http_error and not out.inconclusive and is_gql_endpoint:
+    can_probe_followups = (
+        not out.http_error
+        and (is_gql_endpoint or status == 403)
+        and (status == 403 or not out.inconclusive)
+    )
+    if can_probe_followups:
         if not schema_ok:
             type_checked = True
             st_t, rh_t, rb_t = _run_gql({"query": _GRAPHQL_TYPE_FALLBACK_QUERY})
@@ -632,7 +822,7 @@ def run_graphql_schema_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
                         f"{req_method} {path}: HTTP {st_b}; запрос с 12 алиасами (__typename) выполнен без ограничения.",
                         "Ограничьте число алиасов, глубину и сложность GraphQL-запросов и примените rate limit.",
                     ))
-                elif not is_get and st_b not in INCONCLUSIVE_STATUSES:
+                elif not is_get and (st_b == 403 or st_b not in INCONCLUSIVE_STATUSES):
                     out.primary_method = "POST"
                     arr_payload = [
                         {"query": "query QwenAuditArr1 { __typename }"},
@@ -666,6 +856,8 @@ def run_graphql_schema_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
                                 "Отключите batching или учитывайте стоимость каждой операции в rate limit.",
                             ))
 
+    if schema_ok or suggest_found or batch_found:
+        out.inconclusive = False
     final_status = out.last_resp[0] if out.last_resp else status
     out.detail = (
         f"{out.primary_method} HTTP {final_status}; introspection: {'доступна' if schema_ok else 'не обнаружена'}"
@@ -679,7 +871,7 @@ def run_graphql_schema_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
 
 
 def run_jwt_none_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
-    """Compare authorized baseline vs unauthenticated and alg=none/None JWT requests."""
+    """Compare authorized baseline vs unauthenticated and alg=none/None/NONE JWT requests."""
     state = ctx.state
     url = state["url"]
     path = state["parsed"].path or "/"
@@ -687,8 +879,28 @@ def run_jwt_none_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
     out.primary_method = req_method
     req_body, req_ct = _mutating_req_body(state, req_method)
 
-    auth_headers = {**state["replay_headers"], "Authorization": state["authorization"]}
-    unauth_headers = dict(state["replay_headers"])
+    cookie_carrier = state.get("jwt_carrier") == "cookie"
+    if cookie_carrier:
+        auth_headers = {**state["replay_headers"], "Cookie": state["cookie"]}
+        unauth_headers = dict(state["replay_headers"])
+        if state.get("jwt_unauth_cookie"):
+            unauth_headers["Cookie"] = state["jwt_unauth_cookie"]
+        probe_variants = (
+            ("none", state.get("jwt_cookie_none", ""), True),
+            ("None", state.get("jwt_cookie_mixed", ""), True),
+            ("NONE", state.get("jwt_cookie_upper", ""), True),
+        )
+        missing_auth_msg = "endpoint не потребовал JWT-cookie"
+    else:
+        auth_headers = {**state["replay_headers"], "Authorization": state["authorization"]}
+        unauth_headers = dict(state["replay_headers"])
+        probe_variants = (
+            ("none", state.get("unsigned_jwt", ""), False),
+            ("None", state.get("unsigned_jwt_mixed", ""), False),
+            ("NONE", state.get("unsigned_jwt_upper", ""), False),
+        )
+        missing_auth_msg = "endpoint не потребовал Authorization"
+
     baseline_resp = ctx.fetch(
         url, req_method, req_body, override_headers=auth_headers, req_content_type=req_ct
     )
@@ -717,7 +929,7 @@ def run_jwt_none_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
     )
     if 200 <= baseline_status < 300 and not unauth_failed:
         out.inconclusive = True
-        out.detail = f"{req_method} HTTP {baseline_status}/unauth:{unauth_status}; endpoint не потребовал Authorization"
+        out.detail = f"{req_method} HTTP {baseline_status}/unauth:{unauth_status}; {missing_auth_msg}"
         return
     if not (
         200 <= baseline_status < 300
@@ -735,88 +947,209 @@ def run_jwt_none_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
 
     matched = False
     matched_variant = ""
-    probe_resp = ctx.fetch(
-        url,
-        req_method,
-        req_body,
-        override_headers={**state["replay_headers"], "Authorization": state["unsigned_jwt"]},
-        req_content_type=req_ct,
-    )
-    out.record(probe_resp, url, req_method)
-    out.bvp_probe = probe_resp
-    probe_status, probe_headers, probe_body = probe_resp
-    out.http_error = out.http_error or probe_status >= 500
-    last_probe_status = probe_status
+    last_probe_status = unauth_status
 
-    if 200 <= probe_status < 300 and responses_equivalent(
-        baseline_status,
-        baseline_headers,
-        baseline_body,
-        probe_status,
-        probe_headers,
-        probe_body,
-        allow_empty_2xx=True,
-        allow_json_sniff=True,
-    ):
-        matched = True
-        matched_variant = "none"
-    elif not out.http_error and probe_status not in (404, 405, 429):
-        probe2_resp = ctx.fetch(
+    extra_variants: list[tuple[str, str, bool]] = []
+    if cookie_carrier:
+        extracted_ck = extract_cookie_jwt(state.get("cookie") or "")
+        if extracted_ck is not None:
+            ck_name, raw_ck_jwt = extracted_ck
+            for v_label, v_tok in _jwt_header_injection_variants(raw_ck_jwt):
+                extra_variants.append((
+                    v_label,
+                    rewrite_cookie_header(state["cookie"], ck_name, v_tok),
+                    True,
+                ))
+    else:
+        auth_val = str(state.get("authorization") or "")
+        m_auth = re.fullmatch(r"Bearer\s+([^\s]+)", auth_val, re.I)
+        if m_auth:
+            for v_label, v_tok in _jwt_header_injection_variants(m_auth.group(1)):
+                extra_variants.append((v_label, f"Bearer {v_tok}", False))
+
+    all_variants = [*probe_variants, *extra_variants]
+    for alg_label, header_val, use_cookie_hdr in all_variants:
+        if not header_val or ctx.remaining_budget() <= 0:
+            continue
+        if use_cookie_hdr:
+            probe_headers_req = {**unauth_headers, "Cookie": header_val}
+        else:
+            probe_headers_req = {**state["replay_headers"], "Authorization": header_val}
+        probe_resp = ctx.fetch(
             url,
             req_method,
             req_body,
-            override_headers={**state["replay_headers"], "Authorization": state["unsigned_jwt_mixed"]},
+            override_headers=probe_headers_req,
             req_content_type=req_ct,
         )
-        out.record(probe2_resp, url, req_method)
-        out.bvp_probe = probe2_resp
-        probe2_status, probe2_headers, probe2_body = probe2_resp
-        out.http_error = out.http_error or probe2_status >= 500
-        last_probe_status = probe2_status
-        if 200 <= probe2_status < 300 and responses_equivalent(
+        out.record(probe_resp, url, req_method)
+        out.bvp_probe = probe_resp
+        probe_status, probe_headers, probe_body = probe_resp
+        out.http_error = out.http_error or probe_status >= 500
+        last_probe_status = probe_status
+        if 200 <= probe_status < 300 and responses_equivalent(
             baseline_status,
             baseline_headers,
             baseline_body,
-            probe2_status,
-            probe2_headers,
-            probe2_body,
+            probe_status,
+            probe_headers,
+            probe_body,
             allow_empty_2xx=True,
             allow_json_sniff=True,
         ):
             matched = True
-            matched_variant = "None"
+            matched_variant = alg_label
+            break
+        if out.http_error or probe_status in (404, 405, 429):
+            break
 
     if last_probe_status in (404, 405, 429):
         out.inconclusive = True
     out.detail = (
-        f"{req_method} HTTP {baseline_status}/unauth:{unauth_status}/none:{last_probe_status}; "
+        f"{req_method} HTTP {baseline_status}/unauth:{unauth_status}/jwt:{last_probe_status}; "
         f"{'совпали' if matched else 'различаются'}"
     )
     if matched and not out.http_error:
+        variant_desc = (
+            f"подстановкой заголовка {matched_variant}"
+            if matched_variant in ("kid-traversal", "jwk-header")
+            else f"alg={matched_variant}"
+        )
         ctx.findings.append(make_api_finding(
             req_method,
             "api.jwt-none",
             "medium",
-            "Неподписанный JWT получил тот же приватный ответ",
-            f"{req_method} {path}: без токена HTTP {unauth_status}, исходный и alg={matched_variant} JWT дали эквивалентный HTTP {last_probe_status}. Токены и claims не сохранены; проверьте приватность endpoint.",
-            "Отклоняйте alg=none, проверяйте подпись и ожидаемый алгоритм на сервере.",
+            "Слабая проверка подписи или заголовка JWT",
+            f"{req_method} {path}: без токена HTTP {unauth_status}, исходный и модифицированный JWT ({variant_desc}) дали эквивалентный HTTP {last_probe_status}. Токены и claims не сохранены; проверьте приватность endpoint.",
+            "Отклоняйте alg=none, закрепляйте ожидаемый алгоритм и не доверяйте заголовкам kid/jwk без строгой проверки.",
         ))
 
 
+def _mutate_bracket_query(url: str, param: str, operator: str, value: str) -> str:
+    """Replace `param` in URL query string with bracket operator `param[$op]=value`."""
+    parsed = urlsplit(url)
+    prefix = f"{param}["
+    pairs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k != param and not k.startswith(prefix)
+    ]
+    pairs.append((f"{param}[{operator}]", value))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(pairs, doseq=True), ""))
+
+
+def _mutate_bracket_form(template_body: str, param: str, operator: str, value: str) -> bytes:
+    """Replace `param` in form-urlencoded body with bracket operator `param[$op]=value`."""
+    pairs: list[tuple[str, str]] = []
+    replaced = False
+    for k, v in parse_qsl(template_body, keep_blank_values=True):
+        if k == param and not replaced:
+            pairs.append((f"{param}[{operator}]", value))
+            replaced = True
+        elif k != param and not k.startswith(f"{param}["):
+            pairs.append((k, v))
+    if not replaced:
+        pairs.append((f"{param}[{operator}]", value))
+    return urlencode(pairs, doseq=True).encode("utf-8")
+
+
+def _nosql_fallback_matches(
+    baseline_resp: tuple[int, dict, bytes],
+    baseline_dec,
+    probe_resp: tuple[int, dict, bytes],
+) -> bool:
+    """Return True when a fallback operator probe returns meaningful baseline-equivalent or superset data."""
+    b_st, b_rh, b_rb = baseline_resp
+    p_st, p_rh, p_rb = probe_resp
+    if not (200 <= p_st < 300 and is_meaningful_response(p_rh, p_rb)):
+        return False
+    if responses_equivalent(
+        b_st, b_rh, b_rb, p_st, p_rh, p_rb, allow_empty_2xx=False, allow_json_sniff=True
+    ):
+        return True
+    base_items = count_json_items(baseline_dec)
+    probe_items = count_json_items(parse_json_response(p_rh, p_rb))
+    return base_items > 0 and probe_items >= base_items
+
+
+def _has_json_rate_limit_signal(decoded, *, _depth: int = 0) -> bool:
+    """Detect rate-limit or retry-after metadata keys in JSON response envelopes."""
+    if _depth > 2 or not isinstance(decoded, dict):
+        return False
+    for raw_key, val in decoded.items():
+        norm_key = str(raw_key).strip().lower().replace("-", "_")
+        if norm_key in _RATE_LIMIT_JSON_KEYS:
+            return True
+        if isinstance(val, dict) and _has_json_rate_limit_signal(val, _depth=_depth + 1):
+            return True
+    return False
+
+
 def run_nosql_operator_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
-    """Compare string JSON field baseline against $eq and $ne operator object payloads."""
+    """Compare baseline vs $eq/$ne operator payloads (JSON objects and query/form brackets)."""
     state = ctx.state
     url = state["url"]
     path = state["parsed"].path or "/"
     method = state["method"]
-    nosql_method = method if method in ("POST", "PUT", "PATCH") else "POST"
-    out.primary_method = nosql_method
-    j_body = state["json_body"]
-    field_path = state["field"]
+    nosql_target = state.get("nosql_target")
+    if not nosql_target:
+        nosql_target = ("json", state["field"], "")
+    n_mode, n_param, orig_val = nosql_target
 
-    baseline_payload = json.dumps(j_body, ensure_ascii=False).encode("utf-8")
-    baseline_resp = ctx.fetch(url, nosql_method, baseline_payload, req_content_type="application/json")
-    out.record(baseline_resp, url, nosql_method)
+    nosql_method = (
+        method if n_mode == "query" else (method if method in ("POST", "PUT", "PATCH") else "POST")
+    )
+    out.primary_method = nosql_method
+
+    j_body = state.get("json_body")
+    template_body = state.get("template_body", "")
+    req_ct = (
+        "application/json"
+        if n_mode == "json"
+        else (
+            "application/x-www-form-urlencoded"
+            if n_mode == "form"
+            else (state.get("content_type") if template_body and nosql_method in MUTATING_METHOD_SET else None)
+        )
+    )
+
+    def _send_baseline():
+        if n_mode == "json":
+            payload = json.dumps(j_body, ensure_ascii=False).encode("utf-8")
+            resp = ctx.fetch(url, nosql_method, payload, req_content_type="application/json")
+            out.record(resp, url, nosql_method)
+            return resp
+        if n_mode == "form":
+            resp = ctx.fetch(url, nosql_method, template_body.encode("utf-8"), req_content_type="application/x-www-form-urlencoded")
+            out.record(resp, url, nosql_method)
+            return resp
+        b_body = template_body.encode("utf-8") if (template_body and nosql_method in MUTATING_METHOD_SET) else None
+        resp = ctx.fetch(url, nosql_method, b_body, req_content_type=req_ct)
+        out.record(resp, url, nosql_method)
+        return resp
+
+    def _send_operator(op: str, value):
+        if n_mode == "json":
+            changed = copy.deepcopy(j_body)
+            node, key, _ = nested_string(changed, n_param)
+            node[key] = {op: value}
+            payload = json.dumps(changed, ensure_ascii=False).encode("utf-8")
+            resp = ctx.fetch(url, nosql_method, payload, req_content_type="application/json")
+            out.record(resp, url, nosql_method)
+            return resp
+        str_val = "" if value is None else str(value)
+        if n_mode == "form":
+            payload = _mutate_bracket_form(template_body, n_param, op, str_val)
+            resp = ctx.fetch(url, nosql_method, payload, req_content_type="application/x-www-form-urlencoded")
+            out.record(resp, url, nosql_method)
+            return resp
+        q_url = _mutate_bracket_query(url, n_param, op, str_val)
+        q_body = template_body.encode("utf-8") if (template_body and nosql_method in MUTATING_METHOD_SET) else None
+        resp = ctx.fetch(q_url, nosql_method, q_body, req_content_type=req_ct)
+        out.record(resp, q_url, nosql_method)
+        return resp
+
+    baseline_resp = _send_baseline()
     baseline_status, baseline_headers, baseline_body = baseline_resp
     out.http_error = baseline_status >= 500
     out.inconclusive = baseline_status in INCONCLUSIVE_STATUSES
@@ -825,13 +1158,11 @@ def run_nosql_operator_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
         out.detail = f"{nosql_method} HTTP {baseline_status}; базовый ответ пустой или не 2xx"
         return
 
-    changed_eq = copy.deepcopy(j_body)
-    node, key, original = nested_string(changed_eq, field_path)
-    node[key] = {"$eq": original}
-    probe_resp = ctx.fetch(
-        url, nosql_method, json.dumps(changed_eq, ensure_ascii=False).encode("utf-8"), req_content_type="application/json"
-    )
-    out.record(probe_resp, url, nosql_method)
+    baseline_dec = parse_json_response(baseline_headers, baseline_body)
+    if n_mode == "json" and not orig_val:
+        _, _, orig_val = nested_string(j_body, n_param)
+
+    probe_resp = _send_operator("$eq", orig_val)
     out.bvp_baseline = baseline_resp
     out.bvp_probe = probe_resp
     probe_status, probe_headers, probe_body = probe_resp
@@ -847,44 +1178,138 @@ def run_nosql_operator_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
         allow_empty_2xx=False,
         allow_json_sniff=True,
     )
-    if not (not out.http_error and not out.inconclusive and eq_matches_baseline):
-        out.detail = f"{nosql_method} HTTP {baseline_status}/$eq:{probe_status}; ответы различаются"
+
+    if not out.http_error and not out.inconclusive and eq_matches_baseline:
+        neg_resp = _send_operator("$ne", orig_val)
+        out.bvp_probe = neg_resp
+        neg_status, neg_headers, neg_body = neg_resp
+        out.http_error = out.http_error or neg_status >= 500
+        out.inconclusive = out.inconclusive or neg_status in INCONCLUSIVE_STATUSES
+        eq_differs_from_neg = not responses_equivalent(
+            probe_status,
+            probe_headers,
+            probe_body,
+            neg_status,
+            neg_headers,
+            neg_body,
+            allow_empty_2xx=False,
+            allow_json_sniff=True,
+        )
+        out.detail = (
+            f"{nosql_method} HTTP {baseline_status}/$eq:{probe_status}/$ne:{neg_status}; "
+            f"{'совпало только $eq' if eq_differs_from_neg else 'совпало и с $ne'}"
+        )
+        if not out.http_error and not out.inconclusive and eq_differs_from_neg:
+            ctx.findings.append(make_api_finding(
+                nosql_method,
+                "api.nosql-operator",
+                "low",
+                "Строковое поле приняло NoSQL-оператор с тем же результатом",
+                f"{nosql_method} {path}, {n_mode}:{n_param}: исходное значение и $eq дали эквивалентный HTTP {probe_status}, отличный от $ne (HTTP {neg_status}). Это диагностический сигнал, требующий ручной проверки.",
+                "Ограничьте типы входных полей (только строки) и отклоняйте объекты/вложенные bracket-операторы в query, form и JSON.",
+            ))
         return
 
-    changed_ne = copy.deepcopy(j_body)
-    neg_node, neg_key, _ = nested_string(changed_ne, field_path)
-    neg_node[neg_key] = {"$ne": original}
-    neg_resp = ctx.fetch(
-        url, nosql_method, json.dumps(changed_ne, ensure_ascii=False).encode("utf-8"), req_content_type="application/json"
-    )
-    out.record(neg_resp, url, nosql_method)
-    out.bvp_probe = neg_resp
-    neg_status, neg_headers, neg_body = neg_resp
-    out.http_error = out.http_error or neg_status >= 500
-    out.inconclusive = out.inconclusive or neg_status in INCONCLUSIVE_STATUSES
-    eq_differs_from_neg = not responses_equivalent(
-        probe_status,
-        probe_headers,
-        probe_body,
-        neg_status,
-        neg_headers,
-        neg_body,
-        allow_empty_2xx=False,
-        allow_json_sniff=True,
-    )
-    out.detail = (
-        f"{nosql_method} HTTP {baseline_status}/$eq:{probe_status}/$ne:{neg_status}; "
-        f"{'совпало только $eq' if eq_differs_from_neg else 'совпало и с $ne'}"
-    )
-    if not out.http_error and not out.inconclusive and eq_differs_from_neg:
+    out.detail = f"{nosql_method} HTTP {baseline_status}/$eq:{probe_status}; ответы различаются"
+    if out.http_error or out.inconclusive or ctx.remaining_budget() <= 0:
+        return
+
+    def _check_status_abort(st: int) -> bool:
+        if st >= 500:
+            out.http_error = True
+            return True
+        if st in INCONCLUSIVE_STATUSES:
+            out.inconclusive = True
+            return True
+        return False
+
+    sentinel = f"qwen-nomatch-{ctx.probe_id}"
+    fb_val = None if n_mode == "json" else (sentinel if orig_val else "")
+    fb_label = "$ne:null" if n_mode == "json" else "$ne"
+    fb_resp = _send_operator("$ne", fb_val)
+    fb_st, fb_rh, fb_rb = fb_resp
+    if _check_status_abort(fb_st):
+        return
+    if _nosql_fallback_matches(baseline_resp, baseline_dec, fb_resp):
+        differs_from_ctrl = True
+        ctrl_st = 0
+        if ctx.remaining_budget() > 0:
+            ctrl_op, ctrl_val = (
+                ("$ne", orig_val) if (n_mode == "json" or orig_val) else ("$eq", sentinel)
+            )
+            ctrl_resp = _send_operator(ctrl_op, ctrl_val)
+            ctrl_st, ctrl_rh, ctrl_rb = ctrl_resp
+            out.bvp_probe = ctrl_resp
+            if _check_status_abort(ctrl_st):
+                return
+            differs_from_ctrl = not responses_equivalent(
+                fb_st, fb_rh, fb_rb, ctrl_st, ctrl_rh, ctrl_rb, allow_empty_2xx=False, allow_json_sniff=True
+            )
+        out.detail = (
+            f"{nosql_method} HTTP {baseline_status}/$eq:{probe_status}/{fb_label}:{fb_st}"
+            + (f"/ctrl:{ctrl_st}" if ctrl_st else "")
+        )
+        if differs_from_ctrl:
+            ctx.findings.append(make_api_finding(
+                nosql_method,
+                "api.nosql-operator",
+                "low",
+                f"Строковое поле приняло NoSQL-оператор ({fb_label}) с эквивалентным результатом",
+                f"{nosql_method} {path}, {n_mode}:{n_param}: при отличии $eq (HTTP {probe_status}) оператор {fb_label} вернул HTTP {fb_st}, совпавший с базовым ответом или расширивший выборку и отличный от контрольного запроса (HTTP {ctrl_st}).",
+                "Ограничьте типы входных полей (только строки) и запретите операторные объекты/bracket-операторы в query, form и JSON.",
+            ))
+        return
+
+    if ctx.remaining_budget() <= 0:
+        return
+    gt_resp = _send_operator("$gt", "")
+    gt_st, _, _ = gt_resp
+    out.bvp_probe = gt_resp
+    if _check_status_abort(gt_st):
+        return
+    out.detail = f"{nosql_method} HTTP {baseline_status}/$eq:{probe_status}/{fb_label}:{fb_st}/$gt:{gt_st}"
+    if _nosql_fallback_matches(baseline_resp, baseline_dec, gt_resp):
         ctx.findings.append(make_api_finding(
             nosql_method,
             "api.nosql-operator",
             "low",
-            "Строковое поле приняло JSON-оператор с тем же результатом",
-            f"{nosql_method} {path}, поле {field_path}: исходное значение и $eq дали эквивалентный HTTP {probe_status}, отличный от $ne (HTTP {neg_status}). Это диагностический сигнал, требующий ручной проверки.",
-            "Ограничьте типы входных полей и не передавайте непроверенные операторы в запросы к БД.",
+            "Строковое поле приняло NoSQL-оператор ($gt) с эквивалентным результатом",
+            f"{nosql_method} {path}, {n_mode}:{n_param}: при отличии $eq (HTTP {probe_status}) и {fb_label} (HTTP {fb_st}) оператор $gt вернул HTTP {gt_st}, совпавший с базовым ответом. Требуется ручная проверка.",
+            "Ограничьте типы входных полей (только строки) и запретите операторные объекты/bracket-операторы в query, form и JSON.",
         ))
+        return
+
+    if ctx.remaining_budget() <= 0:
+        return
+    rx_resp = _send_operator("$regex", ".*")
+    rx_st, rx_rh, rx_rb = rx_resp
+    out.bvp_probe = rx_resp
+    if _check_status_abort(rx_st):
+        return
+    out.detail += f"/$regex:{rx_st}"
+    if _nosql_fallback_matches(baseline_resp, baseline_dec, rx_resp):
+        differs_rx_ctrl = True
+        ctrl_rx_st = 0
+        if ctx.remaining_budget() > 0:
+            ctrl_rx_resp = _send_operator("$regex", f"^qwen-nomatch-{ctx.probe_id}$")
+            ctrl_rx_st, ctrl_rx_rh, ctrl_rx_rb = ctrl_rx_resp
+            out.bvp_probe = ctrl_rx_resp
+            if _check_status_abort(ctrl_rx_st):
+                return
+            differs_rx_ctrl = not responses_equivalent(
+                rx_st, rx_rh, rx_rb, ctrl_rx_st, ctrl_rx_rh, ctrl_rx_rb,
+                allow_empty_2xx=False, allow_json_sniff=True,
+            )
+            out.detail += f"/rx-ctrl:{ctrl_rx_st}"
+        if differs_rx_ctrl:
+            ctx.findings.append(make_api_finding(
+                nosql_method,
+                "api.nosql-operator",
+                "low",
+                "Строковое поле приняло NoSQL-оператор ($regex) с эквивалентным результатом",
+                f"{nosql_method} {path}, {n_mode}:{n_param}: оператор $regex='.*' вернул HTTP {rx_st}, совпавший с базовым ответом или расширивший выборку и отличный от контрольного шаблона (HTTP {ctrl_rx_st}).",
+                "Ограничьте типы входных полей (только строки) и запретите операторные объекты/bracket-операторы в query, form и JSON.",
+            ))
 
 
 def run_mass_assignment_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
@@ -930,12 +1355,13 @@ def run_mass_assignment_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
     if not (200 <= write_status < 300):
         return
 
+    decoded_write = parse_json_response(write_headers, write_body)
     persisted_fields = extract_persisted_fields(
-        parse_json_response(write_headers, write_body), ma_target_path, marker, extra_injected
+        decoded_write, ma_target_path, marker, extra_injected
     )
     loc_header = (write_headers.get("location") or "").strip() if write_headers else ""
     resolved_loc = ""
-    if write_status == 201 and loc_header:
+    if write_status in (200, 201) and loc_header:
         candidate_loc = urljoin(url, loc_header)
         try:
             loc_parsed = validate_target_url(candidate_loc)
@@ -943,6 +1369,10 @@ def run_mass_assignment_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
                 resolved_loc = candidate_loc
         except AssessmentInputError:
             resolved_loc = ""
+
+    created_id_url = ""
+    if write_method == "POST" and not resolved_loc and write_status in (200, 201):
+        created_id_url = _extract_created_id_url(url, parsed, decoded_write, ctx.policy)
 
     def _can_cleanup_created(c_parsed) -> bool:
         base_p = parsed.path or "/"
@@ -957,18 +1387,26 @@ def run_mass_assignment_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
 
     post_cleanup_target = ""
     post_cleanup_skipped_scope = False
-    if state["cleanup"] and write_method == "POST" and resolved_loc and resolved_loc != url:
-        if _can_cleanup_created(validate_target_url(resolved_loc)):
-            post_cleanup_target = resolved_loc
-        else:
-            post_cleanup_skipped_scope = True
+    if state["cleanup"] and write_method == "POST":
+        if resolved_loc and resolved_loc != url:
+            if _can_cleanup_created(validate_target_url(resolved_loc)):
+                post_cleanup_target = resolved_loc
+            else:
+                post_cleanup_skipped_scope = True
+        elif created_id_url and created_id_url != url:
+            if _can_cleanup_created(validate_target_url(created_id_url)):
+                post_cleanup_target = created_id_url
+            else:
+                post_cleanup_skipped_scope = True
 
     will_run_cleanup = state["cleanup"] and (
         write_method in ("PUT", "PATCH") or bool(post_cleanup_target)
     )
     explicit_rb = state["readback_url"]
     effective_rb = explicit_rb or resolved_loc or (
-        url if (not persisted_fields and write_method in ("PUT", "PATCH")) else ""
+        created_id_url
+        if (not persisted_fields and write_method == "POST" and created_id_url)
+        else (url if (not persisted_fields and write_method in ("PUT", "PATCH")) else "")
     )
     if effective_rb and (not will_run_cleanup or ctx.remaining_budget() > 1):
         read_resp = ctx.fetch(effective_rb, "GET")
@@ -1043,9 +1481,10 @@ def run_rate_limit_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
         if st == 429:
             saw_429 = True
             break
+        dec = parse_json_response(rh, rb)
         if idx == 0:
             first_resp = resp_rl
-            first_body_decoded = parse_json_response(rh, rb)
+            first_body_decoded = dec
             if st >= 500:
                 out.http_error = True
                 break
@@ -1055,7 +1494,7 @@ def run_rate_limit_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
         elif st >= 500:
             out.http_error = True
             break
-        if rh and any(k.lower() in _RATE_LIMIT_HEADERS for k in rh.keys()):
+        if (rh and any(k.lower() in _RATE_LIMIT_HEADERS for k in rh.keys())) or _has_json_rate_limit_signal(dec):
             saw_rl_headers = True
 
     unbounded_pagination = False
@@ -1084,7 +1523,7 @@ def run_rate_limit_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
             p_dec = parse_json_response(p_rh, p_rb)
             base_count = count_json_items(first_body_decoded)
             big_count = count_json_items(p_dec)
-            if big_count > 100 and (base_count == 0 or big_count >= max(base_count * 2, 101)):
+            if big_count >= max(base_count * 5, 25):
                 unbounded_pagination = True
 
     out.detail = (
@@ -1176,29 +1615,69 @@ def run_ssrf_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None:
     scheme_err_diff = any(sig in text_b and sig not in text_a for sig in _SSRF_DIFF_SIGNATURES)
     if st_b >= 500 and not scheme_err_diff:
         out.http_error = True
-    out.detail = f"in-scope HTTP {st_a} vs disallowed-scheme HTTP {st_b}"
-    differs = not responses_equivalent(
+    differs_b = not responses_equivalent(
         st_a, rh_a, rb_a, st_b, rh_b, rb_b, allow_empty_2xx=True, allow_json_sniff=True
     )
     validation_surface = (
         200 <= st_a < 300
         and is_meaningful_response(rh_a, rb_a)
         and scheme_err_diff
-        and differs
+        and differs_b
     )
     canary_fetch_echo = (
         200 <= st_a < 300
         and f"audit-{ctx.probe_id}".encode() in rb_a
         and st_b >= 400
-        and differs
+        and differs_b
     )
-    if not out.http_error and not out.inconclusive and (validation_surface or canary_fetch_echo):
+
+    unresolvable_https = f"https://audit-{ctx.probe_id}.invalid/ssrf-probe"
+    resp_c = None
+    st_c = 0
+    differs_c = True
+    fetch_err_c = False
+    if not out.http_error and not out.inconclusive and ctx.remaining_budget() > 0:
+        resp_c = _send_ssrf(unresolvable_https)
+        st_c, rh_c, rb_c = resp_c
+        if st_c == 429:
+            out.inconclusive = True
+        text_c = rb_c.decode("utf-8", "replace").lower()
+        differs_c = not responses_equivalent(
+            st_a, rh_a, rb_a, st_c, rh_c, rb_c, allow_empty_2xx=True, allow_json_sniff=True
+        )
+        fetch_err_c = st_c >= 500 or any(
+            sig in text_c and sig not in text_a for sig in _SSRF_FETCH_ERROR_SIGNATURES
+        )
+        if fetch_err_c and differs_c and not validation_surface and not canary_fetch_echo:
+            out.bvp_probe = resp_c
+
+    scheme_only_validation = resp_c is not None and not differs_c and not canary_fetch_echo
+    if resp_c is not None:
+        out.detail = (
+            f"in-scope HTTP {st_a} vs disallowed-scheme HTTP {st_b} "
+            f"vs unresolvable-https HTTP {st_c}"
+        )
+        if scheme_only_validation:
+            out.detail += "; только проверка схемы URL (исходящий запрос не подтверждён)"
+    else:
+        out.detail = f"in-scope HTTP {st_a} vs disallowed-scheme HTTP {st_b}"
+
+    has_ssrf_surface = (
+        (validation_surface and (resp_c is None or differs_c))
+        or (200 <= st_a < 300 and fetch_err_c and differs_c)
+        or canary_fetch_echo
+    )
+    if not out.http_error and not out.inconclusive and has_ssrf_surface:
+        probe_cmp = (
+            f"запрещённая схема ({disallowed_url.split(':')[0]}://) дала HTTP {st_b}"
+            + (f", недоступный домен HTTPS дал HTTP {st_c}" if resp_c is not None else "")
+        )
         ctx.findings.append(make_api_finding(
             ssrf_exec_m,
             "api.ssrf-surface",
             "low",
             "Параметр URL влияет на серверную обработку адресов (поверхность SSRF)",
-            f"{s_mode}:{s_param}: in-scope HTTP(S) URL дал HTTP {st_a}, тогда как запрещённая схема ({disallowed_url.split(':')[0]}://) дала HTTP {st_b}. Требуется ручная проверка изоляции исходящих запросов.",
+            f"{s_mode}:{s_param}: in-scope HTTP(S) URL дал HTTP {st_a}, тогда как {probe_cmp}. Требуется ручная проверка изоляции исходящих запросов.",
             "Проверяйте схему/домен по строгому allowlist, блокируйте приватные и metadata IP на уровне DNS/сокета и отключайте редиректы.",
         ))
 
@@ -1219,25 +1698,45 @@ def run_openapi_inventory_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None
     target_headers = None
     target_body = b""
 
+    probe_requests = 0
     if parsed_spec is None:
         out.primary_method = "GET"
         candidates: list[str] = []
         if state["openapi_url"]:
             candidates.append(state["openapi_url"])
         else:
-            if path.lower().endswith(("openapi.json", "swagger.json", "api-docs", "openapi.yaml", "swagger.yaml")):
+            if path.lower().endswith((
+                "openapi.json",
+                "swagger.json",
+                "api-docs",
+                "openapi.yaml",
+                "openapi.yml",
+                "swagger.yaml",
+            )):
                 candidates.append(url)
             for cand_path in _OPENAPI_CANDIDATE_PATHS:
                 cand_url = urlunsplit((parsed.scheme, parsed.netloc, cand_path, "", ""))
                 if cand_url not in candidates and target_in_scope(urlsplit(cand_url), ctx.policy):
                     candidates.append(cand_url)
+            # Also try parent path prefixes (e.g. /api/openapi.json) when root paths are out of SCOPE.md.
+            segments = [seg for seg in (parsed.path or "").split("/") if seg]
+            if len(segments) >= 2:
+                for depth in range(1, len(segments)):
+                    prefix = "/" + "/".join(segments[:depth])
+                    for leaf in ("/openapi.json", "/openapi.yaml", "/swagger.json"):
+                        cand_url = urlunsplit((parsed.scheme, parsed.netloc, prefix + leaf, "", ""))
+                        if cand_url not in candidates and target_in_scope(urlsplit(cand_url), ctx.policy):
+                            candidates.append(cand_url)
         if not candidates:
             out.inconclusive = True
             out.detail = "Не указан openapi_spec, а стандартные пути OpenAPI вне SCOPE.md"
             return
 
         last_spec_status = 0
-        for cand_url in candidates[:3]:
+        for cand_url in candidates[:MAX_OPENAPI_PROBE_REQUESTS]:
+            if probe_requests >= MAX_OPENAPI_PROBE_REQUESTS or ctx.remaining_budget() <= 0:
+                break
+            probe_requests += 1
             resp_spec = ctx.fetch(cand_url, "GET", max_bytes=MAX_OPENAPI_BYTES)
             out.record(resp_spec, cand_url, "GET")
             s_st, s_rh, s_rb = resp_spec
@@ -1278,6 +1777,13 @@ def run_openapi_inventory_probe(ctx: ApiProbeContext, out: CheckOutcome) -> None
     req_method = "GET" if fetched_url_directly else method
     out.primary_method = req_method
     if not fetched_url_directly:
+        if probe_requests >= MAX_OPENAPI_PROBE_REQUESTS or ctx.remaining_budget() <= 0:
+            out.detail = (
+                f"OpenAPI {spec_summary['format']} ({spec_summary['endpoint_count']} операций); "
+                f"лимит проб проверки ({MAX_OPENAPI_PROBE_REQUESTS} запроса)"
+            )
+            return
+        probe_requests += 1
         req_body, req_ct = _mutating_req_body(state, req_method)
         resp_t = ctx.fetch(url, req_method, req_body, req_content_type=req_ct)
         out.record(resp_t, url, req_method)

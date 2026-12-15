@@ -80,28 +80,39 @@ export function buildExportFilename(sessionMeta, exportedAt, ext) {
   return `${prefix}.${cleanExt}`;
 }
 
-export function downloadTextFile(content, mimeType, filename) {
+/**
+ * Trigger a browser file download for an arbitrary Blob object via temporary object URL.
+ * @param {Blob} blob
+ * @param {string} [filename]
+ * @returns {boolean}
+ */
+export function downloadBlobFile(blob, filename = "qwen-export.bin") {
   if (
-    typeof Blob === "undefined" ||
+    !blob ||
     typeof URL === "undefined" ||
     typeof URL.createObjectURL !== "function" ||
     typeof document === "undefined"
   ) {
     return false;
   }
-  const blob = new Blob([String(content ?? "")], {
-    type: mimeType || "text/plain;charset=utf-8",
-  });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = filename || "qwen-export.txt";
+  link.download = filename || "qwen-export.bin";
   link.className = "sr-only-copy";
   document.body?.appendChild?.(link);
   link.click();
   link.remove?.();
   setTimeout(() => URL.revokeObjectURL?.(url), 1000);
   return true;
+}
+
+export function downloadTextFile(content, mimeType, filename) {
+  if (typeof Blob === "undefined") return false;
+  const blob = new Blob([String(content ?? "")], {
+    type: mimeType || "text/plain;charset=utf-8",
+  });
+  return downloadBlobFile(blob, filename || "qwen-export.txt");
 }
 
 export function renderSessionsBadge() {
@@ -116,7 +127,7 @@ export function renderSessionsBadge() {
   }
 }
 
-export function splitTags(rawTags) {
+function splitTags(rawTags) {
   const seen = new Set();
   const out = [];
   for (const part of String(rawTags || "").split(",")) {
@@ -640,6 +651,77 @@ function buildSessionCard(
   return { card, renameInput, folderInput };
 }
 
+const SESSION_CARD_FOCUS_SELECTORS = [
+  ".session-rename-input",
+  ".session-rename-save-btn",
+  ".session-rename-cancel-btn",
+  ".session-folder-input",
+  ".session-tags-input",
+  ".session-organize-save-btn",
+  ".session-organize-cancel-btn",
+  ".session-open-btn",
+  ".session-export-md-btn",
+  ".session-export-json-btn",
+  ".session-rename-btn",
+  ".session-organize-btn",
+  ".session-delete-btn",
+];
+
+function buildSessionCardSignature(session, { activeId, isTurnBusy, searchQuery, snippet }) {
+  const isActive =
+    Boolean(session.is_active) || (Boolean(activeId) && session.id === activeId);
+  return JSON.stringify([
+    session.id,
+    isActive,
+    isTurnBusy,
+    store.sessionsRenamingId === session.id,
+    store.sessionsOrganizingId === session.id,
+    session.title || "",
+    session.model || "",
+    session.updated_at || "",
+    session.message_count ?? "",
+    session.history_bytes ?? "",
+    session.folder || "",
+    Array.isArray(session.tags) ? session.tags : [],
+    Boolean(session.pinned),
+    Boolean(session.archived),
+    searchQuery || "",
+    snippet || "",
+    store.state.session.history_backend || "",
+    Boolean(store.inFlight.sessionLoad),
+    Boolean(store.inFlight.sessionExport),
+    Boolean(store.inFlight.sessionRename),
+    Boolean(store.inFlight.sessionOrganize),
+    Boolean(store.inFlight.sessionDelete),
+  ]);
+}
+
+function captureListFocusState(listEl, activeEl) {
+  if (!listEl || !activeEl || !listEl.contains?.(activeEl)) return null;
+  let card = activeEl;
+  while (card && card !== listEl && !card.classList?.contains("session-card")) {
+    card = card.parentNode;
+  }
+  const sessionId = card?.dataset?.sessionId;
+  if (!sessionId) return null;
+  for (const selector of SESSION_CARD_FOCUS_SELECTORS) {
+    if (card.querySelector?.(selector) === activeEl) {
+      return {
+        sessionId,
+        selector,
+        selectionStart: typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+        selectionEnd: typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null,
+      };
+    }
+  }
+  if (activeEl.classList?.contains("session-chip-btn")) {
+    const chips = Array.from(card.querySelectorAll?.(".session-chip-btn") || []);
+    const idx = chips.indexOf(activeEl);
+    if (idx !== -1) return { sessionId, chipIndex: idx };
+  }
+  return null;
+}
+
 export function renderSessionsModal({
   force = false,
   restoreRenameFocusId = "",
@@ -811,13 +893,23 @@ export function renderSessionsModal({
 
   const activeId = String(store.state.session?.active_session_id || "");
   const isTurnBusy = isSessionTurnBusy(store.state);
-  const frag = document.createDocumentFragment();
   const sortMode = store.sessionsSort || "updated";
   const groupByDate = sortMode === "updated" || sortMode === "oldest";
   const now = new Date();
   let lastGroupLabel = "";
   let focusedRenameInput = null;
   let focusedFolderInput = null;
+  const savedCardFocus =
+    !restoreRenameFocusId && !restoreOrganizeFocusId
+      ? captureListFocusState(els.sessionsList, activeEl)
+      : null;
+
+  const existingCardsById = new Map();
+  for (const child of Array.from(els.sessionsList.children || [])) {
+    if (child?.classList?.contains("session-card") && child.dataset?.sessionId) {
+      existingCardsById.set(child.dataset.sessionId, child);
+    }
+  }
 
   const renameFormEl = findOpenCardForm(
     els.sessionsList,
@@ -843,6 +935,7 @@ export function renderSessionsModal({
       }
     : null;
 
+  const nextNodes = [];
   for (const session of filtered) {
     if (groupByDate) {
       const groupLabel = getSessionGroupLabel(session, now);
@@ -852,10 +945,26 @@ export function renderSessionsModal({
         heading.className = "session-group-heading";
         heading.setAttribute("role", "presentation");
         heading.textContent = groupLabel;
-        frag.appendChild(heading);
+        nextNodes.push(heading);
       }
     }
     const snippet = store.sessionsSnippets?.get?.(session.id) || "";
+    const sig = buildSessionCardSignature(session, {
+      activeId,
+      isTurnBusy,
+      searchQuery: query,
+      snippet,
+    });
+    const existingCard = existingCardsById.get(session.id);
+    if (
+      existingCard &&
+      existingCard.dataset?.renderSig === sig &&
+      store.sessionsRenamingId !== session.id &&
+      store.sessionsOrganizingId !== session.id
+    ) {
+      nextNodes.push(existingCard);
+      continue;
+    }
     const { card, renameInput, folderInput } = buildSessionCard(session, {
       activeId,
       isTurnBusy,
@@ -864,17 +973,24 @@ export function renderSessionsModal({
       renameDraft,
       organizeDraft,
     });
-    frag.appendChild(card);
+    card.dataset.renderSig = sig;
+    nextNodes.push(card);
     if (renameInput) focusedRenameInput = renameInput;
     if (folderInput) focusedFolderInput = folderInput;
   }
 
-  els.sessionsList.replaceChildren(frag);
+  const currentChildren = Array.from(els.sessionsList.children || []);
+  const sameNodeOrder =
+    currentChildren.length === nextNodes.length &&
+    currentChildren.every((node, i) => node === nextNodes[i]);
+  if (!sameNodeOrder) {
+    els.sessionsList.replaceChildren(...nextNodes);
+  }
 
-  if (focusedRenameInput) {
+  if (focusedRenameInput && !activeRenameInput) {
     focusedRenameInput.focus?.();
     focusedRenameInput.select?.();
-  } else if (focusedFolderInput) {
+  } else if (focusedFolderInput && !activeOrganizeInput) {
     focusedFolderInput.focus?.();
     focusedFolderInput.select?.();
   } else if (restoreRenameFocusId || restoreOrganizeFocusId) {
@@ -884,5 +1000,25 @@ export function renderSessionsModal({
       (el) => el?.dataset?.sessionId === targetId
     );
     targetCard?.querySelector?.(selector)?.focus?.();
+  } else if (savedCardFocus) {
+    const targetCard = Array.from(els.sessionsList.querySelectorAll(".session-card") || []).find(
+      (el) => el?.dataset?.sessionId === savedCardFocus.sessionId
+    );
+    const focusEl = savedCardFocus.selector
+      ? targetCard?.querySelector?.(savedCardFocus.selector)
+      : Array.from(targetCard?.querySelectorAll?.(".session-chip-btn") || [])[savedCardFocus.chipIndex];
+    if (focusEl && !focusEl.disabled && !focusEl.hidden && document.activeElement !== focusEl) {
+      focusEl.focus?.();
+      if (
+        typeof savedCardFocus.selectionStart === "number" &&
+        typeof focusEl.setSelectionRange === "function"
+      ) {
+        try {
+          focusEl.setSelectionRange(savedCardFocus.selectionStart, savedCardFocus.selectionEnd);
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    }
   }
 }

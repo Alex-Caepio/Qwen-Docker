@@ -1,10 +1,16 @@
 import { els, refreshEls } from "./modules/dom.js";
 import { initTheme } from "./modules/utils.js";
-import { registerStateCallbacks, updatePhaseTimerTracking } from "./modules/state.js";
+import { registerStateCallbacks, store, updatePhaseTimerTracking } from "./modules/state.js";
 import {
   bindLifecycleEvents,
+  ensureCookielessTabToken,
+  getAuthToken,
+  handleAuthFailure,
   initAuthToken,
+  isCookielessMode,
   registerTransportCallbacks,
+  requestAuthTokenFromTabs,
+  setMemoryAuthToken,
   startInitialSync,
 } from "./modules/transport.js";
 import {
@@ -51,7 +57,29 @@ import {
   renderBrowserPane,
 } from "./modules/browser_pane.js";
 
-function init() {
+export async function startInitialWorkbenchSync() {
+  if (isCookielessMode() && !getAuthToken()) {
+    let missing = false;
+    await ensureCookielessTabToken({
+      isCookieless: isCookielessMode,
+      getToken: getAuthToken,
+      requestTabToken: requestAuthTokenFromTabs,
+      setToken: setMemoryAuthToken,
+      isAborted: () => Boolean(store.authFailed),
+      onMissingToken: () => {
+        missing = true;
+        handleAuthFailure(
+          "Сессионный токен не найден в текущей вкладке. Введите токен из терминала или откройте рабочую область по ссылке запуска:"
+        );
+      },
+      timeoutMs: 200,
+    });
+    if (store.authFailed || missing) return;
+  }
+  startInitialSync();
+}
+
+export function init() {
   refreshEls();
   initAuthToken();
   initTheme();
@@ -138,7 +166,9 @@ function init() {
   document.addEventListener("keydown", handleOverlayFocusTrap);
   renderAll();
   renderBrowserPane();
-  startInitialSync();
+  void startInitialWorkbenchSync();
 }
 
-init();
+if (typeof document !== "undefined" && !globalThis.__QWEN_SKIP_AUTO_INIT__) {
+  init();
+}

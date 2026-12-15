@@ -16,6 +16,7 @@ import {
   sarifFindings,
 } from "./assessment_helpers.js";
 import { toHtml, toSarif } from "../assessment_exports.js";
+import { openConfirmDialog } from "./utils.js";
 
 /**
  * Determine whether a report contains any assets, findings, or checks.
@@ -265,7 +266,7 @@ export function recordActiveCheckResult(
  * @param {string} mime
  * @param {string} extension
  */
-export function downloadAssessmentFile(content, mime, extension) {
+function downloadAssessmentFile(content, mime, extension) {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -294,6 +295,7 @@ export function bindReportDraftActions({
   render,
   message,
   clearAllSecrets,
+  isBusy = () => false,
 }) {
   el("import")?.addEventListener("click", () => sarifFile?.click());
   sarifFile?.addEventListener("change", async () => {
@@ -320,11 +322,14 @@ export function bindReportDraftActions({
     }
   });
 
-  el("open-report")?.addEventListener("click", () => reportFile?.click());
+  el("open-report")?.addEventListener("click", () => {
+    if (isBusy()) return;
+    reportFile?.click();
+  });
   reportFile?.addEventListener("change", async () => {
     const file = reportFile.files[0];
     reportFile.value = "";
-    if (!file) return;
+    if (!file || isBusy()) return;
     const revision = getReportRevision();
     try {
       const imported = checkedReport(await readJsonFile(file));
@@ -332,12 +337,14 @@ export function bindReportDraftActions({
         throw new Error("Черновик изменился во время загрузки. Откройте файл ещё раз.");
       }
       const currentReport = getReport();
-      if (
-        currentReport.assets.length &&
-        typeof window.confirm === "function" &&
-        !window.confirm("Заменить текущий черновик? Чтобы сохранить его, сначала скачайте отчёт.")
-      ) {
-        return;
+      if (currentReport.assets.length) {
+        const replaceOk = await openConfirmDialog({
+          title: "Заменить текущий черновик?",
+          message: "Заменить текущий черновик? Чтобы сохранить его, сначала скачайте отчёт.",
+          confirmLabel: "Заменить",
+          danger: true,
+        });
+        if (!replaceOk) return;
       }
       setReport(imported);
       selectAsset(imported.assets[0]?.id || "");
@@ -360,14 +367,15 @@ export function bindReportDraftActions({
     downloadAssessmentFile(toHtml(getReport()), "text/html", "html")
   );
 
-  el("reset-draft")?.addEventListener("click", () => {
-    if (!hasReportData(getReport())) return;
-    if (
-      typeof window.confirm === "function" &&
-      !window.confirm("Сбросить весь черновик аудита (активы, находки и историю проверок)?")
-    ) {
-      return;
-    }
+  el("reset-draft")?.addEventListener("click", async () => {
+    if (isBusy() || !hasReportData(getReport())) return;
+    const resetOk = await openConfirmDialog({
+      title: "Сбросить черновик аудита?",
+      message: "Сбросить весь черновик аудита (активы, находки и историю проверок)?",
+      confirmLabel: "Сбросить",
+      danger: true,
+    });
+    if (!resetOk) return;
     setReport({ version: 1, assets: [], findings: [], checks: [] });
     selectAsset("");
     clearAllSecrets({ clearProfiles: true });

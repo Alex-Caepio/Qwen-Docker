@@ -10,16 +10,27 @@ from .constants import (
     CLIENT_WATCH_FILES,
     SHELL_WATCH_FILES,
     WATCH_FILES,
+    compute_watch_sha256,
+    discover_watch_files_for_target,
+    normalize_watch_sha256,
     parse_iso_ts,
 )
+from . import host_probe as _host_probe
 from .host_probe import (
+    _DEFAULT_DOCKER_IMAGE_CREATED,
+    _DEFAULT_DOCKER_IMAGE_WATCH_LABEL,
     build_host_cap_fields,
     detect_apparmor_loaded,
     detect_host_capabilities,
+    detect_runtime_env_hint,
     docker_image_created,
+    docker_image_watch_label,
     resolve_apparmor_status,
     resolve_runtime_images,
+    resolve_runtime_images_with_metadata,
 )
+
+_DEFAULT_RESOLVE_RUNTIME_IMAGES = resolve_runtime_images
 
 
 def _iter_watch_entries(
@@ -71,7 +82,21 @@ def probe_docker(
     cached_apparmor_ok: bool,
 ) -> tuple[dict, dict[str, bool], bool]:
     """Probe Docker daemon, split/fallback images, staleness, and AppArmor status."""
-    client_img, shell_img = resolve_runtime_images()
+    use_batched_inspect = (
+        docker_image_created is _DEFAULT_DOCKER_IMAGE_CREATED
+        and _host_probe.docker_image_created is _DEFAULT_DOCKER_IMAGE_CREATED
+        and docker_image_watch_label is _DEFAULT_DOCKER_IMAGE_WATCH_LABEL
+        and _host_probe.docker_image_watch_label is _DEFAULT_DOCKER_IMAGE_WATCH_LABEL
+        and resolve_runtime_images is _DEFAULT_RESOLVE_RUNTIME_IMAGES
+    )
+    batched_created_map: dict[str, str | None] | None = None
+    batched_labels_map: dict[str, str] = {}
+    if use_batched_inspect:
+        client_img, shell_img, batched_created_map, batched_labels_map = (
+            resolve_runtime_images_with_metadata()
+        )
+    else:
+        client_img, shell_img = resolve_runtime_images()
     display_image = (
         f"{client_img} + {shell_img}" if client_img != shell_img else client_img
     )
@@ -136,10 +161,16 @@ def probe_docker(
         sec_opts = None
     host_caps = detect_host_capabilities(sec_opts)
 
+    runtime_env = detect_runtime_env_hint(sec_opts)
+
     created_ts_by_img: dict[str, int] = {}
     missing_images: list[str] = []
     for img in dict.fromkeys((client_img, shell_img)):
-        created_raw = docker_image_created(img)
+        created_raw = (
+            batched_created_map.get(img)
+            if batched_created_map is not None
+            else docker_image_created(img)
+        )
         if not created_raw:
             missing_images.append(img)
         else:
@@ -171,6 +202,11 @@ def probe_docker(
     image_stale = False
     newer_files: list[str] = []
     seen_newer: set[str] = set()
+    hash_stale_images: list[str] = []
+    custom_label_hook = (
+        docker_image_watch_label is not _DEFAULT_DOCKER_IMAGE_WATCH_LABEL
+        or _host_probe.docker_image_watch_label is not _DEFAULT_DOCKER_IMAGE_WATCH_LABEL
+    )
 
     def _collect_newer(watch_items: list[tuple[str, Path]], img_ts: int) -> None:
         nonlocal image_stale
@@ -184,18 +220,42 @@ def probe_docker(
             except OSError:
                 pass
 
+    def _assess_image_freshness(
+        img_name: str, target_kind: str | None, legacy_watch_items: list[tuple[str, Path]]
+    ) -> None:
+        nonlocal image_stale
+        if img_name not in created_ts_by_img:
+            return
+        img_label = ""
+        if batched_created_map is not None:
+            img_label = normalize_watch_sha256(batched_labels_map.get(img_name, ""))
+        elif docker_image_watch_label is not _DEFAULT_DOCKER_IMAGE_WATCH_LABEL:
+            img_label = normalize_watch_sha256(docker_image_watch_label(img_name))
+        elif _host_probe.docker_image_watch_label is not _DEFAULT_DOCKER_IMAGE_WATCH_LABEL:
+            img_label = normalize_watch_sha256(_host_probe.docker_image_watch_label(img_name))
+        elif (
+            docker_image_created is _DEFAULT_DOCKER_IMAGE_CREATED
+            and _host_probe.docker_image_created is _DEFAULT_DOCKER_IMAGE_CREATED
+            and not custom_label_hook
+        ):
+            img_label = normalize_watch_sha256(docker_image_watch_label(img_name))
+
+        watch_files = discover_watch_files_for_target(base_dir, target_kind)
+        expected_sha = compute_watch_sha256(base_dir, watch_files)
+        if expected_sha and img_label:
+            if img_label == expected_sha:
+                return
+            image_stale = True
+            hash_stale_images.append(img_name)
+            return
+
+        _collect_newer(legacy_watch_items, created_ts_by_img[img_name])
+
     if client_img == shell_img:
-        if client_img in created_ts_by_img:
-            _collect_newer(_iter_watch_paths(base_dir), created_ts_by_img[client_img])
+        _assess_image_freshness(client_img, None, _iter_watch_paths(base_dir))
     else:
-        if shell_img in created_ts_by_img:
-            _collect_newer(
-                _iter_shell_watch_paths(base_dir), created_ts_by_img[shell_img]
-            )
-        if client_img in created_ts_by_img:
-            _collect_newer(
-                _iter_client_watch_paths(base_dir), created_ts_by_img[client_img]
-            )
+        _assess_image_freshness(shell_img, "shell", _iter_shell_watch_paths(base_dir))
+        _assess_image_freshness(client_img, "client", _iter_client_watch_paths(base_dir))
 
     apparmor_loaded, new_cached_aa = resolve_apparmor_status(
         client_img,
@@ -203,11 +263,21 @@ def probe_docker(
         cached_apparmor_ok=cached_apparmor_ok,
     )
 
-    base_detail = (
-        f"Образ устарел (изменены: {', '.join(newer_files)})"
-        if image_stale
-        else "Образ актуален"
-    )
+    if not image_stale:
+        base_detail = "Образ актуален"
+    else:
+        detail_parts: list[str] = []
+        if hash_stale_images:
+            detail_parts.append(
+                f"изменился SHA-256 исходных файлов для {', '.join(hash_stale_images)}"
+            )
+        if newer_files:
+            detail_parts.append(f"изменены: {', '.join(newer_files)}")
+        base_detail = (
+            f"Образ устарел ({'; '.join(detail_parts)})"
+            if detail_parts
+            else "Образ устарел"
+        )
     notes: list[str] = []
     if host_caps["unprivileged_userns_disabled"]:
         notes.append(
@@ -215,9 +285,20 @@ def probe_docker(
         )
     elif not host_caps["apparmor_enabled"]:
         if (base_dir / "browser-seccomp.json").is_file():
-            notes.append(
-                "AppArmor на хосте не активен — используется browser-seccomp"
-            )
+            if runtime_env == "wsl2":
+                notes.append("WSL2 без AppArmor — используется browser-seccomp")
+            elif runtime_env == "docker-desktop":
+                notes.append(
+                    "Docker Desktop без AppArmor — используется browser-seccomp"
+                )
+            else:
+                notes.append(
+                    "AppArmor на Linux-хосте не активен — используется browser-seccomp"
+                )
+        elif runtime_env == "wsl2":
+            notes.append("WSL2: AppArmor недоступен")
+        elif runtime_env == "docker-desktop":
+            notes.append("Docker Desktop: AppArmor недоступен")
     elif not apparmor_loaded:
         if host_caps["apparmor_restrict_userns"]:
             notes.append(

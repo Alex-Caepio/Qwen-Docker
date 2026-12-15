@@ -35,6 +35,7 @@ usage() {
 Флаги:
   --network             Включить сеть Docker bridge для контейнера Bash
   --host-network        Запустить контейнер client в --network host (без сетевой изоляции; по умолчанию bridge)
+  --local-llm-uds       Пробросить локальный loopback-порт LLM через Unix-сокет в bridge-режиме
   --login               Использовать постоянный профиль браузера (logged-in)
   --no-bypass           Явно отключить Bypass Permissions (запрашивать подтверждение инструментов; по умолчанию выключено)
   --bypass-permissions  Включить Bypass Permissions (последний переданный флаг побеждает)
@@ -45,6 +46,12 @@ usage() {
                         Провайдер LLM (по умолчанию aimlapi или LLM_PROVIDER)
   --model <id>          Модель LLM (по умолчанию зависит от провайдера)
   --base-url <url>      Base URL OpenAI-compatible API
+  --max-steps <N>       Максимум шагов на один запрос (1..2000)
+  --read-timeout <sec>  Тайм-аут чтения ответа LLM в секундах (10..7200)
+  --max-tokens <N>      Максимум токенов генерации за шаг (128..262144)
+  --history-limit <B>   Лимит байт истории контекста (4096..10485760)
+  --token-limit <N>     Лимит токенов контекста (512..2097152)
+  --temperature <val>   Температура генерации LLM (0.0..2.0)
   --temporary           Временный чат без загрузки и записи истории UI
   --no-open             Не открывать браузер автоматически
   --no-start            Запустить Web UI без автозапуска контейнеров сессии
@@ -86,6 +93,55 @@ file_mtime_epoch() {
         return 0
     fi
     echo 0
+}
+
+qwen_hash_stream_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+compute_watch_sha256() {
+    local -a existing_files=()
+    local f=""
+    for f in "$@"; do
+        if [[ -f "$f" ]]; then
+            existing_files+=("$f")
+        fi
+    done
+    if [[ ${#existing_files[@]} -eq 0 ]]; then
+        printf '\n' | qwen_hash_stream_sha256
+        return $?
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${existing_files[@]}" \
+            | awk '{digest=$1; sub(/^[^[:space:]]+[[:space:]]+/, ""); printf "%s %s\n", digest, $0}' \
+            | qwen_hash_stream_sha256
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${existing_files[@]}" \
+            | awk '{digest=$1; sub(/^[^[:space:]]+[[:space:]]+/, ""); printf "%s %s\n", digest, $0}' \
+            | qwen_hash_stream_sha256
+    else
+        return 1
+    fi
+}
+
+image_watch_sha256_label() {
+    local img="$1"
+    local raw_label=""
+    if ! raw_label=$(docker image inspect -f '{{if .Config.Labels}}{{index .Config.Labels "qwen.watch_sha256"}}{{end}}' "$img" 2>/dev/null); then
+        return 1
+    fi
+    raw_label=$(printf '%s' "$raw_label" | tr -d '\r\n' | tr '[:upper:]' '[:lower:]')
+    if [[ "$raw_label" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s\n' "$raw_label"
+        return 0
+    fi
+    return 1
 }
 
 image_created_epoch() {
@@ -165,7 +221,7 @@ while [[ $i -lt $# ]]; do
         --host-network)
             client_net="host"
             ;;
-        --network|--login|--no-bypass|--bypass-permissions|--no-open|--no-start|--temporary)
+        --network|--login|--no-bypass|--bypass-permissions|--no-open|--no-start|--temporary|--local-llm-uds)
             forward_args+=("$arg")
             ;;
         --rebuild)
@@ -208,7 +264,7 @@ while [[ $i -lt $# ]]; do
             prov_val="$(qwen_validate_provider "${arg#--provider=}" "провайдер")"
             forward_args+=("--provider=$prov_val")
             ;;
-        --model|--base-url)
+        --model|--base-url|--max-steps|--read-timeout|--max-tokens|--history-limit|--token-limit|--temperature)
             forward_args+=("$arg")
             i=$((i + 1))
             if [[ $i -ge $# || -z "${args[$i]}" ]]; then
@@ -217,7 +273,7 @@ while [[ $i -lt $# ]]; do
             fi
             forward_args+=("${args[$i]}")
             ;;
-        --model=*|--base-url=*)
+        --model=*|--base-url=*|--max-steps=*|--read-timeout=*|--max-tokens=*|--history-limit=*|--token-limit=*|--temperature=*)
             if [[ -z "${arg#*=}" ]]; then
                 echo "Ошибка: флаг ${arg%%=*} требует значение." >&2
                 exit 2
@@ -307,7 +363,10 @@ client_reason=""
 
 qwen_client_files=()
 if [[ -d qwen_client ]]; then
-    mapfile -t qwen_client_files < <(find qwen_client -type f ! -path '*/__pycache__/*' ! -name '*.py[cod]' 2>/dev/null | sort)
+    while IFS= read -r _qwen_client_file; do
+        qwen_client_files+=("$_qwen_client_file")
+    done < <(find qwen_client -type f ! -path '*/__pycache__/*' ! -name '*.py[cod]' 2>/dev/null | LC_ALL=C sort)
+    unset _qwen_client_file
 fi
 shell_watch_files=(Dockerfile requirements-shell.txt qwen_common.py shell.py start)
 client_watch_files=(Dockerfile requirements-shell.txt requirements.txt qwen_common.py client.py start package.json)
@@ -333,6 +392,60 @@ find_newer_watch_file() {
     done
     return 1
 }
+
+CHECK_BUILD_NEEDED=0
+CHECK_BUILD_REASON=""
+
+assess_image_freshness() {
+    local img="$1"
+    local expected_sha="$2"
+    shift 2
+    CHECK_BUILD_NEEDED=0
+    CHECK_BUILD_REASON=""
+
+    if ! docker image inspect "$img" >/dev/null 2>&1; then
+        CHECK_BUILD_NEEDED=1
+        CHECK_BUILD_REASON="образ $img отсутствует"
+        return 0
+    fi
+
+    local img_label=""
+    if [[ -n "$expected_sha" ]] && img_label=$(image_watch_sha256_label "$img"); then
+        if [[ "$img_label" == "$expected_sha" ]]; then
+            return 0
+        fi
+        CHECK_BUILD_NEEDED=1
+        CHECK_BUILD_REASON="изменился SHA-256 исходных файлов для $img"
+        return 0
+    fi
+
+    local rc_img=0
+    local img_ts=""
+    local newer_file=""
+    img_ts=$(image_created_epoch "$img") || rc_img=$?
+    if [[ $rc_img -eq 1 ]]; then
+        CHECK_BUILD_NEEDED=1
+        CHECK_BUILD_REASON="образ $img отсутствует"
+    elif [[ $rc_img -ne 0 ]]; then
+        CHECK_BUILD_NEEDED=1
+        CHECK_BUILD_REASON="некорректное время сборки образа $img"
+    elif newer_file=$(find_newer_watch_file "$img_ts" "$@"); then
+        CHECK_BUILD_NEEDED=1
+        CHECK_BUILD_REASON="файл $newer_file новее образа"
+    fi
+}
+
+shell_watch_sha=""
+client_watch_sha=""
+all_watch_sha=""
+if [[ $no_build -eq 0 ]]; then
+    if [[ -n "${QWEN_IMAGE:-}" ]]; then
+        all_watch_sha=$(compute_watch_sha256 "${all_watch_files[@]}" || true)
+    else
+        shell_watch_sha=$(compute_watch_sha256 "${shell_watch_files[@]}" || true)
+        client_watch_sha=$(compute_watch_sha256 "${client_watch_files[@]}" || true)
+    fi
+fi
 
 if [[ $rebuild -eq 1 ]]; then
     if [[ -n "${QWEN_IMAGE:-}" ]]; then
@@ -365,44 +478,17 @@ elif [[ $no_build -eq 1 ]]; then
         fi
     fi
 elif [[ -n "${QWEN_IMAGE:-}" ]]; then
-    rc_img=0
-    img_ts=$(image_created_epoch "$QWEN_IMAGE") || rc_img=$?
-    if [[ $rc_img -eq 1 ]]; then
-        build_single=1
-        single_reason="образ $QWEN_IMAGE отсутствует"
-    elif [[ $rc_img -ne 0 ]]; then
-        build_single=1
-        single_reason="некорректное время сборки образа $QWEN_IMAGE"
-    elif newer_file=$(find_newer_watch_file "$img_ts" "${all_watch_files[@]}"); then
-        build_single=1
-        single_reason="файл $newer_file новее образа"
-    fi
+    assess_image_freshness "$QWEN_IMAGE" "$all_watch_sha" "${all_watch_files[@]}"
+    build_single=$CHECK_BUILD_NEEDED
+    single_reason="$CHECK_BUILD_REASON"
 else
-    rc_shell=0
-    shell_ts=$(image_created_epoch "$req_shell") || rc_shell=$?
-    if [[ $rc_shell -eq 1 ]]; then
-        build_shell=1
-        shell_reason="образ $req_shell отсутствует"
-    elif [[ $rc_shell -ne 0 ]]; then
-        build_shell=1
-        shell_reason="некорректное время сборки образа $req_shell"
-    elif newer_file=$(find_newer_watch_file "$shell_ts" "${shell_watch_files[@]}"); then
-        build_shell=1
-        shell_reason="файл $newer_file новее образа"
-    fi
+    assess_image_freshness "$req_shell" "$shell_watch_sha" "${shell_watch_files[@]}"
+    build_shell=$CHECK_BUILD_NEEDED
+    shell_reason="$CHECK_BUILD_REASON"
 
-    rc_client=0
-    client_ts=$(image_created_epoch "$req_client") || rc_client=$?
-    if [[ $rc_client -eq 1 ]]; then
-        build_client=1
-        client_reason="образ $req_client отсутствует"
-    elif [[ $rc_client -ne 0 ]]; then
-        build_client=1
-        client_reason="некорректное время сборки образа $req_client"
-    elif newer_file=$(find_newer_watch_file "$client_ts" "${client_watch_files[@]}"); then
-        build_client=1
-        client_reason="файл $newer_file новее образа"
-    fi
+    assess_image_freshness "$req_client" "$client_watch_sha" "${client_watch_files[@]}"
+    build_client=$CHECK_BUILD_NEEDED
+    client_reason="$CHECK_BUILD_REASON"
 fi
 
 build_flags=()
@@ -411,15 +497,27 @@ if [[ $rebuild -eq 1 ]]; then
 fi
 if [[ $build_single -eq 1 ]]; then
     echo "Сборка образа $QWEN_IMAGE ($single_reason)..."
-    docker build ${build_flags[@]+"${build_flags[@]}"} -t "$QWEN_IMAGE" .
+    single_build_flags=(${build_flags[@]+"${build_flags[@]}"})
+    if [[ -n "$all_watch_sha" ]]; then
+        single_build_flags+=(--label "qwen.watch_sha256=$all_watch_sha")
+    fi
+    docker build ${single_build_flags[@]+"${single_build_flags[@]}"} -t "$QWEN_IMAGE" .
 fi
 if [[ $build_shell -eq 1 ]]; then
     echo "Сборка образа $req_shell ($shell_reason)..."
-    docker build ${build_flags[@]+"${build_flags[@]}"} --target shell -t "$req_shell" .
+    shell_build_flags=(${build_flags[@]+"${build_flags[@]}"})
+    if [[ -n "$shell_watch_sha" ]]; then
+        shell_build_flags+=(--label "qwen.watch_sha256=$shell_watch_sha")
+    fi
+    docker build ${shell_build_flags[@]+"${shell_build_flags[@]}"} --target shell -t "$req_shell" .
 fi
 if [[ $build_client -eq 1 ]]; then
     echo "Сборка образа $req_client ($client_reason)..."
-    docker build ${build_flags[@]+"${build_flags[@]}"} --target client -t "$req_client" .
+    client_build_flags=(${build_flags[@]+"${build_flags[@]}"})
+    if [[ -n "$client_watch_sha" ]]; then
+        client_build_flags+=(--label "qwen.watch_sha256=$client_watch_sha")
+    fi
+    docker build ${client_build_flags[@]+"${client_build_flags[@]}"} --target client -t "$req_client" .
 fi
 
 probe_image="$LEGACY_IMAGE"
@@ -445,17 +543,15 @@ if [[ "$probe_image" == "$LEGACY_IMAGE" ]] || ([[ -z "${QWEN_IMAGE:-}" && -z "${
         "$warn_pre" "Внимание: используется единый fallback-образ '$LEGACY_IMAGE' (client и pentest-утилиты в одном контейнере) вместо раздельных $req_client / $req_shell." "$ansi_post" >&2
 fi
 
+unpriv_userns_clone=1
+if [[ -r /proc/sys/kernel/unprivileged_userns_clone ]] && [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)" == "0" ]]; then
+    unpriv_userns_clone=0
+fi
+
 if [[ "$sec_mode" == "seccomp" ]]; then
     printf '%s%s%s\n' \
         "$info_pre" "Инфо: выбран режим --security seccomp (без user namespaces; песочница Chromium отключена)." "$ansi_post" >&2
-elif [[ -r /proc/sys/kernel/unprivileged_userns_clone ]] && [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)" == "0" ]]; then
-    if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
-        echo "Ошибка: требуется AppArmor/userns для режима '$sec_mode', но kernel.unprivileged_userns_clone=0 блокирует песочницу Chromium." >&2
-        exit 1
-    fi
-    printf '%s%s%s\n' \
-        "$warn_pre" "Внимание: в ядре отключены unprivileged user namespaces (kernel.unprivileged_userns_clone=0) — песочница Chromium не запустится." "$ansi_post" >&2
-elif [[ -f "$SCRIPT_DIR/qwen-browser.apparmor" || -f "$SCRIPT_DIR/qwen-browser-aa3.apparmor" || $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
+elif [[ -f "$SCRIPT_DIR/qwen-browser.apparmor" || -f "$SCRIPT_DIR/qwen-browser-aa3.apparmor" || $require_apparmor -eq 1 || "$sec_mode" == "apparmor" || $unpriv_userns_clone -eq 0 ]]; then
     docker_sec_opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
     aa_enabled=0
     if qwen_detect_docker_aa_enabled "$docker_sec_opts"; then
@@ -471,32 +567,50 @@ elif [[ -f "$SCRIPT_DIR/qwen-browser.apparmor" || -f "$SCRIPT_DIR/qwen-browser-a
         has_abi4=1
     fi
 
-    if [[ $aa_enabled -eq 0 ]]; then
-        if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
-            echo "Ошибка: требуется AppArmor для режима '$sec_mode', но AppArmor в Docker не активен." >&2
+    aa_loaded=0
+    if [[ $aa_enabled -eq 1 ]] && qwen_detect_apparmor_loaded "$probe_image"; then
+        aa_loaded=1
+    fi
+
+    if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
+        if [[ $aa_enabled -eq 0 ]]; then
+            if [[ $unpriv_userns_clone -eq 0 ]]; then
+                echo "Ошибка: требуется AppArmor/userns для режима '$sec_mode', но AppArmor не активен и kernel.unprivileged_userns_clone=0 блокирует песочницу Chromium." >&2
+            else
+                echo "Ошибка: требуется AppArmor для режима '$sec_mode', но AppArmor в Docker не активен." >&2
+            fi
             exit 1
         fi
-        if [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
-            printf '%s%s%s\n' \
-                "$warn_pre" "Внимание: AppArmor в Docker не активен — используется browser-seccomp без профиля qwen-browser." "$ansi_post" >&2
-        fi
-    else
-        aa_loaded=0
-        if qwen_detect_apparmor_loaded "$probe_image"; then
-            aa_loaded=1
-        fi
-
         if [[ $aa_loaded -eq 0 ]]; then
-            if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
-                echo "Ошибка: требуется профиль AppArmor 'qwen-browser', но он не загружен (или находится только в complain-режиме)." >&2
-                qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
-                exit 1
-            fi
+            echo "Ошибка: требуется профиль AppArmor 'qwen-browser', но он не загружен (или находится только в complain-режиме)." >&2
+            qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
+            exit 1
         fi
-
-        if [[ $aa_loaded -eq 0 && "$sec_mode" != "unconfined" ]]; then
+        if [[ $unpriv_userns_clone -eq 0 ]]; then
+            echo "Ошибка: требуется AppArmor/userns для режима '$sec_mode', но kernel.unprivileged_userns_clone=0 блокирует песочницу Chromium." >&2
+            exit 1
+        fi
+    elif [[ $aa_loaded -eq 0 ]]; then
+        if [[ $unpriv_userns_clone -eq 0 ]]; then
+            if [[ "$sec_mode" == "auto" && -f "$SCRIPT_DIR/seccomp.json" ]]; then
+                printf '%s%s%s\n' \
+                    "$warn_pre" "Внимание: kernel.unprivileged_userns_clone=0 — режим auto использует seccomp.json с --no-sandbox для Chromium." "$ansi_post" >&2
+            else
+                printf '%s%s%s\n' \
+                    "$warn_pre" "Внимание: в ядре отключены unprivileged user namespaces (kernel.unprivileged_userns_clone=0) — в режиме '$sec_mode' песочница Chromium не запустится (используйте --security auto или seccomp)." "$ansi_post" >&2
+            fi
+        elif [[ $aa_enabled -eq 0 ]]; then
+            if [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
+                printf '%s%s%s\n' \
+                    "$warn_pre" "Внимание: AppArmor в Docker не активен — используется browser-seccomp без профиля qwen-browser." "$ansi_post" >&2
+            fi
+        elif [[ "$sec_mode" != "unconfined" ]]; then
             if [[ $restrict_userns -eq 1 ]]; then
-                if [[ $has_abi4 -eq 1 ]]; then
+                if [[ "$sec_mode" == "auto" && $require_apparmor -eq 0 && -f "$SCRIPT_DIR/seccomp.json" ]]; then
+                    printf '%s%s%s\n' \
+                        "$warn_pre" "Внимание: apparmor_restrict_unprivileged_userns=1, а профиль AppArmor 'qwen-browser' не загружен — режим auto использует seccomp.json с --no-sandbox для Chromium." "$ansi_post" >&2
+                    qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
+                elif [[ $has_abi4 -eq 1 ]]; then
                     printf '%s%s%s\n' \
                         "$warn_pre" "Внимание: ядро ограничивает userns через AppArmor (apparmor_restrict_unprivileged_userns=1) — для Chromium выполните:" "$ansi_post" \
                         "$warn_pre" "  sudo apparmor_parser -r -W \"$SCRIPT_DIR/qwen-browser.apparmor\"" "$ansi_post" >&2

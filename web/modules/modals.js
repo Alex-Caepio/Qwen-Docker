@@ -1,6 +1,12 @@
 import { MAX_LOGS } from "./constants.js";
 import { els } from "./dom.js";
-import { formatBytes, formatRuPlural, formatTimestamp } from "./utils.js";
+import {
+  formatBytes,
+  formatRuPlural,
+  formatTimestamp,
+  openConfirmDialog,
+  registerModalSyncCallback,
+} from "./utils.js";
 import { store } from "./state.js";
 import { renderSessionsModal } from "./sessions.js";
 
@@ -29,6 +35,7 @@ const logsRenderState = {
 };
 
 let mobileMediaQuery = null;
+let browserOverlayMediaQuery = null;
 
 function isElementVisibleForFocus(el) {
   if (!el || el.hidden) return false;
@@ -67,43 +74,71 @@ function trapTabKey(ev, container) {
   }
 }
 
+export function getOpenNativeDialog() {
+  if (typeof document === "undefined") return null;
+  const matched = document.querySelector?.("dialog[open]");
+  if (matched) return matched;
+  for (const node of document.querySelectorAll?.("dialog") || []) {
+    if (node?.open) return node;
+  }
+  return null;
+}
+
 export function hasOpenModal() {
   return Boolean(
     (els.scopeModal && !els.scopeModal.hidden) ||
       (els.logsModal && !els.logsModal.hidden) ||
-      (els.sessionsModal && !els.sessionsModal.hidden)
+      (els.sessionsModal && !els.sessionsModal.hidden) ||
+      getOpenNativeDialog()
   );
 }
 
 export function getTopOpenModal() {
+  const nativeDialog = getOpenNativeDialog();
+  if (nativeDialog) return nativeDialog;
   if (els.sessionsModal && !els.sessionsModal.hidden) return els.sessionsModal;
   if (els.logsModal && !els.logsModal.hidden) return els.logsModal;
   if (els.scopeModal && !els.scopeModal.hidden) return els.scopeModal;
   return null;
 }
 
+export function isMobileBrowserOverlayOpen() {
+  const paneVisible = Boolean(
+    store.browserPaneOpen || (els.browserPane && !els.browserPane.hidden)
+  );
+  return Boolean(browserOverlayMediaQuery && browserOverlayMediaQuery.matches && paneVisible);
+}
+
 export function syncBackgroundInertness() {
   const modalOpen = hasOpenModal();
   const sidebarOpen = isMobileSidebarOpen();
+  const browserOverlayOpen = !modalOpen && !sidebarOpen && isMobileBrowserOverlayOpen();
   const shell =
-    els.appShell || (typeof document !== "undefined" ? document.querySelector(".app-shell") : null);
+    els.appShell || (typeof document !== "undefined" ? document.querySelector?.(".app-shell") : null);
   if (shell) {
     shell.inert = modalOpen;
   }
   const topbar =
-    els.topbar || (typeof document !== "undefined" ? document.querySelector(".topbar") : null);
+    els.topbar || (typeof document !== "undefined" ? document.querySelector?.(".topbar") : null);
   if (topbar) {
     topbar.inert = !modalOpen && sidebarOpen;
   }
   const mainPane =
-    els.mainPane || (typeof document !== "undefined" ? document.querySelector(".main-pane") : null);
+    els.mainPane || (typeof document !== "undefined" ? document.querySelector?.(".main-pane") : null);
   if (mainPane) {
-    mainPane.inert = !modalOpen && sidebarOpen;
+    mainPane.inert = !modalOpen && (sidebarOpen || browserOverlayOpen);
   }
   const browserPane =
-    els.browserPane || (typeof document !== "undefined" ? document.querySelector(".browser-pane") : null);
+    els.browserPane || (typeof document !== "undefined" ? document.querySelector?.(".browser-pane") : null);
   if (browserPane) {
     browserPane.inert = !modalOpen && sidebarOpen;
+    if (browserOverlayOpen) {
+      browserPane.setAttribute?.("role", "dialog");
+      browserPane.setAttribute?.("aria-modal", "true");
+    } else {
+      browserPane.removeAttribute?.("role");
+      browserPane.removeAttribute?.("aria-modal");
+    }
   }
 }
 
@@ -112,14 +147,18 @@ export function isScopeModalDirty() {
   return els.scopeEditorTextarea.value !== scopeOriginalContent;
 }
 
-export function openModal(modalEl) {
+export function openModal(modalEl, { returnFocusTo = null } = {}) {
   if (!modalEl) return;
-  if (
-    typeof document !== "undefined" &&
-    document.activeElement &&
-    typeof document.activeElement.focus === "function"
-  ) {
-    modalPrevFocus.set(modalEl, document.activeElement);
+  const fallbackFocus =
+    returnFocusTo && typeof returnFocusTo.focus === "function"
+      ? returnFocusTo
+      : typeof document !== "undefined" &&
+          document.activeElement &&
+          typeof document.activeElement.focus === "function"
+        ? document.activeElement
+        : null;
+  if (fallbackFocus) {
+    modalPrevFocus.set(modalEl, fallbackFocus);
   }
   modalEl.hidden = false;
   syncBackgroundInertness();
@@ -187,6 +226,21 @@ export function closeModal(modalEl, { force = false } = {}) {
   return true;
 }
 
+export async function requestCloseModal(modalEl) {
+  if (!modalEl || modalEl.hidden) return true;
+  if (modalEl === els.scopeModal && isScopeModalDirty()) {
+    const ok = await openConfirmDialog({
+      title: "Несохранённые изменения",
+      message: "Есть несохранённые изменения в SCOPE.md. Закрыть без сохранения?",
+      confirmLabel: "Закрыть без сохранения",
+      cancelLabel: "Продолжить редактирование",
+      danger: true,
+    });
+    if (!ok) return false;
+  }
+  return closeModal(modalEl, { force: true });
+}
+
 export function updateScopeStats() {
   if (!els.scopeEditorTextarea || !els.scopeEditorStats) return;
   const text = els.scopeEditorTextarea.value || "";
@@ -218,7 +272,7 @@ export function isMobileSidebarOpen() {
   return Boolean(els.sidebar && els.sidebar.classList.contains("is-open"));
 }
 
-export function syncSidebarAccessibility() {
+function syncSidebarAccessibility() {
   if (!els.sidebar) return;
   const isMobileViewport = Boolean(mobileMediaQuery && mobileMediaQuery.matches);
   const isMobileOpen = isMobileViewport && els.sidebar.classList.contains("is-open");
@@ -246,13 +300,17 @@ export function syncSidebarAccessibility() {
 }
 
 export function initSidebarResponsiveness() {
+  registerModalSyncCallback(syncBackgroundInertness);
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     mobileMediaQuery = window.matchMedia("(max-width: 960px)");
+    browserOverlayMediaQuery = window.matchMedia("(max-width: 1200px)");
     const listener = () => syncSidebarAccessibility();
-    if (typeof mobileMediaQuery.addEventListener === "function") {
-      mobileMediaQuery.addEventListener("change", listener);
-    } else if (typeof mobileMediaQuery.addListener === "function") {
-      mobileMediaQuery.addListener(listener);
+    for (const mq of [mobileMediaQuery, browserOverlayMediaQuery]) {
+      if (typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", listener);
+      } else if (typeof mq.addListener === "function") {
+        mq.addListener(listener);
+      }
     }
   }
   syncSidebarAccessibility();
@@ -324,7 +382,7 @@ export function bindModalBackdropGuards() {
       const startedOnBackdrop = backdropPointerDownModal === modal;
       backdropPointerDownModal = null;
       if (startedOnBackdrop && ev.target === modal) {
-        closeModal(modal);
+        void requestCloseModal(modal);
       }
     });
   });
@@ -333,10 +391,11 @@ export function bindModalBackdropGuards() {
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = document.getElementById(btn.dataset.closeModal);
-        if (target) closeModal(target);
+        if (target) void requestCloseModal(target);
       });
     });
   }
+  registerModalSyncCallback(syncBackgroundInertness);
 }
 
 export function renderLogsBadge() {

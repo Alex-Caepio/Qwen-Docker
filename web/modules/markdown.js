@@ -1,4 +1,9 @@
 import { copyText, isSafeHttpUrl } from "./utils.js";
+import {
+  buildAssessmentHandoffUrl,
+  extractMethodFromRawRequest,
+  extractUrlFromRawRequest,
+} from "./assessment_helpers.js";
 
 const PYTHON_DUNDER_RE =
   /^(?:init|new|del|repr|str|bytes|format|lt|le|eq|ne|gt|ge|hash|bool|getattr|getattribute|setattr|delattr|dir|get|set|delete|call|len|getitem|setitem|delitem|iter|next|contains|enter|exit|await|aiter|anext|aenter|aexit|name|main|doc|file|package|spec|loader|cached|builtins|dict|class|bases|mro|slots|all|version|author)$/;
@@ -449,7 +454,26 @@ export function createCodeBlockElement(lang, codeText) {
   copyBtn.textContent = "Копировать";
   copyBtn.setAttribute("aria-label", `Копировать код (${langLabel})`);
 
-  header.append(langSpan, copyBtn);
+  const normalizedLang = String(lang || "").trim().toLowerCase();
+  const extractedUrl = normalizedLang === "http" ? extractUrlFromRawRequest(codeText) : "";
+  if (extractedUrl && isSafeHttpUrl(extractedUrl)) {
+    const actions = document.createElement("span");
+    actions.className = "md-code-actions";
+    const assessLink = document.createElement("a");
+    assessLink.className = "btn btn-ghost btn-xs";
+    assessLink.href = buildAssessmentHandoffUrl({
+      url: extractedUrl,
+      method: extractMethodFromRawRequest(codeText),
+    });
+    assessLink.target = "_blank";
+    assessLink.rel = "noopener noreferrer";
+    assessLink.textContent = "В /assessment ↗";
+    assessLink.title = "Открыть этот запрос в консоли аудита";
+    actions.append(assessLink, copyBtn);
+    header.append(langSpan, actions);
+  } else {
+    header.append(langSpan, copyBtn);
+  }
 
   const pre = document.createElement("pre");
   const code = document.createElement("code");
@@ -507,11 +531,11 @@ function splitTableCellsRaw(line) {
   return cells.map((cell) => cell.trim());
 }
 
-export function splitTableRow(line) {
+function splitTableRow(line) {
   return splitTableCellsRaw(line);
 }
 
-export function isTableSeparator(line) {
+function isTableSeparator(line) {
   const trimmed = String(line || "").trim();
   if (!trimmed.includes("-") || !trimmed.includes("|")) return false;
   const cells = splitTableRow(trimmed);
@@ -544,7 +568,8 @@ function matchListItem(line) {
   const indent = m[1].replace(/\t/g, "  ").length;
   const marker = m[2];
   const type = /^\d/.test(marker) ? "ol" : "ul";
-  return { indent, type, text: m[3] };
+  const start = type === "ol" ? Number.parseInt(marker, 10) : 1;
+  return { indent, type, start, text: m[3] };
 }
 
 function isBlockStart(lines, i) {
@@ -559,6 +584,12 @@ function isBlockStart(lines, i) {
   return false;
 }
 
+function applyOrderedListStart(listEl, item) {
+  if (item.type === "ol" && Number.isInteger(item.start) && item.start >= 0 && item.start !== 1) {
+    listEl.setAttribute("start", String(item.start));
+  }
+}
+
 function parseListBlock(lines, startIdx) {
   let i = startIdx;
   const items = [];
@@ -569,10 +600,15 @@ function parseListBlock(lines, startIdx) {
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) {
-      // Look ahead one blank line for continued list items of the same list
+      // Look ahead across blank lines for continued items or indented fenced code blocks in the same list
       if (i + 1 < lines.length) {
-        const peek = matchListItem(lines[i + 1]);
+        const nextLine = lines[i + 1];
+        const peek = matchListItem(nextLine);
         if (peek && peek.indent >= baseIndent && (peek.indent > baseIndent || peek.type === baseType)) {
+          i += 1;
+          continue;
+        }
+        if (items.length > 0 && /^[ \t]{2,}\S/.test(nextLine)) {
           i += 1;
           continue;
         }
@@ -584,11 +620,29 @@ function parseListBlock(lines, startIdx) {
       if (item.indent < baseIndent || (item.indent === baseIndent && item.type !== baseType)) {
         break;
       }
-      items.push({ ...item, continuations: [] });
+      items.push({ ...item, continuations: [], childBlocks: [] });
       i += 1;
       continue;
     }
-    if (items.length > 0 && /^[ \t]{2,}\S/.test(line) && !matchFenceStart(line)) {
+    if (items.length > 0 && /^[ \t]{2,}\S/.test(line)) {
+      const fence = matchFenceStart(line);
+      if (fence) {
+        const leadingMatch = line.match(/^([ \t]+)/);
+        const stripLen = leadingMatch ? leadingMatch[1].length : 0;
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !isFenceEnd(lines[i], fence.char, fence.len)) {
+          codeLines.push(stripLen > 0 ? lines[i].replace(new RegExp(`^[ \\t]{0,${stripLen}}`), "") : lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        items[items.length - 1].childBlocks.push({
+          type: "code",
+          lang: fence.lang,
+          codeText: codeLines.join("\n"),
+        });
+        continue;
+      }
       items[items.length - 1].continuations.push(line.trim());
       i += 1;
       continue;
@@ -610,11 +664,13 @@ function renderListElement(items) {
 
     if (stack.length === 0) {
       const list = document.createElement(item.type);
+      applyOrderedListStart(list, item);
       rootList = list;
       stack.push({ indent: item.indent, type: item.type, listEl: list, lastLi: null });
     } else if (item.indent > stack[stack.length - 1].indent) {
       const parentLi = stack[stack.length - 1].lastLi;
       const nested = document.createElement(item.type);
+      applyOrderedListStart(nested, item);
       if (parentLi) {
         parentLi.appendChild(nested);
       } else {
@@ -625,6 +681,7 @@ function renderListElement(items) {
       // Switch ul/ol at the same indent level if marker type changed
       const parentLevel = stack.length >= 2 ? stack[stack.length - 2] : null;
       const replacement = document.createElement(item.type);
+      applyOrderedListStart(replacement, item);
       if (parentLevel && parentLevel.lastLi) {
         parentLevel.lastLi.appendChild(replacement);
         stack[stack.length - 1] = {
@@ -642,6 +699,11 @@ function renderListElement(items) {
     for (const cont of item.continuations) {
       li.appendChild(document.createElement("br"));
       renderInlineMarkdown(cont, li);
+    }
+    for (const childBlock of item.childBlocks || []) {
+      if (childBlock.type === "code") {
+        li.appendChild(createCodeBlockElement(childBlock.lang, childBlock.codeText));
+      }
     }
     top.listEl.appendChild(li);
     top.lastLi = li;

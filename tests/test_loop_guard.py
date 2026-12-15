@@ -438,3 +438,70 @@ class TestRunTurnLoopGuard:
         assert h_poll[-1]["content"] == "Job finished"
         assert not any(e.get("event") == "warning" for e in emitted)
 
+    def test_wave2_loop_guard_long_output_hash_and_assessment_http_sql_probes(self, monkeypatch):
+        """Wave 2: >1200-char outputs differing only in the middle don't collide, and assessment_run HTTP 400/500/SQL outputs aren't treated as tool failures."""
+        monkeypatch.setattr(client, "_read_scope", lambda: "")
+        emitted: list[dict] = []
+        monkeypatch.setattr(qrpc, "_emit", emitted.append)
+
+        # 1) Outputs >1200 chars differing only past offset 600 hash differently
+        out_a = ("PREFIX_" * 120) + "UNIQUE_PAYLOAD_ALPHA" + ("_SUFFIX" * 120)
+        out_b = ("PREFIX_" * 120) + "UNIQUE_PAYLOAD_BETA_" + ("_SUFFIX" * 120)
+        norm_a = qloop.normalize_tool_output("bash", out_a)
+        norm_b = qloop.normalize_tool_output("bash", out_b)
+        assert norm_a != norm_b
+
+        # Repeated bash polling returning differing >1500-char payloads does not trip repeat guard
+        idx = {"n": 0}
+        long_outputs = [
+            ("HEADER_" * 120) + f"ITEM_{i}" + ("_TAIL" * 120)
+            for i in range(5)
+        ]
+
+        def chat_long(h, reg, on_delta=None):
+            if idx["n"] >= len(long_outputs):
+                return {"role": "assistant", "content": "finished long poll"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": f"lg_{idx['n']}", "function": {"name": "bash", "arguments": {"command": "poll"}}}],
+            }
+
+        async def call_long(_n, _a):
+            res = long_outputs[idx["n"]]
+            idx["n"] += 1
+            return res, False
+
+        h_lg, _ = asyncio.run(
+            qrpc._run_turn(
+                [],
+                "poll long",
+                {"bash": (None, {"type": "function", "function": {"name": "bash"}})},
+                chat_long,
+                call_long,
+                is_rpc=True,
+                bypass_state={"enabled": True},
+                max_steps=10,
+            )
+        )
+        assert h_lg[-1]["content"] == "finished long poll"
+        assert not any(e.get("event") == "warning" for e in emitted)
+
+        # 2) assessment_run / bash HTTP 400/500 and SQL syntax diagnostics with is_error=False are NOT tool failures
+        sql_probe_json = json.dumps({"results": [{"status": 500, "detail": "SQL logic error: unrecognized token"}], "findings": []})
+        assert qloop.is_failure_or_error_output(sql_probe_json, False, tool_name="assessment_run") is False
+        assert qloop.is_failure_or_error_output('{"status": 400, "error": "syntax error"}', False, tool_name="bash") is False
+        assert qloop.is_failure_or_error_output("Ошибка: blocked", False, tool_name="assessment_run") is True
+        assert qloop.is_failure_or_error_output("Connection refused", False, tool_name="assessment_run") is True
+        assert qloop.is_failure_or_error_output(sql_probe_json, True, tool_name="assessment_run") is True
+        assert qloop.is_failure_or_error_output(sql_probe_json, False, tool_name="browser_evaluate") is True
+
+        # 10 distinct assessment_run SQLi probe calls returning target 500 + SQL syntax diagnostics proceed without stagnation stop
+        guard = qloop.ToolLoopGuard()
+        for step_i in range(10):
+            tc = [{"id": f"ar_{step_i}", "function": {"name": "assessment_run", "arguments": {"url": "https://t.example/search", "parameter": "q", "payload": f"p{step_i}" + ("_extra" * 20)}}}]
+            stop, _, _ = guard.check_before_tools(tc, step=step_i, active_max_steps=20)
+            assert stop is False
+            nudge_kind, _ = guard.record_after_tools(tc, [(f'{{"step":{step_i},"status":500,"detail":"SQL logic error"}}', False)], step=step_i, active_max_steps=20)
+            assert nudge_kind is None
+

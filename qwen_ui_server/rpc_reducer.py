@@ -20,6 +20,7 @@ from .constants import (
 from .session_store import (
     build_session_summary,
     compute_history_bytes,
+    redact_recursive,
     sanitize_llm_history,
     sanitize_session_state,
 )
@@ -206,9 +207,17 @@ class RpcEventReducer:
             handoff_result = handler(gen, ev)
         if handoff_result is not None and etype_str == "ready":
             self._complete_ready_handoff(gen, ev, *handoff_result)
-        if etype_str not in (
+        if etype_str in (
             "assistant_delta",
             "reasoning_delta",
+            "tool_start",
+            "step_limit",
+            "retry",
+            "warning",
+            "mcp_ready",
+        ):
+            self._ctrl.schedule_persist_state()
+        elif etype_str not in (
             "step_progress",
             "status",
             "browser_takeover_changed",
@@ -621,7 +630,10 @@ class RpcEventReducer:
             return
         msg_id = str(ev.get("id") or "")
         raw_delta = ev.get("delta")
+        secrets_tuple = self._all_live_secrets_unlocked()
         delta = "" if raw_delta is None else str(raw_delta)
+        if delta and secrets_tuple:
+            delta = redact_secret(delta, extra_secrets=secrets_tuple)
         msg = ctrl._streaming_msg_by_id.get(msg_id)
         if msg is None:
             existing = (
@@ -639,17 +651,18 @@ class RpcEventReducer:
             msg = new_assistant_message(msg_id, streaming=True)
             trimmed = self.append_message_unlocked(msg)
             created = True
-        msg[field] = (msg.get(field) or "") + delta
+        accumulated = (msg.get(field) or "") + delta
+        if accumulated and secrets_tuple:
+            accumulated = redact_secret(accumulated, extra_secrets=secrets_tuple)
+        msg[field] = accumulated
         msg["streaming"] = True
         ctrl._streaming_msg_by_id[msg_id] = msg
         if force_streaming_phase:
             ctrl._session["phase"] = "streaming"
         elif ctrl._session.get("phase") != "streaming":
             ctrl._session["phase"] = "thinking"
-        ctrl._dirty = True
-        ctrl._state_seq += 1
-        delta_seq = ctrl._state_seq
-        if not ctrl._shutdown_event.is_set():
+        delta_seq = ctrl._bump_state_seq_unlocked(mark_dirty=True)
+        if not ctrl.is_shutting_down():
             if trimmed:
                 ctrl._emit_domain_unlocked("state")
             elif created:
@@ -682,8 +695,14 @@ class RpcEventReducer:
         sync_history_bytes_unlocked(ctrl._session, ev)
         sync_history_limit_unlocked(ctrl._session, ev)
         msg_id = str(ev.get("id") or "")
+        secrets_tuple = self._all_live_secrets_unlocked()
         content = str(ev.get("content") or "")
-        tool_calls = list(ev.get("tool_calls") or [])
+        raw_tool_calls = list(ev.get("tool_calls") or [])
+        tool_calls = (
+            redact_recursive(copy.deepcopy(raw_tool_calls), secrets_tuple)
+            if raw_tool_calls and secrets_tuple
+            else raw_tool_calls
+        )
         raw_usage = ev.get("usage")
         usage = dict(raw_usage) if isinstance(raw_usage, dict) else None
         raw_fr = ev.get("finish_reason")
@@ -696,6 +715,10 @@ class RpcEventReducer:
             if isinstance(raw_reasoning, str) and raw_reasoning
             else None
         )
+        if secrets_tuple:
+            content = redact_secret(content, extra_secrets=secrets_tuple)
+            if reasoning is not None:
+                reasoning = redact_secret(reasoning, extra_secrets=secrets_tuple)
         is_truncated = bool(ev.get("truncated"))
         is_incomplete = bool(ev.get("incomplete_stream"))
         is_step_limit = bool(
@@ -786,7 +809,10 @@ class RpcEventReducer:
         approved = bool(ev.get("approved"))
         auto_approved = bool(ev.get("auto_approved"))
         raw_output = str(ev.get("output") or "")
+        secrets_tuple = self._all_live_secrets_unlocked()
         output = truncate_tool_output(raw_output)
+        if secrets_tuple:
+            output = redact_secret(output, extra_secrets=secrets_tuple)
         args = ctrl._pending_args_by_id.pop(call_id, None)
         if (
             ctrl._pending_approval is not None
@@ -801,6 +827,13 @@ class RpcEventReducer:
         ):
             ctrl._session["phase"] = "thinking"
         ctrl._session["active_tool"] = None
+        safe_args = (
+            redact_recursive(copy.deepcopy(args), secrets_tuple)
+            if args is not None and secrets_tuple
+            else copy.deepcopy(args)
+            if args is not None
+            else None
+        )
         msg: dict = {
             "id": call_id,
             "role": "tool",
@@ -810,8 +843,8 @@ class RpcEventReducer:
             "content": output,
             "ts": now_iso(),
         }
-        if args is not None:
-            msg["arguments"] = args
+        if safe_args is not None:
+            msg["arguments"] = safe_args
         trimmed = self.append_message_unlocked(msg)
         health_changed = False
         if name.startswith("browser_") and (
@@ -1073,13 +1106,18 @@ class RpcEventReducer:
         )
         ctrl._emit_domain_unlocked("health")
 
-    def _redact_text_unlocked(self, text: str) -> str:
+    def _all_live_secrets_unlocked(self) -> tuple[str, ...]:
         eff_key, _ = self._ctrl._effective_api_key_unlocked()
-        return redact_secret(
-            text,
-            eff_key,
-            extra_secrets=self._ctrl._all_known_secrets_unlocked(),
-        )
+        known = self._ctrl._all_persisted_redact_secrets_unlocked()
+        if eff_key and eff_key not in known:
+            return (eff_key, *known)
+        return known
+
+    def _redact_text_unlocked(self, text: str) -> str:
+        secrets_tuple = self._all_live_secrets_unlocked()
+        if not secrets_tuple:
+            return text
+        return redact_secret(text, extra_secrets=secrets_tuple)
 
     def _on_warning(self, _gen: int, ev: dict) -> None:
         warn_msg = self._redact_text_unlocked(str(ev.get("message") or "").strip())

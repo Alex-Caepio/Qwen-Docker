@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { installMockDom, installWorkbenchElements } from "./web_dom.mjs";
+import { flushMicrotasks, waitForCondition } from "./test_helpers.mjs";
 import { refreshEls, els } from "../web/modules/dom.js";
 import {
   applyIncrementalEvent,
@@ -11,7 +12,7 @@ import {
   resetStateStoreForTest,
   store,
 } from "../web/modules/state.js";
-import { connectSSE, resetTransportStateForTest } from "../web/modules/transport.js";
+import { connectSSE, resetTransportStateForTest, setMemoryAuthToken } from "../web/modules/transport.js";
 import { handleOverlayFocusTrap, openModal, resetModalStateForTest } from "../web/modules/modals.js";
 import {
   filterSessions,
@@ -536,7 +537,7 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
       const form2 = els.sessionsList.querySelector(".session-card").querySelector(".session-rename-form");
       form2.querySelector(".session-rename-input").value = "Новое имя";
       form2.dispatchEvent({ type: "submit" });
-      await new Promise((r) => setTimeout(r, 10));
+      await waitForCondition(() => els.sessionActiveTitle.textContent === "Новое имя");
       assert.ok(
         calls.some(
           (c) =>
@@ -797,7 +798,7 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     orgForm2.querySelector(".session-folder-input").value = "Auth";
     orgForm2.querySelector(".session-tags-input").value = "jwt, oauth";
     orgForm2.dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitForCondition(() => store.inFlight.sessionOrganize === false && organizeCalls.length === 1);
 
     const retryForm = els.sessionsList.querySelector(".session-organize-form");
     assert.ok(retryForm, "Failed organize keeps inline form open");
@@ -810,7 +811,7 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
 
     // Retry submit succeeds -> closes form and restores focus to .session-organize-btn
     retryForm.dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitForCondition(() => organizeCalls.length === 2 && !els.sessionsList.querySelector(".session-organize-form"));
 
     assert.equal(organizeCalls.length, 2);
     assert.deepEqual(organizeCalls[1], { id: "c1", folder: "Auth", tags: "jwt, oauth" });
@@ -857,7 +858,7 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     const form = els.sessionsList.querySelector(".session-rename-form");
     form.querySelector(".session-rename-input").value = "Updated Title";
     form.dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitForCondition(() => store.inFlight.sessionRename === false);
 
     const retryForm = els.sessionsList.querySelector(".session-rename-form");
     assert.ok(retryForm, "Failed rename keeps inline form open");
@@ -868,7 +869,7 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     assert.equal(domEnv.doc.activeElement, retryForm.querySelector(".session-rename-input"));
 
     retryForm.dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitForCondition(() => !els.sessionsList.querySelector(".session-rename-form"));
 
     assert.equal(els.sessionsList.querySelector(".session-rename-form"), null);
     assert.equal(store.state.sessions[0].title, "Updated Title");
@@ -929,7 +930,7 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     assert.doesNotMatch(els.sessionsEmpty.textContent, /не найдены/);
     assert.match(els.sessionsEmpty.textContent, /Поиск/);
 
-    await new Promise((r) => setTimeout(r, 240));
+    await waitForCondition(() => searchCalls.length === 1 && store.sessionsSearching === false);
     assert.equal(searchCalls.length, 1);
     assert.deepEqual(searchCalls[0], { query: "needle", include_snippets: true });
     assert.equal(store.sessionsSearching, false);
@@ -949,11 +950,98 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     els.sessionsSearchInput.value = "needle inside";
     els.sessionsSearchInput.dispatchEvent({ type: "input" });
     assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 1);
-    await new Promise((r) => setTimeout(r, 240));
+    await waitForCondition(() => searchCalls.length === 2 && store.sessionsSearching === false);
     assert.equal(searchCalls.length, 2);
 
     // Refresh sessions re-runs active search
     await handleRefreshSessions({ quiet: true });
     assert.equal(searchCalls.length, 3);
+  });
+
+  it("reuses unchanged session cards, preserves focused card button across re-renders, and refreshes open drawer on save", async () => {
+    installExtraSessionElements(domEnv);
+    refreshEls();
+    setMemoryAuthToken("tok-hist-p1");
+
+    let sessionsList = [
+      {
+        id: "s-stay",
+        title: "Stable session",
+        updated_at: "2026-12-14T10:00:00Z",
+        message_count: 4,
+        history_bytes: 512,
+      },
+      {
+        id: "s-upd",
+        title: "Updating session",
+        updated_at: "2026-12-14T09:00:00Z",
+        message_count: 2,
+        history_bytes: 256,
+      },
+    ];
+    let refreshCount = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/sessions") {
+        refreshCount += 1;
+        return new Response(JSON.stringify({ ok: true, sessions: sessionsList }), { status: 200 });
+      }
+      if (url === "/api/sessions/save") {
+        const body = JSON.parse(init.body || "{}");
+        const saved = {
+          id: "s-saved",
+          title: body.title || "Saved session",
+          updated_at: "2026-12-14T11:00:00Z",
+          message_count: 1,
+          history_bytes: 128,
+        };
+        sessionsList = [saved, ...sessionsList];
+        return new Response(
+          JSON.stringify({ ok: true, persisted: true, session: saved, csrf_token: "csrf-save-p1" }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    applyState({
+      state_seq: 1,
+      session: { status: "stopped", history_backend: "sqlite", active_session_id: "s-saved" },
+      messages: [{ id: "m1", role: "user", content: "Hello" }],
+      sessions: sessionsList,
+    });
+    openModal(els.sessionsModal);
+    renderSessionsModal();
+
+    const firstCards = els.sessionsList.querySelectorAll(".session-card");
+    const stayCardBefore = firstCards.find((c) => c.dataset.sessionId === "s-stay");
+    const updCardBefore = firstCards.find((c) => c.dataset.sessionId === "s-upd");
+    assert.ok(stayCardBefore);
+    assert.ok(updCardBefore);
+
+    const focusedBtn = stayCardBefore.querySelector(".session-export-md-btn");
+    assert.ok(focusedBtn);
+    focusedBtn.focus();
+    assert.equal(domEnv.doc.activeElement, focusedBtn);
+
+    // Updating s-upd reuses s-stay's exact DOM card and preserves focus on its export button
+    store.state.sessions = [
+      sessionsList[0],
+      { ...sessionsList[1], title: "Updated title", message_count: 5 },
+    ];
+    renderSessionsModal();
+    const nextCards = els.sessionsList.querySelectorAll(".session-card");
+    const stayCardAfter = nextCards.find((c) => c.dataset.sessionId === "s-stay");
+    const updCardAfter = nextCards.find((c) => c.dataset.sessionId === "s-upd");
+    assert.equal(stayCardAfter, stayCardBefore);
+    assert.notEqual(updCardAfter, updCardBefore);
+    assert.equal(domEnv.doc.activeElement, stayCardAfter.querySelector(".session-export-md-btn"));
+
+    // Saving while #sessions-modal is open triggers quiet refresh and renders saved session
+    const ok = await handleSaveCurrentSession("Saved session");
+    assert.equal(ok, true);
+    assert.equal(refreshCount, 1);
+    assert.ok(
+      els.sessionsList.querySelectorAll(".session-card").some((c) => c.dataset.sessionId === "s-saved")
+    );
   });
 });

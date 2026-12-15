@@ -58,6 +58,7 @@ class TestShellBashTool:
 
     def test_timeout_kills_process_group(self, tmp_path, monkeypatch):
         """Timed-out commands terminate their process group and exit 124."""
+        monkeypatch.setattr(shell, "KILL_GRACE_SECONDS", 0.15)
         monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
         monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "0.3")
         pid_file = tmp_path / "bg.pid"
@@ -297,3 +298,82 @@ class TestShellBashTool:
         for bad_bytes in ("0", "-10", "not-an-int"):
             monkeypatch.setenv("QWEN_SHELL_MAX_OUTPUT_BYTES", bad_bytes)
             assert shell._resolve_max_output_bytes() == shell.MAX_OUTPUT_BYTES
+
+    def test_wave4_sanitizes_control_chars_and_terminates_setsid_descendants(self, tmp_path, monkeypatch):
+        """Wave 4: ANSI/NUL bytes are stripped from shell output and detached setsid descendants are cleaned up."""
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
+
+        # 1) NUL and ANSI CSI/OSC sequences stripped while tabs/newlines preserved
+        ansi_res = shell.bash(
+            "python3 -c 'import sys; sys.stdout.buffer.write(b\"\\x1b[31mRED\\x1b[0m\\x00\\tOK\\x1b]0;title\\x07\\n\")'"
+        )
+        assert ansi_res == "exit=0\nRED\tOK\n"
+        assert "\x00" not in ansi_res
+        assert "\x1b" not in ansi_res
+
+        # 2) Detached setsid grandchild is tracked and killed on timeout/exit (no orphan sleep remaining)
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "0.3")
+        pid_file = tmp_path / "setsid.pid"
+        spawner = tmp_path / "spawn_setsid.py"
+        spawner.write_text(
+            "import os, sys, time\n"
+            "p = os.fork()\n"
+            "if p == 0:\n"
+            "    os.setsid()\n"
+            "    with open(sys.argv[1], 'w') as f:\n"
+            "        f.write(str(os.getpid()))\n"
+            "    time.sleep(20)\n"
+            "time.sleep(20)\n",
+            encoding="utf-8",
+        )
+        res_to = shell.bash(f'python3 "{spawner}" "{pid_file}"')
+        assert res_to.startswith("exit=124\n")
+        detached_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(detached_pid, 0)
+
+    def test_wave7_ansi_stripped_before_stdout_byte_cap(self, tmp_path, monkeypatch):
+        """_BoundedOutputBuffer and shell.bash strip ANSI CSI/OSC escapes before enforcing max_bytes."""
+        # 1) Buffer unit check with mid-escape chunk boundaries
+        buf = shell._BoundedOutputBuffer(360)
+        colored_lines = "".join(
+            f"\x1b[38;5;196m{{\"idx\":{i},\"status\":\"ok\"}}\x1b[0m\x1b]0;scan-{i}\x07\n"
+            for i in range(12)
+        ).encode("utf-8")
+        # Plain sanitized payload is well under 360 bytes, while raw ANSI exceeds 550 bytes
+        plain_expected = "".join(f'{{"idx":{i},"status":"ok"}}\n' for i in range(12))
+        assert len(colored_lines) > 550
+        assert len(plain_expected.encode("utf-8")) < 360
+        pos = 0
+        widths = (5, 7, 13, 19)
+        idx = 0
+        while pos < len(colored_lines):
+            w = widths[idx % len(widths)]
+            buf.append(colored_lines[pos : pos + w])
+            pos += w
+            idx += 1
+        rendered, was_truncated = buf.render()
+        assert rendered == plain_expected
+        assert was_truncated is False
+        assert "\x1b" not in rendered
+
+        # 2) Full bash() run under tight QWEN_SHELL_MAX_OUTPUT_BYTES preserves colored output
+        monkeypatch.setenv("QWEN_SHELL_CWD", str(tmp_path))
+        monkeypatch.setenv("QWEN_SHELL_TIMEOUT", "10")
+        monkeypatch.setenv("QWEN_SHELL_MAX_OUTPUT_BYTES", "500")
+        emitter = tmp_path / "emit_ansi.py"
+        emitter.write_text(
+            "import sys\n"
+            "data = ''.join(f'\\x1b[32mline_{i}\\x1b[0m\\n' for i in range(45))\n"
+            "assert len(data.encode('utf-8')) > 650\n"
+            "sys.stdout.write(data)\n",
+            encoding="utf-8",
+        )
+        res = shell.bash(f'python3 "{emitter}"')
+        assert res.startswith("exit=0\n")
+        assert "[truncated" not in res
+        assert "\x1b" not in res
+        for i in range(45):
+            assert f"line_{i}" in res

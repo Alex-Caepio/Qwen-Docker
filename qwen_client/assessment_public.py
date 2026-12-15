@@ -6,8 +6,8 @@ import json
 import re
 import urllib.parse
 
-from qwen_common import parse_raw_http_head, redact_url_credentials
-from qwen_client.redaction import is_secret_header_name, is_secret_query_param
+from qwen_common import _redact_kv_params, parse_raw_http_head, redact_url_credentials
+from qwen_client.redaction import is_secret_header_name
 
 _STANDARD_RAW_HEADERS = frozenset(
     {
@@ -29,17 +29,7 @@ _BASE64_PADDED_RE = re.compile(r"[A-Za-z0-9+/_-]+={1,2}")
 
 def sanitize_assessment_query(query: str) -> str:
     """Mask values of sensitive query parameters while leaving benign flags visible."""
-    if not query:
-        return ""
-    pairs: list[str] = []
-    for item in query.split("&"):
-        if "=" in item:
-            k, v = item.split("=", 1)
-            if is_secret_query_param(k) and v:
-                pairs.append(f"{k}=***")
-                continue
-        pairs.append(item)
-    return "&".join(pairs)
+    return _redact_kv_params(query)
 
 
 def sanitize_assessment_url(raw_url: object) -> str | None:
@@ -112,25 +102,7 @@ def extract_body_keys(raw_value: object) -> list[str]:
     return list(dict.fromkeys(keys))[:50]
 
 
-def _extract_raw_request_body(raw_http: object) -> str:
-    parsed_raw = parse_raw_http_head(raw_http, allow_leading_empty_lines=True)
-    return parsed_raw[4] if parsed_raw is not None else ""
-
-
-def _raw_http_header_names(raw_http: object) -> set[str]:
-    parsed_raw = parse_raw_http_head(raw_http, allow_leading_empty_lines=True)
-    if parsed_raw is None:
-        return set()
-    return {
-        hdr_name.strip().lower()
-        for hdr_name, hdr_val in parsed_raw[3]
-        if hdr_name.strip() and hdr_val.strip()
-    }
-
-
-def summarize_raw_http(raw_http: object) -> str:
-    """Summarize raw HTTP request as sanitized 'METHOD /path'."""
-    parsed_raw = parse_raw_http_head(raw_http, allow_leading_empty_lines=True)
+def _summarize_parsed_raw_http(parsed_raw: tuple[str, str, str, list[tuple[str, str]], str] | None) -> str:
     if parsed_raw is None:
         return ""
     _req_line, method, target, _hdrs, _body = parsed_raw
@@ -145,6 +117,32 @@ def summarize_raw_http(raw_http: object) -> str:
         path = target.split("?", 1)[0].split("#", 1)[0] or "/"
     clean_path = "".join(c for c in path if 32 <= ord(c) != 127)[:200]
     return f"{method} {clean_path}"
+
+
+def _parse_raw_http_fields(raw_http: object) -> tuple[str, set[str], str]:
+    """Parse raw_request once into (summary, lower_header_names, body)."""
+    parsed_raw = parse_raw_http_head(raw_http, allow_leading_empty_lines=True)
+    if parsed_raw is None:
+        return "", set(), ""
+    hdr_names = {
+        hdr_name.strip().lower()
+        for hdr_name, hdr_val in parsed_raw[3]
+        if hdr_name.strip() and hdr_val.strip()
+    }
+    return _summarize_parsed_raw_http(parsed_raw), hdr_names, parsed_raw[4]
+
+
+def _extract_raw_request_body(raw_http: object) -> str:
+    return _parse_raw_http_fields(raw_http)[2]
+
+
+def _raw_http_header_names(raw_http: object) -> set[str]:
+    return _parse_raw_http_fields(raw_http)[1]
+
+
+def summarize_raw_http(raw_http: object) -> str:
+    """Summarize raw HTTP request as sanitized 'METHOD /path'."""
+    return _parse_raw_http_fields(raw_http)[0]
 
 
 def summarize_setup_request(setup: object) -> str:
@@ -218,16 +216,32 @@ def account_has_creds(acct: object) -> bool:
     )
 
 
-def _collect_body_keys(args: dict, owner: object, other: object) -> list[str]:
-    body_keys = extract_body_keys(args.get("body"))
-    if not body_keys:
-        body_keys = extract_body_keys(_extract_raw_request_body(args.get("raw_request")))
+def _custom_header_names_lower(hdrs: object) -> set[str]:
+    if not isinstance(hdrs, dict):
+        return set()
+    return {
+        k.strip().lower()
+        for k, v in hdrs.items()
+        if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+    }
+
+
+def _collect_body_keys(
+    args: dict,
+    owner: object,
+    other: object,
+    *,
+    top_raw_body: str,
+    owner_raw_body: str,
+    other_raw_body: str,
+) -> list[str]:
+    body_keys = extract_body_keys(args.get("body")) or extract_body_keys(top_raw_body)
     if not body_keys:
         merged_acct_keys: list[str] = []
-        for acct in (owner, other):
+        for acct, acct_raw_body in ((owner, owner_raw_body), (other, other_raw_body)):
             if isinstance(acct, dict):
                 acct_keys = extract_body_keys(acct.get("body")) or extract_body_keys(
-                    _extract_raw_request_body(acct.get("raw_request"))
+                    acct_raw_body
                 )
                 merged_acct_keys.extend(acct_keys)
         if merged_acct_keys:
@@ -235,16 +249,16 @@ def _collect_body_keys(args: dict, owner: object, other: object) -> list[str]:
     return body_keys
 
 
-def _collect_raw_request_summary(args: dict, owner: object, other: object) -> str:
-    raw_summary = summarize_raw_http(args.get("raw_request"))
-    if raw_summary:
-        return raw_summary
-    acct_summaries = []
-    for lbl, acct in (("owner", owner), ("other", other)):
-        if isinstance(acct, dict):
-            s = summarize_raw_http(acct.get("raw_request"))
-            if s:
-                acct_summaries.append(f"{lbl}: {s}")
+def _collect_raw_request_summary(
+    top_summary: str, owner_summary: str, other_summary: str
+) -> str:
+    if top_summary:
+        return top_summary
+    acct_summaries = [
+        f"{lbl}: {summary}"
+        for lbl, summary in (("owner", owner_summary), ("other", other_summary))
+        if summary
+    ]
     return "; ".join(acct_summaries)
 
 
@@ -307,31 +321,49 @@ def public_assessment_args(raw_args) -> dict:
     if json_body_keys:
         public["json_body_keys"] = json_body_keys
 
-    body_keys = _collect_body_keys(args, owner, other)
+    top_summary, top_raw_headers, top_raw_body = _parse_raw_http_fields(
+        args.get("raw_request")
+    )
+    owner_summary, owner_raw_headers, owner_raw_body = _parse_raw_http_fields(
+        owner.get("raw_request") if isinstance(owner, dict) else None
+    )
+    other_summary, other_raw_headers, other_raw_body = _parse_raw_http_fields(
+        other.get("raw_request") if isinstance(other, dict) else None
+    )
+    setup = args.get("setup_request")
+    _setup_raw_summary, setup_raw_headers, _setup_raw_body = _parse_raw_http_fields(
+        setup.get("raw_request") if isinstance(setup, dict) else None
+    )
+
+    body_keys = _collect_body_keys(
+        args,
+        owner,
+        other,
+        top_raw_body=top_raw_body,
+        owner_raw_body=owner_raw_body,
+        other_raw_body=other_raw_body,
+    )
     if body_keys:
         public["body_keys"] = body_keys
 
-    raw_summary = _collect_raw_request_summary(args, owner, other)
+    raw_summary = _collect_raw_request_summary(top_summary, owner_summary, other_summary)
     if raw_summary:
         public["raw_request_summary"] = raw_summary
 
-    setup = args.get("setup_request")
     setup_summary = summarize_setup_request(setup)
     if setup_summary:
         public["setup_summary"] = setup_summary
 
-    top_raw_headers = _raw_http_header_names(args.get("raw_request"))
-    all_raw_headers = set(top_raw_headers)
-    for nested_obj in (owner, other, setup):
-        if isinstance(nested_obj, dict):
-            all_raw_headers.update(_raw_http_header_names(nested_obj.get("raw_request")))
+    top_custom_headers = _custom_header_names_lower(args.get("custom_headers"))
+    all_raw_headers = set(top_raw_headers) | owner_raw_headers | other_raw_headers | setup_raw_headers
     public["has_authorization"] = bool(
         (isinstance(args.get("authorization"), str) and args["authorization"].strip())
-        or bool(top_raw_headers & {"authorization", "proxy-authorization"})
+        or bool((top_raw_headers | top_custom_headers) & {"authorization", "proxy-authorization"})
     )
     public["has_cookie"] = bool(
         (isinstance(args.get("cookie"), str) and args["cookie"].strip())
         or ("cookie" in top_raw_headers)
+        or ("cookie" in top_custom_headers)
     )
     has_custom = any(
         isinstance(hdrs, dict)

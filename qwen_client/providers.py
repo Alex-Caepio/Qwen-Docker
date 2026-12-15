@@ -9,6 +9,7 @@ import math
 import os
 import re
 import threading
+import urllib.parse
 import httpx
 
 from qwen_common import (
@@ -18,7 +19,9 @@ from qwen_common import (
     DEFAULT_OPENAI_MODEL,
     DEFAULT_OPENAI_URL,
     VALID_PROVIDERS,
+    is_loopback_host,
     openai_chat_url,
+    openai_models_url,
     parse_positive_int_env,
     provider_env_key_name,
     resolve_llm_config,
@@ -31,7 +34,7 @@ from qwen_client.config import (
     RETRYABLE_HTTP_STATUSES,
     RuntimeConfig,
 )
-from qwen_client.history import _format_openai_messages
+from qwen_client.history import _format_openai_messages, infer_model_context_limit
 from qwen_client.http_transport import (
     _ORIG_HTTPX_ASYNC_CLIENT,
     _ORIG_HTTPX_CLIENT,
@@ -233,7 +236,7 @@ def _is_complete_tool_call(tc: dict) -> bool:
         return False
     args = fn.get("arguments")
     if isinstance(args, dict):
-        return True
+        return bool(args)
     if isinstance(args, str):
         stripped = args.strip()
         if not stripped:
@@ -262,7 +265,7 @@ def _parse_tool_index(val) -> int | None:
 def _has_nonempty_args(fn: dict) -> bool:
     args = fn.get("arguments")
     if isinstance(args, dict):
-        return True
+        return bool(args)
     if isinstance(args, str):
         return bool(args.strip())
     return False
@@ -640,7 +643,8 @@ def _prepare_openai_request(
             "Некорректный base_url (ожидается http:// или https:// без userinfo)"
         )
     clean_api_key = str(api_key or "").strip()
-    if not clean_api_key:
+    is_loopback = is_loopback_host(urllib.parse.urlsplit(resolved_base).hostname)
+    if not clean_api_key and not is_loopback:
         raise httpx.HTTPError(f"Не задан API-ключ {provider_env_key_name(prov)}")
 
     if max_tokens is None:
@@ -659,7 +663,7 @@ def _prepare_openai_request(
             "Некорректный chat URL (ожидается http:// или https:// без userinfo)"
         )
     resolved_model = model_name or default_model
-    if not should_send_api_key(chat_url):
+    if clean_api_key and not should_send_api_key(chat_url):
         raise httpx.HTTPError(
             f"{provider_label}: передача API-ключа по незащищённому HTTP запрещена "
             "(используйте HTTPS или loopback-адрес)"
@@ -667,8 +671,9 @@ def _prepare_openai_request(
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json",
-        "Authorization": f"Bearer {clean_api_key}",
     }
+    if clean_api_key:
+        headers["Authorization"] = f"Bearer {clean_api_key}"
 
     payload: dict = {
         "model": resolved_model,
@@ -1021,18 +1026,6 @@ def _dict_to_tool_call(parsed: dict) -> dict | None:
     return tc
 
 
-def _parse_single_tool_call_json(raw_inner: str) -> dict | None:
-    """Parse one <tool_call> JSON body into an OpenAI-style tool_call dict, or None."""
-    body = _strip_tool_call_code_fence(raw_inner)
-    if not body.startswith("{"):
-        return None
-    try:
-        parsed = json.loads(body)
-    except ValueError:
-        return None
-    return _dict_to_tool_call(parsed)
-
-
 def _parse_tool_call_json_items(
     raw_inner: str, *, allow_unclosed_fence: bool = False
 ) -> list[dict]:
@@ -1260,7 +1253,7 @@ def _extract_xml_tool_calls(
 
     for m in _TOOL_CALL_TAG_RE.finditer(text):
         ms, me = m.span()
-        if _starts_in_any(ms, think_spans) or _starts_in_any(ms, inline_code_spans):
+        if _starts_in_any(ms, think_spans) or _starts_in_any(ms, code_spans):
             continue
         tool_call_spans.append((ms, me))
         parsed_tcs = _parse_tool_call_inner(
@@ -1278,7 +1271,7 @@ def _extract_xml_tool_calls(
             ms = last_open.start()
             me = len(text)
             if not _starts_in_any(ms, think_spans) and not _starts_in_any(
-                ms, inline_code_spans
+                ms, code_spans
             ):
                 parsed_tcs = _parse_tool_call_inner(
                     text[last_open.end():], schema_map, allow_unclosed_fence=True
@@ -1349,6 +1342,14 @@ def _finalize_openai_result(
             )
             if reasoning_tcs:
                 tool_calls.extend(reasoning_tcs)
+            elif state["finish_reason"] in ("length", "max_tokens"):
+                content = (
+                    "[Модель исчерпала лимит токенов на размышления (max_tokens); "
+                    "итоговый ответ не сформирован.]"
+                )
+                reasoning_fallback = True
+                if on_delta is not None and not state["streamed_any"]:
+                    on_delta(content)
             else:
                 content = reasoning
                 reasoning_fallback = True
@@ -1397,6 +1398,56 @@ def _finalize_openai_result(
         _finalize_tool_calls(tool_calls)
         result["tool_calls"] = tool_calls
     return result
+
+
+_STREAM_OPTIONS_ERR_RE = re.compile(
+    r"(?:stream_options|include_usage|extra[_\s-]*inputs?[_\s-]*are[_\s-]*not[_\s-]*permitted)",
+    re.IGNORECASE,
+)
+_MAX_TOKENS_REJECTION_RE = re.compile(
+    r"max_tokens.*(?:unsupported|not\s*supported|max_completion_tokens|extra[_\s-]*inputs?[_\s-]*are[_\s-]*not[_\s-]*permitted)|max_completion_tokens.*instead\s*of.*max_tokens",
+    re.IGNORECASE,
+)
+_TEMPERATURE_REJECTION_RE = re.compile(
+    r"temperature.*(?:unsupported|not\s*supported|only\s*(?:the\s*)?default|does\s*not\s*support|extra[_\s-]*inputs?[_\s-]*are[_\s-]*not[_\s-]*permitted)",
+    re.IGNORECASE,
+)
+
+
+def _build_compat_fallback_payload(payload: dict, exc: BaseException) -> dict | None:
+    """Return a stripped/translated payload for HTTP 400/422 gateway parameter rejections, else None."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return None
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if status not in (400, 422):
+        return None
+    err_text = str(exc)
+    if "stream_options" in payload and _STREAM_OPTIONS_ERR_RE.search(err_text):
+        return {k: v for k, v in payload.items() if k != "stream_options"}
+    if "max_tokens" in payload and _MAX_TOKENS_REJECTION_RE.search(err_text):
+        nxt = {k: v for k, v in payload.items() if k != "max_tokens"}
+        nxt.setdefault("max_completion_tokens", payload["max_tokens"])
+        return nxt
+    if "temperature" in payload and _TEMPERATURE_REJECTION_RE.search(err_text):
+        return {k: v for k, v in payload.items() if k != "temperature"}
+    return None
+
+
+def _ensure_nonempty_response_state(state: dict, *, provider_label: str) -> None:
+    """Raise a retryable TransportError when HTTP 200 stream finished without any output or tool calls."""
+    if (
+        state.get("content_parts")
+        or state.get("tool_calls")
+        or state.get("reasoning_parts")
+        or state.get("refusal_parts")
+        or state.get("sse_parse_error")
+    ):
+        return
+    raise httpx.RemoteProtocolError(
+        f"{provider_label} вернул пустой ответ "
+        f"(finish_reason={state.get('finish_reason') or 'unknown'})"
+    )
 
 
 def _post_chat_openai_sync(
@@ -1492,21 +1543,34 @@ def _post_chat_openai_sync(
                 on_delta=on_delta,
                 on_reasoning_delta=on_reasoning_delta,
             )
+        _ensure_nonempty_response_state(state, provider_label=provider_label)
 
-    final_state = run_sync_stream_with_retries(
-        "POST",
-        chat_url,
-        label="openai",
-        timeout=timeout,
-        request_kwargs={"headers": headers, "trust_env": False, "json": payload},
-        init_state=_init_openai_state,
-        handle_response=_handle_response,
-        api_key=api_key,
-        cancel_event=cancel_event,
-        on_retry=on_retry,
-        sleep_fn=_sync_sleep_proxy,
-        delay_fn=_resolve_retry_delay_fn(),
-    )
+    def _run_sync(req_payload: dict) -> dict:
+        return run_sync_stream_with_retries(
+            "POST",
+            chat_url,
+            label="openai",
+            timeout=timeout,
+            request_kwargs={"headers": headers, "trust_env": False, "json": req_payload},
+            init_state=_init_openai_state,
+            handle_response=_handle_response,
+            api_key=api_key,
+            cancel_event=cancel_event,
+            on_retry=on_retry,
+            sleep_fn=_sync_sleep_proxy,
+            delay_fn=_resolve_retry_delay_fn(),
+        )
+
+    active_payload = payload
+    for _compat_attempt in range(4):
+        try:
+            final_state = _run_sync(active_payload)
+            break
+        except httpx.HTTPStatusError as exc:
+            next_payload = _build_compat_fallback_payload(active_payload, exc)
+            if next_payload is None:
+                raise
+            active_payload = next_payload
     return _finalize_openai_result(
         final_state, provider_label=provider_label, on_delta=on_delta, tools=tools
     )
@@ -1606,21 +1670,34 @@ async def _apost_chat_openai(
                 on_delta=on_delta,
                 on_reasoning_delta=on_reasoning_delta,
             )
+        _ensure_nonempty_response_state(state, provider_label=provider_label)
 
-    final_state = await run_async_stream_with_retries(
-        "POST",
-        chat_url,
-        label="openai",
-        timeout=timeout,
-        request_kwargs={"headers": headers, "trust_env": False, "json": payload},
-        init_state=_init_openai_state,
-        handle_response=_handle_response,
-        api_key=api_key,
-        cancel_event=cancel_event,
-        on_retry=on_retry,
-        asleep_fn=_async_sleep_proxy,
-        delay_fn=_resolve_retry_delay_fn(),
-    )
+    async def _run_async(req_payload: dict) -> dict:
+        return await run_async_stream_with_retries(
+            "POST",
+            chat_url,
+            label="openai",
+            timeout=timeout,
+            request_kwargs={"headers": headers, "trust_env": False, "json": req_payload},
+            init_state=_init_openai_state,
+            handle_response=_handle_response,
+            api_key=api_key,
+            cancel_event=cancel_event,
+            on_retry=on_retry,
+            asleep_fn=_async_sleep_proxy,
+            delay_fn=_resolve_retry_delay_fn(),
+        )
+
+    active_payload = payload
+    for _compat_attempt in range(4):
+        try:
+            final_state = await _run_async(active_payload)
+            break
+        except httpx.HTTPStatusError as exc:
+            next_payload = _build_compat_fallback_payload(active_payload, exc)
+            if next_payload is None:
+                raise
+            active_payload = next_payload
     return _finalize_openai_result(
         final_state, provider_label=provider_label, on_delta=on_delta, tools=tools
     )
@@ -1741,6 +1818,240 @@ def _post_chat(
     )
 
 
+_MODEL_CONTEXT_LOCK = threading.Lock()
+_MODEL_CONTEXT_CACHE: dict[tuple[str, str], int] = {}
+_MIN_MODEL_CONTEXT_LIMIT = 256
+_MAX_MODEL_CONTEXT_LIMIT = 20_000_000
+_DIRECT_CONTEXT_KEYS = (
+    "context_length",
+    "max_model_len",
+    "context_window",
+    "input_token_limit",
+    "max_context_length",
+    "max_input_tokens",
+    "n_ctx",
+    "ctx_size",
+)
+
+
+def _model_context_cache_key(
+    base_url: str | None, model_name: str | None
+) -> tuple[str, str] | None:
+    model = str(model_name or "").strip().lower()
+    if not model:
+        return None
+    base = str(base_url or "").strip().rstrip("/").lower()
+    return (base, model)
+
+
+def _normalize_model_context_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, float) and value.is_integer():
+        num = int(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw.isdigit():
+            return None
+        num = int(raw)
+    else:
+        return None
+    if _MIN_MODEL_CONTEXT_LIMIT <= num <= _MAX_MODEL_CONTEXT_LIMIT:
+        return num
+    return None
+
+
+def get_cached_model_context_limit(
+    base_url: str | None, model_name: str | None
+) -> int | None:
+    """Return previously discovered or overflow-learned context window for (base_url, model)."""
+    key = _model_context_cache_key(base_url, model_name)
+    if key is None:
+        return None
+    with _MODEL_CONTEXT_LOCK:
+        return _MODEL_CONTEXT_CACHE.get(key)
+
+
+def remember_model_context_limit(
+    base_url: str | None,
+    model_name: str | None,
+    context_limit: int | None,
+    *,
+    force: bool = False,
+) -> int | None:
+    """Record a validated model context limit, tightening existing cache entries unless force=True."""
+    num = _normalize_model_context_int(context_limit)
+    if num is None:
+        return None
+    key = _model_context_cache_key(base_url, model_name)
+    if key is None:
+        return num
+    with _MODEL_CONTEXT_LOCK:
+        prev = _MODEL_CONTEXT_CACHE.get(key)
+        resolved = num if (force or prev is None) else min(prev, num)
+        _MODEL_CONTEXT_CACHE[key] = resolved
+        return resolved
+
+
+def resolve_model_context_limit(
+    base_url: str | None,
+    model_name: str | None,
+    explicit_limit: int | None = None,
+) -> int | None:
+    """Resolve best known model context window from runtime cache, explicit metadata, or model name."""
+    explicit = _normalize_model_context_int(explicit_limit)
+    cached = get_cached_model_context_limit(base_url, model_name)
+    if cached is not None and explicit is not None:
+        return min(cached, explicit)
+    if cached is not None:
+        return cached
+    if explicit is not None:
+        return explicit
+    return infer_model_context_limit(model_name)
+
+
+def _extract_entry_context_limit(entry: dict) -> int | None:
+    for key in _DIRECT_CONTEXT_KEYS:
+        val = _normalize_model_context_int(entry.get(key))
+        if val is not None:
+            return val
+    for nested_key, candidate_keys in (
+        ("top_provider", ("context_length", "max_context_length")),
+        ("architecture", ("context_length", "max_context_length")),
+        ("limits", ("max_context_window_tokens", "context_length", "max_input_tokens")),
+    ):
+        nested = entry.get(nested_key)
+        if isinstance(nested, dict):
+            for key in candidate_keys:
+                val = _normalize_model_context_int(nested.get(key))
+                if val is not None:
+                    return val
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict):
+        cap_limits = caps.get("limits")
+        if isinstance(cap_limits, dict):
+            for key in ("max_context_window_tokens", "context_length", "max_input_tokens"):
+                val = _normalize_model_context_int(cap_limits.get(key))
+                if val is not None:
+                    return val
+    model_info = entry.get("model_info")
+    if isinstance(model_info, dict):
+        for k, v in model_info.items():
+            k_low = str(k).lower()
+            if k_low == "context_length" or k_low.endswith(".context_length"):
+                val = _normalize_model_context_int(v)
+                if val is not None:
+                    return val
+    return None
+
+
+def _extract_models_context_limit(payload: object, model_name: str | None) -> int | None:
+    """Extract context length for model_name from an OpenAI-compatible /models JSON payload."""
+    target = str(model_name or "").strip().lower()
+    if not target:
+        return None
+    target_tail = target.rsplit("/", 1)[-1]
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        raw_data = payload.get("data")
+        raw_models = payload.get("models")
+        if isinstance(raw_data, list):
+            items = raw_data
+        elif isinstance(raw_models, list):
+            items = raw_models
+        else:
+            items = [payload]
+    else:
+        return None
+
+    fallback_limit: int | None = None
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        ids = [
+            str(entry.get(field) or "").strip().lower()
+            for field in ("id", "name", "model")
+            if isinstance(entry.get(field), str) and entry.get(field).strip()
+        ]
+        if not ids:
+            continue
+        limit = _extract_entry_context_limit(entry)
+        if limit is None:
+            continue
+        if target in ids:
+            return limit
+        if fallback_limit is None and (
+            f"models/{target}" in ids
+            or ("/" not in target and any(cid.rsplit("/", 1)[-1] == target_tail for cid in ids))
+            or f"models/{target_tail}" in ids
+        ):
+            fallback_limit = limit
+    return fallback_limit
+
+
+async def async_probe_model_context_limit(
+    llm_cfg: dict | None,
+    *,
+    timeout: float = 1.5,
+) -> int | None:
+    """Best-effort async GET /models discovery for model context length; never raises on failure."""
+    if not isinstance(llm_cfg, dict):
+        return None
+    prov = str(llm_cfg.get("provider") or "aimlapi").strip().lower()
+    if prov not in VALID_PROVIDERS:
+        return None
+    default_url = DEFAULT_AIMLAPI_URL if prov == "aimlapi" else DEFAULT_OPENAI_URL
+    default_model = DEFAULT_AIMLAPI_MODEL if prov == "aimlapi" else DEFAULT_OPENAI_MODEL
+    resolved_base = str(llm_cfg.get("base_url") or "").strip() or default_url
+    resolved_model = str(llm_cfg.get("model") or "").strip() or default_model
+    cached = get_cached_model_context_limit(resolved_base, resolved_model)
+    if cached is not None:
+        return cached
+    if not validate_base_url(resolved_base):
+        return None
+    models_url = openai_models_url(resolved_base, default_base=default_url)
+    if not validate_base_url(models_url):
+        return None
+    clean_api_key = str(llm_cfg.get("api_key") or "").strip()
+    is_loopback = is_loopback_host(urllib.parse.urlsplit(models_url).hostname)
+    if clean_api_key:
+        if not should_send_api_key(models_url):
+            return None
+    elif not is_loopback:
+        return None
+
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Qwen-Docker/1.0",
+    }
+    if clean_api_key:
+        headers["Authorization"] = f"Bearer {clean_api_key}"
+
+    try:
+        client_timeout = httpx.Timeout(max(0.2, float(timeout)))
+        async with httpx.AsyncClient(
+            trust_env=False, timeout=client_timeout, follow_redirects=False
+        ) as client:
+            resp = await client.get(models_url, headers=headers)
+        if resp.status_code != 200:
+            return None
+        content = getattr(resp, "content", None)
+        if isinstance(content, (bytes, bytearray)) and len(content) > _MAX_RESPONSE_BYTES:
+            return None
+        data = resp.json()
+    except Exception:
+        return None
+
+    limit = _extract_models_context_limit(data, resolved_model)
+    if limit is None:
+        return None
+    remember_model_context_limit(resolved_base, resolved_model, limit)
+    return limit
+
+
 __all__ = [
     "_ORIG_HTTPX_ASYNC_CLIENT",
     "_ORIG_HTTPX_CLIENT",
@@ -1762,5 +2073,9 @@ __all__ = [
     "_sleep_retry",
     "_timeout_key",
     "aclose_http_clients",
+    "async_probe_model_context_limit",
     "close_http_clients",
+    "get_cached_model_context_limit",
+    "remember_model_context_limit",
+    "resolve_model_context_limit",
 ]

@@ -15,21 +15,34 @@ from tests.conftest import REPO_ROOT
 
 WEB_DIR = REPO_ROOT / "web"
 EXPECTED_MODULES = (
+    "actions.js",
+    "assessment_draft.js",
+    "assessment_helpers.js",
+    "assessment_openapi.js",
+    "assessment_payloads.js",
+    "assessment_queue.js",
+    "assessment_renderers.js",
+    "assessment_sync.js",
     "attachments.js",
+    "browser_pane.js",
+    "chat_commands.js",
+    "chat_data.js",
     "constants.js",
     "dom.js",
-    "utils.js",
-    "markdown.js",
-    "state.js",
     "flags.js",
-    "security_hints.js",
-    "transport.js",
+    "markdown.js",
+    "message_tools.js",
     "messages.js",
     "modals.js",
+    "security_hints.js",
+    "session_actions.js",
+    "sessions.js",
+    "sse_client.js",
+    "state.js",
+    "transport.js",
+    "utils.js",
     "views.js",
-    "actions.js",
     "vnc_client.js",
-    "browser_pane.js",
 )
 IMPORT_RE = re.compile(
     r"""(?:import\s+(?:[^'"]*\s+from\s+)?|export\s+[^'"]*\s+from\s+)['"](\.[^'"]+)['"]"""
@@ -172,7 +185,13 @@ class TestIndexHtmlCspAndA11y:
         assert "Сбросить чат (/new)" in html
 
         # Stage 4 modular styles & workbench a11y/UX
-        for css_href in ("/styles/tokens.css", "/styles/base.css", "/styles/workbench.css"):
+        for css_href in (
+            "/styles/tokens.css",
+            "/styles/base.css",
+            "/styles/workbench.css",
+            "/styles/browser_pane.css",
+            "/styles/modals.css",
+        ):
             assert f'href="{css_href}"' in html, f"Missing stylesheet link {css_href} in web/index.html"
         assert '<h1 class="brand-title">' in html
         for elem_id in (
@@ -242,19 +261,32 @@ class TestEsModuleGraphAndJsContracts:
     def test_es_modules_present_and_imports_resolve(self):
         modules_dir = WEB_DIR / "modules"
         assert modules_dir.is_dir(), "Missing web/modules/ directory"
+        on_disk = {p.name for p in modules_dir.glob("*.js")}
+        assert on_disk == set(EXPECTED_MODULES), (
+            f"EXPECTED_MODULES mismatch vs web/modules/: missing={sorted(on_disk - set(EXPECTED_MODULES))}, extra={sorted(set(EXPECTED_MODULES) - on_disk)}"
+        )
         for mod_name in EXPECTED_MODULES:
             assert (modules_dir / mod_name).is_file(), f"Missing web/modules/{mod_name}"
 
         resolved_main = _collect_js_imports(WEB_DIR / "app.js")
+        resolved_assessment = _collect_js_imports(WEB_DIR / "assessment.js")
+        resolved = resolved_main | resolved_assessment
+        assessment_only = {
+            "assessment_draft.js",
+            "assessment_queue.js",
+            "assessment_sync.js",
+            "assessment_openapi.js",
+        }
         for mod_name in EXPECTED_MODULES:
-            assert (modules_dir / mod_name).resolve() in resolved_main, (
-                f"Module web/modules/{mod_name} is not reachable from web/app.js"
+            target = resolved if mod_name in assessment_only else resolved_main
+            assert (modules_dir / mod_name).resolve() in target, (
+                f"Module web/modules/{mod_name} is not reachable from its entrypoint"
             )
-        resolved = resolved_main | _collect_js_imports(WEB_DIR / "assessment.js")
         assert (WEB_DIR / "assessment_checks.js").resolve() in resolved
         assert (WEB_DIR / "assessment_exports.js").resolve() in resolved
         for assess_mod in (
             "assessment_helpers.js",
+            "assessment_payloads.js",
             "assessment_draft.js",
             "assessment_renderers.js",
             "assessment_queue.js",
@@ -262,7 +294,7 @@ class TestEsModuleGraphAndJsContracts:
             "assessment_openapi.js",
         ):
             assert (modules_dir / assess_mod).is_file(), f"Missing web/modules/{assess_mod}"
-            assert (modules_dir / assess_mod).resolve() in resolved, (
+            assert (modules_dir / assess_mod).resolve() in resolved_assessment, (
                 f"Module web/modules/{assess_mod} is not reachable from web/assessment.js"
             )
 
@@ -500,13 +532,20 @@ class TestEsModuleGraphAndJsContracts:
         entry_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
         styles_dir = WEB_DIR / "styles"
         assert styles_dir.is_dir(), "Missing web/styles/ modular directory"
-        for sheet in ("tokens.css", "base.css", "workbench.css", "assessment.css"):
+        sheets = (
+            "tokens.css",
+            "base.css",
+            "workbench.css",
+            "browser_pane.css",
+            "modals.css",
+            "assessment.css",
+        )
+        for sheet in sheets:
             assert (styles_dir / sheet).is_file(), f"Missing web/styles/{sheet}"
             assert f"/styles/{sheet}" in entry_css
 
         combined_css = "\n".join(
-            (styles_dir / sheet).read_text(encoding="utf-8")
-            for sheet in ("tokens.css", "base.css", "workbench.css", "assessment.css")
+            (styles_dir / sheet).read_text(encoding="utf-8") for sheet in sheets
         )
         assert ".phase-streaming" in combined_css
         assert "prefers-reduced-motion" in combined_css
@@ -517,6 +556,15 @@ class TestEsModuleGraphAndJsContracts:
         assert ".assessment-severity-bar" in combined_css
         assert ".assessment-panel fieldset fieldset" in combined_css
         assert "#assessment-auth-banner" in combined_css
+        for stale_var in ("--surface-elevated", "--surface-muted", "--success", "--warning"):
+            assert stale_var not in combined_css, f"Undefined CSS token {stale_var} in styles"
+        assert "--font-mono:" in (WEB_DIR / "styles" / "tokens.css").read_text(encoding="utf-8")
+        browser_pane_css = (WEB_DIR / "styles" / "browser_pane.css").read_text(encoding="utf-8")
+        assert ".browser-canvas:focus-visible" in browser_pane_css
+        assert "outline: 2px solid transparent" in browser_pane_css
+
+        app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+        assert "requestAuthTokenFromTabs" in app_js
 
     def test_js_syntax_and_markdown_checks(self):
         """Check JS syntax via node --check and unit tests via node --test (fail if CI=true and node missing)."""
@@ -565,20 +613,306 @@ def test_embedded_browser_pane_dom_and_csp_contract() -> None:
     html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     for required_id in (
         'id="toggle-browser-btn"',
+        'aria-controls="browser-pane"',
         'id="browser-badge"',
         'id="phase-return-browser-btn"',
         'id="browser-pane"',
+        'id="browser-splitter"',
         'id="browser-canvas"',
         'id="browser-takeover-btn"',
+        'id="browser-paste-btn"',
+        'id="browser-copy-remote-btn"',
+        'id="browser-snapshot-btn"',
+        'id="browser-scale-btn"',
+        'id="browser-fullscreen-btn"',
         'id="browser-hide-input-btn"',
         'id="browser-release-focus-btn"',
         'id="browser-close-btn"',
+        'id="browser-paste-popover"',
+        'id="browser-paste-input"',
+        'id="browser-paste-send-btn"',
+        'id="browser-paste-close-btn"',
         'id="browser-offline-overlay"',
+        'id="browser-reconnect-btn"',
         'id="browser-privacy-overlay"',
         'id="browser-pane-resolution"',
+        'id="export-log-label-text"',
+        'id="export-note"',
     ):
         assert required_id in html, f"index.html missing {required_id}"
     assert "noVNC" not in html
     assert not re.search(r"<iframe\b", html, flags=re.IGNORECASE)
     assert not re.search(r"\bstyle\s*=", html, flags=re.IGNORECASE)
 
+    assessment_html = (WEB_DIR / "assessment.html").read_text(encoding="utf-8")
+    for required_id in (
+        'id="assessment-import-chat"',
+        'id="assessment-openapi-conflict"',
+        'id="assessment-openapi-clear-spec"',
+        'id="assessment-openapi-clear-url"',
+    ):
+        assert required_id in assessment_html, f"assessment.html missing {required_id}"
+    assert not re.search(r"\bstyle\s*=", assessment_html, flags=re.IGNORECASE)
+
+    browser_pane_css = (WEB_DIR / "styles" / "browser_pane.css").read_text(encoding="utf-8")
+    workbench_css = (WEB_DIR / "styles" / "workbench.css").read_text(encoding="utf-8")
+    for token in (
+        "--browser-pane-width",
+        "var(--topbar-height",
+        ".browser-splitter",
+        ".browser-pane.is-native-scale",
+        ".browser-paste-popover",
+    ):
+        assert token in browser_pane_css, f"browser_pane.css missing {token}"
+    assert "grid-column: 1 / -1" in workbench_css, "workbench.css missing grid-column: 1 / -1"
+
+
+def test_wave3_shared_modules_and_app_startup_contract() -> None:
+    """Verify Wave 3 deduplicated SSE/auth and assessment renderer helpers are wired cleanly."""
+    sse_js = (WEB_DIR / "modules" / "sse_client.js").read_text(encoding="utf-8")
+    assert "export function createSseSyncClient" in sse_js
+    assert "export async function ensureCookielessTabToken" in sse_js
+    assert not re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", sse_js)
+
+    transport_js = (WEB_DIR / "modules" / "transport.js").read_text(encoding="utf-8")
+    sync_js = (WEB_DIR / "modules" / "assessment_sync.js").read_text(encoding="utf-8")
+    assert "./sse_client.js" in transport_js
+    assert "./sse_client.js" in sync_js
+
+    message_tools_js = (WEB_DIR / "modules" / "message_tools.js").read_text(encoding="utf-8")
+    exports_js = (WEB_DIR / "assessment_exports.js").read_text(encoding="utf-8")
+    assert "createAssessmentOutcomesTableElement" in message_tools_js
+    assert "appendComparisonSummaryBlock" in message_tools_js
+    assert "formatOutcomeSummaryEntry" in exports_js
+    assert "formatComparisonDetailsSpec" in exports_js
+
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    assert "export async function startInitialWorkbenchSync" in app_js
+    assert "export function init" in app_js
+
+
+def test_wave4_progress_triage_handoff_and_contrast_contract() -> None:
+    """Verify Wave 4 DOM hooks, light-mode overlay contrast, HC focus, and module wiring."""
+    assessment_html = (WEB_DIR / "assessment.html").read_text(encoding="utf-8")
+    for required_id in (
+        'id="assessment-progress-wrap"',
+        'id="assessment-progress-text"',
+        'id="assessment-progress-bar"',
+        'id="assessment-search-filter"',
+        'id="assessment-visible-count"',
+        'id="assessment-bulk-status"',
+        'id="assessment-bulk-apply"',
+        'id="assessment-bulk-delete"',
+    ):
+        assert required_id in assessment_html, f"assessment.html missing {required_id}"
+    assert not re.search(r"\b(?:style|on[a-z]+)\s*=", assessment_html, flags=re.IGNORECASE)
+
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'id="browser-send-assessment-link"' in index_html
+    assert "выводу инструментов" in index_html
+    assert not re.search(r"\b(?:style|on[a-z]+)\s*=", index_html, flags=re.IGNORECASE)
+
+    browser_pane_css = (WEB_DIR / "styles" / "browser_pane.css").read_text(encoding="utf-8")
+    workbench_css = (WEB_DIR / "styles" / "workbench.css").read_text(encoding="utf-8")
+    assert "color: #f1f5f9;" in browser_pane_css
+    assert "color: #cbd5e1;" in browser_pane_css
+    assert "@media (forced-colors: active)" in workbench_css
+    assert ".tool-output-actions" in workbench_css
+    assert ".md-code-actions" in workbench_css
+
+    assessment_css = (WEB_DIR / "styles" / "assessment.css").read_text(encoding="utf-8")
+    for cls in (".assessment-progress-wrap", ".assessment-progress-bar", ".assessment-bulk-bar"):
+        assert cls in assessment_css, f"assessment.css missing {cls}"
+
+    transport_js = (WEB_DIR / "modules" / "transport.js").read_text(encoding="utf-8")
+    state_js = (WEB_DIR / "modules" / "state.js").read_text(encoding="utf-8")
+    views_js = (WEB_DIR / "modules" / "views.js").read_text(encoding="utf-8")
+    sync_js = (WEB_DIR / "modules" / "assessment_sync.js").read_text(encoding="utf-8")
+    assert '"assessment_progress"' in transport_js
+    assert '"assessment_progress"' in state_js
+    assert "formatAssessmentProgressText" in views_js
+    assert '"assessment_progress"' in sync_js
+
+    helpers_js = (WEB_DIR / "modules" / "assessment_helpers.js").read_text(encoding="utf-8")
+    message_tools_js = (WEB_DIR / "modules" / "message_tools.js").read_text(encoding="utf-8")
+    markdown_js = (WEB_DIR / "modules" / "markdown.js").read_text(encoding="utf-8")
+    browser_pane_js = (WEB_DIR / "modules" / "browser_pane.js").read_text(encoding="utf-8")
+    modals_js = (WEB_DIR / "modules" / "modals.js").read_text(encoding="utf-8")
+    assert "export function buildAssessmentHandoffUrl" in helpers_js
+    assert "export function matchesFindingTextQuery" in helpers_js
+    assert "export function filterAssessmentFindings" in helpers_js
+    assert "buildAssessmentHandoffUrl" in message_tools_js
+    assert "Копировать параметры" in message_tools_js
+    assert "buildAssessmentHandoffUrl" in markdown_js
+    assert "buildAssessmentHandoffUrl" in browser_pane_js
+    assert "export function getOpenNativeDialog" in modals_js
+
+
+def test_wave6_checks_exports_accessibility_and_dead_export_contracts() -> None:
+    """Verify Wave 6 offline checks, HTML/SARIF exports, focus styles, and shared helpers."""
+    checks_js = (WEB_DIR / "assessment_checks.js").read_text(encoding="utf-8")
+    for token in (
+        "extractFinalHttpHeaderBlock",
+        "http.csp-weak",
+        "http.hsts",
+        "http.referrer-policy",
+        "http.cors-wildcard-credentials",
+        "http.cookie-samesite",
+        "docker.no-new-privileges",
+        "HostConfig.Binds",
+        "stripPythonCommentsPreserveLines",
+        "source.python.subprocess-shell",
+        "source.python.unsafe-yaml",
+    ):
+        assert token in checks_js, f"assessment_checks.js missing {token}"
+
+    exports_js = (WEB_DIR / "assessment_exports.js").read_text(encoding="utf-8")
+    for token in ("semanticVersion", "defaultConfiguration", "@media print", "sev-critical", "По статусам:"):
+        assert token in exports_js, f"assessment_exports.js missing {token}"
+
+    message_tools_js = (WEB_DIR / "modules" / "message_tools.js").read_text(encoding="utf-8")
+    workbench_css = (WEB_DIR / "styles" / "workbench.css").read_text(encoding="utf-8")
+    assert 'setAttribute("tabindex", "0")' in message_tools_js
+    assert ".tool-args-block:focus-visible" in workbench_css
+    assert ".tool-output-pre:focus-visible" in workbench_css
+
+    hints_js = (WEB_DIR / "modules" / "security_hints.js").read_text(encoding="utf-8")
+    actions_js = (WEB_DIR / "modules" / "actions.js").read_text(encoding="utf-8")
+    assert "export function readDockerSecurityContext" in hints_js
+    assert "maybeOpenCommandsModal" in actions_js
+
+
+def test_wave7_repeater_scanner_batch_and_a11y_contracts() -> None:
+    """Verify Wave 7 Repeater/Diff, scanner import, OpenAPI batch queue, VNC controls, and dialog contracts."""
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    for required_id in (
+        'id="browser-nav-back-btn"',
+        'id="browser-nav-forward-btn"',
+        'id="browser-nav-reload-btn"',
+        'id="browser-paste-clipboard-btn"',
+        'id="compare-diff-summary"',
+        'id="commands-shortcuts"',
+    ):
+        assert required_id in index_html, f"index.html missing {required_id}"
+    assert not re.search(r"\b(?:style|on[a-z]+)\s*=", index_html, flags=re.IGNORECASE)
+
+    assessment_html = (WEB_DIR / "assessment.html").read_text(encoding="utf-8")
+    for required_id in (
+        'id="assessment-section-nav"',
+        'id="assessment-openapi-select-all"',
+        'id="assessment-openapi-select-get"',
+        'id="assessment-openapi-select-none"',
+        'id="assessment-openapi-add-queue"',
+        'id="assessment-openapi-batch-list"',
+        'id="assessment-replay-panel"',
+        'id="assessment-replay-form"',
+        'id="assessment-replay-url"',
+        'id="assessment-replay-save-baseline"',
+        'id="assessment-replay-add-finding"',
+        'id="assessment-preset-select"',
+        'id="assessment-preset-apply"',
+        'id="assessment-preset-save"',
+        'id="assessment-active-retry-failed"',
+        'id="assessment-active-queue-status"',
+        'id="assessment-scan-form"',
+        'id="assessment-scan-tool"',
+        'id="assessment-scan-content"',
+        'id="assessment-scan-submit"',
+        'value="scan"',
+    ):
+        assert required_id in assessment_html, f"assessment.html missing {required_id}"
+    assert not re.search(r"\b(?:style|on[a-z]+)\s*=", assessment_html, flags=re.IGNORECASE)
+
+    for rel_path, expected_tokens in (
+        ("web/modules/utils.js", ("openConfirmDialog", "openPromptDialog")),
+        ("web/modules/browser_pane.js", ("typeRemoteText", "sendRemoteClipboardText", "sendRemoteShortcut", "aria-valuenow")),
+        ("web/modules/assessment_payloads.js", ("/api/assessment/replay", "/api/assessment/ingest-scan", "detectScannerToolOutput")),
+        ("web/modules/assessment_renderers.js", ("renderAssessmentReplayResult",)),
+        ("web/modules/transport.js", ("publishScanHandoff", "consumeScanHandoff")),
+    ):
+        content = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert not re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", content)
+        for token in expected_tokens:
+            assert token in content, f"{rel_path} missing {token}"
+
+    for css_rel, cls in (
+        ("web/styles/base.css", ".qwen-dialog"),
+        ("web/styles/assessment.css", ".assessment-section-nav"),
+        ("web/styles/assessment.css", ".assessment-diff-line-add"),
+    ):
+        css_text = (REPO_ROOT / css_rel).read_text(encoding="utf-8")
+        assert cls in css_text, f"{css_rel} missing {cls}"
+
+
+def test_wave8_css_consolidation_and_js_module_splits() -> None:
+    """Verify Wave 8 shared base.css primitives, browser/modals CSS split, and JS monolith decomposition."""
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    for href in (
+        "/styles/tokens.css",
+        "/styles/base.css",
+        "/styles/workbench.css",
+        "/styles/browser_pane.css",
+        "/styles/modals.css",
+    ):
+        assert f'href="{href}"' in index_html, f"index.html missing stylesheet link {href}"
+
+    base_css = (WEB_DIR / "styles" / "base.css").read_text(encoding="utf-8")
+    for token in (".inline-alert", ".auth-banner", "#assessment-auth-banner", ".modal-header", ".modal-close"):
+        assert token in base_css, f"base.css missing shared primitive {token}"
+
+    workbench_css = (WEB_DIR / "styles" / "workbench.css").read_text(encoding="utf-8")
+    assert ".inline-alert" not in workbench_css
+    assert ".auth-banner" not in workbench_css
+    assert ".browser-pane" not in workbench_css
+    assert ".modal-backdrop" not in workbench_css
+
+    assessment_css = (WEB_DIR / "styles" / "assessment.css").read_text(encoding="utf-8")
+    assert "#assessment-auth-title" not in assessment_css
+
+    browser_pane_css = (WEB_DIR / "styles" / "browser_pane.css").read_text(encoding="utf-8")
+    for token in (".browser-pane", ".browser-overlay", ".browser-splitter", ".app-shell.browser-open"):
+        assert token in browser_pane_css, f"browser_pane.css missing {token}"
+
+    modals_css = (WEB_DIR / "styles" / "modals.css").read_text(encoding="utf-8")
+    for token in (".modal-backdrop", ".modal-dialog", "#chat-commands", ".compare-diff-summary", ".session-card"):
+        assert token in modals_css, f"modals.css missing {token}"
+
+    for rel_path, expected_syms in (
+        ("web/modules/assessment_payloads.js", ("buildReplayPayload", "sendAssessmentReplay", "sendScanIngest", "detectScannerToolOutput")),
+        ("web/modules/message_tools.js", ("renderAssistantToolCalls", "renderAssessmentToolBody", "createToolMessageEntry")),
+        ("web/modules/session_actions.js", ("handleRefreshSessions", "handleDeleteSession", "handleBranchSession", "bindSessionActionEvents")),
+    ):
+        src = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert not re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", src)
+        for sym in expected_syms:
+            assert f"export function {sym}" in src or f"export async function {sym}" in src, (
+                f"{rel_path} missing exported function {sym}"
+            )
+
+    helpers_js = (WEB_DIR / "modules" / "assessment_helpers.js").read_text(encoding="utf-8")
+    messages_js = (WEB_DIR / "modules" / "messages.js").read_text(encoding="utf-8")
+    actions_js = (WEB_DIR / "modules" / "actions.js").read_text(encoding="utf-8")
+    assert './assessment_payloads.js"' in helpers_js
+    assert './message_tools.js"' in messages_js
+    assert './session_actions.js"' in actions_js
+
+
+def test_wave9_sqlite_backup_and_header_prefix_contracts() -> None:
+    """Verify Wave 9 SQLite backup button/download wiring and proxy- header prefix guard."""
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'id="chat-db-backup-btn"' in index_html
+    assert not re.search(r"\b(?:style|on[a-z]+)\s*=", index_html, flags=re.IGNORECASE)
+
+    dom_js = (WEB_DIR / "modules" / "dom.js").read_text(encoding="utf-8")
+    assert 'chatDbBackupBtn: "chat-db-backup-btn"' in dom_js
+
+    transport_js = (WEB_DIR / "modules" / "transport.js").read_text(encoding="utf-8")
+    assert "export async function apiDownloadBlob" in transport_js
+
+    chat_data_js = (WEB_DIR / "modules" / "chat_data.js").read_text(encoding="utf-8")
+    assert "/api/chat/db-backup" in chat_data_js
+    assert "chat-db-backup-btn" in chat_data_js
+    assert "downloadBlobFile" in chat_data_js
+
+    helpers_js = (WEB_DIR / "modules" / "assessment_helpers.js").read_text(encoding="utf-8")
+    assert 'startsWith("proxy-")' in helpers_js

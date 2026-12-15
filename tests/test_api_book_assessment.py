@@ -58,7 +58,7 @@ def fake_http(monkeypatch):
 
     class Client:
         def open(self, request, timeout):
-            assert timeout == 5.0
+            assert timeout == 10.0
             calls.append(request)
             if request.get_method() == "GET" and request.full_url == READBACK:
                 marker = next((json.loads(item.data)["qwen_audit_marker"] for item in calls
@@ -307,7 +307,7 @@ def test_jwt_none_unauth_control_mixed_case_post_and_volatile_json(monkeypatch):
             if scenario["mode"] == "public":
                 return Response(body=json.dumps({"ok": True, "timestamp": f"t{self.seq}"}).encode())
             if scenario["mode"] == "secure":
-                if alg == "HS256":
+                if auth == f"Bearer {token}":
                     return Response(body=b'{"user":"alice"}')
                 return Response(status=401, body=b'{"error":"denied"}')
             if scenario["mode"] == "mixed_none_post":
@@ -339,14 +339,14 @@ def test_jwt_none_unauth_control_mixed_case_post_and_volatile_json(monkeypatch):
     assert res_pub["findings"] == []
     assert res_pub["results"][0]["status"] == "inconclusive"
 
-    # 2. Properly rejected alg=none & alg=None returns "clear" (not "inconclusive" on 401 probe!)
+    # 2. Properly rejected alg=none, alg=None, alg=NONE & kid/jwk variants returns "clear"
     calls.clear()
     scenario["mode"] = "secure"
     res_sec = run_api_assessment(
         {"url": URL, "checks": ["jwt_none"], "authorization": f"Bearer {token}"},
         SCOPE,
     )
-    assert res_sec["requests"] == 4
+    assert res_sec["requests"] == 7
     assert res_sec["findings"] == []
     assert res_sec["results"][0]["status"] == "clear"
 
@@ -881,7 +881,7 @@ def test_ssrf_probe_is_strictly_in_scope_and_differential(monkeypatch):
         {"url": f"{URL}?url=https://staging.example.org/ok", "checks": ["ssrf_probe"]},
         SCOPE,
     )
-    assert res_get["requests"] == 2
+    assert res_get["requests"] == 3
     assert res_get["findings"][0]["rule"] == "api.ssrf-surface"
     # Ensure NO private/metadata/external host was sent in payloads
     sent_urls = " ".join(c.full_url for c in calls)
@@ -900,7 +900,7 @@ def test_ssrf_probe_is_strictly_in_scope_and_differential(monkeypatch):
         },
         MUTATION_SCOPE,
     )
-    assert res_post["requests"] == 2
+    assert res_post["requests"] == 3
     assert res_post["findings"][0]["rule"] == "api.ssrf-surface"
 
     # Endpoint ignoring param produces no false positive
@@ -1579,7 +1579,7 @@ def test_p0_mass_assignment_marker_path_and_cleanup_fixes(monkeypatch):
 
     class Client:
         def open(self, request, timeout):
-            assert timeout == 5.0
+            assert timeout == 10.0
             calls.append(request)
             method = request.get_method()
             full_url = request.full_url
@@ -1599,9 +1599,9 @@ def test_p0_mass_assignment_marker_path_and_cleanup_fixes(monkeypatch):
 
             if mode["case"] == "post_no_location":
                 if method == "POST":
-                    return Response(status=201, body=b'{"id":9,"name":"orig"}')
+                    return Response(status=201, body=b'{"name":"orig"}')
                 if method == "GET" and full_url == READBACK:
-                    return Response(status=200, body=b'{"id":9,"name":"orig"}')
+                    return Response(status=200, body=b'{"name":"orig"}')
                 raise AssertionError(f"Unexpected call {method} {full_url}")
 
             if mode["case"] == "post_created_location":
@@ -1884,7 +1884,7 @@ paths:
 
     class Client:
         def open(self, request, timeout):
-            assert timeout == 5.0
+            assert timeout == 10.0
             requested_urls.append(request.full_url)
             if request.full_url == spec_url:
                 return Response(status=200, body=direct_spec_bytes)
@@ -1930,10 +1930,10 @@ def test_p1_rate_limit_post_method_immediate_429_and_small_page_cap(monkeypatch)
                 return Response(status=200, body=b'{"ok":true}')
             if mode["kind"] == "immediate_429":
                 return Response(status=429, body=b'{"error":"slow down"}')
-            if mode["kind"] == "capped_25":
+            if mode["kind"] == "capped_20":
                 from urllib.parse import parse_qs, urlsplit
                 lim = parse_qs(urlsplit(request.full_url).query).get("limit", ["5"])[0]
-                n = 25 if lim == "10000" else 5
+                n = 20 if lim == "10000" else 5
                 resp = Response(status=200, body=json.dumps({"items": [{"id": i} for i in range(n)]}).encode())
                 resp.headers["X-RateLimit-Limit"] = "100"
                 return resp
@@ -1967,7 +1967,7 @@ def test_p1_rate_limit_post_method_immediate_429_and_small_page_cap(monkeypatch)
     assert res_429["findings"] == []
 
     calls.clear()
-    mode["kind"] = "capped_25"
+    mode["kind"] = "capped_20"
     res_cap = run_api_assessment({"url": f"{URL}?limit=5", "checks": ["rate_limit"]}, SCOPE)
     assert res_cap["results"][0]["status"] == "clear"
     assert res_cap["findings"] == []
@@ -1988,6 +1988,8 @@ def test_p1_ssrf_query_with_json_body_post_canary_and_no_generic_validation_fp(m
                 return Response(status=200, body=b'{"ok":true}')
             if q_val.startswith("ftp://"):
                 return Response(status=400, body=b'{"error":"unsupported scheme"}')
+            if ".invalid" in q_val:
+                return Response(status=502, body=b'{"error":"name or service not known"}')
             return Response(status=200, body=b'{"fetched":true}')
 
     @contextmanager
@@ -2007,7 +2009,7 @@ def test_p1_ssrf_query_with_json_body_post_canary_and_no_generic_validation_fp(m
         },
         MUTATION_SCOPE,
     )
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert all(c.get_method() == "POST" for c in calls)
     assert res_no_fp["results"][0]["status"] == "clear"
     assert res_no_fp["findings"] == []
@@ -2404,7 +2406,834 @@ def test_p2_run_api_assessment_live_trickle_stall_and_mid_request_cancel():
             release_stall.set()
 
 
+def test_graphql_continues_type_suggestions_and_batching_on_http_403(monkeypatch):
+    """GraphQL probe continues __type, field suggestions, and batching checks when __schema returns 403."""
+    mode = {"allow_followups": True}
 
+    class Client:
+        def open(self, request, timeout):
+            assert timeout == 10.0
+            payload = json.loads(request.data)
+            if not mode["allow_followups"]:
+                return Response(status=403, body=b'{"error":"Forbidden"}')
+            if isinstance(payload, list):
+                return Response(status=200, body=b'[{"data":{"__typename":"Query"}},{"data":{"__typename":"Query"}}]')
+            q = payload.get("query", "")
+            if "__schema" in q:
+                return Response(status=403, body=b'{"errors":[{"message":"__schema disabled"}]}')
+            if "__type" in q:
+                return Response(status=200, body=b'{"data":{"__type":{"name":"Query","fields":[{"name":"users"}]}}}')
+            if "QwenAuditSuggest" in q:
+                return Response(status=400, body=b'{"errors":[{"message":"Cannot query field; Did you mean users?"}]}')
+            if "a12:" in q:
+                return Response(status=403, body=b'{"errors":[{"message":"alias batching blocked"}]}')
+            raise AssertionError(f"Unexpected query: {q}")
+
+    @contextmanager
+    def opener():
+        yield Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    res = run_api_assessment({"url": URL, "checks": ["graphql_schema"]}, SCOPE)
+    rules = {f["rule"] for f in res["findings"]}
+    assert {
+        "api.graphql-introspection",
+        "api.graphql-suggestions",
+        "api.graphql-batching",
+    }.issubset(rules)
+    assert res["results"][0]["status"] == "finding"
+
+    mode["allow_followups"] = False
+    res_inc = run_api_assessment({"url": URL, "checks": ["graphql_schema"]}, SCOPE)
+    assert res_inc["results"][0]["status"] == "inconclusive"
+
+
+def test_wave3_jwt_none_uppercase_and_cookie_jwt_carrier(monkeypatch):
+    """jwt_none tests alg=NONE bypass and Cookie-carried JWTs while rejecting combined auth+non-JWT cookie."""
+    mode = {"kind": "upper_none"}
+    seen_cookies: list[str] = []
+
+    def _alg_from_raw(raw_jwt: str) -> str:
+        hdr_part = raw_jwt.split(".")[0]
+        return json.loads(base64.urlsafe_b64decode(hdr_part + "=" * (-len(hdr_part) % 4))).get("alg", "")
+
+    class _Client:
+        def open(self, request, timeout):
+            assert timeout == 10.0
+            auth = request.headers.get("Authorization", "")
+            cookie = request.headers.get("Cookie", "")
+            seen_cookies.append(cookie)
+            if mode["kind"] == "upper_none":
+                if not auth:
+                    return Response(status=401, body=b'{"error":"denied"}')
+                alg = _alg_from_raw(auth.split(" ", 1)[1])
+                if alg in ("HS256", "NONE"):
+                    return Response(status=200, body=b'{"user":"alice"}')
+                return Response(status=401, body=b'{"error":"alg rejected"}')
+            # Cookie JWT carrier mode
+            parts = dict(chunk.strip().split("=", 1) for chunk in cookie.split(";") if "=" in chunk)
+            assert parts.get("csrf") == "keep-me" or mode["kind"] == "upper_none"
+            raw_tok = parts.get("access_token", "")
+            if not raw_tok:
+                return Response(status=401, body=b'{"error":"no jwt cookie"}')
+            alg = _alg_from_raw(raw_tok)
+            if alg in ("HS256", "NONE"):
+                return Response(status=200, body=b'{"user":"cookie-alice"}')
+            return Response(status=401, body=b'{"error":"rejected"}')
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    token = jwt_token()
+
+    # 1. alg="NONE" bypass detected on 5th request
+    res_up = run_api_assessment(
+        {"url": URL, "checks": ["jwt_none"], "authorization": f"Bearer {token}"},
+        SCOPE,
+    )
+    assert res_up["requests"] == 5
+    assert res_up["findings"][0]["rule"] == "api.jwt-none"
+    assert "alg=NONE" in res_up["findings"][0]["evidence"]
+
+    # 2. Cookie-carried JWT tested without Authorization, preserving non-JWT peer cookies
+    seen_cookies.clear()
+    mode["kind"] = "cookie_none"
+    res_ck = run_api_assessment(
+        {"url": URL, "checks": ["jwt_none"], "cookie": f"csrf=keep-me; access_token={token}"},
+        SCOPE,
+    )
+    assert res_ck["requests"] == 5
+    assert res_ck["findings"][0]["rule"] == "api.jwt-none"
+    assert seen_cookies[1] == "csrf=keep-me"  # unauth drops only JWT cookie
+    assert token not in json.dumps(res_ck)
+    assert "keep-me" not in json.dumps(res_ck)
+
+
+def test_wave3_mass_assignment_existing_key_opt_in_and_json_id_cleanup(monkeypatch):
+    """allow_existing_field tests existing scalar keys; POST cleanup uses JSON id when Location is absent."""
+    calls = []
+    mode = {"kind": "existing_put"}
+
+    class _Client:
+        def open(self, request, timeout):
+            calls.append(request)
+            m = request.get_method()
+            full_url = request.full_url
+            if mode["kind"] == "existing_put":
+                payload = json.loads(request.data)
+                if m == "PUT":
+                    return Response(status=200, body=json.dumps(payload).encode())
+            if mode["kind"] == "json_id_envelope":
+                if m == "POST" and full_url == URL:
+                    payload = json.loads(request.data)
+                    return Response(status=201, body=json.dumps({"data": {"id": "item_77", **payload}}).encode())
+                if m == "GET" and full_url == READBACK:
+                    return Response(status=200, body=b'{"id":"test-1"}')
+                if m == "DELETE" and full_url == f"{URL}/item_77":
+                    return Response(status=204, body=b"")
+                raise AssertionError(f"Unexpected call {m} {full_url}")
+            if mode["kind"] == "already_has_id":
+                if m == "POST" and full_url.endswith("/api/items/42"):
+                    payload = json.loads(request.data)
+                    return Response(status=200, body=json.dumps({"id": 42, **payload}).encode())
+                raise AssertionError(f"Unexpected call {m} {full_url}")
+            return Response(status=404, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    # 1. Opt-in allow_existing_field overwrites existing scalar "role" and cleanup PUT restores original
+    res_ex = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "PUT",
+            "field": "role",
+            "allow_existing_field": True,
+            "cleanup": True,
+            "json_body": '{"name":"alice","role":"user"}',
+            "checks": ["mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert res_ex["requests"] == 2
+    assert json.loads(calls[0].data)["role"].startswith("audit-")
+    assert json.loads(calls[1].data) == {"name": "alice", "role": "user"}
+    assert "role" in res_ex["findings"][0]["evidence"]
+
+    # 2. POST without Location derives child URL from envelope JSON id for DELETE cleanup without touching READBACK
+    calls.clear()
+    mode["kind"] = "json_id_envelope"
+    res_id = run_api_assessment(
+        {
+            "url": URL,
+            "readback_url": READBACK,
+            "request_method": "POST",
+            "cleanup": True,
+            "json_body": '{"name":"seed"}',
+            "checks": ["mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert [(c.get_method(), c.full_url) for c in calls] == [
+        ("POST", URL),
+        ("GET", READBACK),
+        ("DELETE", f"{URL}/item_77"),
+    ]
+    assert res_id["findings"][0]["rule"] == "api.mass-assignment"
+    assert "cleanup DELETE HTTP 204" in res_id["results"][0]["detail"]
+
+    # 3. POST /api/items/42 returning {"id": 42} never creates /api/items/42/42
+    calls.clear()
+    mode["kind"] = "already_has_id"
+    res_dup = run_api_assessment(
+        {
+            "url": f"{URL}/42",
+            "request_method": "POST",
+            "cleanup": True,
+            "json_body": '{"name":"seed"}',
+            "checks": ["mass_assignment"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert [(c.get_method(), c.full_url) for c in calls] == [("POST", f"{URL}/42")]
+    assert res_dup["findings"][0]["rule"] == "api.mass-assignment"
+
+
+def test_wave3_openapi_expanded_discovery_four_req_budget_and_media_example_fields(monkeypatch):
+    """openapi_inventory discovers /openapi.yaml and scoped paths within 4-req cap; example keeps request_fields."""
+    from qwen_ui_server.openapi_assessment import _safe_server_url, parse_openapi_spec
+
+    # 1. media with explicit example still preserves schema request_fields
+    spec_with_example = {
+        "openapi": "3.0.3",
+        "info": {"title": "Orders", "version": "1.0"},
+        "servers": [{"url": "/v2/api"}],
+        "paths": {
+            "/orders": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "sku": {"type": "string"},
+                                        "qty": {"type": "integer"},
+                                    },
+                                },
+                                "example": {"sku": "ABC-1", "qty": 2},
+                            }
+                        }
+                    },
+                    "responses": {"201": {"description": "created"}},
+                }
+            }
+        },
+    }
+    parsed = parse_openapi_spec(json.dumps(spec_with_example), base_url="https://staging.example.org/ignored/base")
+    post_ep = parsed["endpoints"][0]
+    assert post_ep["request_fields"] == ["qty", "sku"]
+    assert json.loads(post_ep["sample_body"]) == {"sku": "ABC-1", "qty": 2}
+    assert post_ep["url"] == "https://staging.example.org/v2/api/orders"
+    assert _safe_server_url("/root-api", "https://staging.example.org/nested/spec.json") == "https://staging.example.org/root-api"
+
+    # 2. Expanded discovery locates /openapi.yaml on 4th candidate within strict 4-request budget
+    calls = []
+    mode = {"kind": "root_yaml"}
+
+    class _Client:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            if mode["kind"] == "root_yaml" and request.full_url.endswith("/openapi.yaml"):
+                return Response(
+                    status=200,
+                    content_type="application/yaml",
+                    body=(
+                        "openapi: 3.0.3\n"
+                        "info:\n"
+                        "  title: YamlSpec\n"
+                        "  version: 1.0\n"
+                        "paths:\n"
+                        "  /api/items:\n"
+                        "    get:\n"
+                        "      responses:\n"
+                        "        200:\n"
+                        "          description: ok\n"
+                    ).encode(),
+                )
+            if mode["kind"] == "scoped_prefix" and request.full_url.endswith("/api/openapi.json"):
+                return Response(
+                    status=200,
+                    body=json.dumps({
+                        "openapi": "3.0.3",
+                        "info": {"title": "ScopedAPI", "version": "1.0"},
+                        "paths": {"/api/items": {"get": {"responses": {"200": {"description": "ok"}}}}},
+                    }).encode(),
+                )
+            if request.full_url.endswith("/api/items"):
+                return Response(status=200, body=b'{"ok":true}')
+            return Response(status=404, body=b"{}")
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    res_yaml = run_api_assessment(
+        {"url": URL, "checks": ["openapi_inventory"]},
+        "## Разрешённые цели\n- https://staging.example.org/\n",
+    )
+    assert res_yaml["requests"] == len(calls) == 4
+    assert any(c.endswith("/openapi.yaml") for c in calls)
+    assert res_yaml["findings"][0]["rule"] == "api.openapi-exposed"
+    assert res_yaml["spec_summary"]["format"] == "openapi3"
+
+    # 3. Scoped /api/ prefix discovers /api/openapi.json when root /openapi.json is outside SCOPE.md
+    calls.clear()
+    mode["kind"] = "scoped_prefix"
+    res_scoped = run_api_assessment(
+        {"url": "https://staging.example.org/api/v1/items", "checks": ["openapi_inventory"]},
+        "## Разрешённые цели\n- https://staging.example.org/api/\n",
+    )
+    assert res_scoped["requests"] <= 4
+    assert any(c.endswith("/api/openapi.json") for c in calls)
+    assert any(f["rule"] == "api.openapi-exposed" for f in res_scoped["findings"])
+
+
+def test_wave4_ssrf_invalid_domain_distinguishes_scheme_validation_from_fetch(monkeypatch):
+    calls = []
+    mode = {"kind": "scheme_only"}
+
+    class _Client:
+        def open(self, request, timeout):
+            from urllib.parse import parse_qs, urlsplit
+            val = parse_qs(urlsplit(request.full_url).query).get("url", [""])[0]
+            calls.append(val)
+            if val.startswith("ftp://"):
+                return Response(status=400, body=b'{"error":"unsupported scheme"}')
+            if mode["kind"] == "dns_error_502" and ".invalid" in val:
+                return Response(status=502, body=b'{"error":"getaddrinfo ENOTFOUND"}')
+            # Scheme-only endpoint stores/validates URL format without making any outbound request
+            return Response(status=200, body=b'{"saved":true}')
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    res_scheme_only = run_api_assessment(
+        {"url": f"{URL}?url=https://staging.example.org/hook", "checks": ["ssrf_probe"]},
+        SCOPE,
+    )
+    assert len(calls) == 3
+    assert any(v.startswith("https://audit-") and ".invalid/ssrf-probe" in v for v in calls)
+    assert res_scheme_only["results"][0]["status"] == "clear"
+    assert res_scheme_only["findings"] == []
+
+    calls.clear()
+    mode["kind"] = "dns_error_502"
+    res_fetch = run_api_assessment(
+        {"url": f"{URL}?url=https://staging.example.org/hook", "checks": ["ssrf_probe"]},
+        SCOPE,
+    )
+    assert len(calls) == 3
+    assert res_fetch["findings"][0]["rule"] == "api.ssrf-surface"
+    assert res_fetch["results"][0]["diagnostics"]["baseline_vs_probe"]["baseline_status"] == 200
+
+
+def test_wave4_nosql_query_form_brackets_and_json_ne_null_gt_fallbacks(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    mode = {"kind": "query_eq_ne"}
+    seen_calls = []
+
+    class _Client:
+        def open(self, request, timeout):
+            seen_calls.append(request)
+            qs = parse_qs(urlsplit(request.full_url).query, keep_blank_values=True)
+            if mode["kind"] == "query_eq_ne":
+                if qs.get("role[$eq]") == ["user"] or qs.get("role") == ["user"]:
+                    return Response(status=200, body=b'{"items":[{"id":1,"role":"user"}]}')
+                if "role[$ne]" in qs:
+                    return Response(status=200, body=b'{"items":[{"id":2,"role":"admin"}]}')
+                return Response(status=400, body=b'{"error":"bad"}')
+            if mode["kind"] == "query_ne_fallback":
+                if qs.get("role") == ["user"]:
+                    return Response(status=200, body=b'{"items":[{"id":1,"role":"user"}]}')
+                if "role[$eq]" in qs:
+                    return Response(status=400, body=b'{"error":"eq disabled"}')
+                if "role[$ne]" in qs:
+                    val = qs["role[$ne]"][0]
+                    if val == "user":
+                        return Response(status=200, body=b'{"items":[{"id":2,"role":"admin"}]}')
+                    return Response(status=200, body=b'{"items":[{"id":1,"role":"user"},{"id":2,"role":"admin"}]}')
+                return Response(status=400, body=b"{}")
+            if mode["kind"] == "query_ignores":
+                return Response(status=200, body=b'{"items":[{"id":1,"role":"user"}]}')
+            if mode["kind"] == "form_bracket":
+                form = parse_qs((request.data or b"").decode("utf-8"), keep_blank_values=True)
+                if form.get("role") == ["user"] or form.get("role[$eq]") == ["user"]:
+                    return Response(status=200, body=b'{"user":"alice"}')
+                return Response(status=200, body=b'{"user":"admin"}')
+            payload = json.loads(request.data)
+            val = payload["filter"]["name"]
+            if mode["kind"] == "json_ne_null":
+                if val == "test":
+                    return Response(status=200, body=b'{"user":"alice"}')
+                if isinstance(val, dict) and "$eq" in val:
+                    return Response(status=400, body=b'{"error":"eq unsupported"}')
+                if val == {"$ne": None}:
+                    return Response(status=200, body=b'{"user":"alice"}')
+                if val == {"$ne": "test"}:
+                    return Response(status=200, body=b'{"user":"bob"}')
+                return Response(status=400, body=b"{}")
+            if mode["kind"] == "json_gt":
+                if val in ("test", {"$gt": ""}):
+                    return Response(status=200, body=b'{"user":"alice"}')
+                return Response(status=400, body=b'{"error":"operator rejected"}')
+            return Response(status=200, body=b'{"user":"alice"}')
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    # 1. Query GET role[$eq] vs role[$ne]
+    res_q = run_api_assessment(
+        {"url": f"{URL}?role=user", "parameter_location": "query", "parameter": "role", "checks": ["nosql_operator"]},
+        SCOPE,
+    )
+    assert res_q["requests"] == 3 and all(c.get_method() == "GET" for c in seen_calls)
+    assert res_q["findings"][0]["rule"] == "api.nosql-operator"
+
+    # 2. Query GET $eq rejected -> role[$ne]=nomatch vs role[$ne]=user negative control
+    seen_calls.clear()
+    mode["kind"] = "query_ne_fallback"
+    res_q_fb = run_api_assessment(
+        {"url": f"{URL}?role=user", "parameter_location": "query", "parameter": "role", "checks": ["nosql_operator"]},
+        SCOPE,
+    )
+    assert res_q_fb["requests"] == 4
+    assert res_q_fb["findings"][0]["rule"] == "api.nosql-operator"
+
+    # 3. Endpoint ignoring unknown query params -> no false positive
+    mode["kind"] = "query_ignores"
+    res_q_ign = run_api_assessment(
+        {"url": f"{URL}?role=user", "parameter_location": "query", "parameter": "role", "checks": ["nosql_operator"]},
+        SCOPE,
+    )
+    assert res_q_ign["findings"] == [] and res_q_ign["results"][0]["status"] == "clear"
+
+    # 4. Form POST bracket operator role[$eq] vs role[$ne]
+    mode["kind"] = "form_bracket"
+    res_form = run_api_assessment(
+        {
+            "url": URL,
+            "request_method": "POST",
+            "parameter_location": "form",
+            "parameter": "role",
+            "body": "role=user&x=1",
+            "checks": ["nosql_operator"],
+        },
+        MUTATION_SCOPE,
+    )
+    assert res_form["requests"] == 3 and res_form["findings"][0]["rule"] == "api.nosql-operator"
+
+    # 5. JSON $eq fails -> {"$ne": None} fallback confirmed by {"$ne": orig} control
+    mode["kind"] = "json_ne_null"
+    res_ne_null = run_api_assessment(
+        {"url": URL, "checks": ["nosql_operator"], "json_body": '{"filter":{"name":"test"}}', "field": "filter.name"},
+        MUTATION_SCOPE,
+    )
+    assert res_ne_null["requests"] == 4 and res_ne_null["findings"][0]["rule"] == "api.nosql-operator"
+
+    # 6. JSON $eq and $ne:null fail -> {"$gt": ""} fallback triggers within budget
+    mode["kind"] = "json_gt"
+    res_gt = run_api_assessment(
+        {"url": URL, "checks": ["nosql_operator"], "json_body": '{"filter":{"name":"test"}}', "field": "filter.name"},
+        MUTATION_SCOPE,
+    )
+    assert res_gt["requests"] == 4 and res_gt["findings"][0]["rule"] == "api.nosql-operator"
+
+
+def test_wave4_rate_limit_five_x_25_threshold_and_json_body_indicators(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    mode = {"kind": "unbounded_25"}
+
+    class _Client:
+        def open(self, request, timeout):
+            lim = parse_qs(urlsplit(request.full_url).query).get("limit", ["5"])[0]
+            if mode["kind"] == "unbounded_25":
+                n = 25 if lim == "10000" else 5
+                resp = Response(status=200, body=json.dumps({"items": [{"id": i} for i in range(n)]}).encode())
+                resp.headers["X-RateLimit-Limit"] = "100"
+                return resp
+            if mode["kind"] == "json_meta":
+                return Response(
+                    status=200,
+                    body=json.dumps({"items": [{"id": 1}], "meta": {"rate_limit": {"remaining": 90}}}).encode(),
+                )
+            return Response(status=200, body=json.dumps({"items": [], "retry_after": 0}).encode())
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+
+    res_25 = run_api_assessment({"url": f"{URL}?limit=5", "checks": ["rate_limit"]}, SCOPE)
+    assert res_25["findings"][0]["rule"] == "api.rate-limit-missing"
+    assert "limit=10000" in res_25["results"][0]["detail"]
+
+    mode["kind"] = "json_meta"
+    res_json_rl = run_api_assessment({"url": URL, "checks": ["rate_limit"]}, SCOPE)
+    assert res_json_rl["results"][0]["status"] == "clear"
+    assert res_json_rl["findings"] == []
+
+    mode["kind"] = "retry_after"
+    res_retry_json = run_api_assessment({"url": URL, "checks": ["rate_limit"]}, SCOPE)
+    assert res_retry_json["results"][0]["status"] == "clear"
+
+
+def test_wave4_openapi_yaml_block_scalar_indent_modifiers_and_folded_paragraphs():
+    from qwen_ui_server.openapi_assessment import _parse_yaml_subset, parse_openapi_spec
+    yaml_spec = (
+        "openapi: 3.0.3\n"
+        "info:\n"
+        "  title: BlockScalarAPI\n"
+        "  version: '1.0'\n"
+        "  description: |2\n"
+        "      indented line\n"
+        "    base line\n"
+        "  summary: >2-\n"
+        "    First paragraph\n"
+        "    continues cleanly.\n"
+        "\n"
+        "    Second paragraph\n"
+        "    stays separated.\n"
+        "paths:\n"
+        "  /orders:\n"
+        "    get:\n"
+        "      description: |-\n"
+        "        compact text\n"
+        "      responses:\n"
+        "        200:\n"
+        "          description: ok\n"
+    )
+    raw_doc = _parse_yaml_subset(yaml_spec)
+    assert raw_doc["info"]["description"] == "  indented line\nbase line\n"
+    assert raw_doc["info"]["summary"] == "First paragraph continues cleanly.\nSecond paragraph stays separated."
+    parsed = parse_openapi_spec(yaml_spec, base_url="https://staging.example.org")
+    assert parsed["title"] == "BlockScalarAPI"
+    assert parsed["endpoints"][0]["method"] == "GET"
+    assert parsed["endpoints"][0]["path"] == "/orders"
+    assert parsed["endpoints"][0]["summary"] == "compact text"
+
+
+def test_wave6_openapi31_types_const_examples_prefix_items_ref_merge_and_nested_req_fields():
+    from qwen_ui_server.openapi_assessment import parse_openapi_spec
+
+    spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "OAS 3.1 API", "version": "1.0.0"},
+        "servers": [{"url": "https://staging.example.org"}],
+        "components": {
+            "examples": {
+                "MediaSample": {
+                    "value": {
+                        "filter": {"name": "from-ref"},
+                        "meta": {"tags": ["a", "b"]},
+                    }
+                }
+            },
+            "pathItems": {
+                "SearchPath": {
+                    "post": {
+                        "parameters": [
+                            {
+                                "name": "page",
+                                "in": "query",
+                                "schema": {"type": ["integer", "null"]},
+                            },
+                            {
+                                "name": "payload",
+                                "in": "query",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {"k": {"const": "fixed"}},
+                                        }
+                                    }
+                                },
+                            },
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "examples": {
+                                        "first": {"$ref": "#/components/examples/MediaSample"}
+                                    },
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "filter": {
+                                                "type": ["object", "null"],
+                                                "properties": {
+                                                    "name": {"type": "string", "examples": ["alpha"]},
+                                                    "kind": {"const": "active"},
+                                                },
+                                            },
+                                            "meta": {
+                                                "type": "object",
+                                                "additionalProperties": {"type": "number"},
+                                            },
+                                            "coords": {
+                                                "type": "array",
+                                                "prefixItems": [{"type": "integer"}, {"type": "string"}],
+                                                "items": False,
+                                            },
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "tuple": {
+                                                    "type": "array",
+                                                    "prefixItems": [{"type": "integer"}],
+                                                }
+                                            },
+                                            "additionalProperties": False,
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        },
+        "paths": {
+            "/v2/search": {
+                "$ref": "#/components/pathItems/SearchPath",
+                "parameters": [
+                    {
+                        "name": "tenant",
+                        "in": "query",
+                        "required": True,
+                        "schema": {"type": ["string", "null"], "examples": ["acme"]},
+                    }
+                ],
+            }
+        },
+    }
+
+    parsed = parse_openapi_spec(json.dumps(spec))
+    assert len(parsed["endpoints"]) == 1
+    ep = parsed["endpoints"][0]
+    params = {p["name"]: p for p in ep["parameters"]}
+    # $ref pathItem merged with sibling path-level parameters + 3.1 nullable type array
+    assert {"tenant", "page", "payload"} <= set(params)
+    assert params["tenant"]["type"] == "string" and params["tenant"]["required"] is True
+    assert params["page"]["type"] == "integer"
+    assert params["payload"]["type"] == "object"
+
+    # Media $ref examples populated sample_body
+    body = json.loads(ep["sample_body"])
+    assert body == {"filter": {"name": "from-ref"}, "meta": {"tags": ["a", "b"]}}
+
+    # Nested request_fields preserved (filter.name, filter.kind, coords, etc.)
+    assert "filter.name" in ep["request_fields"]
+    assert "filter.kind" in ep["request_fields"]
+    assert "coords" in ep["request_fields"]
+    assert "meta" in ep["request_fields"]
+
+    # Schema sample exercises const, schema examples, prefixItems, additionalProperties dict
+    no_media_ex_spec = json.loads(json.dumps(spec))
+    del no_media_ex_spec["paths"]["/v2/search"]["parameters"]
+    no_media_ex_spec["components"]["pathItems"]["SearchPath"]["post"]["requestBody"]["content"]["application/json"].pop("examples")
+    parsed_schema = parse_openapi_spec(json.dumps(no_media_ex_spec))
+    sampled = json.loads(parsed_schema["endpoints"][0]["sample_body"])
+    assert sampled["filter"] == {"name": "alpha", "kind": "active"}
+    assert sampled["meta"] == {"key": 1.0}
+    assert sampled["coords"] == [1, "example"]
+
+
+def test_wave7_jwt_kid_jwk_nosql_regex_and_openapi_webhooks_branches_refs(monkeypatch):
+    """Covers JWT kid/jwk probes, NoSQL $regex fallback + control, OpenAPI 3.1 webhooks, discrete oneOf, and ref warnings."""
+    import hashlib
+    import hmac
+    from qwen_ui_server.openapi_assessment import compare_response_against_schema, parse_openapi_spec
+
+    mode = {"kind": "jwt_kid"}
+    seen_jwt_headers = []
+
+    class _Client:
+        def open(self, request, timeout):
+            if mode["kind"].startswith("jwt_"):
+                auth = request.headers.get("Authorization", "")
+                if not auth:
+                    return Response(status=401, body=b'{"error":"denied"}')
+                tok = auth.split(" ", 1)[1]
+                h_part, p_part, s_part = tok.split(".")
+                hdr = json.loads(base64.urlsafe_b64decode(h_part + "=" * (-len(h_part) % 4)))
+                seen_jwt_headers.append(hdr)
+                if hdr.get("alg") == "HS256" and "kid" not in hdr and "jwk" not in hdr:
+                    return Response(status=200, body=b'{"secret_profile":1}')
+                if mode["kind"] == "jwt_kid" and str(hdr.get("kid", "")).endswith("/dev/null"):
+                    expected = base64.urlsafe_b64encode(
+                        hmac.new(b"", f"{h_part}.{p_part}".encode("ascii"), hashlib.sha256).digest()
+                    ).rstrip(b"=").decode()
+                    if s_part == expected:
+                        return Response(status=200, body=b'{"secret_profile":1}')
+                if mode["kind"] == "jwt_jwk" and isinstance(hdr.get("jwk"), dict):
+                    jwk = hdr["jwk"]
+                    key = base64.urlsafe_b64decode(jwk["k"] + "=" * (-len(jwk["k"]) % 4))
+                    expected = base64.urlsafe_b64encode(
+                        hmac.new(key, f"{h_part}.{p_part}".encode("ascii"), hashlib.sha256).digest()
+                    ).rstrip(b"=").decode()
+                    if s_part == expected:
+                        return Response(status=200, body=b'{"secret_profile":1}')
+                return Response(status=401, body=b'{"error":"invalid sig"}')
+
+            # NoSQL $regex fallback + param-ignoring FP control
+            payload = json.loads(request.data)
+            val = payload.get("filter", {}).get("name")
+            if mode["kind"] == "nosql_regex":
+                if val == "test" or val == {"$regex": ".*"}:
+                    return Response(status=200, body=b'{"items":[{"id":1,"name":"test"}]}')
+                return Response(status=200, body=b'{"items":[]}')
+            return Response(status=200, body=b'{"items":[{"id":1,"name":"test"}]}')
+
+    @contextmanager
+    def opener():
+        yield _Client()
+
+    monkeypatch.setattr(api_assessment, "_opener", opener)
+    tok = jwt_token()
+
+    res_kid = run_api_assessment(
+        {"url": URL, "checks": ["jwt_none"], "authorization": f"Bearer {tok}"},
+        SCOPE,
+    )
+    assert res_kid["requests"] == 6
+    assert res_kid["findings"][0]["rule"] == "api.jwt-none"
+    assert "kid-traversal" in res_kid["findings"][0]["evidence"]
+
+    seen_jwt_headers.clear()
+    mode["kind"] = "jwt_jwk"
+    res_jwk = run_api_assessment(
+        {"url": URL, "checks": ["jwt_none"], "authorization": f"Bearer {tok}"},
+        SCOPE,
+    )
+    assert res_jwk["requests"] == 7
+    assert res_jwk["findings"][0]["rule"] == "api.jwt-none"
+    assert "jwk-header" in res_jwk["findings"][0]["evidence"]
+
+    mode["kind"] = "nosql_regex"
+    res_rx = run_api_assessment(
+        {"url": URL, "checks": ["nosql_operator"], "json_body": '{"filter":{"name":"test"}}', "field": "filter.name"},
+        MUTATION_SCOPE,
+    )
+    assert res_rx["findings"][0]["rule"] == "api.nosql-operator"
+    assert "$regex" in res_rx["findings"][0]["evidence"]
+
+    mode["kind"] = "nosql_ignores"
+    res_ign = run_api_assessment(
+        {"url": URL, "checks": ["nosql_operator"], "json_body": '{"filter":{"name":"test"}}', "field": "filter.name"},
+        MUTATION_SCOPE,
+    )
+    assert res_ign["findings"] == []
+
+    # OpenAPI 3.1 webhooks + discrete oneOf branch matching + external/broken $ref warnings
+    spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Hooks & OneOf", "version": "1.0.0"},
+        "servers": [{"url": "https://staging.example.org"}],
+        "paths": {
+            "/items": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "properties": {"ok": {"type": "boolean"}},
+                                        "oneOf": [
+                                            {"type": "object", "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}},
+                                            {"type": "object", "properties": {"items": {"type": "array"}}},
+                                        ],
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+            "/ext": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "ext",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "./shared.yaml#/components/schemas/Item"}
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        },
+        "webhooks": {
+            "orderCreated": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {"order_id": {"type": "string"}},
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "ack"}},
+                }
+            }
+        },
+    }
+    parsed = parse_openapi_spec(json.dumps(spec))
+    assert any("Внешняя ссылка $ref" in w for w in parsed["warnings"])
+    eps_by_path = {ep["path"]: ep for ep in parsed["endpoints"]}
+    assert "/webhooks/orderCreated" in eps_by_path
+    assert eps_by_path["/webhooks/orderCreated"]["webhook"] is True
+    assert eps_by_path["/webhooks/orderCreated"]["request_fields"] == ["order_id"]
+
+    # Discrete oneOf comparison: branch 1 exact match -> clear; mixing branch 1 + branch 2 field catches leak!
+    items_op = eps_by_path["/items"]
+    assert compare_response_against_schema(items_op, {"ok": True, "id": 1, "name": "ok"}, status_code=200) == {
+        "documented": True,
+        "undocumented_fields": [],
+    }
+    mixed_diff = compare_response_against_schema(items_op, {"ok": True, "id": 1, "name": "ok", "items": ["leak"]}, status_code=200)
+    assert mixed_diff == {"documented": True, "undocumented_fields": ["items"]}
 
 
 

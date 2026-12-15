@@ -655,3 +655,222 @@ def test_sqlite_usage_cache_hit_and_invalidation(tmp_path, monkeypatch):
     ctrl._history.clear_history()
     prior6, _ = ctrl._history.usage(ctrl._active_session_id)
     assert prior6 == []
+
+
+def test_sqlite_wal_normal_sync_corrupt_json_import_and_vacuum_resilience(tmp_path, monkeypatch):
+    """SQLiteHistory uses WAL/NORMAL sync, skips corrupt JSON imports, and handles VACUUM failure."""
+    import sqlite3
+    from contextlib import contextmanager
+    from qwen_ui_server.chat_history import HistoryError
+    from qwen_ui_server.sqlite_history import SQLiteHistory
+
+    db_path = tmp_path / "ui_state.sqlite3"
+    json_path = tmp_path / "ui_state.json"
+    json_path.write_text("{corrupt json state", encoding="utf-8")
+    sess_dir = tmp_path / "sessions"
+    sess_dir.mkdir(parents=True)
+    (sess_dir / "bad_sess_01.json").write_text("{corrupt session", encoding="utf-8")
+
+    ctrl = AppController(base_dir=tmp_path, state_file=db_path)
+    try:
+        assert isinstance(ctrl._history, SQLiteHistory)
+        assert any("ui_state.json" in w for w in ctrl._history.init_warnings)
+        with sqlite3.connect(db_path) as raw_db:
+            jm = raw_db.execute("PRAGMA journal_mode").fetchone()[0]
+            assert str(jm).lower() == "wal"
+        with ctrl._history._connection(write=False) as conn:
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+
+        ctrl._history.put(
+            {"id": "vac_sess_01", "messages": [{"role": "user", "content": "Hello"}]},
+            (),
+        )
+        orig_conn = ctrl._history._connection
+
+        @contextmanager
+        def fail_on_vacuum(*, write: bool = False):
+            with orig_conn(write=write) as db:
+                if not write:
+                    class _ProxyConn:
+                        def __getattr__(self, item):
+                            return getattr(db, item)
+
+                        def execute(self, sql, *args, **kwargs):
+                            if "VACUUM" in str(sql).upper():
+                                raise HistoryError("Simulated VACUUM disk full")
+                            return db.execute(sql, *args, **kwargs)
+
+                    yield _ProxyConn()
+                else:
+                    yield db
+
+        monkeypatch.setattr(ctrl._history, "_connection", fail_on_vacuum)
+        st, res = ctrl.chat_settings.clear_chat_history(True)
+        assert st == 200
+        assert "warning" in res
+        assert ctrl.list_sessions()["sessions"] == []
+    finally:
+        ctrl.shutdown()
+
+
+def test_sqlite_fts5_search_tool_outputs_metadata_migration_and_fallback(tmp_path):
+    """SQLite FTS5 schema v2 migrates v1 rows, indexes title/folder/tags/messages/tool outputs, and falls back safely."""
+    import json
+    import sqlite3
+    from qwen_ui_server.sqlite_history import SQLiteHistory
+
+    db_path = tmp_path / "ui_state.sqlite3"
+    # Build a legacy user_version=1 SQLite database without sessions_fts
+    legacy_payload_a = json.dumps({
+        "version": 1,
+        "id": "legacy_sess_a",
+        "title": "Recon Alpha",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "flags": {},
+        "messages": [
+            {"id": "u1", "role": "user", "content": "Inspect staging header"},
+            {"id": "a1", "role": "assistant", "content": "Checking endpoint."},
+            {"id": "t1", "role": "tool", "name": "run_shell", "content": "FOUND_NEEDLE_IN_TOOL_OUT_77"},
+        ],
+        "llm_history": [],
+        "session_state": {},
+        "history_bytes": 0,
+        "history_limit": 0,
+        "logs": [],
+    })
+    legacy_summary_a = json.dumps({
+        "id": "legacy_sess_a",
+        "title": "Recon Alpha",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "message_count": 2,
+        "user_message_count": 1,
+        "provider": "aimlapi",
+        "model": "",
+        "preview": "Inspect staging header",
+    })
+    with sqlite3.connect(db_path) as raw:
+        raw.execute("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        raw.execute("CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        raw.execute("CREATE TABLE ui_state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL)")
+        raw.execute(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY,updated TEXT NOT NULL,summary TEXT NOT NULL,"
+            "pinned INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0,"
+            "folder TEXT NOT NULL DEFAULT '',tags TEXT NOT NULL DEFAULT '',usage TEXT NOT NULL DEFAULT '{}')"
+        )
+        raw.execute(
+            "CREATE TABLE bodies(id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,"
+            "payload TEXT NOT NULL,search_text TEXT NOT NULL DEFAULT '')"
+        )
+        raw.execute(
+            "INSERT INTO sessions(id,updated,summary,folder,tags) VALUES (?,?,?,?,?)",
+            ("legacy_sess_a", "2026-01-02T00:00:00Z", legacy_summary_a, "AuditFolder", "critical,idor"),
+        )
+        raw.execute(
+            "INSERT INTO bodies(id,payload,search_text) VALUES (?,?,?)",
+            ("legacy_sess_a", legacy_payload_a, "recon alpha inspect staging header"),
+        )
+        raw.execute("PRAGMA application_id=0x5157454E")
+        raw.execute("PRAGMA user_version=1")
+        raw.commit()
+
+    ctrl = AppController(base_dir=tmp_path, state_file=db_path)
+    try:
+        assert isinstance(ctrl._history, SQLiteHistory)
+        assert ctrl._history._fts_mode in ("trigram", "unicode61")
+        with ctrl._history._connection(write=False) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            fts_count = db.execute("SELECT COUNT(*) FROM sessions_fts").fetchone()[0]
+            assert fts_count == 1
+
+        # Searches across title, folder, tags, messages, AND tool output via FTS5 backfill
+        for query_str in ("Recon Alpha", "AuditFolder", "idor", "staging header", "TOOL_OUT_77"):
+            st, res = ctrl.chat_settings.search_sessions(query_str, include_snippets=True)
+            assert st == 200
+            assert "legacy_sess_a" in res["ids"], f"Missing match for {query_str!r}"
+            assert res["snippets"].get("legacy_sess_a"), f"Missing snippet for {query_str!r}"
+
+        # Reorganizing folder/tags updates FTS5 index immediately
+        st_org, _ = ctrl.chat_settings.organize_session(
+            {"id": "legacy_sess_a", "folder": "RenamedFolder", "tags": "resolved,xss"}
+        )
+        assert st_org == 200
+        assert "legacy_sess_a" in ctrl._history.search("RenamedFolder")
+        assert "legacy_sess_a" in ctrl._history.search("xss")
+        assert "legacy_sess_a" not in ctrl._history.search("AuditFolder")
+        assert "legacy_sess_a" not in ctrl._history.search("idor")
+
+        # Non-FTS fallback search still finds tool outputs and metadata cleanly
+        saved_mode = ctrl._history._fts_mode
+        try:
+            ctrl._history._fts_mode = "none"
+            ids_fb, snips_fb = ctrl._history.search_with_snippets("TOOL_OUT_77")
+            assert ids_fb == ["legacy_sess_a"]
+            assert "TOOL_OUT_77" in snips_fb["legacy_sess_a"]
+        finally:
+            ctrl._history._fts_mode = saved_mode
+
+        # Deleting / clearing history removes FTS5 entries
+        assert ctrl._history.delete("legacy_sess_a") is True
+        with ctrl._history._connection(write=False) as db:
+            assert db.execute("SELECT COUNT(*) FROM sessions_fts").fetchone()[0] == 0
+    finally:
+        ctrl.shutdown()
+
+
+def test_wave8_sqlite_hot_backup_and_controller_export_cleanup(tmp_path):
+    """SQLiteHistory.backup_to creates consistent 0o600 backups and AppController.export_sqlite_backup cleans temp files."""
+    import sqlite3
+    import stat
+    from qwen_ui_server.sqlite_history import HistoryError, SQLiteHistory
+
+    # Non-SQLite backend returns 409 cleanly
+    json_ctrl = AppController(base_dir=tmp_path / "json_mode", state_file=tmp_path / "json_mode" / "ui_state.json")
+    try:
+        st_json, raw_json, err_json = json_ctrl.export_sqlite_backup()
+        assert st_json == 409 and raw_json is None and "SQLite" in err_json
+    finally:
+        json_ctrl.shutdown()
+
+    db_dir = tmp_path / "sqlite_mode"
+    db_path = db_dir / "ui_state.sqlite3"
+    ctrl = AppController(base_dir=db_dir, state_file=db_path)
+    try:
+        assert ctrl.is_sqlite_history() is True
+        ctrl._messages = [{"id": "m-1", "role": "user", "content": "hot backup message", "ts": "2026-12-14T19:50:00"}]
+        ctrl._dirty = True
+        assert ctrl.save_current_session("Backup Check")[0] == 200
+        sid = ctrl._active_session_id
+
+        direct_dest = tmp_path / "direct" / "hot.sqlite3"
+        out_path = ctrl._history.backup_to(direct_dest)
+        assert out_path == direct_dest
+        assert (stat.S_IMODE(direct_dest.stat().st_mode) & 0o077) == 0
+        with sqlite3.connect(direct_dest) as check_db:
+            assert check_db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            row = check_db.execute("SELECT payload FROM bodies WHERE id=?", (sid,)).fetchone()
+            assert row is not None and "hot backup message" in row[0]
+
+        sym_dest = tmp_path / "link.sqlite3"
+        sym_dest.symlink_to(direct_dest)
+        with pytest.raises(HistoryError, match="символической ссылке"):
+            ctrl._history.backup_to(sym_dest)
+
+        # Controller export_sqlite_backup flushes & returns clean snapshot bytes without leaving temp dirs
+        ctrl._messages.append({"id": "m-2", "role": "assistant", "content": "flushed before backup", "ts": "2026-12-14T19:51:00"})
+        ctrl._dirty = True
+        st_exp, raw_bytes, err_exp = ctrl.export_sqlite_backup()
+        assert st_exp == 200 and err_exp == ""
+        assert raw_bytes is not None and raw_bytes.startswith(b"SQLite format 3\x00")
+        verify_path = tmp_path / "verify_export.sqlite3"
+        verify_path.write_bytes(raw_bytes)
+        with sqlite3.connect(verify_path) as exp_db:
+            row2 = exp_db.execute("SELECT payload FROM bodies WHERE id=?", (sid,)).fetchone()
+            assert row2 is not None and "flushed before backup" in row2[0]
+        assert isinstance(ctrl._history, SQLiteHistory)
+    finally:
+        ctrl.shutdown()
+
+    st_down, raw_down, _ = ctrl.export_sqlite_backup()
+    assert st_down == 503 and raw_down is None

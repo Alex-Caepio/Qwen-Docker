@@ -1,8 +1,10 @@
 import { $ } from "./dom.js";
+import { renderMarkdown } from "./markdown.js";
 import { store } from "./state.js";
 import { apiPost } from "./transport.js";
+import { handleBranchSession } from "./session_actions.js";
 import { bindDialogBackdropClose } from "./utils.js";
-import { openMobileSidebar } from "./modals.js";
+import { openMobileSidebar, syncBackgroundInertness } from "./modals.js";
 
 const labels = {
   "commands-title": ["Команды чата", "Chat commands"],
@@ -22,14 +24,25 @@ const labels = {
     "Select two existing replies. This does not send new requests to models.",
   ],
   "export-heading": ["Проверить перед скачиванием", "Review before downloading"],
+  "export-log-label-text": ["Добавить журнал событий в JSON", "Include event log in JSON"],
+  "export-note": [
+    "Проверьте сообщения и вложенные данные перед передачей файла другим людям.",
+    "Review messages and embedded details before sharing this file.",
+  ],
   "export-close": ["Отмена", "Cancel"],
   "export-confirm": ["Скачать", "Download"],
+  "commands-shortcuts-title": ["Горячие клавиши", "Keyboard shortcuts"],
+  "shortcut-commands": ["Команды (открыть/закрыть)", "Toggle commands"],
+  "shortcut-send": ["Отправить запрос", "Send prompt"],
+  "shortcut-newline": ["Перенос строки", "New line"],
+  "shortcut-approve": ["Разрешить / отклонить инструмент", "Approve / deny tool"],
+  "shortcut-browser-blur": ["Вернуть фокус из браузера", "Release browser focus"],
 };
 
 export function plainTurns(messages, role) {
   const turns = [];
-  for (const [index, msg] of messages.entries()) {
-    if (role === "user" && msg.attachment_turn) break;
+  for (const [index, msg] of (Array.isArray(messages) ? messages : []).entries()) {
+    if (!msg || msg.attachment_turn) break;
     if (!["user", "assistant"].includes(msg.role) || msg.tool_calls?.length || msg.streaming) break;
     if (msg.role === role && msg.content) turns.push({ index, text: String(msg.content), id: msg.id });
   }
@@ -105,13 +118,56 @@ export function bindCommands(openHistory, refreshHistory) {
   let revision = 0;
   let source = "";
   let turns = [];
+  const compareTexts = { a: "", b: "" };
   const exportCache = new Map();
   const copyTurn = $("copy-turn");
   const edit = $("copy-text");
   const sides = ["a", "b"];
+  function renderCompareDiff() {
+    const diffBox = $("compare-diff-summary");
+    if (!diffBox) return;
+    if (!compareTexts.a || !compareTexts.b) {
+      diffBox.hidden = true;
+      diffBox.replaceChildren();
+      return;
+    }
+    const linesA = compareTexts.a.split("\n");
+    const linesB = compareTexts.b.split("\n");
+    const setA = new Set(linesA);
+    const setB = new Set(linesB);
+    const removed = linesA.filter((l) => l.trim() && !setB.has(l));
+    const added = linesB.filter((l) => l.trim() && !setA.has(l));
+    const sameCount = linesA.filter((l) => setB.has(l)).length;
+    const summaryLine = document.createElement("div");
+    summaryLine.className = "compare-diff-meta mono";
+    summaryLine.textContent = text(
+      `Сравнение строк: общих ${sameCount} • − ${removed.length} (A) • + ${added.length} (B)`,
+      `Line diff: ${sameCount} shared • − ${removed.length} (A) • + ${added.length} (B)`
+    );
+    const nodes = [summaryLine];
+    const diffLines = [
+      ...removed.slice(0, 6).map((l) => ({ cls: "compare-diff-del", prefix: "− ", text: l })),
+      ...added.slice(0, 6).map((l) => ({ cls: "compare-diff-add", prefix: "+ ", text: l })),
+    ];
+    if (diffLines.length) {
+      const pre = document.createElement("div");
+      pre.className = "compare-diff-lines mono";
+      for (const item of diffLines) {
+        const lineEl = document.createElement("div");
+        lineEl.className = item.cls;
+        lineEl.textContent = `${item.prefix}${item.text}`;
+        pre.appendChild(lineEl);
+      }
+      nodes.push(pre);
+    }
+    diffBox.replaceChildren(...nodes);
+    diffBox.hidden = false;
+  }
   function reset() {
     revision++;
     turns = [];
+    compareTexts.a = "";
+    compareTexts.b = "";
     status.textContent = "";
     $("chat-copy").hidden = $("chat-compare").hidden = true;
     edit.value = "";
@@ -120,18 +176,25 @@ export function bindCommands(openHistory, refreshHistory) {
       $("compare-session-" + side).replaceChildren();
       $("compare-turn-" + side).replaceChildren();
       $("compare-turn-" + side).onchange = null;
-      $("compare-answer-" + side).textContent = "";
+      $("compare-answer-" + side).replaceChildren();
+    }
+    const diffBox = $("compare-diff-summary");
+    if (diffBox) {
+      diffBox.hidden = true;
+      diffBox.replaceChildren();
     }
   }
   dialog.addEventListener("close", () => {
     exportCache.clear();
     reset();
+    syncBackgroundInertness();
   });
   $("open-commands").addEventListener("click", () => {
     exportCache.clear();
     $("command-copy").disabled = store.state.session.history_backend !== "sqlite";
     $("command-compare").disabled = !store.state.sessions.length;
     dialog.showModal();
+    syncBackgroundInertness();
     const seq = revision;
     refreshHistory().then(() => {
       if (seq === revision) $("command-compare").disabled = !store.state.sessions.length;
@@ -139,8 +202,9 @@ export function bindCommands(openHistory, refreshHistory) {
   });
   $("commands-close").addEventListener("click", () => dialog.close());
   $("command-history").addEventListener("click", () => {
+    const returnFocusEl = $("open-commands");
     dialog.close();
-    openHistory();
+    openHistory({ returnFocusTo: returnFocusEl });
   });
   $("command-cost").addEventListener("click", () => {
     dialog.close();
@@ -171,12 +235,17 @@ export function bindCommands(openHistory, refreshHistory) {
     const seq = revision;
     $("copy-submit").disabled = true;
     try {
-      await apiPost("/api/sessions/branch", {
-        id: source, message_id: turn.id, index: turn.index, text: edit.value,
+      await handleBranchSession({
+        id: source,
+        messageId: turn.id,
+        index: turn.index,
+        text: edit.value,
       });
+      await Promise.resolve(refreshHistory?.()).catch(() => {});
       if (revision !== seq) return;
       exportCache.clear();
       reset();
+      $("command-compare").disabled = !store.state.sessions.length;
       status.textContent = text("Копия сохранена в истории.", "Copy saved to history.");
     } catch (error) {
       if (seq === revision) status.textContent = error.message;
@@ -192,12 +261,19 @@ export function bindCommands(openHistory, refreshHistory) {
     if (seq !== revision || sessions.value !== id) return;
     const list = compareTurns(data?.messages, "assistant");
     if (!list.length) {
+      compareTexts[side] = "";
       answer.textContent = text("Нет текстовых ответов.", "No plain text replies.");
+      renderCompareDiff();
       return;
     }
     options(replies, list.map((item, i) => [i, item.text.slice(0, 80)]));
     replies.value = String(list.length - 1);
-    replies.onchange = () => { answer.textContent = list[Number(replies.value)].text; };
+    replies.onchange = () => {
+      const replyText = list[Number(replies.value)].text;
+      compareTexts[side] = replyText;
+      answer.replaceChildren(renderMarkdown(replyText));
+      renderCompareDiff();
+    };
     replies.onchange();
   }
 
@@ -207,6 +283,8 @@ export function bindCommands(openHistory, refreshHistory) {
     const answer = $("compare-answer-" + side);
     const id = sessions.value;
     const seq = revision;
+    compareTexts[side] = "";
+    renderCompareDiff();
     answer.textContent = "…";
     replies.onchange = null;
     replies.replaceChildren();

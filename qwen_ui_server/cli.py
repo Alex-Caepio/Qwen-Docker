@@ -254,9 +254,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         for w in x11_warns:
             print(f"Предупреждение: {w}", file=sys.stderr)
-        if not xauth_path:
+        if args.security == "seccomp" and not xauth_path:
             print(
-                "Предупреждение: --login без QWEN_XAUTH/DISPLAY запустит браузер в headless-режиме.",
+                "Предупреждение: --login в режиме seccomp без QWEN_XAUTH/DISPLAY запускает браузер в headless-режиме (встроенный VNC отключён).",
+                file=sys.stderr,
+            )
+        elif not xauth_path:
+            print(
+                "Информация: --login использует встроенный VNC-браузер в веб-интерфейсе (QWEN_XAUTH/DISPLAY не требуются).",
                 file=sys.stderr,
             )
 
@@ -310,6 +315,9 @@ def main(argv: list[str] | None = None) -> int:
     def _on_signal(signum, _frame) -> None:
         if not shutdown_requested.is_set():
             shutdown_requested.set()
+            drain_begin = getattr(httpd, "begin_drain", None)
+            if callable(drain_begin):
+                drain_begin()
             threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _on_signal)
@@ -318,7 +326,13 @@ def main(argv: list[str] | None = None) -> int:
     url = f"http://127.0.0.1:{controller.port}/?token={controller.token}"
     print(f"Qwen Web UI: {url}", flush=True)
 
-    threading.Thread(target=controller.refresh_health, daemon=True).start()
+    def _startup_refresh() -> None:
+        shut_fn = getattr(controller, "is_shutting_down", None)
+        if shut_fn() if callable(shut_fn) else controller._shutdown_event.is_set():
+            return
+        controller.refresh_health()
+
+    threading.Thread(target=_startup_refresh, daemon=True).start()
     if not args.no_start:
         ok, err = controller.start_session(
             controller.get_state()["session"]["flags"],
@@ -336,6 +350,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        drain_begin = getattr(httpd, "begin_drain", None)
+        if callable(drain_begin):
+            drain_begin()
         controller.shutdown()
+        drain_wait = getattr(httpd, "drain_connections", None)
+        if callable(drain_wait):
+            drain_wait(timeout=2.0)
         httpd.server_close()
     return 0

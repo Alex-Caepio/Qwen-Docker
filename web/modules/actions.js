@@ -1,6 +1,6 @@
 import { bindCommands } from "./chat_commands.js";
 import { bindAttachments } from "./attachments.js";
-import { bindChatData, previewExport } from "./chat_data.js";
+import { bindChatData } from "./chat_data.js";
 import {
   APPROVAL_SHORTCUT_DEBOUNCE_MS,
   LLM_PROVIDER_META,
@@ -21,12 +21,14 @@ import {
 } from "./flags.js";
 import {
   copyText,
+  formatTimestamp,
   isBrowserViewportTarget,
   isEditableTarget,
+  openConfirmDialog,
   showToast,
   toggleTheme,
 } from "./utils.js";
-import { normalizeSessionsList, store, updateActiveSessionId } from "./state.js";
+import { store } from "./state.js";
 import {
   apiGet,
   apiPost,
@@ -39,25 +41,46 @@ import {
   scrollChatToBottom,
   updateJumpToBottomVisibility,
 } from "./messages.js";
+import { renderSessionsModal } from "./sessions.js";
 import {
-  buildExportFilename,
-  downloadTextFile,
-  isSessionTurnBusy,
-  registerSessionCallbacks,
-  renderSessionsModal,
-} from "./sessions.js";
+  bindSessionActionEvents,
+  handleBranchSession,
+  handleChatExport,
+  handleDeleteSession,
+  handleExportSession,
+  handleLoadSession,
+  handleOpenSessionsModal,
+  handleRefreshSessions,
+  handleRenameSession,
+  handleSaveCurrentSession,
+} from "./session_actions.js";
 import {
   bindModalBackdropGuards,
   closeMobileSidebar,
   closeModal,
   hasOpenModal,
+  isMobileBrowserOverlayOpen,
   isMobileSidebarOpen,
   openMobileSidebar,
   openModal,
   openScopeModal,
+  requestCloseModal,
   syncScopeOriginalContent,
   updateScopeStats,
 } from "./modals.js";
+
+export {
+  handleBranchSession,
+  handleChatExport,
+  handleDeleteSession,
+  handleExportSession,
+  handleLoadSession,
+  handleOpenSessionsModal,
+  handleRefreshSessions,
+  handleRenameSession,
+  handleSaveCurrentSession,
+};
+import { closeBrowserPane, closeBrowserPastePopover } from "./browser_pane.js";
 import {
   renderApprovalDock,
   renderBypassControls,
@@ -324,12 +347,11 @@ export async function handleSessionStart() {
     isCustomUrl = info.isCustomUrl;
     customCacheKey = info.cacheKey;
     if (info.isCustomUrl && !info.isConfirmed) {
-      const ok =
-        typeof window !== "undefined" && typeof window.confirm === "function"
-          ? window.confirm(
-              `Подтвердить отправку запросов и API-ключа на пользовательский Base URL?\n\n${submitted.base_url}`
-            )
-          : true;
+      const ok = await openConfirmDialog({
+        title: "Пользовательский Base URL",
+        message: `Подтвердить отправку запросов и API-ключа на пользовательский Base URL?\n\n${submitted.base_url}`,
+        confirmLabel: "Отправить и запустить",
+      });
       if (!ok) return;
     }
     requestPayload.confirm_base_url = true;
@@ -391,316 +413,6 @@ export async function handleNewChat() {
     renderSessionAndBudget();
     renderComposer();
   }
-}
-
-function setHistoryPage(index) {
-  store.sessionsPage = index;
-  if (els.sessionsBody) els.sessionsBody.scrollTop = 0;
-  renderSessionsModal({ force: true });
-}
-
-async function runSessionSearch(query, { resetPage = true } = {}) {
-  const reqSeq = ++store.sessionsSearchSeq;
-  const trimmed = String(query || "").trim();
-  if (!trimmed || store.state.session.history_backend !== "sqlite") {
-    store.sessionsSearching = false;
-    return;
-  }
-  store.sessionsSearching = true;
-  if (els.sessionsModal && !els.sessionsModal.hidden) {
-    renderSessionsModal({ force: true });
-  }
-  try {
-    const data = await apiPost("/api/sessions/search", { query, include_snippets: true });
-    if (reqSeq !== store.sessionsSearchSeq || store.sessionsSearchQuery !== query) return;
-    store.sessionsMatches = new Set(Array.isArray(data?.ids) ? data.ids : []);
-    const rawSnippets = data?.snippets && typeof data.snippets === "object" ? data.snippets : {};
-    store.sessionsSnippets = new Map(
-      Object.entries(rawSnippets).map(([k, v]) => [String(k), String(v || "")])
-    );
-  } catch (error) {
-    if (reqSeq === store.sessionsSearchSeq && store.sessionsSearchQuery === query) {
-      showToast(error.message, "error");
-    }
-  } finally {
-    if (reqSeq === store.sessionsSearchSeq) {
-      store.sessionsSearching = false;
-      if (els.sessionsModal && !els.sessionsModal.hidden) {
-        if (resetPage) setHistoryPage(0);
-        else renderSessionsModal({ force: true });
-      }
-    }
-  }
-}
-
-export async function handleRefreshSessions({ quiet = true } = {}) {
-  const reqSeq = ++store.sessionsFetchSeq;
-  try {
-    const data = await apiGet("/api/sessions");
-    if (reqSeq !== store.sessionsFetchSeq) return false;
-    if (data && typeof data === "object") {
-      if (Array.isArray(data.sessions)) {
-        store.state.sessions = normalizeSessionsList(data.sessions);
-      }
-      if (typeof data.active_session_id === "string") {
-        updateActiveSessionId(data.active_session_id);
-      }
-      if (typeof data.active_session_title === "string") {
-        store.state.session.active_session_title = data.active_session_title;
-      }
-      if (typeof data.persistence_enabled === "boolean") {
-        store.sessionsPersistenceEnabled = data.persistence_enabled;
-      }
-      renderSessionAndBudget();
-      if (els.sessionsModal && !els.sessionsModal.hidden) {
-        renderSessionsModal({ force: true });
-      }
-      if (
-        String(store.sessionsSearchQuery || "").trim() &&
-        store.state.session.history_backend === "sqlite"
-      ) {
-        await runSessionSearch(store.sessionsSearchQuery, { resetPage: false });
-      }
-    }
-    return true;
-  } catch (err) {
-    if (reqSeq !== store.sessionsFetchSeq) return false;
-    if (!quiet) {
-      showToast(`Не удалось загрузить историю сессий: ${err.message}`, "error");
-    }
-    return false;
-  }
-}
-
-export async function handleOpenSessionsModal() {
-  openModal(els.sessionsModal);
-  if (store.initialStateLoaded && !store.authFailed) {
-    await handleRefreshSessions({ quiet: true });
-  }
-}
-
-export async function handleSaveCurrentSession(title = undefined) {
-  if (store.inFlight.sessionSave) return false;
-  if (!store.state.messages?.length && store.state.session.save_status !== "error") {
-    showToast("Нет сообщений для сохранения.", "amber");
-    return false;
-  }
-
-  store.inFlight.sessionSave = true;
-  renderSessionAndBudget();
-  try {
-    const payload =
-      typeof title === "string" && title.trim() ? { title: title.trim() } : {};
-    const data = await apiPost("/api/sessions/save", payload);
-    if (data?.persisted === false) {
-      showToast("История отключена. Диалог доступен только в памяти.", "amber");
-      return false;
-    }
-    const savedTitle = String(
-      data?.session?.title || store.state.session?.active_session_title || ""
-    ).trim();
-    showToast(
-      savedTitle ? `Сессия сохранена: «${savedTitle}»` : "Сессия сохранена.",
-      "ok"
-    );
-    return true;
-  } catch (err) {
-    showToast(`Не удалось сохранить сессию: ${err.message}`, "error");
-    return false;
-  } finally {
-    store.inFlight.sessionSave = false;
-    renderSessionAndBudget();
-  }
-}
-
-export async function handleLoadSession(sessionId) {
-  if (store.inFlight.sessionLoad) return false;
-  const id = String(sessionId || "").trim();
-  if (!id) return false;
-  if (isSessionTurnBusy(store.state)) {
-    showToast(
-      "Дождитесь завершения текущего хода или подтверждения инструмента.",
-      "amber"
-    );
-    return false;
-  }
-
-  store.inFlight.sessionLoad = true;
-  if (els.sessionsModal && !els.sessionsModal.hidden) {
-    renderSessionsModal();
-  }
-  try {
-    const data = await apiPost("/api/sessions/load", { id });
-    store.sessionsRenamingId = "";
-    store.sessionsOrganizingId = "";
-    store.messagesVisibleLimit = 100;
-    store.toolOpenState.clear();
-    store.thinkingOpenState.clear();
-    closeModal(els.sessionsModal);
-    closeMobileSidebar({ restoreFocus: false });
-    renderFlags();
-    renderMessages();
-    scrollChatToBottom();
-    const loadedTitle = String(
-      store.state.session?.active_session_title || ""
-    ).trim();
-    if (data?.synced_live) {
-      showToast(
-        loadedTitle
-          ? `Сессия «${loadedTitle}» загружена в контейнер.`
-          : "Сессия загружена в контейнер.",
-        "ok"
-      );
-    } else {
-      showToast(
-        loadedTitle
-          ? `Сессия «${loadedTitle}» восстановлена.`
-          : "Сессия восстановлена.",
-        "ok"
-      );
-    }
-    return true;
-  } catch (err) {
-    showToast(`Не удалось загрузить сессию: ${err.message}`, "error");
-    return false;
-  } finally {
-    store.inFlight.sessionLoad = false;
-    renderSessionAndBudget();
-    renderComposer();
-  }
-}
-
-export async function handleRenameSession(sessionId, rawTitle) {
-  if (store.inFlight.sessionRename) return false;
-  const id = String(sessionId || "").trim();
-  const title = String(rawTitle || "").trim();
-  if (!id) return false;
-  if (!title) {
-    showToast("Введите непустое название сессии.", "amber");
-    return false;
-  }
-  if (title.length > 120) {
-    showToast("Название сессии не должно превышать 120 символов.", "amber");
-    return false;
-  }
-
-  const wasRenaming = store.sessionsRenamingId === id;
-  let renamedOk = false;
-  store.inFlight.sessionRename = true;
-  if (els.sessionsModal && !els.sessionsModal.hidden) {
-    renderSessionsModal();
-  }
-  try {
-    await apiPost("/api/sessions/rename", { id, title });
-    renamedOk = true;
-    store.sessionsRenamingId = "";
-    showToast(`Сессия переименована: «${title}»`, "ok");
-    return true;
-  } catch (err) {
-    showToast(`Не удалось переименовать сессию: ${err.message}`, "error");
-    return false;
-  } finally {
-    store.inFlight.sessionRename = false;
-    renderSessionAndBudget();
-    if (els.sessionsModal && !els.sessionsModal.hidden) {
-      renderSessionsModal({
-        force: true,
-        ...(renamedOk && wasRenaming ? { restoreRenameFocusId: id } : {}),
-      });
-    }
-  }
-}
-
-export async function handleDeleteSession(
-  sessionId,
-  { skipConfirm = false, title = "" } = {}
-) {
-  if (store.inFlight.sessionDelete) return false;
-  const id = String(sessionId || "").trim();
-  if (!id) return false;
-
-  if (!skipConfirm) {
-    const label =
-      String(title || "").trim() ||
-      store.state.sessions.find((s) => s.id === id)?.title ||
-      "Сессия без названия";
-    const confirmed =
-      typeof window !== "undefined" && typeof window.confirm === "function"
-        ? window.confirm(
-            `Удалить сохранённую сессию «${label}»? Это действие нельзя отменить.`
-          )
-        : true;
-    if (!confirmed) return false;
-  }
-
-  store.inFlight.sessionDelete = true;
-  if (els.sessionsModal && !els.sessionsModal.hidden) {
-    renderSessionsModal();
-  }
-  try {
-    await apiPost("/api/sessions/delete", { id });
-    if (store.sessionsRenamingId === id) {
-      store.sessionsRenamingId = "";
-    }
-    if (store.sessionsOrganizingId === id) {
-      store.sessionsOrganizingId = "";
-    }
-    renderMessages();
-    showToast("Сессия удалена.", "ok");
-    return true;
-  } catch (err) {
-    showToast(`Не удалось удалить сессию: ${err.message}`, "error");
-    return false;
-  } finally {
-    store.inFlight.sessionDelete = false;
-    renderSessionAndBudget();
-    renderComposer();
-    if (els.sessionsModal && !els.sessionsModal.hidden) {
-      renderSessionsModal({ force: true });
-    }
-  }
-}
-
-async function exportSessionFromEndpoint(path, payload, format = "md") {
-  if (store.inFlight.sessionExport) return false;
-  const normalizedFormat = format === "json" ? "json" : "md";
-  store.inFlight.sessionExport = true;
-  renderSessionAndBudget();
-  try {
-    const data = await apiPost(path, payload);
-    const metaForName = {
-      ...(store.state.session || {}),
-      ...(data?.session && typeof data.session === "object" ? data.session : {}),
-    };
-    const filename = buildExportFilename(
-      metaForName,
-      data?.exported_at,
-      normalizedFormat
-    );
-    const text = await previewExport(data, normalizedFormat);
-    if (text === null) return false;
-    const type = normalizedFormat === "json" ? "application/json" : "text/markdown";
-    if (!downloadTextFile(text, type + ";charset=utf-8", filename)) {
-      throw new Error("Скачивание недоступно в этом браузере.");
-    }
-    showToast("Файл подготовлен к скачиванию.", "ok");
-    return true;
-  } catch (err) {
-    showToast(`Не удалось экспортировать сессию: ${err.message}`, "error");
-    return false;
-  } finally {
-    store.inFlight.sessionExport = false;
-    renderSessionAndBudget();
-  }
-}
-
-export async function handleExportSession(sessionId = null, format = "md") {
-  const payload = sessionId ? { id: String(sessionId).trim() } : {};
-  return exportSessionFromEndpoint("/api/sessions/export", payload, format);
-}
-
-export async function handleChatExport(format = "md") {
-  return exportSessionFromEndpoint("/api/chat/export", {}, format);
 }
 
 export async function handleCancelTurn() {
@@ -799,7 +511,11 @@ export function autoResizeComposer() {
 export async function sendChatPrompt(rawText, { clearComposer = false } = {}) {
   const raw = String(rawText ?? "");
   const files = clearComposer ? store.composerFiles : [];
-  if ((!raw.trim() && !files.length) || files.some((file) => !file.data)) return false;
+  if (!raw.trim() && !files.length) return false;
+  if (files.some((file) => !file.data)) {
+    showToast("Подождите, вложения ещё считываются.", "amber");
+    return false;
+  }
   if (store.state.session.attachment_busy || store.inFlight.newChat) return false;
 
   if (store.state.session.status !== "running") {
@@ -847,7 +563,10 @@ export async function sendChatPrompt(rawText, { clearComposer = false } = {}) {
     }
     return true;
   } catch (err) {
-    showToast(`Ошибка отправки сообщения: ${err.message}`, "error");
+    const message = files.length && err.status === 404
+      ? "Сервер не принимает вложения (HTTP 404). Перезапустите ./qwen-ui в терминале и откройте новую ссылку."
+      : `Ошибка отправки сообщения: ${err.message}`;
+    showToast(message, "error");
     return false;
   } finally {
     store.inFlight.prompt = false;
@@ -922,15 +641,38 @@ export function switchDraftProvider(nextProviderRaw) {
   };
 }
 
-export function handleGlobalKeydown(ev) {
-  if (ev.isComposing || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return;
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && !ev.repeat &&
-      (ev.code === "KeyK" || ev.key?.toLowerCase() === "k") && !hasOpenModal() &&
-      !isBrowserViewportTarget(ev.target) && !store.state.pending_approval) {
-    ev.preventDefault();
-    document.getElementById("open-commands")?.click();
-    return;
+function maybeOpenCommandsModal(ev) {
+  if (
+    ev.isComposing ||
+    !(ev.ctrlKey || ev.metaKey) ||
+    ev.altKey ||
+    ev.shiftKey ||
+    ev.repeat ||
+    !(ev.code === "KeyK" || ev.key?.toLowerCase() === "k") ||
+    isBrowserViewportTarget(ev.target) ||
+    store.state.pending_approval
+  ) {
+    return false;
   }
+  const openDialog = typeof document !== "undefined" ? document.querySelector("dialog[open]") : null;
+  const commandsDialog = typeof document !== "undefined" ? document.getElementById("chat-commands") : null;
+  if (openDialog) {
+    if (commandsDialog && openDialog === commandsDialog) {
+      ev.preventDefault();
+      commandsDialog.close();
+      return true;
+    }
+    return false;
+  }
+  if (hasOpenModal()) return false;
+  ev.preventDefault();
+  document.getElementById("open-commands")?.click();
+  return true;
+}
+
+export function handleGlobalKeydown(ev) {
+  if (maybeOpenCommandsModal(ev)) return;
+  if (ev.isComposing || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return;
 
   const hasPendingApproval = Boolean(store.state.pending_approval);
 
@@ -959,12 +701,26 @@ export function handleGlobalKeydown(ev) {
     }
     if (els.scopeModal && !els.scopeModal.hidden) {
       ev.preventDefault();
-      closeModal(els.scopeModal);
+      void requestCloseModal(els.scopeModal);
       return;
     }
     if (isMobileSidebarOpen()) {
       ev.preventDefault();
       closeMobileSidebar();
+      return;
+    }
+    if (els.browserPastePopover && !els.browserPastePopover.hidden) {
+      ev.preventDefault();
+      closeBrowserPastePopover({ restoreFocus: true });
+      return;
+    }
+    if (
+      isMobileBrowserOverlayOpen() &&
+      !(store.state.session.browser_takeover && isBrowserViewportTarget(ev.target))
+    ) {
+      ev.preventDefault();
+      closeBrowserPane({ userInitiated: true });
+      els.toggleBrowserBtn?.focus?.();
       return;
     }
     if (store.bypassConfirmPending) {
@@ -1152,36 +908,7 @@ export function bindEvents() {
     onContinueTurn: handleContinueTurn,
     onRetryPrompt: handleRetryPrompt,
   });
-  registerSessionCallbacks({
-    onOrganizeSession: async (id, patch) => {
-      if (store.inFlight.sessionOrganize) return;
-      const wasOrganizing = store.sessionsOrganizingId === id;
-      let organizedOk = false;
-      store.inFlight.sessionOrganize = true;
-      if (els.sessionsModal && !els.sessionsModal.hidden) {
-        renderSessionsModal();
-      }
-      try {
-        await apiPost("/api/sessions/organize", { id, ...patch });
-        organizedOk = true;
-        if (wasOrganizing) store.sessionsOrganizingId = "";
-      } catch (error) {
-        showToast(error.message, "error");
-      } finally {
-        store.inFlight.sessionOrganize = false;
-        if (els.sessionsModal && !els.sessionsModal.hidden) {
-          renderSessionsModal({
-            force: true,
-            ...(organizedOk && wasOrganizing ? { restoreOrganizeFocusId: id } : {}),
-          });
-        }
-      }
-    },
-    onLoadSession: handleLoadSession,
-    onRenameSession: handleRenameSession,
-    onDeleteSession: (id, title) => handleDeleteSession(id, { title }),
-    onExportSession: handleExportSession,
-  });
+  bindSessionActionEvents({ onNewChat: handleNewChat });
   els.flagBypass?.addEventListener("change", () => {
     handleBypassToggle(els.flagBypass.checked);
   });
@@ -1212,7 +939,7 @@ export function bindEvents() {
   els.scopeSaveBtn?.addEventListener("click", handleScopeSave);
 
   document.querySelectorAll(".scope-template-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const key = btn.dataset.template;
       const nextTemplate = SCOPE_TEMPLATES[key];
       if (nextTemplate === undefined || !els.scopeEditorTextarea) return;
@@ -1220,13 +947,14 @@ export function bindEvents() {
       if (currentVal !== nextTemplate) {
         const isCustomNonEmpty =
           currentVal.trim() !== "" && !Object.values(SCOPE_TEMPLATES).includes(currentVal);
-        if (
-          isCustomNonEmpty &&
-          typeof window !== "undefined" &&
-          typeof window.confirm === "function" &&
-          !window.confirm("Перезаписать текущее содержимое SCOPE.md выбранным шаблоном?")
-        ) {
-          return;
+        if (isCustomNonEmpty) {
+          const ok = await openConfirmDialog({
+            title: "Перезаписать SCOPE.md?",
+            message: "Перезаписать текущее содержимое SCOPE.md выбранным шаблоном?",
+            confirmLabel: "Перезаписать",
+            danger: true,
+          });
+          if (!ok) return;
         }
         els.scopeEditorTextarea.value = nextTemplate;
         updateScopeStats();
@@ -1243,81 +971,6 @@ export function bindEvents() {
       renderComposer();
       els.composerInput.focus();
     });
-  });
-
-  els.openSessionsBtn?.addEventListener("click", handleOpenSessionsModal);
-  els.sessionsSaveCurrentBtn?.addEventListener("click", () => handleSaveCurrentSession());
-  els.sessionsNewChatBtn?.addEventListener("click", async () => {
-    const ok = await handleNewChat();
-    if (ok) closeModal(els.sessionsModal);
-  });
-  els.sessionsPrev?.addEventListener("click", () => setHistoryPage(store.sessionsPage - 1));
-  els.sessionsNext?.addEventListener("click", () => setHistoryPage(store.sessionsPage + 1));
-  els.sessionsPrevBottom?.addEventListener("click", () => setHistoryPage(store.sessionsPage - 1));
-  els.sessionsNextBottom?.addEventListener("click", () => setHistoryPage(store.sessionsPage + 1));
-  els.sessionsFilter?.addEventListener("change", () => {
-    store.sessionsFilter = els.sessionsFilter.value;
-    setHistoryPage(0);
-  });
-  els.sessionsSort?.addEventListener("change", () => {
-    store.sessionsSort = els.sessionsSort.value || "updated";
-    setHistoryPage(0);
-  });
-  els.sessionsPageSize?.addEventListener("change", () => {
-    const nextSize = Number(els.sessionsPageSize.value);
-    store.sessionsPageSize = [10, 25, 50].includes(nextSize) ? nextSize : 10;
-    setHistoryPage(0);
-  });
-  els.sessionsActiveChipClear?.addEventListener("click", () => {
-    store.sessionsActiveChip = null;
-    setHistoryPage(0);
-  });
-  let searchTimer;
-  els.sessionsSearchInput?.addEventListener("input", () => {
-    clearTimeout(searchTimer);
-    const prevQuery = String(store.sessionsSearchQuery || "");
-    const query = els.sessionsSearchInput.value || "";
-    const trimmed = query.trim();
-    store.sessionsSearchQuery = query;
-    if (!trimmed) {
-      store.sessionsSearchSeq += 1;
-      store.sessionsSearching = false;
-      store.sessionsMatches = new Set();
-      store.sessionsSnippets = new Map();
-      setHistoryPage(0);
-      return;
-    }
-    if (store.state.session.history_backend === "sqlite") {
-      const prevTrimmed = prevQuery.trim().toLowerCase();
-      if (!prevTrimmed || !trimmed.toLowerCase().startsWith(prevTrimmed)) {
-        store.sessionsMatches = new Set();
-        store.sessionsSnippets = new Map();
-      }
-      store.sessionsSearching = true;
-      setHistoryPage(0);
-      searchTimer = setTimeout(() => {
-        runSessionSearch(query, { resetPage: true });
-      }, 200);
-      return;
-    }
-    store.sessionsSearching = false;
-    store.sessionsMatches = new Set();
-    store.sessionsSnippets = new Map();
-    setHistoryPage(0);
-  });
-  els.sessionsSearchClearBtn?.addEventListener("click", () => {
-    clearTimeout(searchTimer);
-    store.sessionsSearchSeq += 1;
-    store.sessionsSearching = false;
-    store.sessionsSearchQuery = "";
-    store.sessionsMatches = new Set();
-    store.sessionsSnippets = new Map();
-    store.sessionsPage = 0;
-    if (els.sessionsSearchInput) {
-      els.sessionsSearchInput.value = "";
-      els.sessionsSearchInput.focus();
-    }
-    renderSessionsModal({ force: true });
   });
 
   els.openLogsBtn?.addEventListener("click", () => openModal(els.logsModal));
@@ -1366,14 +1019,7 @@ export function bindEvents() {
     renderComposer();
   });
   els.composerInput?.addEventListener("keydown", (ev) => {
-    if (ev.isComposing || (typeof document !== "undefined" && document.querySelector("dialog[open]"))) return;
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && !ev.repeat &&
-      (ev.code === "KeyK" || ev.key?.toLowerCase() === "k") && !hasOpenModal() &&
-      !isBrowserViewportTarget(ev.target) && !store.state.pending_approval) {
-    ev.preventDefault();
-    document.getElementById("open-commands")?.click();
-    return;
-  }
+    if (maybeOpenCommandsModal(ev)) return;
     if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
       ev.preventDefault();
       handleComposerSubmit();

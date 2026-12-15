@@ -5,15 +5,18 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
 import subprocess
+import sys
 
 from .constants import (
     CLIENT_IMAGE_NAME,
     IMAGE_NAME,
     SHELL_IMAGE_NAME,
+    normalize_watch_sha256,
 )
 
 _DISPLAY_NUM_RE = re.compile(r"^(?::|unix/?:)(\d+)(?:\.\d+)?$")
@@ -158,6 +161,30 @@ def detect_host_capabilities(
         )
         == "0",
     }
+
+
+def detect_runtime_env_hint(docker_sec_opts: list[str] | None = None) -> str:
+    """Classify host/daemon runtime environment: 'wsl2', 'docker-desktop', or 'linux'."""
+    if sys.platform != "linux":
+        return "docker-desktop"
+    rel = platform.release().lower()
+    if (
+        "microsoft" in rel
+        or "wsl" in rel
+        or os.getenv("WSL_DISTRO_NAME")
+        or os.getenv("WSL_INTEROP")
+        or Path("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+    ):
+        return "wsl2"
+    if docker_sec_opts is not None:
+        opts = {str(x).lower() for x in docker_sec_opts}
+        host_has_aa = (
+            read_sysctl_text("/sys/module/apparmor/parameters/enabled") == "Y"
+            or Path("/sys/kernel/security/apparmor/profiles").exists()
+        )
+        if host_has_aa and not any("name=apparmor" in opt for opt in opts):
+            return "docker-desktop"
+    return "linux"
 
 
 def probe_apparmor_via_docker(image_name: str = IMAGE_NAME) -> bool:
@@ -391,31 +418,181 @@ def docker_image_created(image_name: str) -> str | None:
     return None
 
 
-def resolve_runtime_images() -> tuple[str, str]:
-    """Resolve (client_image, shell_image) with split-image + qwen-caido:1 fallback."""
+_DEFAULT_DOCKER_IMAGE_CREATED = docker_image_created
+
+
+def docker_image_watch_label(image_name: str) -> str:
+    """Return normalized qwen.watch_sha256 label from Docker image config, or empty string."""
+    try:
+        res = subprocess.run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                '{{if .Config}}{{if .Config.Labels}}{{index .Config.Labels "qwen.watch_sha256"}}{{end}}{{end}}',
+                image_name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0:
+            return normalize_watch_sha256(res.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+_DEFAULT_DOCKER_IMAGE_WATCH_LABEL = docker_image_watch_label
+
+
+def _inspect_images_metadata_batch_raw(
+    unique_names: list[str],
+) -> dict[str, tuple[str | None, str]] | None:
+    if not unique_names:
+        return {}
+    results: dict[str, tuple[str | None, str]] = {name: (None, "") for name in unique_names}
+    try:
+        res = subprocess.run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                '{{json .RepoTags}}\t{{.Created}}\t{{if .Config}}{{if .Config.Labels}}{{index .Config.Labels "qwen.watch_sha256"}}{{end}}{{end}}',
+                *unique_names,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return results
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not lines:
+        return results
+    parsed_rows: list[tuple[list[str], str, str]] = []
+    for line in lines:
+        if "\t" not in line:
+            # Unexpected non-batch output (e.g. test subprocess mock): caller falls back per image.
+            return None
+        parts = line.split("\t")
+        raw_tags = parts[0]
+        created_clean = parts[1].strip() if len(parts) >= 2 else ""
+        label_clean = normalize_watch_sha256(parts[2] if len(parts) >= 3 else "")
+        try:
+            tags = json.loads(raw_tags)
+        except ValueError:
+            tags = []
+        tag_list = [str(t) for t in tags] if isinstance(tags, list) else []
+        parsed_rows.append((tag_list, created_clean, label_clean))
+    if res.returncode == 0 and len(parsed_rows) == len(unique_names):
+        for name, (_, created_clean, label_clean) in zip(unique_names, parsed_rows):
+            if created_clean:
+                results[name] = (created_clean, label_clean)
+        return results
+    for name in unique_names:
+        candidates = {name}
+        if ":" not in name and "@" not in name:
+            candidates.add(f"{name}:latest")
+        for tag_list, created_clean, label_clean in parsed_rows:
+            if created_clean and any(t in candidates for t in tag_list):
+                results[name] = (created_clean, label_clean)
+                break
+    return results
+
+
+def _inspect_images_batch_raw(unique_names: list[str]) -> dict[str, str | None] | None:
+    meta = _inspect_images_metadata_batch_raw(unique_names)
+    if meta is None:
+        return None
+    return {name: created for name, (created, _) in meta.items()}
+
+
+def docker_images_metadata_batch(
+    image_names: tuple[str, ...] | list[str],
+) -> tuple[dict[str, str | None], dict[str, str]]:
+    """Query Created timestamps and qwen.watch_sha256 labels in a single inspect call."""
+    unique_names = list(
+        dict.fromkeys(str(n).strip() for n in image_names if str(n).strip())
+    )
+    if not unique_names:
+        return {}, {}
+    custom_created = docker_image_created is not _DEFAULT_DOCKER_IMAGE_CREATED
+    custom_label = docker_image_watch_label is not _DEFAULT_DOCKER_IMAGE_WATCH_LABEL
+    if not custom_created and not custom_label:
+        batch = _inspect_images_metadata_batch_raw(unique_names)
+        if batch is not None:
+            return (
+                {name: created for name, (created, _) in batch.items()},
+                {name: label for name, (_, label) in batch.items() if label},
+            )
+    created_map = {name: docker_image_created(name) for name in unique_names}
+    labels_map: dict[str, str] = {}
+    if custom_label or not custom_created:
+        for name in unique_names:
+            lbl = docker_image_watch_label(name) if created_map.get(name) else ""
+            if lbl:
+                labels_map[name] = lbl
+    return created_map, labels_map
+
+
+def docker_images_created_batch(
+    image_names: tuple[str, ...] | list[str],
+) -> dict[str, str | None]:
+    """Query Created timestamps for multiple Docker images in a single inspect call."""
+    created_map, _ = docker_images_metadata_batch(image_names)
+    return created_map
+
+
+def resolve_runtime_images_with_metadata() -> (
+    tuple[str, str, dict[str, str | None], dict[str, str]]
+):
+    """Resolve (client_image, shell_image, created_by_image, labels_by_image) with a single inspect batch."""
     explicit_all = (os.getenv("QWEN_IMAGE") or "").strip()
     if explicit_all:
-        return explicit_all, explicit_all
+        created_map, labels_map = docker_images_metadata_batch((explicit_all,))
+        return explicit_all, explicit_all, created_map, labels_map
 
     explicit_client = (os.getenv("QWEN_CLIENT_IMAGE") or "").strip()
     explicit_shell = (os.getenv("QWEN_SHELL_IMAGE") or "").strip()
 
-    client_img = explicit_client
-    if not client_img:
-        client_img = (
-            CLIENT_IMAGE_NAME
-            if docker_image_created(CLIENT_IMAGE_NAME)
-            else IMAGE_NAME
-        )
+    probe_names: list[str] = []
+    if explicit_client:
+        probe_names.append(explicit_client)
+    else:
+        probe_names.append(CLIENT_IMAGE_NAME)
+    if explicit_shell:
+        probe_names.append(explicit_shell)
+    else:
+        probe_names.append(SHELL_IMAGE_NAME)
+    if not explicit_client or not explicit_shell:
+        probe_names.append(IMAGE_NAME)
 
-    shell_img = explicit_shell
-    if not shell_img:
-        shell_img = (
-            SHELL_IMAGE_NAME
-            if docker_image_created(SHELL_IMAGE_NAME)
-            else IMAGE_NAME
-        )
+    created_map, labels_map = docker_images_metadata_batch(probe_names)
+    client_img = explicit_client or (
+        CLIENT_IMAGE_NAME if created_map.get(CLIENT_IMAGE_NAME) else IMAGE_NAME
+    )
+    shell_img = explicit_shell or (
+        SHELL_IMAGE_NAME if created_map.get(SHELL_IMAGE_NAME) else IMAGE_NAME
+    )
+    return client_img, shell_img, created_map, labels_map
 
+
+def resolve_runtime_images_with_timestamps() -> (
+    tuple[str, str, dict[str, str | None]]
+):
+    """Resolve (client_image, shell_image, created_by_image) with a single inspect batch."""
+    client_img, shell_img, created_map, _ = resolve_runtime_images_with_metadata()
+    return client_img, shell_img, created_map
+
+
+def resolve_runtime_images() -> tuple[str, str]:
+    """Resolve (client_image, shell_image) with split-image + qwen-caido:1 fallback."""
+    client_img, shell_img, _ = resolve_runtime_images_with_timestamps()
     return client_img, shell_img
 
 

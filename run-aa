@@ -20,11 +20,13 @@ fi
 # shellcheck source=shell_helpers.sh
 source "$dir/shell_helpers.sh"
 
-if ! qwen_has_apparmor_abi4; then
-    if qwen_apparmor_restricts_userns; then
-        echo "Примечание: qwen-browser.apparmor требует AppArmor 4.0+ (/etc/apparmor.d/abi/4.0 не найден)." >&2
-    else
-        echo "Примечание: /etc/apparmor.d/abi/4.0 не найден; для AppArmor 3.x используйте $dir/qwen-browser-aa3.apparmor." >&2
+if ! qwen_detect_apparmor_loaded "" >/dev/null 2>&1; then
+    has_abi4=0
+    restrict_userns=0
+    qwen_has_apparmor_abi4 && has_abi4=1
+    qwen_apparmor_restricts_userns && restrict_userns=1
+    if [[ $has_abi4 -eq 0 ]]; then
+        qwen_print_apparmor_load_hint "$dir" "$has_abi4" "$restrict_userns"
     fi
 fi
 

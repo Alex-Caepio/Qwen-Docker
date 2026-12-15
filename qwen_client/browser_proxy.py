@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import contextlib
 import ipaddress
 import socket
@@ -12,16 +12,36 @@ import urllib.parse
 from qwen_common import (
     BLOCKED_METADATA_HOSTS,
     SSRF_BLOCKED_CATEGORIES,
+    connect_excluded_by_scope,
     is_metadata_host_or_ip,
+    normalized_url_origin,
     parse_ip_literal,
+    parse_scope_excluded_entries,
+    parse_scope_target_entries,
     strip_host_brackets_and_zone,
     try_classify_ip_address,
     unwrap_ip_address,
+    url_excluded_by_scope,
+    url_in_scope_targets,
+)
+from qwen_client.scope_policy import (
+    scope_has_active_exclusions,
+    scope_has_active_targets,
 )
 
 _MAX_HEAD_BYTES = 65536
 _CONNECT_TIMEOUT = 15.0
+_HEAD_TIMEOUT = 15.0
+_IO_TIMEOUT = 60.0
+_RELAY_IDLE_TIMEOUT = 300.0
 _RELAY_CHUNK_SIZE = 65536
+
+
+async def _await_io(coro, timeout: float | None):
+    """Await a stream coroutine with an optional timeout."""
+    if timeout is not None and timeout > 0:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    return await coro
 _HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
@@ -81,6 +101,42 @@ def _http_error_response(status: int, reason: str, body: str) -> bytes:
     return head + payload
 
 
+def _canonical_host(host: str) -> str:
+    """Return canonical lowercase hostname or unwrapped IP string for proxy target comparisons."""
+    norm_host = strip_host_brackets_and_zone(host)
+    lit = parse_ip_literal(norm_host)
+    return str(unwrap_ip_address(lit[0])) if lit is not None else norm_host
+
+
+def _validate_http_host_header(
+    host_values: list[str], target_host: str, target_port: int
+) -> tuple[int, str, str] | None:
+    """Ensure plain HTTP Host header is unique, valid, and matches the request-target host/port."""
+    if not host_values:
+        return None
+    if len(host_values) > 1:
+        return (400, "Bad Request", "Duplicate Host header")
+    token = host_values[0].strip()
+    if (
+        not token
+        or "://" in token
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in token)
+        or any(ch in token for ch in ("/", "?", "#", "@", ","))
+    ):
+        return (400, "Bad Request", "Invalid Host header")
+    try:
+        parsed_hdr = urllib.parse.urlsplit(f"//{token}")
+        hdr_port = parsed_hdr.port
+    except ValueError:
+        return (400, "Bad Request", "Invalid Host header port")
+    hdr_host = parsed_hdr.hostname or ""
+    if not hdr_host or _canonical_host(hdr_host) != _canonical_host(target_host):
+        return (403, "Forbidden", "Host header does not match request target")
+    if hdr_port is not None and hdr_port != target_port:
+        return (403, "Forbidden", "Host header port does not match request target")
+    return None
+
+
 class BrowserFilterProxy:
     """Local HTTP/CONNECT proxy that blocks SSRF targets, obfuscated IPs, DNS rebinding, and internal ports."""
 
@@ -90,13 +146,65 @@ class BrowserFilterProxy:
         blocked_loopback_ports: Iterable[int] = (),
         host: str = "127.0.0.1",
         port: int = 0,
+        scope_reader: Callable[[], str] | None = None,
+        head_timeout: float | None = _HEAD_TIMEOUT,
+        io_timeout: float | None = _IO_TIMEOUT,
+        relay_idle_timeout: float | None = _RELAY_IDLE_TIMEOUT,
     ) -> None:
         self._host = host
         self._requested_port = int(port)
         self.port: int = 0
         self._blocked_loopback_ports: set[int] = _normalize_port_set(blocked_loopback_ports)
+        self._scope_reader = scope_reader
+        self._head_timeout: float | None = None if head_timeout is None else float(head_timeout)
+        self._io_timeout: float | None = None if io_timeout is None else float(io_timeout)
+        self._relay_idle_timeout: float | None = (
+            None if relay_idle_timeout is None else float(relay_idle_timeout)
+        )
         self._server: asyncio.AbstractServer | None = None
         self._client_tasks: set[asyncio.Task] = set()
+
+    def _check_scope_target(
+        self,
+        *,
+        parsed_url: urllib.parse.SplitResult | None = None,
+        connect_host: str = "",
+        connect_port: int = 0,
+    ) -> str | None:
+        """Enforce active SCOPE.md target allowlist for HTTP requests and CONNECT tunnels."""
+        if self._scope_reader is None:
+            return None
+        try:
+            scope_text = self._scope_reader() or ""
+        except Exception as exc:
+            return f"Blocked by SCOPE.md policy error: {exc}"
+        if scope_has_active_targets(scope_text):
+            entries = parse_scope_target_entries(scope_text)
+            if not entries:
+                return "Blocked by SCOPE.md: active target policy has no valid target entries"
+            if parsed_url is not None:
+                if not url_in_scope_targets(parsed_url, entries, check_query=True):
+                    return "Blocked by SCOPE.md: request URL is outside allowed targets"
+            else:
+                canon_target = _canonical_host(connect_host)
+                if not any(
+                    canon_target == normalized_url_origin(entry)[1]
+                    and int(connect_port) == normalized_url_origin(entry)[2]
+                    for entry in entries
+                ):
+                    return "Blocked by SCOPE.md: CONNECT target is outside allowed targets"
+        if scope_has_active_exclusions(scope_text):
+            excluded = parse_scope_excluded_entries(scope_text)
+            if not excluded:
+                return "Blocked by SCOPE.md: active exclusion policy has no valid target entries"
+            if parsed_url is not None:
+                if url_excluded_by_scope(parsed_url, excluded, active_section=True):
+                    return "Blocked by SCOPE.md: request URL is excluded by SCOPE.md"
+            elif connect_excluded_by_scope(
+                connect_host, connect_port, excluded, active_section=True
+            ):
+                return "Blocked by SCOPE.md: CONNECT target is excluded by SCOPE.md"
+        return None
 
     @property
     def blocked_loopback_ports(self) -> frozenset[int]:
@@ -279,15 +387,27 @@ class BrowserFilterProxy:
     @staticmethod
     async def _read_http_head(
         reader: asyncio.StreamReader,
+        *,
+        timeout: float | None = _HEAD_TIMEOUT,
     ) -> tuple[bytes, bytes] | None:
         buf = bytearray()
+        has_deadline = timeout is not None and timeout > 0
+        deadline = (asyncio.get_running_loop().time() + timeout) if has_deadline else 0.0
         while True:
             idx = buf.find(b"\r\n\r\n")
             if idx != -1:
                 return bytes(buf[:idx]), bytes(buf[idx + 4 :])
             if len(buf) >= _MAX_HEAD_BYTES:
                 raise ValueError("HTTP request header too large")
-            chunk = await reader.read(min(4096, _MAX_HEAD_BYTES - len(buf)))
+            read_timeout: float | None = None
+            if has_deadline:
+                read_timeout = deadline - asyncio.get_running_loop().time()
+                if read_timeout <= 0:
+                    raise asyncio.TimeoutError()
+            chunk = await _await_io(
+                reader.read(min(4096, _MAX_HEAD_BYTES - len(buf))),
+                read_timeout,
+            )
             if not chunk:
                 return None
             buf.extend(chunk)
@@ -310,24 +430,27 @@ class BrowserFilterProxy:
     ) -> None:
         with contextlib.suppress(Exception):
             writer.write(_http_error_response(status, reason, body))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=5.0)
         cls._close_writer(writer)
 
     @staticmethod
     async def _pipe_stream(
-        src: asyncio.StreamReader, dst: asyncio.StreamWriter
+        src: asyncio.StreamReader,
+        dst: asyncio.StreamWriter,
+        *,
+        idle_timeout: float | None = _RELAY_IDLE_TIMEOUT,
     ) -> None:
         cancelled = False
         try:
             while True:
-                data = await src.read(_RELAY_CHUNK_SIZE)
+                data = await _await_io(src.read(_RELAY_CHUNK_SIZE), idle_timeout)
                 if not data:
                     break
                 dst.write(data)
-                await dst.drain()
+                await _await_io(dst.drain(), idle_timeout)
         except asyncio.CancelledError:
             cancelled = True
-        except OSError:
+        except (OSError, asyncio.TimeoutError):
             pass
         finally:
             if not cancelled:
@@ -349,9 +472,17 @@ class BrowserFilterProxy:
         try:
             if initial_to_upstream:
                 up_writer.write(initial_to_upstream)
-                await up_writer.drain()
-            t_c2u = asyncio.create_task(self._pipe_stream(client_reader, up_writer))
-            t_u2c = asyncio.create_task(self._pipe_stream(up_reader, client_writer))
+                await _await_io(up_writer.drain(), self._io_timeout)
+            t_c2u = asyncio.create_task(
+                self._pipe_stream(
+                    client_reader, up_writer, idle_timeout=self._relay_idle_timeout
+                )
+            )
+            t_u2c = asyncio.create_task(
+                self._pipe_stream(
+                    up_reader, client_writer, idle_timeout=self._relay_idle_timeout
+                )
+            )
             await asyncio.wait({t_c2u, t_u2c}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for t in (t_c2u, t_u2c):
@@ -370,6 +501,8 @@ class BrowserFilterProxy:
         up_writer: asyncio.StreamWriter,
         remainder: bytes,
         content_length: int,
+        *,
+        timeout: float | None = _IO_TIMEOUT,
     ) -> None:
         if content_length <= 0:
             return
@@ -377,14 +510,17 @@ class BrowserFilterProxy:
         if remainder:
             take = remainder[:content_length]
             up_writer.write(take)
-            await up_writer.drain()
+            await _await_io(up_writer.drain(), timeout)
             sent = len(take)
         while sent < content_length:
-            chunk = await client_reader.read(min(_RELAY_CHUNK_SIZE, content_length - sent))
+            chunk = await _await_io(
+                client_reader.read(min(_RELAY_CHUNK_SIZE, content_length - sent)),
+                timeout,
+            )
             if not chunk:
                 break
             up_writer.write(chunk)
-            await up_writer.drain()
+            await _await_io(up_writer.drain(), timeout)
             sent += len(chunk)
 
     @staticmethod
@@ -392,12 +528,14 @@ class BrowserFilterProxy:
         client_reader: asyncio.StreamReader,
         up_writer: asyncio.StreamWriter,
         remainder: bytes,
+        *,
+        timeout: float | None = _IO_TIMEOUT,
     ) -> None:
         buf = bytearray(remainder)
 
         async def _fill(min_bytes: int = 1) -> bool:
             while len(buf) < min_bytes:
-                more = await client_reader.read(_RELAY_CHUNK_SIZE)
+                more = await _await_io(client_reader.read(_RELAY_CHUNK_SIZE), timeout)
                 if not more:
                     return False
                 buf.extend(more)
@@ -411,7 +549,7 @@ class BrowserFilterProxy:
                 if len(buf) > _MAX_HEAD_BYTES or not await _fill(len(buf) + 1):
                     if buf:
                         up_writer.write(bytes(buf))
-                        await up_writer.drain()
+                        await _await_io(up_writer.drain(), timeout)
                     return
             size_line = bytes(buf[: eol + 2])
             del buf[: eol + 2]
@@ -420,36 +558,36 @@ class BrowserFilterProxy:
             try:
                 chunk_len = int(size_token, 16)
             except ValueError:
-                await up_writer.drain()
+                await _await_io(up_writer.drain(), timeout)
                 return
             if chunk_len == 0:
                 while True:
                     if buf.startswith(b"\r\n"):
                         up_writer.write(b"\r\n")
                         del buf[:2]
-                        await up_writer.drain()
+                        await _await_io(up_writer.drain(), timeout)
                         return
                     end_trail = buf.find(b"\r\n\r\n")
                     if end_trail != -1:
                         up_writer.write(bytes(buf[: end_trail + 4]))
                         del buf[: end_trail + 4]
-                        await up_writer.drain()
+                        await _await_io(up_writer.drain(), timeout)
                         return
                     if not await _fill(len(buf) + 1):
                         if buf:
                             up_writer.write(bytes(buf))
-                        await up_writer.drain()
+                        await _await_io(up_writer.drain(), timeout)
                         return
             need = chunk_len + 2
             while len(buf) < need:
                 if not await _fill(need):
                     if buf:
                         up_writer.write(bytes(buf))
-                        await up_writer.drain()
+                        await _await_io(up_writer.drain(), timeout)
                     return
             up_writer.write(bytes(buf[:need]))
             del buf[:need]
-            await up_writer.drain()
+            await _await_io(up_writer.drain(), timeout)
 
     async def _handle_client(
         self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
@@ -457,7 +595,14 @@ class BrowserFilterProxy:
         up_writer: asyncio.StreamWriter | None = None
         try:
             try:
-                head_pair = await self._read_http_head(client_reader)
+                head_pair = await self._read_http_head(
+                    client_reader, timeout=self._head_timeout
+                )
+            except asyncio.TimeoutError:
+                await self._send_error_and_close(
+                    client_writer, 408, "Request Timeout", "Timed out reading HTTP request headers"
+                )
+                return
             except ValueError as exc:
                 await self._send_error_and_close(client_writer, 400, "Bad Request", str(exc))
                 return
@@ -521,6 +666,10 @@ class BrowserFilterProxy:
             await self._send_error_and_close(client_writer, 400, "Bad Request", "Invalid CONNECT authority")
             return
         host, port = parsed
+        scope_err = self._check_scope_target(connect_host=host, connect_port=port)
+        if scope_err is not None:
+            await self._send_error_and_close(client_writer, 403, "Forbidden", scope_err)
+            return
         pinned_ips, err, status = await self._aresolve_and_validate_target(host, port)
         if err is not None or not pinned_ips:
             reason = "Forbidden" if status == 403 else "Bad Gateway"
@@ -534,7 +683,7 @@ class BrowserFilterProxy:
 
         try:
             client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            await client_writer.drain()
+            await _await_io(client_writer.drain(), self._io_timeout)
             await self._relay_bidirectional(client_reader, client_writer, up_reader, up_writer)
         finally:
             self._close_writer(up_writer)
@@ -570,6 +719,19 @@ class BrowserFilterProxy:
             return
 
         host = parsed.hostname
+        host_err = _validate_http_host_header(
+            [value for name, value in headers if name.lower() == "host"],
+            host,
+            port,
+        )
+        if host_err is not None:
+            st, reason, msg = host_err
+            await self._send_error_and_close(client_writer, st, reason, msg)
+            return
+        scope_err = self._check_scope_target(parsed_url=parsed)
+        if scope_err is not None:
+            await self._send_error_and_close(client_writer, 403, "Forbidden", scope_err)
+            return
         pinned_ips, err, status = await self._aresolve_and_validate_target(host, port)
         if err is not None or not pinned_ips:
             reason = "Forbidden" if status == 403 else "Bad Gateway"
@@ -633,31 +795,62 @@ class BrowserFilterProxy:
             return
 
         if is_upgrade:
-            up_writer.write(bytes(out_head))
-            await up_writer.drain()
-            await self._relay_bidirectional(
-                client_reader,
-                client_writer,
-                up_reader,
-                up_writer,
-                initial_to_upstream=remainder,
-            )
+            try:
+                up_writer.write(bytes(out_head))
+                await _await_io(up_writer.drain(), self._io_timeout)
+                await self._relay_bidirectional(
+                    client_reader,
+                    client_writer,
+                    up_reader,
+                    up_writer,
+                    initial_to_upstream=remainder,
+                )
+            except asyncio.TimeoutError:
+                await self._send_error_and_close(
+                    client_writer,
+                    504,
+                    "Gateway Timeout",
+                    "Timed out writing upstream upgrade request",
+                )
+            finally:
+                self._close_writer(up_writer)
+                self._close_writer(client_writer)
             return
 
+        sent_any_resp = False
         try:
             up_writer.write(bytes(out_head))
-            await up_writer.drain()
+            await _await_io(up_writer.drain(), self._io_timeout)
             if content_length is not None:
-                await self._forward_content_length(client_reader, up_writer, remainder, content_length)
+                await self._forward_content_length(
+                    client_reader,
+                    up_writer,
+                    remainder,
+                    content_length,
+                    timeout=self._io_timeout,
+                )
             elif is_chunked:
-                await self._forward_chunked_body(client_reader, up_writer, remainder)
+                await self._forward_chunked_body(
+                    client_reader, up_writer, remainder, timeout=self._io_timeout
+                )
 
             while True:
-                chunk = await up_reader.read(_RELAY_CHUNK_SIZE)
+                chunk = await _await_io(
+                    up_reader.read(_RELAY_CHUNK_SIZE), self._io_timeout
+                )
                 if not chunk:
                     break
+                sent_any_resp = True
                 client_writer.write(chunk)
-                await client_writer.drain()
+                await _await_io(client_writer.drain(), self._io_timeout)
+        except asyncio.TimeoutError:
+            if not sent_any_resp:
+                await self._send_error_and_close(
+                    client_writer,
+                    504,
+                    "Gateway Timeout",
+                    "Timed out waiting for upstream HTTP response",
+                )
         except Exception:
             pass
         finally:

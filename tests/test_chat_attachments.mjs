@@ -99,6 +99,31 @@ describe("Chat attachments", () => {
     assert.equal(store.composerFiles.length, 0);
   });
 
+  it("explains a missing upload route and never resends the draft as plain text", async (t) => {
+    pick(new File(["hello"], "note.txt"));
+    await tick();
+    els.composerInput.value = "Переведи";
+    els.toastAssertive = env.doc.createElement("div");
+    t.mock.method(globalThis, "setTimeout", () => 0);
+    globalThis.fetch = async (path) => {
+      calls.push(path);
+      return Response.json({ error: "Not found" }, { status: 404 });
+    };
+    await handleComposerSubmit();
+    assert.deepEqual(calls, ["/api/chat/attachments"]);
+    assert.match(els.toastAssertive.textContent, /404.*Перезапустите.*qwen-ui/);
+    assert.equal(store.composerFiles[0].name, "note.txt");
+    assert.equal(els.composerInput.value, "Переведи");
+    assert.equal(els.composerSendBtn.disabled, false);
+
+    els.composerFileList.querySelector("button").click();
+    els.toastAssertive.replaceChildren();
+    await handleComposerSubmit();
+    assert.deepEqual(calls, ["/api/chat/attachments", "/api/chat/prompt"]);
+    assert.match(els.toastAssertive.textContent, /Not found/);
+    assert.doesNotMatch(els.toastAssertive.textContent, /qwen-ui/);
+  });
+
   it("keeps failed drafts and preserves text typed while waiting for the model", async () => {
     paste({ files: [new File(["привет"], "текст.txt")] });
     await tick();

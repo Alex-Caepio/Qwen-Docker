@@ -5,9 +5,26 @@ from __future__ import annotations
 import re
 import urllib.parse
 
-from qwen_common import parse_raw_http_head, safe_url_path, strip_host_port
+from qwen_common import (
+    DISALLOWED_TRANSPORT_HEADER_NAMES,
+    HOP_BY_HOP_HEADER_NAMES,
+    connect_excluded_by_scope,
+    is_disallowed_transport_header,
+    normalized_url_origin,
+    parse_raw_http_head,
+    parse_scope_excluded_entries,
+    parse_scope_target_entries,
+    safe_url_path,
+    split_http_url,
+    strip_host_port,
+    url_excluded_by_scope,
+    url_in_scope_targets,
+    validate_custom_headers_core,
+)
 from qwen_client.scope_policy import (
+    assessment_url_excluded_by_scope,
     assessment_url_in_scope_targets,
+    scope_has_active_exclusions,
     scope_has_active_targets,
 )
 from qwen_client.ssrf_guard import (
@@ -16,17 +33,23 @@ from qwen_client.ssrf_guard import (
     check_single_url_value,
     hosts_match,
     parse_valid_http_url,
-    split_http_url,
 )
 
 _URL_GUARDED_TOOLS = frozenset({"browser_navigate", "browser_tabs", "assessment_run"})
 _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READ_ONLY_RAW_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MUTATING_ASSESSMENT_CHECKS = frozenset({"nosql_operator", "mass_assignment"})
+_HOP_BY_HOP_HEADERS = HOP_BY_HOP_HEADER_NAMES
+_DISALLOWED_TRANSPORT_HEADERS = DISALLOWED_TRANSPORT_HEADER_NAMES
 _FORWARDED_HOST_RE = re.compile(
     r'(?:^|[;,\s])host=(?:"([^"]+)"|([^;,\s]+))',
     re.IGNORECASE,
 )
+
+
+def _is_disallowed_raw_or_custom_header(hdr_lower: str) -> bool:
+    """Return True for hop-by-hop smuggling headers, content-length, proxy-*, and x-qwen-* internal headers."""
+    return is_disallowed_transport_header(hdr_lower)
 
 
 def validate_single_authority_token(
@@ -37,6 +60,7 @@ def validate_single_authority_token(
     scope_text: str,
     assessment_policy: tuple | None = None,
     expected_host: str | None = None,
+    expected_origin: tuple[str, str, int] | None = None,
     source_label: str = "raw_request",
 ) -> str | None:
     """Validate a single Host / X-Forwarded-Host / Forwarded authority token."""
@@ -59,6 +83,11 @@ def validate_single_authority_token(
             f"Ошибка безопасности: некорректный порт в {header_name} для {tool_name}."
         )
     hdr_host = strip_host_port(token)
+    if not hdr_host:
+        return (
+            f"Ошибка безопасности: некорректный заголовок {header_name} в "
+            f"{source_label} для {tool_name}."
+        )
     err = check_metadata_host(
         tool_name,
         hdr_host,
@@ -67,7 +96,16 @@ def validate_single_authority_token(
     )
     if err is not None:
         return err
-    if expected_host and hdr_host and not hosts_match(hdr_host, expected_host):
+    if expected_origin is not None:
+        if not hosts_match(hdr_host, expected_origin[1]):
+            return (
+                f"Ошибка безопасности: Host в {source_label} не совпадает с URL цели в {tool_name}."
+            )
+        if parsed_auth.port is not None and parsed_auth.port != expected_origin[2]:
+            return (
+                f"Ошибка безопасности: порт Host в {source_label} не совпадает с URL цели в {tool_name}."
+            )
+    elif expected_host and hdr_host and not hosts_match(hdr_host, expected_host):
         return (
             f"Ошибка безопасности: Host в {source_label} не совпадает с URL цели в {tool_name}."
         )
@@ -82,6 +120,7 @@ def validate_host_header_field(
     scope_text: str,
     assessment_policy: tuple | None = None,
     expected_host: str | None = None,
+    expected_origin: tuple[str, str, int] | None = None,
     source_label: str = "raw_request",
 ) -> str | None:
     """Validate Host, comma-separated X-Forwarded-Host, or Forwarded host overrides."""
@@ -93,6 +132,7 @@ def validate_host_header_field(
             scope_text=scope_text,
             assessment_policy=assessment_policy,
             expected_host=expected_host,
+            expected_origin=expected_origin,
             source_label=source_label,
         )
     if hdr_lower == "x-forwarded-host":
@@ -134,33 +174,294 @@ def validate_custom_headers(
     scope_text: str,
     assessment_policy: tuple | None = None,
     expected_host: str | None = None,
+    expected_origin: tuple[str, str, int] | None = None,
 ) -> str | None:
-    """Validate optional custom_headers dict against CRLF smuggling and SSRF host overrides."""
-    if raw_headers is None:
-        return None
-    if not isinstance(raw_headers, dict):
-        return f"Ошибка безопасности: некорректный custom_headers в {tool_name}."
-    for k, v in raw_headers.items():
-        if not isinstance(k, str) or not isinstance(v, str) or not k.strip():
+    """Validate optional custom_headers dict against bounds, CRLF smuggling, and SSRF host overrides."""
+    cleaned, err_code, detail = validate_custom_headers_core(raw_headers)
+    if err_code is not None:
+        if err_code in ("not_dict", "invalid_type"):
             return f"Ошибка безопасности: некорректный custom_headers в {tool_name}."
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in k) or any(
-            ord(ch) < 32 or ord(ch) == 127 for ch in v
-        ):
-            return f"Ошибка безопасности: недопустимые управляющие символы в custom_headers для {tool_name}."
-        hdr_lower = k.strip().lower()
-        if hdr_lower in ("transfer-encoding", "content-length"):
-            return f"Ошибка безопасности: заголовок {k.strip()} запрещён в custom_headers для {tool_name}."
+        if err_code == "too_many":
+            return f"Ошибка безопасности: слишком много заголовков в custom_headers для {tool_name} (максимум {detail})."
+        if err_code == "invalid_name":
+            return f"Ошибка безопасности: некорректное имя заголовка в custom_headers для {tool_name}."
+        if err_code == "invalid_value":
+            return f"Ошибка безопасности: недопустимые управляющие символы или длина в custom_headers для {tool_name}."
+        if err_code == "duplicate":
+            return f"Ошибка безопасности: дублирующийся заголовок {detail} в custom_headers для {tool_name}."
+        if err_code == "disallowed":
+            return f"Ошибка безопасности: заголовок {detail} запрещён в custom_headers для {tool_name}."
+        if err_code == "too_large":
+            return f"Ошибка безопасности: суммарный размер custom_headers превышает лимит ({detail} байт) в {tool_name}."
+        return f"Ошибка безопасности: некорректный custom_headers в {tool_name}."
+
+    for hdr_lower, val in (cleaned or {}).items():
         err = validate_host_header_field(
             tool_name,
             hdr_lower,
-            v,
+            val,
             scope_text=scope_text,
             assessment_policy=assessment_policy,
             expected_host=expected_host,
+            expected_origin=expected_origin,
             source_label="custom_headers",
         )
         if err is not None:
             return err
+    return None
+
+
+def _build_resolved_origin_url(
+    origin: tuple[str, str, int], req_target: str
+) -> urllib.parse.SplitResult | None:
+    """Resolve an origin-form request-target against a canonical (scheme, host, port) origin."""
+    scheme, host, port = origin
+    if not scheme or not host or not req_target.startswith("/"):
+        return None
+    netloc_host = f"[{host}]" if ":" in host else host
+    path_part, _, query_part = req_target.partition("?")
+    return urllib.parse.SplitResult(
+        scheme, f"{netloc_host}:{port}", path_part, query_part, ""
+    )
+
+
+def _canonical_host_for_compare(raw_host: str) -> str:
+    """Canonicalize a bare hostname or IP literal (including mapped IPv6) for equality checks."""
+    host = raw_host.strip().lower().rstrip(".")
+    netloc_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return normalized_url_origin(
+        urllib.parse.SplitResult("https", netloc_host, "/", "", "")
+    )[1]
+
+
+def _host_header_matches_entry(
+    host_token: str, entry: urllib.parse.SplitResult
+) -> bool:
+    """Return True if a parsed Host authority matches a SCOPE.md entry host and optional port."""
+    try:
+        parsed_hdr = urllib.parse.urlsplit(f"//{host_token.strip()}")
+        hdr_port = parsed_hdr.port
+    except ValueError:
+        return False
+    hdr_host = strip_host_port(host_token.strip())
+    if not hdr_host:
+        return False
+    entry_origin = normalized_url_origin(entry)
+    canon_hdr = _canonical_host_for_compare(hdr_host)
+    if canon_hdr != entry_origin[1] and not hosts_match(hdr_host, entry_origin[1]):
+        return False
+    return hdr_port is None or hdr_port == entry_origin[2]
+
+
+def _validate_raw_request_target(
+    tool_name: str,
+    method: str,
+    req_target: str,
+    headers: list[tuple[str, str]],
+    *,
+    scope_text: str,
+    assessment_policy: tuple | None,
+    expected_host: str | None,
+    expected_origin: tuple[str, str, int] | None,
+) -> str | None:
+    """Validate CONNECT, absolute-form, `*`, or origin-form raw_request targets."""
+    has_active_targets = scope_has_active_targets(scope_text)
+    scope_entries = (
+        parse_scope_target_entries(scope_text) if has_active_targets else []
+    )
+    has_active_exclusions = scope_has_active_exclusions(scope_text)
+    excluded_entries = (
+        parse_scope_excluded_entries(scope_text) if has_active_exclusions else []
+    )
+    if method == "CONNECT":
+        if (
+            "://" in req_target
+            or any(ch in req_target for ch in ("/", "?", "#", "@", "\\", "\x00"))
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in req_target)
+        ):
+            return f"Ошибка безопасности: некорректная цель CONNECT в {tool_name}."
+        try:
+            parsed_conn = urllib.parse.urlsplit(f"//{req_target}")
+            conn_port = parsed_conn.port
+        except ValueError:
+            return f"Ошибка безопасности: некорректный порт CONNECT в {tool_name}."
+        target_host = strip_host_port(req_target)
+        if not target_host:
+            return f"Ошибка безопасности: некорректная цель CONNECT в {tool_name}."
+        err = check_metadata_host(
+            tool_name,
+            target_host,
+            scope_text=scope_text,
+            assessment_policy=assessment_policy,
+        )
+        if err is not None:
+            return err
+        if expected_origin is not None:
+            if not hosts_match(target_host, expected_origin[1]) or (
+                conn_port is not None and conn_port != expected_origin[2]
+            ):
+                return f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
+        elif expected_host and not hosts_match(target_host, expected_host):
+            return f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
+        if has_active_targets:
+            canon_target = _canonical_host_for_compare(target_host)
+            allowed = any(
+                (
+                    canon_target == normalized_url_origin(entry)[1]
+                    or hosts_match(target_host, normalized_url_origin(entry)[1])
+                )
+                and (conn_port is None or conn_port == normalized_url_origin(entry)[2])
+                for entry in scope_entries
+            )
+            if not allowed:
+                return (
+                    "Ошибка безопасности: цель raw_request отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+                )
+        if has_active_exclusions and connect_excluded_by_scope(
+            target_host, conn_port, excluded_entries, active_section=True
+        ):
+            return (
+                "Ошибка безопасности: цель raw_request исключена разделом «Исключённые цели» файла SCOPE.md."
+            )
+        return None
+
+    if req_target.startswith("//") or "\\" in req_target or "\x00" in req_target or "#" in req_target:
+        return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
+
+    if "://" in req_target or (":" in req_target and not req_target.startswith("/")):
+        err = check_single_url_value(
+            tool_name,
+            req_target,
+            scope_text=scope_text,
+            allow_about_blank=False,
+            assessment_policy=assessment_policy,
+        )
+        if err is not None:
+            return err
+        parsed_req, parse_err = parse_valid_http_url(tool_name, req_target)
+        if parse_err is not None or parsed_req is None:
+            return parse_err
+        if has_active_targets and not url_in_scope_targets(
+            parsed_req, scope_entries, check_query=True
+        ):
+            return (
+                "Ошибка безопасности: цель raw_request отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+            )
+        if has_active_exclusions and url_excluded_by_scope(
+            parsed_req, excluded_entries, active_section=True
+        ):
+            return (
+                "Ошибка безопасности: цель raw_request исключена разделом «Исключённые цели» файла SCOPE.md."
+            )
+        req_origin = normalized_url_origin(parsed_req)
+        if expected_origin is not None:
+            if (
+                not hosts_match(req_origin[1], expected_origin[1])
+                or req_origin[0] != expected_origin[0]
+                or req_origin[2] != expected_origin[2]
+            ):
+                return f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
+        elif expected_host and (
+            not req_origin[1] or not hosts_match(req_origin[1], expected_host)
+        ):
+            return f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
+        return None
+
+    if req_target == "*":
+        if method != "OPTIONS":
+            return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
+        if has_active_targets and not scope_entries:
+            return (
+                "Ошибка безопасности: цель raw_request отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+            )
+        if has_active_exclusions and not excluded_entries:
+            return (
+                "Ошибка безопасности: цель raw_request исключена разделом «Исключённые цели» файла SCOPE.md."
+            )
+        return None
+
+    if not req_target.startswith("/") or any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in req_target
+    ):
+        return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
+    path_part = req_target.split("?", 1)[0]
+    if (assessment_policy is not None or has_active_targets or has_active_exclusions) and not safe_url_path(path_part):
+        return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
+    if has_active_targets:
+        if not scope_entries:
+            return (
+                "Ошибка безопасности: цель raw_request отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+            )
+        if expected_origin is not None:
+            resolved = _build_resolved_origin_url(expected_origin, req_target)
+            if resolved is None or not url_in_scope_targets(
+                resolved, scope_entries, check_query=True
+            ):
+                return (
+                    "Ошибка безопасности: цель raw_request отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+                )
+        else:
+            host_tokens = [
+                hdr_val.strip()
+                for hdr_name, hdr_val in headers
+                if hdr_name.strip().lower() == "host"
+            ]
+            candidate_entries = (
+                [
+                    entry
+                    for entry in scope_entries
+                    if all(_host_header_matches_entry(tok, entry) for tok in host_tokens)
+                ]
+                if host_tokens
+                else scope_entries
+            )
+            allowed = any(
+                (resolved := _build_resolved_origin_url(normalized_url_origin(entry), req_target))
+                is not None
+                and url_in_scope_targets(resolved, [entry], check_query=True)
+                for entry in candidate_entries
+            )
+            if not allowed:
+                return (
+                    "Ошибка безопасности: цель raw_request отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+                )
+    if has_active_exclusions:
+        if not excluded_entries:
+            return (
+                "Ошибка безопасности: цель raw_request исключена разделом «Исключённые цели» файла SCOPE.md."
+            )
+        if expected_origin is not None:
+            resolved = _build_resolved_origin_url(expected_origin, req_target)
+            if resolved is None or url_excluded_by_scope(
+                resolved, excluded_entries, active_section=True
+            ):
+                return (
+                    "Ошибка безопасности: цель raw_request исключена разделом «Исключённые цели» файла SCOPE.md."
+                )
+        else:
+            host_tokens = [
+                hdr_val.strip()
+                for hdr_name, hdr_val in headers
+                if hdr_name.strip().lower() == "host"
+            ]
+            matching_exclusions = (
+                [
+                    entry
+                    for entry in excluded_entries
+                    if all(_host_header_matches_entry(tok, entry) for tok in host_tokens)
+                ]
+                if host_tokens
+                else excluded_entries
+            )
+            if any(
+                (resolved := _build_resolved_origin_url(normalized_url_origin(entry), req_target))
+                is not None
+                and url_excluded_by_scope(resolved, [entry], active_section=True)
+                for entry in matching_exclusions
+            ):
+                return (
+                    "Ошибка безопасности: цель raw_request исключена разделом «Исключённые цели» файла SCOPE.md."
+                )
     return None
 
 
@@ -171,69 +472,52 @@ def validate_raw_http_request(
     scope_text: str,
     assessment_policy: tuple | None = None,
     expected_host: str | None = None,
+    expected_origin: tuple[str, str, int] | None = None,
 ) -> str | None:
     """Inspect HTTP request-line target and headers up to the header/body boundary."""
     if not raw_http:
         return None
     if raw_http[0] in (" ", "\t"):
         return f"Ошибка безопасности: недопустимые пробельные символы в начале raw_request для {tool_name}."
-    parsed_raw = parse_raw_http_head(raw_http, allow_leading_empty_lines=False)
+    parsed_raw = parse_raw_http_head(
+        raw_http, allow_leading_empty_lines=False, strict=True
+    )
     if parsed_raw is None:
         return f"Ошибка безопасности: некорректная строка запроса raw_request в {tool_name}."
     req_line, method, req_target, headers, _body = parsed_raw
     if req_line[0] in (" ", "\t") or not req_target:
         return f"Ошибка безопасности: некорректная строка запроса raw_request в {tool_name}."
 
-    if method == "CONNECT":
-        if "://" in req_target or any(
-            ch in req_target for ch in ("/", "?", "#", "@", "\\", "\x00")
-        ):
-            return f"Ошибка безопасности: некорректная цель CONNECT в {tool_name}."
-        target_host = strip_host_port(req_target)
-        err = check_metadata_host(
-            tool_name,
-            target_host,
-            scope_text=scope_text,
-            assessment_policy=assessment_policy,
-        )
-        if err is not None:
-            return err
-        if expected_host and not hosts_match(target_host, expected_host):
-            return f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
-    elif req_target.startswith("//") or "\\" in req_target or "\x00" in req_target:
-        return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
-    elif "://" in req_target or (
-        ":" in req_target and not req_target.startswith("/")
-    ):
-        err = check_single_url_value(
-            tool_name,
-            req_target,
-            scope_text=scope_text,
-            allow_about_blank=False,
-            assessment_policy=assessment_policy,
-        )
-        if err is not None:
-            return err
-        if expected_host:
-            try:
-                req_host = urllib.parse.urlsplit(req_target.strip()).hostname or ""
-            except ValueError:
-                req_host = ""
-            if not req_host or not hosts_match(req_host, expected_host):
-                return f"Ошибка безопасности: цель raw_request не совпадает с URL цели в {tool_name}."
-    elif assessment_policy is not None:
-        path_part = req_target.split("?", 1)[0]
-        if not safe_url_path(path_part):
-            return f"Ошибка безопасности: недопустимый путь raw_request в {tool_name}."
+    target_err = _validate_raw_request_target(
+        tool_name,
+        method,
+        req_target,
+        headers,
+        scope_text=scope_text,
+        assessment_policy=assessment_policy,
+        expected_host=expected_host,
+        expected_origin=expected_origin,
+    )
+    if target_err is not None:
+        return target_err
 
+    seen_host = False
     for hdr_name, hdr_val in headers:
+        hdr_lower = hdr_name.strip().lower()
+        if _is_disallowed_raw_or_custom_header(hdr_lower):
+            return f"Ошибка безопасности: заголовок {hdr_name.strip()} запрещён в raw_request для {tool_name}."
+        if hdr_lower == "host":
+            if seen_host:
+                return f"Ошибка безопасности: дублирующийся заголовок Host в raw_request для {tool_name}."
+            seen_host = True
         err = validate_host_header_field(
             tool_name,
-            hdr_name.strip().lower(),
+            hdr_lower,
             hdr_val,
             scope_text=scope_text,
             assessment_policy=assessment_policy,
             expected_host=expected_host,
+            expected_origin=expected_origin,
             source_label="raw_request",
         )
         if err is not None:
@@ -248,26 +532,30 @@ def _iter_assessment_raw_requests(
     owner_host: str = "",
     other_host: str = "",
     setup_host: str = "",
+    default_origin: tuple[str, str, int] | None = None,
+    owner_origin: tuple[str, str, int] | None = None,
+    other_origin: tuple[str, str, int] | None = None,
+    setup_origin: tuple[str, str, int] | None = None,
 ):
-    """Yield (raw_request, expected_host) tuples from top-level, accounts, and setup_request."""
+    """Yield (raw_request, expected_host, expected_origin) tuples from top-level, accounts, and setup_request."""
     top_raw = args.get("raw_request")
     if isinstance(top_raw, str) and top_raw:
-        yield top_raw, default_host
+        yield top_raw, default_host, default_origin
     acct_hosts = {
-        "owner": owner_host or default_host,
-        "other": other_host or default_host,
+        "owner": (owner_host or default_host, owner_origin or default_origin),
+        "other": (other_host or default_host, other_origin or default_origin),
     }
     for acct_key in ("owner", "other"):
         acct = args.get(acct_key)
         if isinstance(acct, dict):
             acct_raw = acct.get("raw_request")
             if isinstance(acct_raw, str) and acct_raw:
-                yield acct_raw, acct_hosts[acct_key]
+                yield acct_raw, acct_hosts[acct_key][0], acct_hosts[acct_key][1]
     setup = args.get("setup_request")
     if isinstance(setup, dict):
         setup_raw = setup.get("raw_request")
         if isinstance(setup_raw, str) and setup_raw:
-            yield setup_raw, (setup_host or default_host)
+            yield setup_raw, (setup_host or default_host), (setup_origin or default_origin)
 
 
 def _raw_http_method(raw_http: object) -> str:
@@ -368,6 +656,11 @@ def _validate_scoped_optional_url(
             None,
             f"Ошибка безопасности: {label} отсутствует в разделе «Разрешённые цели» файла SCOPE.md.",
         )
+    if assessment_url_excluded_by_scope(parsed, scope_text):
+        return (
+            None,
+            f"Ошибка безопасности: {label} исключён разделом «Исключённые цели» файла SCOPE.md.",
+        )
     return parsed, None
 
 
@@ -391,6 +684,10 @@ def validate_assessment_target_urls(
     ):
         return (
             "Ошибка безопасности: URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+        )
+    if assessment_url_excluded_by_scope(parsed_url, scope_text):
+        return (
+            "Ошибка безопасности: URL исключён разделом «Исключённые цели» файла SCOPE.md."
         )
 
     owner_dict = args.get("owner") if isinstance(args.get("owner"), dict) else {}
@@ -438,24 +735,31 @@ def validate_assessment_target_urls(
             return err
 
     expected_host = (parsed_url.hostname or "").lower().rstrip(".")
+    expected_origin = normalized_url_origin(parsed_url)
     parsed_owner = parsed_extras["owner.url"]
     parsed_other = parsed_extras["other_url"]
     parsed_other_acct = parsed_extras["other.url"]
     parsed_setup = parsed_extras["setup_request.url"]
-    owner_host = ((parsed_owner or parsed_url).hostname or "").lower().rstrip(".")
-    other_host = (
-        ((parsed_other_acct or parsed_other or parsed_url).hostname or "")
-        .lower()
-        .rstrip(".")
-    )
-    setup_host = ((parsed_setup or parsed_url).hostname or "").lower().rstrip(".")
+    owner_parsed = parsed_owner or parsed_url
+    other_parsed = parsed_other_acct or parsed_other or parsed_url
+    setup_parsed = parsed_setup or parsed_url
+    owner_host = (owner_parsed.hostname or "").lower().rstrip(".")
+    other_host = (other_parsed.hostname or "").lower().rstrip(".")
+    setup_host = (setup_parsed.hostname or "").lower().rstrip(".")
+    owner_origin = normalized_url_origin(owner_parsed)
+    other_origin = normalized_url_origin(other_parsed)
+    setup_origin = normalized_url_origin(setup_parsed)
 
-    for raw_http, exp_host in _iter_assessment_raw_requests(
+    for raw_http, exp_host, exp_origin in _iter_assessment_raw_requests(
         args,
         default_host=expected_host,
         owner_host=owner_host,
         other_host=other_host,
         setup_host=setup_host,
+        default_origin=expected_origin,
+        owner_origin=owner_origin,
+        other_origin=other_origin,
+        setup_origin=setup_origin,
     ):
         err = validate_raw_http_request(
             tool_name,
@@ -463,16 +767,17 @@ def validate_assessment_target_urls(
             scope_text=scope_text,
             assessment_policy=policy,
             expected_host=exp_host,
+            expected_origin=exp_origin,
         )
         if err is not None:
             return err
 
-    for hdr_obj, hdr_host in (
-        (args.get("custom_headers"), expected_host),
-        (owner_dict.get("custom_headers"), owner_host),
-        (other_dict.get("custom_headers"), other_host),
-        (setup_dict.get("custom_headers"), setup_host),
-        (setup_dict.get("headers"), setup_host),
+    for hdr_obj, hdr_host, hdr_origin in (
+        (args.get("custom_headers"), expected_host, expected_origin),
+        (owner_dict.get("custom_headers"), owner_host, owner_origin),
+        (other_dict.get("custom_headers"), other_host, other_origin),
+        (setup_dict.get("custom_headers"), setup_host, setup_origin),
+        (setup_dict.get("headers"), setup_host, setup_origin),
     ):
         err = validate_custom_headers(
             tool_name,
@@ -480,6 +785,7 @@ def validate_assessment_target_urls(
             scope_text=scope_text,
             assessment_policy=policy,
             expected_host=hdr_host,
+            expected_origin=hdr_origin,
         )
         if err is not None:
             return err
@@ -497,6 +803,7 @@ def validate_tool_target_url(
 
     allow_blank = tool_name in ("browser_navigate", "browser_tabs")
     has_active_targets = scope_has_active_targets(scope_text)
+    has_active_exclusions = scope_has_active_exclusions(scope_text)
     for key in ("url", "uri", "target", "endpoint"):
         if key not in args:
             continue
@@ -515,20 +822,32 @@ def validate_tool_target_url(
             )
             if err is not None:
                 return err
-            if has_active_targets:
-                parsed, _parse_err, is_blank = split_http_url(
-                    tool_name,
+            if has_active_targets or has_active_exclusions:
+                parsed, _parse_err, _detail = split_http_url(
                     raw_val,
                     allow_about_blank=allow_blank,
+                    allow_userinfo=False,
+                    allow_fragment=False,
                     require_safe_path=False,
                 )
+                is_blank = _parse_err == "about_blank"
                 if (
                     not is_blank
                     and parsed is not None
+                    and has_active_targets
                     and not assessment_url_in_scope_targets(parsed, scope_text)
                 ):
                     return (
                         "Ошибка безопасности: URL отсутствует в разделе «Разрешённые цели» файла SCOPE.md."
+                    )
+                if (
+                    not is_blank
+                    and parsed is not None
+                    and has_active_exclusions
+                    and assessment_url_excluded_by_scope(parsed, scope_text)
+                ):
+                    return (
+                        "Ошибка безопасности: URL исключён разделом «Исключённые цели» файла SCOPE.md."
                     )
 
     return None

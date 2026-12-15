@@ -157,6 +157,39 @@ export function bindOpenApiPanel({
     infoEl.textContent = parts.join(" · ");
   };
 
+  const renderBatchEndpoints = () => {
+    const listEl = el("openapi-batch-list");
+    if (!listEl) return;
+    const rows = openapiEndpoints.map((ep, idx) => {
+      const label = document.createElement("label");
+      label.className = "assessment-openapi-batch-item";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "assessment-openapi-cb";
+      cb.value = String(idx);
+      const code = document.createElement("code");
+      code.textContent = `${String(ep.method || "GET").toUpperCase()} ${ep.path || "/"}`;
+      label.append(cb, code);
+      if (ep.summary) {
+        const span = document.createElement("span");
+        span.className = "assessment-hint";
+        span.textContent = String(ep.summary);
+        label.append(span);
+      }
+      return label;
+    });
+    listEl.replaceChildren(...rows);
+  };
+
+  const setBatchSelection = (predicate) => {
+    const listEl = el("openapi-batch-list");
+    if (!listEl) return;
+    for (const cb of listEl.querySelectorAll('input[type="checkbox"]')) {
+      const ep = openapiEndpoints[Number(cb.value)];
+      cb.checked = Boolean(ep && predicate(ep));
+    }
+  };
+
   const autofill = (targetForm) => {
     const ep = getSelectedEndpoint();
     if (!ep) {
@@ -248,6 +281,41 @@ export function bindOpenApiPanel({
     message("openapi", `Endpoint ${method} ${ep.path || fullUrl} подставлен.${templateHint}${assetNote}`);
   };
 
+  const syncOpenApiSourceConflict = () => {
+    const hasSpec = Boolean(el("openapi-spec")?.value?.trim());
+    const hasUrl = Boolean(el("openapi-url")?.value?.trim());
+    const both = hasSpec && hasUrl;
+    if (el("openapi-conflict")) {
+      el("openapi-conflict").hidden = !both;
+    }
+    if (both) {
+      message(
+        "openapi",
+        "Указаны и текст, и URL спецификации — очистите одно из полей перед разбором.",
+        true
+      );
+    } else if (
+      el("openapi-message")?.dataset?.error === "true" &&
+      /обо|и текст, и URL/i.test(el("openapi-message")?.textContent || "")
+    ) {
+      message("openapi");
+    }
+    return both;
+  };
+
+  el("openapi-spec")?.addEventListener("input", syncOpenApiSourceConflict);
+  el("openapi-url")?.addEventListener("input", syncOpenApiSourceConflict);
+  el("openapi-clear-spec")?.addEventListener("click", () => {
+    if (el("openapi-spec")) el("openapi-spec").value = "";
+    syncOpenApiSourceConflict();
+    el("openapi-url")?.focus?.();
+  });
+  el("openapi-clear-url")?.addEventListener("click", () => {
+    if (el("openapi-url")) el("openapi-url").value = "";
+    syncOpenApiSourceConflict();
+    el("openapi-spec")?.focus?.();
+  });
+
   openapiFile?.addEventListener("change", async () => {
     if (isUnloading()) return;
     const file = openapiFile.files[0];
@@ -258,6 +326,7 @@ export function bindOpenApiPanel({
       if (isUnloading()) return;
       if (el("openapi-spec")) el("openapi-spec").value = content;
       if (el("openapi-url")) el("openapi-url").value = "";
+      syncOpenApiSourceConflict();
       message("openapi", "Файл спецификации загружен. Нажмите «Разобрать OpenAPI».");
     } catch (error) {
       if (!isUnloading()) message("openapi", error.message, true);
@@ -270,6 +339,7 @@ export function bindOpenApiPanel({
     const specUrl = el("openapi-url")?.value.trim() || "";
     const baseUrl = el("openapi-base-url")?.value.trim() || "";
     if (!specText.trim() && !specUrl) {
+      syncOpenApiSourceConflict();
       return message(
         "openapi",
         "Вставьте OpenAPI/Swagger спецификацию, загрузите файл или укажите URL спецификации.",
@@ -277,6 +347,7 @@ export function bindOpenApiPanel({
       );
     }
     if (specText.trim() && specUrl) {
+      syncOpenApiSourceConflict();
       return message(
         "openapi",
         "Укажите либо текст спецификации, либо URL спецификации (не оба поля сразу).",
@@ -312,6 +383,7 @@ export function bindOpenApiPanel({
         selectEl.value = openapiEndpoints.length ? "0" : "";
       }
       if (el("openapi-results")) el("openapi-results").hidden = openapiEndpoints.length === 0;
+      renderBatchEndpoints();
       updateEndpointInfo();
       const warnings =
         Array.isArray(res.warnings) && res.warnings.length
@@ -331,6 +403,67 @@ export function bindOpenApiPanel({
   el("openapi-fill-api")?.addEventListener("click", () => autofill("api"));
   el("openapi-fill-active")?.addEventListener("click", () => autofill("active"));
   el("openapi-fill-access")?.addEventListener("click", () => autofill("access"));
+  el("openapi-select-all")?.addEventListener("click", () => setBatchSelection(() => true));
+  el("openapi-select-get")?.addEventListener("click", () =>
+    setBatchSelection((ep) => String(ep.method || "GET").toUpperCase() === "GET")
+  );
+  el("openapi-select-none")?.addEventListener("click", () => setBatchSelection(() => false));
+  el("openapi-add-queue")?.addEventListener("click", () => {
+    const listEl = el("openapi-batch-list");
+    const queueEl = el("active-queue");
+    if (!listEl || !queueEl) return;
+    const checkedIndices = [...listEl.querySelectorAll('input[type="checkbox"]')]
+      .filter((cb) => cb.checked)
+      .map((cb) => Number(cb.value));
+    if (!checkedIndices.length) {
+      return message("openapi", "Выберите хотя бы один endpoint для добавления в серию.", true);
+    }
+    const existing = queueEl.value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const seen = new Set(existing);
+    let added = 0;
+    let unresolved = 0;
+    let overflowed = 0;
+    for (const idx of checkedIndices) {
+      const ep = openapiEndpoints[idx];
+      if (!ep) continue;
+      const base = resolveUrl(ep);
+      if (!base) {
+        unresolved += 1;
+        continue;
+      }
+      const query = formatOpenApiSampleQuery(ep.sample_query);
+      const targetUrl =
+        query && !base.includes("?") && (!ep.sample_body || String(ep.method || "GET").toUpperCase() === "GET")
+          ? `${base}?${query}`
+          : base;
+      if (seen.has(targetUrl)) continue;
+      if (seen.size >= 10) {
+        overflowed += 1;
+        continue;
+      }
+      seen.add(targetUrl);
+      existing.push(targetUrl);
+      added += 1;
+    }
+    queueEl.value = existing.join("\n");
+    if (added === 0 && unresolved > 0) {
+      return message(
+        "openapi",
+        "Укажите базовый URL (https://...) или выберите актив с URL.",
+        true
+      );
+    }
+    const notes = [];
+    if (overflowed > 0) notes.push(`пропущено сверх лимита 10 URL: ${overflowed}`);
+    if (unresolved > 0) notes.push(`без базового URL: ${unresolved}`);
+    message(
+      "openapi",
+      `Добавлено в серию: ${added}${notes.length ? ` (${notes.join(", ")})` : ""}.`
+    );
+  });
 
   return { resolveUrl };
 }

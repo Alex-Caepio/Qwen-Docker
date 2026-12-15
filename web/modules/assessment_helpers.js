@@ -1,10 +1,18 @@
-import {
-  authorizedPostJson,
-  buildApiHeaders,
-  buildAuthorizedHeaders,
-  getAuthToken,
-  requestJsonWithSessionError,
-} from "./transport.js";
+export {
+  buildAccessPayload,
+  buildActivePayload,
+  buildApiPayload,
+  buildReplayPayload,
+  cancelAssessment,
+  detectScannerToolOutput,
+  fetchAssessmentCatalog,
+  fetchScopeDocument,
+  parseOpenApiSpecRequest,
+  redactScannerContentForHandoff,
+  sendAssessment,
+  sendAssessmentReplay,
+  sendScanIngest,
+} from "./assessment_payloads.js";
 
 export const STORAGE_KEY = "qwen-ui-assessment-v1";
 export const MAX_REPORT_BYTES = 4 * 1024 * 1024;
@@ -57,6 +65,7 @@ export const CHECKS = {
   dependencies: ["Зависимости Node.js", "Вставьте package.json. Проверка оценивает настройки зависимостей без сверки с базой CVE."],
   source: ["Исходный код Python", "Вставьте содержимое .py. Совпадения по шаблонам требуют ручной проверки."],
   active: ["Целевая HTTP-проверка", ""],
+  scan: ["Вывод сканера (nuclei/ffuf/httpx)", ""],
 };
 export const SOURCES = {
   ...Object.fromEntries(Object.entries(CHECKS).map(([kind, [label]]) => [kind, label])),
@@ -86,6 +95,9 @@ export const RETEST_SCENARIOS = {
   "active.csp": "headers",
   "active.frame": "headers",
   "active.nosniff": "headers",
+  "active.hsts": "headers",
+  "active.cookie-flags": "headers",
+  "active.referrer-policy": "headers",
   "active.cors": "cors",
   "active.reflection": "reflection",
   "active.redirect": "redirect",
@@ -121,6 +133,7 @@ export const DISALLOWED_CUSTOM_HEADERS = new Set([
   "proxy-connection",
   "te",
   "trailer",
+  "trailers",
   "transfer-encoding",
   "upgrade",
   "host",
@@ -141,6 +154,9 @@ export const DISALLOWED_CUSTOM_HEADERS = new Set([
   "x-method-override",
   "x-original-url",
   "x-rewrite-url",
+  "x-qwen-token",
+  "x-qwen-csrf",
+  "x-qwen-assessment-token",
 ]);
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -498,7 +514,7 @@ export function buildDiagnosticsDetailItems(diag) {
  * @param {unknown} comparison
  * @returns {string}
  */
-export function formatComparisonSummary(
+function formatComparisonSummary(
   comparison,
   { includeMethod = true, roleFallbackPrefix = "", roleSeparator = ": " } = {}
 ) {
@@ -542,7 +558,7 @@ export function formatSpecSummaryText(specSummary) {
  * @param {number} [idx]
  * @returns {{role: string, method: string, url: string, statusText: string, bytesText: string, shaShort: string, shaFull: string}}
  */
-export function formatComparisonRowCells(entry, idx = 0) {
+function formatComparisonRowCells(entry, idx = 0) {
   const rec = object(entry) ? entry : {};
   const shaFull = typeof rec.sha256 === "string" ? rec.sha256 : "";
   return {
@@ -561,7 +577,7 @@ export function formatComparisonRowCells(entry, idx = 0) {
  * @param {unknown} specSummary
  * @returns {Array<{label: string, value: string, mono: boolean}>}
  */
-export function formatSpecSummaryDetailItems(specSummary) {
+function formatSpecSummaryDetailItems(specSummary) {
   if (!object(specSummary)) return [];
   const rows = [];
   if (specSummary.format) rows.push({ label: "Формат", value: String(specSummary.format), mono: true });
@@ -586,6 +602,178 @@ export function formatSpecSummaryDetailItems(specSummary) {
     });
   }
   return rows;
+}
+
+export const COMPARISON_TABLE_HEADERS = ["Роль", "Метод", "URL", "HTTP", "Байт", "SHA-256"];
+
+/**
+ * Normalize one check outcome entry into uniform label, badge, tag, and diagnostics descriptors.
+ * @param {unknown} rawOutcome
+ * @returns {{scenario: string, scenarioLabel: string, status: unknown, statusMeta: {label: string, badgeCls: string}, detail: string, diagnostics: object|null, owaspApi: string, cwe: string}}
+ */
+export function formatOutcomeSummaryEntry(rawOutcome) {
+  const item = object(rawOutcome) ? rawOutcome : {};
+  const scenario = typeof item.scenario === "string" ? item.scenario : String(item.scenario || "");
+  const diagnostics = sanitizeDiagnostics(item.diagnostics);
+  return {
+    scenario,
+    scenarioLabel: ACTIVE_SCENARIOS[scenario] || scenario || "—",
+    status: item.status,
+    statusMeta: getAssessmentResultStatusMeta(item.status),
+    detail: String(item.detail || ""),
+    diagnostics,
+    owaspApi: sanitizeFindingTag(diagnostics?.owasp_api || item.owasp_api || "", 48),
+    cwe: sanitizeFindingTag(diagnostics?.cwe || item.cwe || "", 48),
+  };
+}
+
+/**
+ * Build uniform label and detail items for diagnostics disclosure rendering.
+ * @param {unknown} diag
+ * @returns {{summaryText: string, summarySuffix: string, items: Array<{label: string, value: string, mono: boolean}>}|null}
+ */
+export function formatDiagnosticsDetailsSpec(diag) {
+  const items = buildDiagnosticsDetailItems(diag);
+  if (!items.length) return null;
+  const summarySuffix = formatDiagnosticsSummary(diag);
+  return {
+    summaryText: summarySuffix ? `Диагностика: ${summarySuffix}` : "Диагностика",
+    summarySuffix,
+    items,
+  };
+}
+
+/**
+ * Build uniform comparison summary headline and normalized table rows for DOM and HTML renderers.
+ * @param {unknown} comparison
+ * @param {object} [opts]
+ * @returns {{summaryHeadline: string, tableTitle: string, headers: string[], rows: Array<object>}|null}
+ */
+export function formatComparisonDetailsSpec(comparison, opts = {}) {
+  if (!Array.isArray(comparison) || comparison.length === 0) return null;
+  return {
+    summaryHeadline: formatComparisonSummary(comparison, opts),
+    tableTitle: `Таблица сравнения ответов (${comparison.length})`,
+    headers: COMPARISON_TABLE_HEADERS,
+    rows: comparison.map((entry, idx) => formatComparisonRowCells(entry, idx)),
+  };
+}
+
+/**
+ * Build uniform OpenAPI spec_summary headline and metadata detail rows.
+ * @param {unknown} specSummary
+ * @returns {{headline: string, detailsTitle: string, items: Array<{label: string, value: string, mono: boolean}>}|null}
+ */
+export function formatSpecDetailsSpec(specSummary) {
+  if (!object(specSummary)) return null;
+  return {
+    headline: formatSpecSummaryText(specSummary),
+    detailsTitle: "Детали OpenAPI",
+    items: formatSpecSummaryDetailItems(specSummary),
+  };
+}
+
+/**
+ * Format an `assessment_progress` payload into concise Russian progress status text.
+ * @param {unknown} payload
+ * @param {{includeMode?: boolean}} [opts]
+ * @returns {string}
+ */
+export function formatAssessmentProgressText(payload, { includeMode = true } = {}) {
+  if (!object(payload)) return "";
+  const completed = Math.max(0, Number(payload.completed) || 0);
+  const total = Math.max(0, Number(payload.total) || 0);
+  const check = typeof payload.check === "string" ? payload.check.trim() : "";
+  const checkLabel = check ? ACTIVE_SCENARIOS[check] || check : "";
+  const findings = Math.max(0, Number(payload.findings_count) || 0);
+  const requests = Math.max(0, Number(payload.requests) || 0);
+  const mode = typeof payload.mode === "string" ? payload.mode.trim() : "";
+  const counterText = total > 0 ? `${completed}/${total}` : `${completed}`;
+  const prefix = includeMode && mode ? `(${mode}) ` : "";
+  return `${prefix}${counterText}${checkLabel ? ` · ${checkLabel}` : ""} · запросов ${requests}, находок ${findings}`;
+}
+
+/**
+ * Build a secret-redacted `/assessment` navigation URL preserving optional target URL, method, and mode.
+ * @param {{url?: unknown, method?: unknown, mode?: unknown}} [opts]
+ * @returns {string}
+ */
+export function buildAssessmentHandoffUrl({ url = "", method = "", mode = "", scanImport = "" } = {}) {
+  const params = new URLSearchParams();
+  const safeUrl = typeof url === "string" && url.trim() ? sanitizeNonSecretUrl(url.trim()) : "";
+  if (safeUrl) params.set("url", safeUrl);
+  const cleanMethod = String(method || "").trim().toUpperCase();
+  if (HTTP_METHODS.includes(cleanMethod)) params.set("method", cleanMethod);
+  const cleanMode = String(mode || "").trim().toLowerCase();
+  if (["http", "active", "access", "api", "replay", "scan"].includes(cleanMode)) {
+    params.set("mode", cleanMode);
+  }
+  const cleanScanImport = String(scanImport || "").trim();
+  if (cleanScanImport) {
+    params.set("scan_import", cleanScanImport);
+  }
+  const qs = params.toString();
+  return qs ? `/assessment?${qs}` : "/assessment";
+}
+
+/**
+ * Test whether a finding matches a free-text substring or `/regex/flags` filter safely.
+ * @param {object} finding
+ * @param {unknown} rawQuery
+ * @returns {boolean}
+ */
+export function matchesFindingTextQuery(finding, rawQuery) {
+  const q = String(rawQuery ?? "").trim();
+  if (!q) return true;
+  if (!object(finding)) return false;
+  const fields = [
+    finding.title,
+    finding.rule,
+    finding.evidence,
+    finding.recommendation,
+    finding.target_url,
+    finding.method,
+    finding.field,
+    finding.cwe,
+    finding.owasp_api,
+  ]
+    .filter((v) => typeof v === "string" && v)
+    .join("\n");
+  const regexMatch = q.match(/^\/(.{1,120})\/([ims]{0,3})$/);
+  if (regexMatch) {
+    try {
+      const rx = new RegExp(regexMatch[1], regexMatch[2] || "i");
+      return rx.test(fields);
+    } catch {
+      /* invalid user regex falls back cleanly to substring match */
+    }
+  }
+  return fields.toLowerCase().includes(q.toLowerCase());
+}
+
+/**
+ * Filter an asset's findings by severity, OWASP API tag, source, triage status, and text/regex query.
+ * @param {Array<object>} findings
+ * @param {string} assetId
+ * @param {{severity?: string, owasp?: string, source?: string, status?: string, query?: string}} [filters]
+ * @returns {Array<object>}
+ */
+export function filterAssessmentFindings(findings, assetId, filters = {}) {
+  if (!Array.isArray(findings) || !assetId) return [];
+  const sev = filters.severity || "all";
+  const owasp = filters.owasp || "all";
+  const source = filters.source || "all";
+  const status = filters.status || "all";
+  const query = filters.query || "";
+  return findings.filter((item) => {
+    if (!item || item.assetId !== assetId) return false;
+    if (sev !== "all" && item.severity !== sev) return false;
+    if (owasp !== "all" && item.owasp_api !== owasp) return false;
+    if (source !== "all" && item.source !== source) return false;
+    if (status !== "all" && item.status !== status) return false;
+    if (query && !matchesFindingTextQuery(item, query)) return false;
+    return true;
+  });
 }
 
 /**
@@ -735,6 +923,46 @@ export function extractMethodFromRawRequest(raw) {
   return match ? match[1].toUpperCase() : "";
 }
 
+/**
+ * Extract an HTTP(S) target URL from an HTTP/1.x raw request line and Host header when available.
+ * @param {string} raw
+ * @param {{defaultScheme?: string}} [opts]
+ * @returns {string}
+ */
+export function extractUrlFromRawRequest(raw, { defaultScheme = "https" } = {}) {
+  const text = String(raw || "");
+  const firstLine = text.split(/\r?\n/, 1)[0].trim();
+  const reqMatch = firstLine.match(/^(?:GET|POST|PUT|PATCH|DELETE)\s+(\S+)\s+HTTP\/1\.[01]$/i);
+  if (!reqMatch) return "";
+  const target = reqMatch[1];
+  if (/^https?:\/\//i.test(target)) {
+    try {
+      const parsedAbs = new URL(target);
+      if (parsedAbs.protocol === "http:" || parsedAbs.protocol === "https:") {
+        return parsedAbs.href.slice(0, 2048);
+      }
+    } catch {
+      return "";
+    }
+  }
+  const hostMatch = text.match(/^host:\s*([^\r\n]+)/im);
+  if (!hostMatch) return "";
+  const hostVal = hostMatch[1].trim();
+  if (!hostVal || /\s/.test(hostVal)) return "";
+  const scheme = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::|$)/i.test(hostVal)
+    ? "http"
+    : defaultScheme === "http"
+      ? "http"
+      : "https";
+  const pathPart = target.startsWith("/") ? target : `/${target}`;
+  try {
+    const parsed = new URL(`${scheme}://${hostVal}${pathPart}`);
+    return parsed.href.slice(0, 2048);
+  } catch {
+    return "";
+  }
+}
+
 function assignValidatedCustomHeader(out, rawName, rawVal) {
   const name = String(rawName ?? "").trim();
   const val = String(rawVal ?? "").trim();
@@ -745,7 +973,11 @@ function assignValidatedCustomHeader(out, rawName, rawVal) {
   if (FORBIDDEN_OBJECT_KEYS.has(lowerName)) {
     throw new Error(`Недопустимое имя заголовка: ${name}.`);
   }
-  if (DISALLOWED_CUSTOM_HEADERS.has(lowerName)) {
+  if (
+    DISALLOWED_CUSTOM_HEADERS.has(lowerName) ||
+    lowerName.startsWith("x-qwen-") ||
+    lowerName.startsWith("proxy-")
+  ) {
     throw new Error(`Заголовок ${name} запрещён для ручной подстановки.`);
   }
   if ([...val].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) {
@@ -1273,142 +1505,6 @@ export function parseQueueDelayMs(raw) {
 }
 
 /**
- * Build an active-assessment request payload from form fields.
- * @param {object} opts
- * @returns {object}
- */
-export function buildActivePayload({
-  url,
-  methodValue = "GET:query",
-  parameter = "",
-  body = "",
-  rawRequest = "",
-  scenarios = [],
-  authorization = "",
-  cookie = "",
-  delayMs = 0,
-}) {
-  const [request_method = "GET", parameter_location = "query"] = String(methodValue || "GET:query").split(":");
-  const effectiveBody = request_method === "GET" && !rawRequest ? "" : String(body ?? "");
-  return {
-    url: String(url || ""),
-    request_method,
-    parameter_location,
-    parameter: String(parameter || "").trim(),
-    body: effectiveBody,
-    raw_request: String(rawRequest ?? ""),
-    scenarios: Array.isArray(scenarios) ? [...scenarios] : [],
-    authorization: String(authorization ?? ""),
-    cookie: String(cookie ?? ""),
-    delay_ms: parseQueueDelayMs(delayMs),
-  };
-}
-
-/**
- * Build an access-comparison request payload (BOLA/BFLA) from form fields.
- * @param {object} opts
- * @returns {object}
- */
-export function buildAccessPayload({
-  accessKind = "object",
-  requestMethod = "GET",
-  url = "",
-  otherUrl = "",
-  body = "",
-  rawRequest = "",
-  includeUnauth = false,
-  owner = {},
-  other = {},
-  delayMs = 0,
-}) {
-  const method = String(requestMethod || "GET").trim().toUpperCase();
-  const bodyStr = String(body ?? "");
-  const rawStr = String(rawRequest ?? "");
-  const trimmedBody = bodyStr.trim();
-  const inferredLocation =
-    method === "GET" || method === "DELETE"
-      ? "query"
-      : trimmedBody.startsWith("{") || !trimmedBody
-        ? "json"
-        : "form";
-  const payload = {
-    mode: "access",
-    access_kind: accessKind || "object",
-    request_method: method,
-    url: String(url || "").trim(),
-    delay_ms: parseQueueDelayMs(delayMs),
-    owner: {
-      authorization: String(owner?.authorization ?? ""),
-      cookie: String(owner?.cookie ?? ""),
-    },
-    other: {
-      authorization: String(other?.authorization ?? ""),
-      cookie: String(other?.cookie ?? ""),
-    },
-  };
-  if (bodyStr && !rawStr) {
-    payload.body = bodyStr;
-    payload.parameter_location = inferredLocation;
-    payload.content_type =
-      inferredLocation === "json" ? "application/json" : "application/x-www-form-urlencoded";
-  } else if (method === "POST" || method === "PUT" || method === "PATCH") {
-    payload.parameter_location = inferredLocation;
-  }
-  if (rawStr) payload.raw_request = rawStr;
-  const trimmedOtherUrl = String(otherUrl || "").trim();
-  if (trimmedOtherUrl) payload.other_url = trimmedOtherUrl;
-  if (includeUnauth) payload.include_unauth = true;
-  return payload;
-}
-
-/**
- * Build an API-assessment request payload from form fields.
- * @param {object} opts
- * @returns {object}
- */
-export function buildApiPayload({
-  url = "",
-  requestMethod = "GET",
-  checks = [],
-  authorization = "",
-  cookie = "",
-  customHeaders = "",
-  rawRequest = "",
-  jsonBody = "",
-  field = "",
-  readbackUrl = "",
-  openapiSpec = "",
-  delayMs = 0,
-}) {
-  const rawStr = String(rawRequest ?? "");
-  const parsedHeaders = parseCustomHeadersInput(customHeaders);
-  const methodFromRaw = rawStr ? extractMethodFromRawRequest(rawStr) : "";
-  const method = methodFromRaw || String(requestMethod || "GET").trim().toUpperCase();
-  const payload = {
-    mode: "api",
-    url: String(url || "").trim(),
-    request_method: method,
-    checks: Array.isArray(checks) ? [...checks] : [],
-    authorization: String(authorization ?? ""),
-    cookie: String(cookie ?? ""),
-    json_body: String(jsonBody ?? ""),
-    field: String(field || "").trim(),
-    readback_url: String(readbackUrl || "").trim(),
-    delay_ms: parseQueueDelayMs(delayMs),
-  };
-  if (Object.keys(parsedHeaders).length > 0) {
-    payload.custom_headers = parsedHeaders;
-  }
-  if (rawStr) {
-    payload.raw_request = rawStr;
-  }
-  if (String(openapiSpec ?? "").trim() && payload.checks.includes("openapi_inventory")) {
-    payload.openapi_spec = String(openapiSpec);
-  }
-  return payload;
-}
-
-/**
  * Prepare the active, access, or API check form to re-test an existing finding without leaking state on errors.
  * @param {object} opts
  * @returns {{ok: boolean, reason?: string, error?: string, scenario?: string, formName?: string}}
@@ -1422,6 +1518,11 @@ export function prepareRetestForm({
   accessKindEl = null,
   otherUrlEl = null,
   includeUnauthEl = null,
+  rawEl = null,
+  bodyEl = null,
+  jsonBodyEl = null,
+  customHeadersEl = null,
+  readbackUrlEl = null,
   formEl,
   busy = false,
 }) {
@@ -1462,6 +1563,12 @@ export function prepareRetestForm({
     };
   }
 
+  if (rawEl) rawEl.value = "";
+  if (bodyEl) bodyEl.value = "";
+  if (jsonBodyEl) jsonBodyEl.value = "";
+  if (customHeadersEl) customHeadersEl.value = "";
+  if (readbackUrlEl) readbackUrlEl.value = "";
+
   const findingMethod = String(finding?.method || "").trim().toUpperCase();
   if (!isApi && !isAccess) {
     if (methodEl) {
@@ -1487,8 +1594,8 @@ export function prepareRetestForm({
         }
       }
     }
-    if (parameterEl && finding?.parameter) {
-      parameterEl.value = finding.parameter;
+    if (parameterEl) {
+      parameterEl.value = finding?.parameter ? String(finding.parameter) : "";
     }
   } else if (isApi) {
     if (methodEl && findingMethod && HTTP_METHODS.includes(findingMethod)) {
@@ -1497,8 +1604,8 @@ export function prepareRetestForm({
         methodEl.dispatchEvent(new Event("change"));
       }
     }
-    if (fieldEl && finding?.field) {
-      fieldEl.value = finding.field;
+    if (fieldEl) {
+      fieldEl.value = finding?.field ? String(finding.field) : "";
     }
   } else if (isAccess) {
     const desiredKind =
@@ -1513,11 +1620,11 @@ export function prepareRetestForm({
         methodEl.dispatchEvent(new Event("change"));
       }
     }
-    if (otherUrlEl && finding?.other_url) {
-      otherUrlEl.value = sanitizeNonSecretUrl(finding.other_url);
+    if (otherUrlEl) {
+      otherUrlEl.value = finding?.other_url ? sanitizeNonSecretUrl(finding.other_url) : "";
     }
-    if (includeUnauthEl && typeof finding?.include_unauth === "boolean") {
-      includeUnauthEl.checked = finding.include_unauth;
+    if (includeUnauthEl) {
+      includeUnauthEl.checked = typeof finding?.include_unauth === "boolean" ? finding.include_unauth : false;
     }
   }
 
@@ -1554,66 +1661,6 @@ export async function readJsonFile(file, limit = MAX_REPORT_BYTES) {
   } catch {
     throw new Error("Файл должен содержать корректный JSON.");
   }
-}
-
-export async function sendAssessment(payload, opts = {}) {
-  return authorizedPostJson("/api/assessment/run", payload, { ...opts, refreshState: true });
-}
-
-/**
- * Request host-side cancellation of the active assessment run so _assessment_lock releases immediately.
- * @param {object} [opts]
- * @returns {Promise<object>}
- */
-export async function cancelAssessment(opts = {}) {
-  return authorizedPostJson("/api/assessment/cancel", {}, { ...opts, refreshState: false });
-}
-
-/**
- * Fetch canonical assessment catalog from GET /api/assessment/catalog.
- * @param {object} [opts]
- * @returns {Promise<object>}
- */
-export async function fetchAssessmentCatalog({
-  fetchImpl = fetch,
-  getToken = getAuthToken,
-  headersBuilder = buildApiHeaders,
-} = {}) {
-  const headers = buildAuthorizedHeaders({}, { includeCsrf: false, getToken, headersBuilder });
-  const data = await requestJsonWithSessionError(
-    "/api/assessment/catalog",
-    { method: "GET", credentials: "same-origin", headers },
-    { fetchImpl }
-  );
-  return applyAssessmentCatalog(data) || data;
-}
-
-/**
- * Fetch current SCOPE.md content from GET /api/scope.
- * @param {object} [opts]
- * @returns {Promise<{content: string, dirty_since_session?: boolean}>}
- */
-export async function fetchScopeDocument({
-  fetchImpl = fetch,
-  getToken = getAuthToken,
-  headersBuilder = buildApiHeaders,
-} = {}) {
-  const headers = buildAuthorizedHeaders({}, { includeCsrf: false, getToken, headersBuilder });
-  return requestJsonWithSessionError(
-    "/api/scope",
-    { method: "GET", credentials: "same-origin", headers },
-    { fetchImpl }
-  );
-}
-
-/**
- * Submit an OpenAPI/Swagger spec (or scoped spec URL) to POST /api/assessment/openapi-parse.
- * @param {object} payload
- * @param {object} [opts]
- * @returns {Promise<object>}
- */
-export async function parseOpenApiSpecRequest(payload, opts = {}) {
-  return authorizedPostJson("/api/assessment/openapi-parse", payload, { ...opts, refreshState: false });
 }
 
 /**

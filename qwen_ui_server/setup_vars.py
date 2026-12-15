@@ -186,7 +186,7 @@ def validate_setup_request(
         extract_map[var_name] = dot_path
 
     declared = set(extract_map.keys())
-    for key in ("url", "readback_url", "other_url", "body", "json_body", "authorization", "cookie"):
+    for key in ("url", "readback_url", "other_url", "openapi_url", "body", "json_body", "authorization", "cookie"):
         val = data.get(key)
         if isinstance(val, str) and "{{" in val:
             for match in ANY_PLACEHOLDER_RE.finditer(val):

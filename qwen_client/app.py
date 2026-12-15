@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from contextlib import AsyncExitStack
 import ctypes
 import inspect
@@ -19,6 +20,7 @@ from qwen_common import provider_env_key_name, redact_secret
 from qwen_client import config as _config
 from qwen_client.config import (
     MCP_STARTUP_TIMEOUT,
+    PROFILES_DIR,
     RuntimeConfig,
     TOOL_CALL_TIMEOUT,
     _emit,
@@ -32,10 +34,13 @@ from qwen_client.mcp_tools import (
     add_mcp_server,
     build_playwright_args,
     call_mcp_tool,
+    cleanup_profile_locks,
     prepare_ephemeral_profile,
+    smart_truncate_tool_output,
     sync_tabs_after_takeover,
     write_playwright_config,
 )
+from qwen_client.scope_policy import get_policy_scope_fn
 from qwen_client.assessment_tools import (
     TOOL_DEFINITIONS as ASSESSMENT_TOOL_DEFINITIONS,
     call_assessment_tool,
@@ -54,6 +59,8 @@ from qwen_client.rpc import _run_cli, _run_rpc
 _SENSITIVE_LLM_ENV_VARS = ("AIMLAPI_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY")
 _ORIG_POST_CHAT = _post_chat
 _ORIG_POST_CHAT_OPENAI = _providers._post_chat_openai
+_ORIG_APOST_CHAT = _providers._apost_chat
+_ORIG_APOST_CHAT_OPENAI = _providers._apost_chat_openai
 _ORIG_RUN_RPC = _run_rpc
 _ORIG_RUN_CLI = _run_cli
 _ORIG_STDIO_CLIENT = stdio_client
@@ -285,9 +292,20 @@ async def main(args=None) -> int:
                 registry[name] = (None, definition)
         server_specs: dict[str, tuple] = {}
         server_handles: dict[str, tuple[asyncio.Event, asyncio.Task]] = {}
+        server_epochs: dict[str, int] = {}
         all_owner_tasks: set[asyncio.Task] = set()
         tool_to_label: dict[str, str] = {}
         reconnect_lock = asyncio.Lock()
+
+        def _clear_takeover_tab_sync() -> None:
+            disp = get_assessment_dispatcher()
+            raw_t_state = (
+                getattr(disp, "takeover_state", None)
+                if disp is not None
+                else None
+            )
+            if isinstance(raw_t_state, dict):
+                raw_t_state["needs_tab_sync"] = False
 
         def _invalidate_server_tools(label: str) -> None:
             for tname, lbl in list(tool_to_label.items()):
@@ -296,17 +314,31 @@ async def main(args=None) -> int:
                     if isinstance(entry, tuple) and len(entry) >= 2:
                         registry[tname] = (None, entry[1])
 
+        _MCP_SHUTDOWN_TIMEOUT = 10.0
+
+        async def _await_owner_shutdown(
+            stop_ev: asyncio.Event, owner_task: asyncio.Task
+        ) -> None:
+            stop_ev.set()
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(owner_task), timeout=_MCP_SHUTDOWN_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                owner_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(asyncio.shield(owner_task), timeout=1.0)
+            except Exception:
+                pass
+
         async def _stop_server_handle(label: str) -> None:
             _invalidate_server_tools(label)
             handle = server_handles.get(label)
             if handle is None:
                 return
             stop_ev, owner_task = handle
-            stop_ev.set()
             try:
-                await asyncio.shield(owner_task)
-            except Exception:
-                pass
+                await _await_owner_shutdown(stop_ev, owner_task)
             finally:
                 if server_handles.get(label) is handle:
                     server_handles.pop(label, None)
@@ -316,15 +348,17 @@ async def main(args=None) -> int:
                 handle = server_handles.pop(lbl, None)
                 if handle is not None:
                     stop_ev, owner_task = handle
-                    stop_ev.set()
-                    try:
-                        await owner_task
-                    except Exception:
-                        pass
+                    await _await_owner_shutdown(stop_ev, owner_task)
             for orphan in list(all_owner_tasks):
                 if not orphan.done():
                     try:
-                        await orphan
+                        await asyncio.wait_for(
+                            asyncio.shield(orphan), timeout=_MCP_SHUTDOWN_TIMEOUT
+                        )
+                    except asyncio.TimeoutError:
+                        orphan.cancel()
+                        with contextlib.suppress(BaseException):
+                            await asyncio.wait_for(asyncio.shield(orphan), timeout=1.0)
                     except Exception:
                         pass
 
@@ -340,7 +374,10 @@ async def main(args=None) -> int:
                 continue
             if 1 <= p_num <= 65535:
                 blocked_ports.append(p_num)
-        browser_proxy = BrowserFilterProxy(blocked_loopback_ports=blocked_ports)
+        browser_proxy = BrowserFilterProxy(
+            blocked_loopback_ports=blocked_ports,
+            scope_reader=lambda: get_policy_scope_fn()(),
+        )
         await browser_proxy.start()
         # Push proxy/HTTP/config cleanups before server handle teardown so LIFO
         # closes MCP subprocesses (Chromium/Playwright) before shutting down the proxy.
@@ -428,7 +465,9 @@ async def main(args=None) -> int:
             owner_task.add_done_callback(all_owner_tasks.discard)
             server_handles[label] = (stop_ev, owner_task)
             try:
-                return await asyncio.shield(ready_fut)
+                started_names = await asyncio.shield(ready_fut)
+                server_epochs[label] = server_epochs.get(label, 0) + 1
+                return started_names
             except BaseException:
                 stop_ev.set()
                 if server_handles.get(label) == (stop_ev, owner_task):
@@ -447,9 +486,23 @@ async def main(args=None) -> int:
             label = tool_to_label.get(tool_name)
             if not label or label not in server_specs:
                 return
+            observed_epoch = server_epochs.get(label, 0)
             transport_factory, allowed = server_specs[label]
             async with reconnect_lock:
+                cur_entry = registry.get(tool_name)
+                cur_session = (
+                    cur_entry[0]
+                    if isinstance(cur_entry, tuple) and len(cur_entry) >= 1
+                    else None
+                )
+                if (
+                    server_epochs.get(label, 0) != observed_epoch
+                    and cur_session is not None
+                ):
+                    return
                 await _start_server_stack(label, transport_factory, allowed)
+                if label == "Playwright":
+                    _clear_takeover_tab_sync()
 
         try:
             await register_server(
@@ -467,7 +520,9 @@ async def main(args=None) -> int:
             )
 
             def _playwright_transport():
-                if is_virtual_display and not getattr(cur, "login", False):
+                if getattr(cur, "login", False):
+                    cleanup_profile_locks(PROFILES_DIR / "logged-in", create=False)
+                elif is_virtual_display:
                     prepare_ephemeral_profile()
                 return local("node", pw_args)
 
@@ -519,6 +574,16 @@ async def main(args=None) -> int:
                 return 1
             raise
 
+        def _append_bounded_note(out_text: str, note_text: str, *, tool_name: str) -> str:
+            max_chars = _config.resolve_tool_output_max_chars()
+            if len(out_text) + len(note_text) <= max_chars:
+                return out_text + note_text
+            keep = max(0, max_chars - len(note_text))
+            prefix, _ = smart_truncate_tool_output(
+                out_text, max_chars=keep, tool_name=tool_name
+            )
+            return prefix + note_text
+
         async def call_detailed(n: str, d: dict) -> tuple[str, bool]:
             if n in ASSESSMENT_TOOL_DEFINITIONS and assessment_runtime is not None:
                 return await call_assessment_tool(
@@ -532,22 +597,34 @@ async def main(args=None) -> int:
                 local_initial=_INITIAL_TOOL_CALL_TIMEOUT,
             )
             tabs_info: str | None = None
+            synced_tabs_directly = False
+            t_state: dict | None = None
+            pw_epoch_before = (
+                server_epochs.get("Playwright", 0) if n.startswith("browser_") else 0
+            )
             if n.startswith("browser_"):
                 disp = get_assessment_dispatcher()
-                t_state = (
+                raw_t_state = (
                     getattr(disp, "takeover_state", None)
                     if disp is not None
                     else None
                 )
-                if isinstance(t_state, dict) and t_state.get("needs_tab_sync"):
-                    t_state["needs_tab_sync"] = False
+                if isinstance(raw_t_state, dict):
+                    t_state = raw_t_state
+                if t_state is not None and t_state.get("needs_tab_sync"):
                     action = d.get("action") if isinstance(d, dict) else None
-                    if not (n == "browser_tabs" and action == "list"):
+                    if n == "browser_tabs" and action == "list":
+                        synced_tabs_directly = True
+                    elif "browser_tabs" not in registry:
+                        t_state["needs_tab_sync"] = False
+                    else:
                         tabs_info = await sync_tabs_after_takeover(
                             registry,
                             timeout=min(10.0, resolved_timeout),
                             reconnect_cb=reconnect_for_tool,
                         )
+                        if tabs_info is not None:
+                            t_state["needs_tab_sync"] = False
             out, is_err = await call_mcp_tool(
                 registry,
                 n,
@@ -556,20 +633,27 @@ async def main(args=None) -> int:
                 timeout=resolved_timeout,
                 reconnect_cb=reconnect_for_tool,
             )
-            if tabs_info and n != "browser_tabs" and not is_err:
+            if synced_tabs_directly and t_state is not None and not is_err:
+                t_state["needs_tab_sync"] = False
+            if (
+                n.startswith("browser_")
+                and server_epochs.get("Playwright", 0) > pw_epoch_before
+                and "Playwright перезапущен" not in out
+                and "сессия Playwright была перезапущена" not in out
+            ):
+                reset_note = (
+                    "\n\n[Внимание: сессия Playwright была перезапущена; "
+                    "предыдущие вкладки, cookies и состояние DOM сброшены.]"
+                )
+                out = _append_bounded_note(out, reset_note, tool_name=n)
+            if tabs_info and n != "browser_tabs":
                 sync_note = (
                     "\n\n[После ручного управления — актуальные вкладки браузера:\n"
                     f"{tabs_info}\n"
                     'При необходимости выберите вкладку через browser_tabs(action="select", index=...) '
                     "и обновите browser_snapshot.]"
                 )
-                max_chars = _config.resolve_tool_output_max_chars()
-                if len(out) + len(sync_note) > max_chars:
-                    keep = max(0, max_chars - len(sync_note) - 32)
-                    prefix = out[:keep] + "\n...[truncated]" if keep > 0 else ""
-                    out = prefix + sync_note
-                else:
-                    out = out + sync_note
+                out = _append_bounded_note(out, sync_note, tool_name=n)
             return out, is_err
 
         async def call(n: str, d: dict) -> str:
@@ -660,17 +744,31 @@ async def main(args=None) -> int:
         bypass_state = runtime_cfg.bypass_state
         run_rpc_fn = _get_client_override("_run_rpc", _run_rpc, _ORIG_RUN_RPC)
         run_cli_fn = _get_client_override("_run_cli", _run_cli, _ORIG_RUN_CLI)
+        allow_model_probe = (
+            _providers._apost_chat is _ORIG_APOST_CHAT
+            and _providers._apost_chat_openai is _ORIG_APOST_CHAT_OPENAI
+            and _get_client_override("_apost_chat", None, _ORIG_APOST_CHAT) is None
+            and _get_client_override("_apost_chat_openai", None, _ORIG_APOST_CHAT_OPENAI)
+            is None
+            and _resolve_sync_chat_override() is _ORIG_POST_CHAT
+            and not _has_provider_sync_override()
+        )
         if is_rpc:
             rpc_chat = achat if run_rpc_fn is _ORIG_RUN_RPC else chat
+            rpc_kwargs: dict = {
+                "bypass_state": bypass_state,
+                "history_limit": llm_cfg["history_limit"],
+                "llm_config": llm_cfg,
+                "max_steps": llm_cfg["max_steps"],
+            }
+            if run_rpc_fn is _ORIG_RUN_RPC:
+                rpc_kwargs["probe_models"] = allow_model_probe
             await run_rpc_fn(
                 cur,
                 registry,
                 rpc_chat,
                 call_detailed,
-                bypass_state=bypass_state,
-                history_limit=llm_cfg["history_limit"],
-                llm_config=llm_cfg,
-                max_steps=llm_cfg["max_steps"],
+                **rpc_kwargs,
             )
         else:
             cli_chat = achat if run_cli_fn is _ORIG_RUN_CLI else chat
@@ -681,6 +779,7 @@ async def main(args=None) -> int:
             }
             if run_cli_fn is _ORIG_RUN_CLI:
                 cli_kwargs["llm_config"] = llm_cfg
+                cli_kwargs["probe_models"] = allow_model_probe
             await run_cli_fn(
                 cur,
                 registry,

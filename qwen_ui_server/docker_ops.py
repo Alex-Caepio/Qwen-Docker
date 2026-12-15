@@ -113,12 +113,16 @@ class LoopbackUdsRelay:
         target_port: int,
         listen_port: int,
         proc: subprocess.Popen,
+        parent_dir: str | None = None,
+        stderr_thread: threading.Thread | None = None,
     ) -> None:
+        self.parent_dir = parent_dir or socket_dir
         self.socket_dir = socket_dir
         self.socket_path = socket_path
         self.target_port = target_port
         self.listen_port = listen_port
         self._proc = proc
+        self._stderr_thread = stderr_thread
         self._closed = False
 
     def close(self) -> None:
@@ -144,7 +148,13 @@ class LoopbackUdsRelay:
                         stream.close()
                 except Exception:
                     pass
-        shutil.rmtree(self.socket_dir, ignore_errors=True)
+        stderr_thread = self._stderr_thread
+        if stderr_thread is not None and stderr_thread.is_alive():
+            try:
+                stderr_thread.join(timeout=1.0)
+            except Exception:
+                pass
+        shutil.rmtree(self.parent_dir, ignore_errors=True)
 
 
 def extract_loopback_target(raw_url: str) -> tuple[str, int, int] | None:
@@ -196,10 +206,13 @@ def start_loopback_uds_relay(
         raise RuntimeError(
             "Для QWEN_LOCAL_LLM_UDS=1 требуется утилита 'socat' на хосте."
         )
-    sock_dir = tempfile.mkdtemp(prefix="qwen-llm-uds-")
+    parent_dir = tempfile.mkdtemp(prefix="qwen-llm-uds-")
+    sock_dir = os.path.join(parent_dir, "uds")
     sock_path = os.path.join(sock_dir, "llm.sock")
     proc: subprocess.Popen | None = None
     try:
+        os.chmod(parent_dir, 0o700)
+        os.mkdir(sock_dir, 0o700)
         os.chmod(sock_dir, 0o700)
         proc = subprocess.Popen(
             [
@@ -235,14 +248,40 @@ def start_loopback_uds_relay(
             rootless=rootless,
         )
         if not acl_ok:
+            # Keep parent_dir 0700 on host; Docker mounts inner uds/ directory directly.
             os.chmod(sock_dir, 0o711)
             os.chmod(sock_path, 0o666)
+
+        def _drain_stderr(stream: Any) -> None:
+            try:
+                while stream.read(4096):
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        stderr_thread: threading.Thread | None = None
+        if proc.stderr is not None:
+            stderr_thread = threading.Thread(
+                target=_drain_stderr,
+                args=(proc.stderr,),
+                name="qwen-uds-stderr-drain",
+                daemon=True,
+            )
+            stderr_thread.start()
+
         return LoopbackUdsRelay(
+            parent_dir=parent_dir,
             socket_dir=sock_dir,
             socket_path=sock_path,
             target_port=target_port,
             listen_port=listen_port,
             proc=proc,
+            stderr_thread=stderr_thread,
         )
     except Exception:
         if proc is not None and proc.poll() is None:
@@ -254,7 +293,13 @@ def start_loopback_uds_relay(
                     proc.kill()
                 except Exception:
                     pass
-        shutil.rmtree(sock_dir, ignore_errors=True)
+        if proc is not None and proc.stderr is not None:
+            try:
+                if not getattr(proc.stderr, "closed", False):
+                    proc.stderr.close()
+            except Exception:
+                pass
+        shutil.rmtree(parent_dir, ignore_errors=True)
         raise
 
 
@@ -519,7 +564,11 @@ def cleanup_session_resources(
 
 
 def resolve_security_mode(
-    base_dir: Path, security: str, apparmor_loaded: bool
+    base_dir: Path,
+    security: str,
+    apparmor_loaded: bool,
+    *,
+    unprivileged_userns_disabled: bool = False,
 ) -> str:
     """Resolve requested security mode into effective mode (apparmor/unconfined/seccomp)."""
     mode = str(security or "auto").strip().lower()
@@ -532,6 +581,8 @@ def resolve_security_mode(
         return "seccomp"
     if apparmor_loaded:
         return "apparmor"
+    if unprivileged_userns_disabled:
+        return "seccomp"
     return "unconfined" if has_browser_seccomp else "seccomp"
 
 
@@ -904,6 +955,7 @@ def build_client_container_cmd(
     uds_listen_port: int | None = None,
     vnc_socket_dir: str | Path | None = None,
     blocked_ui_port: int | None = None,
+    unprivileged_userns_disabled: bool = False,
     log_fn: Callable[[str, str], None] | None = None,
 ) -> list[str]:
     """Build `docker run` command for the RPC client container."""
@@ -913,7 +965,12 @@ def build_client_container_cmd(
         "host" if flags.get("host_network") is True else client_network
     )
     req_sec = str(flags.get("security", "auto") or "auto").strip().lower()
-    eff_sec = resolve_security_mode(base_dir, req_sec, apparmor_loaded)
+    eff_sec = resolve_security_mode(
+        base_dir,
+        req_sec,
+        apparmor_loaded,
+        unprivileged_userns_disabled=bool(unprivileged_userns_disabled),
+    )
 
     must_apparmor = (
         bool(flags.get("require_apparmor")) or env_require_apparmor()
@@ -957,6 +1014,11 @@ def build_client_container_cmd(
             "--security-opt",
             f"seccomp={base_dir / 'seccomp.json'}",
         ]
+        if req_sec == "auto" and unprivileged_userns_disabled and log_fn:
+            log_fn(
+                "session",
+                "Внимание: kernel.unprivileged_userns_clone=0 — режим auto использует seccomp.json с --no-sandbox для Chromium.",
+            )
 
     if client_image == IMAGE_NAME and log_fn:
         log_fn(
@@ -1006,6 +1068,8 @@ def build_client_container_cmd(
         *ssl_envs,
         "-e",
         "PYTHONUNBUFFERED=1",
+        "-e",
+        f"QWEN_SECURITY={eff_sec}",
     ]
 
     if eff_net == "bridge" and uds_socket_dir and uds_listen_port:
@@ -1194,6 +1258,7 @@ def build_child_env(
         "QWEN_VNC_SOCKET",
         "QWEN_VNC_GEOMETRY",
         "QWEN_UI_PORT",
+        "QWEN_SECURITY",
     ):
         child_env.pop(env_name, None)
 

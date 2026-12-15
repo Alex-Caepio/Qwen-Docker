@@ -22,19 +22,26 @@ import {
   buildAccessPayload,
   buildActivePayload,
   buildApiPayload,
+  buildAssessmentHandoffUrl,
   buildDiagnosticsDetailItems,
   buildFindingDedupKey,
   buildFindingRetestMeta,
+  buildReplayPayload,
   cancelAssessment,
   checkedReport,
+  detectScannerToolOutput,
   extractMethodFromRawRequest,
+  extractUrlFromRawRequest,
   fetchAssessmentCatalog,
   fetchScopeDocument,
+  filterAssessmentFindings,
   findMatchingAsset,
+  formatAssessmentProgressText,
   formatDiagnosticsSummary,
   formatSpecSummaryText,
   getAssessmentResultStatusMeta,
   getRetestScenario,
+  matchesFindingTextQuery,
   normalizeChatAssessmentEvent,
   normalizeTargetUrlForDedup,
   parseCustomHeadersInput,
@@ -44,6 +51,7 @@ import {
   prepareRetestForm,
   readFileText,
   readJsonFile,
+  redactScannerContentForHandoff,
   sanitizeCheckMethod,
   sanitizeCheckOutcomes,
   sanitizeComparison,
@@ -53,6 +61,8 @@ import {
   sanitizeSpecSummary,
   sarifFindings,
   sendAssessment,
+  sendAssessmentReplay,
+  sendScanIngest,
   stripSecretsFromCustomHeaders,
   stripSecretsFromRawRequest,
 } from "./modules/assessment_helpers.js";
@@ -71,13 +81,14 @@ import {
   buildComparisonRowElement,
   buildOutcomeRowElement,
   buildSpecSummaryElement,
+  renderAssessmentReplayResult,
   renderAssessmentReportView,
   renderScopeViewerElements,
   syncApiCheckCheckboxesFromCatalog,
 } from "./modules/assessment_renderers.js";
 import { createAssessmentSyncController } from "./modules/assessment_sync.js";
-import { initAuthToken } from "./modules/transport.js";
-import { initTheme, toggleTheme } from "./modules/utils.js";
+import { consumeScanHandoff, initAuthToken, publishScanHandoff } from "./modules/transport.js";
+import { initTheme, openConfirmDialog, openPromptDialog, toggleTheme } from "./modules/utils.js";
 import {
   MAX_ARTIFACT_BYTES,
   run as runAssessmentChecks,
@@ -108,20 +119,28 @@ export {
   buildAccessPayload,
   buildActivePayload,
   buildApiPayload,
+  buildAssessmentHandoffUrl,
   buildDiagnosticsDetailItems,
   buildFindingDedupKey,
   buildFindingRetestMeta,
+  buildReplayPayload,
   cancelAssessment,
   checkedReport,
+  consumeScanHandoff,
+  detectScannerToolOutput,
   extractMethodFromRawRequest,
+  extractUrlFromRawRequest,
   fetchAssessmentCatalog,
   fetchScopeDocument,
+  filterAssessmentFindings,
   findMatchingAsset,
+  formatAssessmentProgressText,
   formatDiagnosticsSummary,
   formatSpecSummaryText,
   getAssessmentResultStatusMeta,
   getRetestScenario,
   joinBaseAndPath,
+  matchesFindingTextQuery,
   normalizeChatAssessmentEvent,
   normalizeTargetUrlForDedup,
   parseCustomHeadersInput,
@@ -129,6 +148,8 @@ export {
   parseQueueDelayMs,
   parseScopeSections,
   prepareRetestForm,
+  publishScanHandoff,
+  redactScannerContentForHandoff,
   resolveEndpointUrl,
   sanitizeCheckMethod,
   sanitizeCheckOutcomes,
@@ -139,6 +160,8 @@ export {
   sanitizeSpecSummary,
   sarifFindings,
   sendAssessment,
+  sendAssessmentReplay,
+  sendScanIngest,
 };
 
 const ROLE_PROFILE_LABELS = {
@@ -151,12 +174,14 @@ const CREDENTIAL_FIELD_GROUPS = {
   active: ["active-authorization", "active-cookie"],
   access: ["access-owner-auth", "access-owner-cookie", "access-other-auth", "access-other-cookie"],
   api: ["api-authorization", "api-cookie"],
+  replay: ["replay-authorization", "replay-cookie"],
 };
 
 const RAW_CREDENTIAL_FIELDS = {
   active: ["active-raw"],
   access: ["access-raw"],
   api: ["api-raw"],
+  replay: ["replay-raw"],
 };
 
 let activeAssessmentTeardown = null;
@@ -195,6 +220,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   const owaspFilterEl = el("owasp-filter");
   const sourceFilterEl = el("source-filter");
   const statusFilterEl = el("status-filter");
+  const searchFilterEl = el("search-filter");
 
   const initialDraft = loadSavedDraft({ enableLiveSync });
   let report = initialDraft.report;
@@ -206,6 +232,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     owasp: "all",
     source: "all",
     status: "all",
+    query: "",
   };
   let artifactRevision = 0;
   let reportRevision = 0;
@@ -218,22 +245,40 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     ["user_a", { authorization: "", cookie: "" }],
     ["user_b", { authorization: "", cookie: "" }],
   ]);
+  let activeProfileRole = el("profile-role")?.value || "admin";
 
   function setBusyState(busy, submitButton = null) {
     assessmentBusy = Boolean(busy);
     if (submitButton) submitButton.disabled = assessmentBusy;
-    for (const formName of ["active-form", "access-form", "api-form"]) {
+    for (const formName of ["active-form", "access-form", "api-form", "replay-form"]) {
       const btn = el(formName)?.querySelector('button[type="submit"]');
       if (btn) btn.disabled = assessmentBusy;
     }
+    if (el("replay-send")) el("replay-send").disabled = assessmentBusy;
     const startQueueBtn = el("active-start-queue");
     if (startQueueBtn) startQueueBtn.disabled = assessmentBusy;
+    const hasAsset = report.assets.some((item) => item.id === assetId);
+    if (el("scan-submit")) el("scan-submit").disabled = assessmentBusy || !hasAsset;
+    const assetSelectEl = el("asset");
+    if (assetSelectEl) assetSelectEl.disabled = assessmentBusy || !hasAsset;
+    const renameAssetBtn = el("rename-asset");
+    if (renameAssetBtn) renameAssetBtn.disabled = assessmentBusy || !hasAsset;
+    const deleteAssetBtn = el("delete-asset");
+    if (deleteAssetBtn) deleteAssetBtn.disabled = assessmentBusy || !hasAsset;
+    const openReportBtn = el("open-report");
+    if (openReportBtn) openReportBtn.disabled = assessmentBusy;
+    const resetDraftBtn = el("reset-draft");
+    if (resetDraftBtn) resetDraftBtn.disabled = assessmentBusy || !hasReportData(report);
     const findingsList = el("findings");
     if (findingsList) {
       for (const btn of findingsList.querySelectorAll(".assessment-retest-btn")) {
         btn.disabled = assessmentBusy;
       }
     }
+    const bulkDisabled = assessmentBusy || (findingsList?.children?.length || 0) === 0;
+    if (el("bulk-status")) el("bulk-status").disabled = bulkDisabled;
+    if (el("bulk-apply")) el("bulk-apply").disabled = bulkDisabled;
+    if (el("bulk-delete")) el("bulk-delete").disabled = bulkDisabled;
   }
 
   function message(target, text = "", error = false) {
@@ -288,8 +333,8 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
           rawInput.value = stripSecretsFromRawRequest(rawInput.value);
         }
       }
-      if (groupName === "api") {
-        const headersInput = el("api-headers");
+      if (groupName === "api" || groupName === "replay") {
+        const headersInput = el(groupName === "api" ? "api-headers" : "replay-headers");
         if (headersInput && headersInput.value) {
           headersInput.value = stripSecretsFromCustomHeaders(headersInput.value);
         }
@@ -338,7 +383,10 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const selected = [...apiForm.querySelectorAll('input[name="api-check"]:checked')].map((n) => n.value);
     const method = String(el("api-method")?.value || "GET").toUpperCase();
     const hints = [];
-    if (selected.includes("jwt_none") && String(el("api-cookie")?.value || "").trim()) {
+    const hasInlineCookie =
+      Boolean(String(el("api-cookie")?.value || "").trim()) ||
+      /^cookie:\s*\S/im.test(String(el("api-raw")?.value || ""));
+    if (selected.includes("jwt_none") && hasInlineCookie) {
       hints.push("Для JWT-пробы очистите поле Cookie, чтобы исключить авторизацию через сессию.");
     }
     if (selected.includes("nosql_operator")) {
@@ -390,10 +438,12 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     filters.owasp = "all";
     filters.source = "all";
     filters.status = "all";
+    filters.query = "";
     if (severityFilterEl) severityFilterEl.value = "all";
     if (owaspFilterEl) owaspFilterEl.value = "all";
     if (sourceFilterEl) sourceFilterEl.value = "all";
     if (statusFilterEl) statusFilterEl.value = "all";
+    if (searchFilterEl) searchFilterEl.value = "";
     artifactRevision += 1;
     artifact.value = "";
     artifactFile.value = "";
@@ -404,15 +454,18 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       el("active-parameter").value = "";
       el("active-raw").value = "";
       el("active-body").value = "";
+      if (el("active-url")) el("active-url").required = true;
       el("active-method").value = "GET:query";
       updateActiveMethodState();
       el("access-url").value = defaultUrl;
+      if (el("access-url")) el("access-url").required = true;
       if (el("access-method")) el("access-method").value = "GET";
       if (el("access-other-url")) el("access-other-url").value = "";
       if (el("access-body")) el("access-body").value = "";
       if (el("access-raw")) el("access-raw").value = "";
       if (el("access-include-unauth")) el("access-include-unauth").checked = false;
       if (el("api-url")) el("api-url").value = defaultUrl;
+      if (el("api-url")) el("api-url").required = true;
       if (el("api-method")) el("api-method").value = "GET";
       if (el("api-headers")) el("api-headers").value = "";
       if (el("api-raw")) el("api-raw").value = "";
@@ -427,7 +480,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     el("active-results").replaceChildren();
     el("access-results").replaceChildren();
     el("api-results")?.replaceChildren();
-    for (const target of ["check", "manual", "import", "active", "access", "api", "sync"]) message(target);
+    for (const target of ["check", "manual", "import", "active", "access", "api", "sync", "replay", "scan"]) {
+      message(target);
+    }
   }
 
   function handleRetestFinding(finding, formName) {
@@ -442,6 +497,11 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       accessKindEl: el("access-kind"),
       otherUrlEl: el("access-other-url"),
       includeUnauthEl: el("access-include-unauth"),
+      rawEl: el(`${formName}-raw`),
+      bodyEl: formName === "api" ? null : el(`${formName}-body`),
+      jsonBodyEl: formName === "api" ? el("api-json-body") : null,
+      customHeadersEl: formName === "api" ? el("api-headers") : null,
+      readbackUrlEl: formName === "api" ? el("api-readback-url") : null,
       formEl,
       busy: assessmentBusy,
     });
@@ -470,13 +530,14 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
   }
 
-  function handleDeleteFinding(finding, rowIndex, deleteBtn) {
-    if (
-      typeof window.confirm === "function" &&
-      !window.confirm(`Удалить находку «${finding.title}»?`)
-    ) {
-      return;
-    }
+  async function handleDeleteFinding(finding, rowIndex, deleteBtn) {
+    const deleteOk = await openConfirmDialog({
+      title: "Удалить находку?",
+      message: `Удалить находку «${finding.title}»?`,
+      confirmLabel: "Удалить",
+      danger: true,
+    });
+    if (!deleteOk) return;
     const findingsListEl = el("findings");
     const hadFocusInFindings =
       typeof document !== "undefined" &&
@@ -519,6 +580,17 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
           finding.status = nextStatus;
           finding.updatedAt = new Date().toISOString();
           save();
+          render();
+          const findingsListEl = el("findings");
+          if (findingsListEl) {
+            for (const row of findingsListEl.children || []) {
+              const titleText = row?.querySelector?.("h3, .assessment-finding-title")?.textContent || "";
+              if (titleText && titleText === String(finding.title || finding.rule || "Находка")) {
+                row.querySelector?.("select")?.focus?.();
+                break;
+              }
+            }
+          }
         },
         onDeleteFinding: handleDeleteFinding,
         onRetestFinding: handleRetestFinding,
@@ -528,6 +600,116 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   function renderScopeViewer(scopeDoc) {
     renderScopeViewerElements(el, scopeDoc);
+  }
+
+  function parseInitialHandoffParams() {
+    if (
+      typeof window === "undefined" ||
+      typeof window.location?.search !== "string" ||
+      !window.location.search
+    ) {
+      return null;
+    }
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has("url") && !params.has("method") && !params.has("mode") && !params.has("scan_import")) {
+      return null;
+    }
+    const rawUrl = params.get("url") || "";
+    const rawMethod = params.get("method") || "";
+    const rawMode = params.get("mode") || "";
+    const rawScanImport = params.get("scan_import") || "";
+    params.delete("url");
+    params.delete("method");
+    params.delete("mode");
+    params.delete("scan_import");
+    if (typeof window.history?.replaceState === "function") {
+      const qs = params.toString();
+      const pathname = window.location.pathname || "/assessment";
+      const hash = window.location.hash || "";
+      window.history.replaceState(null, "", `${pathname}${qs ? `?${qs}` : ""}${hash}`);
+    }
+    const cleanUrl = rawUrl.trim() ? sanitizeNonSecretUrl(rawUrl.trim()) : "";
+    const upperMethod = rawMethod.trim().toUpperCase();
+    const cleanMethod = HTTP_METHODS.includes(upperMethod) ? upperMethod : "";
+    const lowerMode = rawMode.trim().toLowerCase();
+    const scanImport = rawScanImport.trim();
+    const panel =
+      lowerMode === "access"
+        ? "access"
+        : lowerMode === "api"
+          ? "api"
+          : lowerMode === "replay"
+            ? "replay"
+            : "active";
+    if (!cleanUrl && !cleanMethod && !lowerMode && !scanImport) return null;
+    return { url: cleanUrl, method: cleanMethod, mode: lowerMode, panel, scanImport };
+  }
+
+  function applyHandoffPrefill(handoff) {
+    if (!handoff) return;
+    if (handoff.mode === "scan") {
+      if (handoff.url && el("replay-url") && !el("replay-url").value.trim()) {
+        el("replay-url").value = handoff.url;
+      }
+      return;
+    }
+    const panelName = handoff.panel || "active";
+    if (handoff.url) {
+      const urlEl = el(`${panelName}-url`);
+      if (urlEl) {
+        urlEl.value = handoff.url;
+        if (panelName !== "replay") urlEl.required = true;
+      }
+    }
+    if (handoff.method) {
+      if (panelName === "active" && el("active-method")) {
+        el("active-method").value =
+          handoff.method === "GET"
+            ? "GET:query"
+            : handoff.method === "DELETE"
+              ? "DELETE:query"
+              : `${handoff.method}:form`;
+        updateActiveMethodState();
+      } else if (el(`${panelName}-method`)) {
+        el(`${panelName}-method`).value = handoff.method;
+      }
+    }
+    if (handoff.url || handoff.method) {
+      updateApiHints();
+      message(panelName, "Параметры запроса подставлены из перехода.");
+    }
+  }
+
+  function updateProgressBanner(payload) {
+    const wrap = el("progress-wrap");
+    const textEl = el("progress-text");
+    const barEl = el("progress-bar");
+    if (!wrap || !textEl || !barEl) return;
+    if (!payload || payload.finished || payload.cleared) {
+      wrap.hidden = true;
+      textEl.textContent = "";
+      barEl.value = 0;
+      barEl.max = 1;
+      return;
+    }
+    const completed = Math.max(0, Number(payload.completed) || 0);
+    const total = Math.max(0, Number(payload.total) || 0);
+    const summary = payload.summary || formatAssessmentProgressText(payload, { includeMode: true });
+    if (total > 0) {
+      barEl.max = total;
+      barEl.value = Math.min(completed, total);
+    } else {
+      barEl.max = 1;
+      barEl.value = 0;
+    }
+    const sourcePrefix =
+      payload.source === "chat"
+        ? "Чат: "
+        : runner?.isBusy?.()
+          ? "Выполняется проверка: "
+          : "Другая вкладка: ";
+    textEl.textContent = `${sourcePrefix}${summary || "выполняется…"}`;
+    wrap.hidden = false;
   }
 
   let syncCtrl = null;
@@ -632,10 +814,31 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   }
 
   el("profile-role")?.addEventListener("change", () => {
-    const prof = roleProfiles.get(el("profile-role").value) || { authorization: "", cookie: "" };
+    const nextRole = el("profile-role").value;
+    const prevRole = activeProfileRole;
+    const prevSaved = roleProfiles.get(prevRole) || { authorization: "", cookie: "" };
+    const curAuth = el("profile-auth")?.value || "";
+    const curCookie = el("profile-cookie")?.value || "";
+    let autoSavedPrefix = "";
+    if (
+      prevRole !== nextRole &&
+      roleProfiles.has(prevRole) &&
+      (curAuth !== prevSaved.authorization || curCookie !== prevSaved.cookie)
+    ) {
+      roleProfiles.set(prevRole, { authorization: curAuth, cookie: curCookie });
+      updateProfileStatus();
+      autoSavedPrefix = `Профиль ${ROLE_PROFILE_LABELS[prevRole] || prevRole} автоматически сохранён в памяти; `;
+    }
+    activeProfileRole = nextRole;
+    const prof = roleProfiles.get(nextRole) || { authorization: "", cookie: "" };
     if (el("profile-auth")) el("profile-auth").value = prof.authorization;
     if (el("profile-cookie")) el("profile-cookie").value = prof.cookie;
-    message("profile");
+    message(
+      "profile",
+      autoSavedPrefix
+        ? `${autoSavedPrefix}выбран ${ROLE_PROFILE_LABELS[nextRole] || nextRole}.`
+        : ""
+    );
   });
   el("profile-save")?.addEventListener("click", () => {
     const role = saveCurrentRoleProfile();
@@ -700,7 +903,30 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   el("api-form")?.addEventListener("change", updateApiHints);
   el("api-form")?.addEventListener("input", updateApiHints);
 
+  const initialHandoff = parseInitialHandoffParams();
+  if (initialHandoff?.url) {
+    let matchedAsset = findMatchingAsset(report.assets, initialHandoff.url, assetId);
+    if (!matchedAsset && report.assets.length < MAX_ASSETS) {
+      let assetName = initialHandoff.url.slice(0, 160);
+      try {
+        assetName = new URL(initialHandoff.url).origin.slice(0, 160) || assetName;
+      } catch {
+        /* keep sliced url */
+      }
+      matchedAsset = report.assets.find((item) => item.name === assetName) || null;
+      if (!matchedAsset) {
+        matchedAsset = { id: crypto.randomUUID(), name: assetName, scope: "" };
+        report.assets.push(matchedAsset);
+      }
+    }
+    if (matchedAsset) {
+      assetId = matchedAsset.id;
+      persistSelection();
+    }
+  }
+
   selectAsset(assetId);
+  applyHandoffPrefill(initialHandoff);
   updateProfileStatus();
   updateApiHints();
   render();
@@ -726,6 +952,10 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   });
 
   assetSelect.addEventListener("change", () => {
+    if (assessmentBusy) {
+      assetSelect.value = assetId;
+      return;
+    }
     selectAsset(assetSelect.value);
     message("scope");
     // Persist the active asset selection without advancing reportRevision so mid-read open-report is unaffected.
@@ -733,10 +963,17 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     render();
   });
 
-  el("rename-asset").addEventListener("click", () => {
+  el("rename-asset").addEventListener("click", async () => {
+    if (assessmentBusy) return;
     const asset = report.assets.find((item) => item.id === assetId);
-    if (!asset || typeof window.prompt !== "function") return;
-    const raw = window.prompt("Новое название или адрес актива:", asset.name);
+    if (!asset) return;
+    const raw = await openPromptDialog({
+      title: "Переименовать актив",
+      message: "Новое название или адрес актива:",
+      defaultValue: asset.name,
+      maxlength: 160,
+      confirmLabel: "Сохранить",
+    });
     if (raw === null) return;
     const nextName = raw.trim();
     if (!nextName) return message("scope", "Укажите название актива.", true);
@@ -747,7 +984,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const prevName = asset.name;
     asset.name = nextName;
     const nextUrl = /^https?:\/\//i.test(nextName) ? nextName : "";
-    for (const urlFieldId of ["active-url", "access-url", "api-url"]) {
+    for (const urlFieldId of ["active-url", "access-url", "api-url", "replay-url"]) {
       const input = el(urlFieldId);
       if (input && (!input.value || input.value === prevName)) {
         input.value = nextUrl;
@@ -758,15 +995,17 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     render();
   });
 
-  el("delete-asset").addEventListener("click", () => {
+  el("delete-asset").addEventListener("click", async () => {
+    if (assessmentBusy) return;
     const asset = report.assets.find((item) => item.id === assetId);
     if (!asset) return;
-    if (
-      typeof window.confirm === "function" &&
-      !window.confirm(`Удалить актив «${asset.name}» и все его находки и историю?`)
-    ) {
-      return;
-    }
+    const deleteAssetOk = await openConfirmDialog({
+      title: "Удалить актив?",
+      message: `Удалить актив «${asset.name}» и все его находки и историю?`,
+      confirmLabel: "Удалить актив",
+      danger: true,
+    });
+    if (!deleteAssetOk) return;
     report.assets = report.assets.filter((item) => item.id !== asset.id);
     report.findings = report.findings.filter((item) => item.assetId !== asset.id);
     report.checks = report.checks.filter((item) => item.assetId !== asset.id);
@@ -792,40 +1031,123 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     filters.status = statusFilterEl.value || "all";
     render();
   });
+  const handleSearchFilterInput = () => {
+    filters.query = searchFilterEl?.value || "";
+    render();
+  };
+  searchFilterEl?.addEventListener("input", handleSearchFilterInput);
+  searchFilterEl?.addEventListener("search", handleSearchFilterInput);
 
-  el("active-raw").addEventListener("change", () => {
-    const raw = el("active-raw").value;
-    if (!raw) return;
+  el("bulk-apply")?.addEventListener("click", () => {
+    if (assessmentBusy || !assetId) return;
+    const nextStatus = el("bulk-status")?.value || "open";
+    if (!Object.hasOwn(STATUSES, nextStatus)) return;
+    const targets = filterAssessmentFindings(report.findings, assetId, filters);
+    if (!targets.length) return;
+    const nowIso = new Date().toISOString();
+    let updated = 0;
+    for (const item of targets) {
+      if (item.status !== nextStatus) {
+        item.status = nextStatus;
+        item.updatedAt = nowIso;
+        updated += 1;
+      }
+    }
+    if (updated > 0) save();
+    render();
+    message("report", `Статус «${STATUSES[nextStatus]}» применён к ${targets.length} видимым находкам.`);
+  });
+
+  el("bulk-delete")?.addEventListener("click", async () => {
+    if (assessmentBusy || !assetId) return;
+    const targets = filterAssessmentFindings(report.findings, assetId, filters);
+    if (!targets.length) return;
+    const bulkDeleteOk = await openConfirmDialog({
+      title: "Удалить видимые находки?",
+      message: `Удалить все видимые находки (${targets.length})?`,
+      confirmLabel: "Удалить",
+      danger: true,
+    });
+    if (!bulkDeleteOk) return;
+    const targetIds = new Set(targets.map((item) => item.id));
+    report.findings = report.findings.filter((item) => !targetIds.has(item.id));
+    save();
+    render();
+    message("report", `Удалено видимых находок: ${targets.length}.`);
+    const findingsListEl = el("findings");
+    const firstRow = findingsListEl?.children?.[0];
+    const fallbackEl =
+      firstRow?.querySelector?.(".assessment-finding-delete, .assessment-retest-btn, select") ||
+      firstRow ||
+      el("findings-empty") ||
+      el("import");
+    if (fallbackEl === el("findings-empty") && fallbackEl && !fallbackEl.hasAttribute?.("tabindex")) {
+      fallbackEl.setAttribute?.("tabindex", "-1");
+      fallbackEl.tabIndex = -1;
+    }
+    fallbackEl?.focus?.();
+  });
+
+  function inferDefaultScheme(panelName) {
+    const curUrl = el(`${panelName}-url`)?.value?.trim() || "";
+    if (/^http:\/\//i.test(curUrl)) return "http";
+    const asset = report.assets.find((item) => item.id === assetId);
+    if (/^http:\/\//i.test(asset?.name || "")) return "http";
+    return "https";
+  }
+
+  function syncRawRequestOverrides(panelName, { fillUrlIfEmpty = true } = {}) {
+    const rawEl = el(`${panelName}-raw`);
+    const urlEl = el(`${panelName}-url`);
+    if (!rawEl) return;
+    const raw = rawEl.value || "";
     const method = extractMethodFromRawRequest(raw);
-    if (!method) return;
-    const isJson = /^content-type:\s*application\/json\b/im.test(raw);
-    const nextVal =
-      method === "GET"
-        ? "GET:query"
-        : method === "DELETE"
-          ? isJson
-            ? "DELETE:json"
-            : "DELETE:query"
-          : `${method}:${isJson ? "json" : "form"}`;
-    const methodEl = el("active-method");
-    if (methodEl) {
-      methodEl.value = nextVal;
-      updateActiveMethodState();
-    }
-  });
-  el("api-raw")?.addEventListener("change", () => {
-    const method = extractMethodFromRawRequest(el("api-raw").value);
-    if (method && el("api-method")) {
-      el("api-method").value = method;
+    if (panelName === "active") {
+      if (method && el("active-method")) {
+        const isJson = /^content-type:\s*application\/json\b/im.test(raw);
+        const nextVal =
+          method === "GET"
+            ? "GET:query"
+            : method === "DELETE"
+              ? isJson
+                ? "DELETE:json"
+                : "DELETE:query"
+              : `${method}:${isJson ? "json" : "form"}`;
+        el("active-method").value = nextVal;
+        updateActiveMethodState();
+      }
+    } else if (panelName === "api") {
+      if (method && el("api-method")) {
+        el("api-method").value = method;
+      }
       updateApiHints();
+    } else if (panelName === "access") {
+      if (method && el("access-method")) {
+        el("access-method").value = method;
+      }
+    } else if (panelName === "replay") {
+      if (method && el("replay-method")) {
+        el("replay-method").value = method;
+      }
     }
-  });
-  el("access-raw")?.addEventListener("change", () => {
-    const method = extractMethodFromRawRequest(el("access-raw").value);
-    if (method && el("access-method")) {
-      el("access-method").value = method;
+    const rawUrl = extractUrlFromRawRequest(raw, { defaultScheme: inferDefaultScheme(panelName) });
+    if (urlEl) {
+      if (fillUrlIfEmpty && rawUrl && !urlEl.value.trim()) {
+        urlEl.value = rawUrl;
+      }
+      if (panelName !== "replay") {
+        urlEl.required = !(raw.trim() && (urlEl.value.trim() || rawUrl));
+      }
     }
-  });
+  }
+
+  for (const panelName of ["active", "access", "api", "replay"]) {
+    el(`${panelName}-raw`)?.addEventListener("input", () => syncRawRequestOverrides(panelName));
+    el(`${panelName}-raw`)?.addEventListener("change", () => syncRawRequestOverrides(panelName));
+    el(`${panelName}-url`)?.addEventListener("input", () =>
+      syncRawRequestOverrides(panelName, { fillUrlIfEmpty: false })
+    );
+  }
 
   const runner = bindAssessmentRunner({
     el,
@@ -840,7 +1162,289 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     clearFormCredentials,
     handleAuthError: (msg) => syncCtrl?.handleAuthError(msg),
     buildActivePayload: activePayload,
+    onClearRaw: () => syncRawRequestOverrides("active", { fillUrlIfEmpty: false }),
+    onRunEnd: () => updateProgressBanner({ cleared: true }),
   });
+
+  // Tab-memory scenario presets for active checks
+  const scenarioPresets = new Map([
+    [
+      "Пассивный аудит (headers + cors)",
+      { method: "GET:query", delay: "250", scenarios: ["headers", "cors"] },
+    ],
+    [
+      "Инъекции (reflection + sql + template)",
+      { method: "GET:query", delay: "250", scenarios: ["reflection", "sql_error", "template"] },
+    ],
+    [
+      "Полный активный прогон",
+      {
+        method: "GET:query",
+        delay: "300",
+        scenarios: ["headers", "cors", "reflection", "redirect", "sql_error", "header_injection", "template", "trace"],
+      },
+    ],
+  ]);
+  const renderPresets = () => {
+    const sel = el("preset-select");
+    if (!sel) return;
+    const names = [...scenarioPresets.keys()];
+    sel.replaceChildren(...names.map((name) => new Option(name, name)));
+    if (el("preset-apply")) el("preset-apply").disabled = names.length === 0;
+    if (el("preset-delete")) el("preset-delete").disabled = names.length === 0;
+  };
+  renderPresets();
+  el("preset-apply")?.addEventListener("click", () => {
+    const presetName = el("preset-select")?.value || "";
+    const preset = scenarioPresets.get(presetName);
+    if (!preset) return;
+    if (el("active-method") && preset.method) {
+      el("active-method").value = preset.method;
+      updateActiveMethodState();
+    }
+    if (el("active-delay") && preset.delay !== undefined) {
+      el("active-delay").value = preset.delay;
+      syncDelayInputs(el("active-delay"));
+    }
+    const want = new Set(preset.scenarios || []);
+    for (const cb of el("active-form")?.querySelectorAll('input[name="scenario"]') || []) {
+      cb.checked = !cb.disabled && want.has(cb.value);
+    }
+    message("active", `Применён пресет «${presetName}».`);
+  });
+  el("preset-save")?.addEventListener("click", () => {
+    const nameInput = el("preset-name");
+    const name = String(nameInput?.value || "").trim().slice(0, 64);
+    if (!name) return message("active", "Укажите название пресета сценариев.", true);
+    const selectedScenarios = [
+      ...(el("active-form")?.querySelectorAll('input[name="scenario"]:checked') || []),
+    ].map((node) => node.value);
+    if (!selectedScenarios.length) {
+      return message("active", "Выберите сценарии для сохранения пресета.", true);
+    }
+    scenarioPresets.set(name, {
+      method: el("active-method")?.value || "GET:query",
+      delay: resolveDelayValue("active-delay"),
+      scenarios: selectedScenarios,
+    });
+    renderPresets();
+    if (el("preset-select")) el("preset-select").value = name;
+    if (nameInput) nameInput.value = "";
+    message("active", `Пресет «${name}» сохранён в памяти вкладки.`);
+  });
+  el("preset-delete")?.addEventListener("click", () => {
+    const sel = el("preset-select");
+    const name = sel?.value || "";
+    if (!name || !scenarioPresets.has(name)) return;
+    scenarioPresets.delete(name);
+    renderPresets();
+    message("active", `Пресет «${name}» удалён.`);
+  });
+
+  // HTTP Repeater & Baseline Diff
+  let latestReplayResponse = null;
+  let latestReplayRequest = null;
+  let replayBaseline = null;
+  const syncReplayControls = () => {
+    const hasResp = Boolean(latestReplayResponse && typeof latestReplayResponse === "object");
+    if (el("replay-save-baseline")) el("replay-save-baseline").disabled = !hasResp;
+    if (el("replay-add-finding")) el("replay-add-finding").disabled = !hasResp;
+    const statusBadge = el("replay-baseline-status");
+    if (statusBadge) {
+      if (replayBaseline) {
+        statusBadge.className = "badge badge-cyan";
+        statusBadge.textContent = `Baseline: HTTP ${replayBaseline.status || "—"} · ${String(replayBaseline.body_preview || "").length} симв.`;
+      } else {
+        statusBadge.className = "badge badge-neutral";
+        statusBadge.textContent = "Baseline не задан";
+      }
+    }
+    if (el("replay-clear-baseline")) el("replay-clear-baseline").hidden = !replayBaseline;
+  };
+  syncReplayControls();
+
+  el("replay-use-profile")?.addEventListener("click", () => {
+    applyRoleProfile([["replay-authorization", "replay-cookie"]], "подставлен в HTTP Repeater");
+  });
+  el("replay-save-baseline")?.addEventListener("click", () => {
+    if (!latestReplayResponse) return;
+    replayBaseline = {
+      status: Number(latestReplayResponse.status) || 0,
+      headers: latestReplayResponse.headers || {},
+      body_preview: String(latestReplayResponse.body_preview || ""),
+    };
+    syncReplayControls();
+    message("replay", "Текущий ответ зафиксирован как Baseline.");
+  });
+  el("replay-clear-baseline")?.addEventListener("click", () => {
+    replayBaseline = null;
+    syncReplayControls();
+    message("replay", "Baseline сброшен.");
+  });
+  el("replay-add-finding")?.addEventListener("click", () => {
+    if (!latestReplayResponse || !latestReplayRequest) return;
+    let targetAssetId = assetId;
+    const cleanUrl = sanitizeNonSecretUrl(latestReplayRequest.url || "") || "target";
+    if (!targetAssetId) {
+      let matched = findMatchingAsset(report.assets, cleanUrl, "");
+      if (!matched && report.assets.length < MAX_ASSETS) {
+        let originName = cleanUrl.slice(0, 160) || "HTTP Repeater";
+        try {
+          originName = new URL(cleanUrl).origin.slice(0, 160) || originName;
+        } catch {
+          /* keep fallback */
+        }
+        matched = { id: crypto.randomUUID(), name: originName, scope: "" };
+        report.assets.push(matched);
+      }
+      if (!matched) {
+        return message("replay", "Добавьте или выберите актив для сохранения находки.", true);
+      }
+      selectAsset(matched.id, { resetInputs: false });
+      targetAssetId = matched.id;
+    }
+    let pathLabel = cleanUrl;
+    try {
+      pathLabel = new URL(cleanUrl).pathname || "/";
+    } catch {
+      /* keep raw fallback */
+    }
+    const statusNum = Number(latestReplayResponse.status) || 0;
+    const methodLabel = String(latestReplayRequest.method || "GET").toUpperCase();
+    const snippet = String(latestReplayResponse.body_preview || "").slice(0, 400);
+    const diffSummary = latestReplayResponse.diff
+      ? `\nDiff: status_changed=${Boolean(latestReplayResponse.diff.status_changed)}`
+      : "";
+    const added = addFindingsToReport(
+      report,
+      [
+        {
+          rule: "MANUAL",
+          title: `HTTP Repeater: ${methodLabel} ${pathLabel} -> HTTP ${statusNum || "—"}`.slice(0, 180),
+          severity: latestReplayResponse.diff?.status_changed ? "medium" : statusNum >= 500 ? "medium" : "info",
+          evidence: `Запрос: ${methodLabel} ${cleanUrl}\nСтатус: HTTP ${statusNum} ${latestReplayResponse.reason || ""}${diffSummary}\nФрагмент ответа:\n${snippet}`.slice(0, 1400),
+          recommendation: "Проверьте поведение эндпоинта и при необходимости оформите детали проверки.",
+        },
+      ],
+      targetAssetId,
+      "manual"
+    );
+    if (added > 0) {
+      save();
+      render();
+      message("replay", "Находка добавлена в выбранный актив.");
+    } else {
+      message("replay", "Такая находка уже есть в выбранном активе.");
+    }
+  });
+  el("replay-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (syncCtrl?.isUnloading() || assessmentBusy) return;
+    syncRawRequestOverrides("replay");
+    let payload;
+    try {
+      payload = buildReplayPayload({
+        method: el("replay-method")?.value || "GET",
+        url: el("replay-url")?.value || "",
+        rawRequest: el("replay-raw")?.value || "",
+        customHeaders: el("replay-headers")?.value || "",
+        body: el("replay-body")?.value || "",
+        authorization: el("replay-authorization")?.value || "",
+        cookie: el("replay-cookie")?.value || "",
+        inspectRedirects: Boolean(el("replay-redirects")?.checked),
+        baseline: replayBaseline,
+      });
+    } catch (error) {
+      return message("replay", error.message, true);
+    }
+    const submitBtn = el("replay-send");
+    setBusyState(true, submitBtn);
+    message("replay", "Отправка запроса…");
+    try {
+      const res = await sendAssessmentReplay(payload);
+      latestReplayResponse = res;
+      latestReplayRequest = payload;
+      renderAssessmentReplayResult(el("replay-result"), res);
+      syncReplayControls();
+      if (shouldClearSecretsAfterSuccess()) {
+        clearFormCredentials("replay");
+      }
+      message("replay", `Ответ получен: HTTP ${res?.status ?? "—"} (${Math.round(Number(res?.elapsed_ms) || 0)} мс).`);
+    } catch (error) {
+      message("replay", error.message, true);
+      if (error?.status === 401 || error?.status === 403) syncCtrl?.handleAuthError(error.message);
+    } finally {
+      setBusyState(false, submitBtn);
+    }
+  });
+
+  // Scanner Output Import (nuclei / ffuf / httpx)
+  el("scan-file")?.addEventListener("change", async () => {
+    const fileInput = el("scan-file");
+    const file = fileInput?.files?.[0];
+    if (fileInput) fileInput.value = "";
+    if (!file) return;
+    try {
+      const text = await readFileText(file, MAX_ARTIFACT_BYTES);
+      if (el("scan-content")) el("scan-content").value = text;
+      message("scan", "Файл вывода сканера загружен. Нажмите «Импортировать вывод сканера».");
+    } catch (error) {
+      message("scan", error.message, true);
+    }
+  });
+  el("scan-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (syncCtrl?.isUnloading() || !assetId || assessmentBusy) return;
+    const content = el("scan-content")?.value || "";
+    if (!content.trim()) {
+      return message("scan", "Вставьте вывод сканера (JSON/JSONL) или выберите файл.", true);
+    }
+    if (utf8ByteLength(content) > MAX_ARTIFACT_BYTES) {
+      return message("scan", "Максимальный размер вывода сканера — 512 КиБ.", true);
+    }
+    const tool = el("scan-tool")?.value || "auto";
+    const submitBtn = el("scan-submit");
+    setBusyState(true, submitBtn);
+    message("scan", "Разбор вывода сканера…");
+    try {
+      const res = await sendScanIngest({ tool, content, assetId });
+      const items = Array.isArray(res?.findings) ? res.findings : [];
+      const added = addFindingsToReport(report, items, assetId, "scan");
+      const parsedCount = Number.isInteger(res?.parsed_items) ? res.parsed_items : items.length;
+      const skippedCount = Number.isInteger(res?.skipped_out_of_scope) ? res.skipped_out_of_scope : 0;
+      if (report.checks.length < MAX_CHECKS) {
+        report.checks.push({
+          assetId,
+          kind: "scan",
+          at: new Date().toISOString(),
+          count: parsedCount,
+          summary: `Сканер (${res?.tool || tool}): записей ${parsedCount}, находок ${added}${skippedCount ? `, вне области ${skippedCount}` : ""}`.slice(0, 300),
+        });
+      }
+      save();
+      render();
+      message(
+        "scan",
+        `Инструмент: ${res?.tool || tool}. Записей: ${parsedCount}, новых находок: ${added}${skippedCount ? `, пропущено вне SCOPE: ${skippedCount}` : ""}.`
+      );
+    } catch (error) {
+      message("scan", error.message, true);
+      if (error?.status === 401 || error?.status === 403) syncCtrl?.handleAuthError(error.message);
+    } finally {
+      setBusyState(false, submitBtn);
+    }
+  });
+  if (initialHandoff?.scanImport) {
+    void (async () => {
+      const handoff = await consumeScanHandoff(initialHandoff.scanImport);
+      if (!handoff || syncCtrl?.isUnloading()) return;
+      if (el("scan-tool") && ["auto", "nuclei", "ffuf", "httpx"].includes(handoff.tool)) {
+        el("scan-tool").value = handoff.tool;
+      }
+      if (el("scan-content")) el("scan-content").value = handoff.content || "";
+      message("scan", "Вывод сканера загружен из чата. Выберите актив и нажмите «Импортировать вывод сканера».");
+    })();
+  }
 
   el("active-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -848,6 +1452,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
+    syncRawRequestOverrides("active");
     await runner.runSingle({
       panelName: "active",
       formEl: event.currentTarget,
@@ -872,6 +1477,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
+    syncRawRequestOverrides("access");
     await runner.runSingle({
       panelName: "access",
       formEl: event.currentTarget,
@@ -901,6 +1507,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const retestId = retestFindingId;
     retestFindingId = "";
     if (!assetId || assessmentBusy) return;
+    syncRawRequestOverrides("api");
     await runner.runSingle({
       panelName: "api",
       formEl: event.currentTarget,
@@ -1034,6 +1641,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     render,
     message,
     clearAllSecrets,
+    isBusy: () => assessmentBusy,
   });
 
   syncCtrl = createAssessmentSyncController({
@@ -1050,6 +1658,11 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     loadScopeViewer,
     renderScopeViewer,
     isBusy: () => runner.isBusy(),
+    onProgress: updateProgressBanner,
+  });
+
+  el("import-chat")?.addEventListener("click", () => {
+    void syncCtrl?.importChatAssessments?.();
   });
 
   const teardown = () => {

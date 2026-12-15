@@ -17,7 +17,12 @@ import types
 import httpx
 import pytest
 
-from tests.conftest import REPO_ROOT
+from tests.conftest import (
+    REPO_ROOT,
+    attach_mock_vnc,
+    seed_running_session,
+    wait_until,
+)
 import ui_server
 from qwen_ui_server import (
     AppController,
@@ -435,11 +440,11 @@ class TestConcurrencyLifecycleAndSse:
         ok, err = isolated_controller.start_session({"provider": "aimlapi"})
         assert ok and err is None
         # Wait for session thread to finish handling TimeoutExpired
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if isolated_controller.get_state()["session"]["status"] == "error":
-                break
-            time.sleep(0.02)
+        wait_until(
+            lambda: isolated_controller.get_state()["session"]["status"] == "error",
+            timeout=3.0,
+            message="Session did not transition to error after TimeoutExpired",
+        )
         assert isolated_controller.get_state()["session"]["status"] == "error"
         assert any(cid.startswith("qwen-ui-shell-") for cid in removed_cids)
         assert "vol-timeout" in removed_vols
@@ -954,9 +959,11 @@ class TestStage1Hardening:
 
         ok, err = isolated_controller.start_session({"provider": "aimlapi"})
         assert ok and err is None
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and isolated_controller._client_proc is None:
-            time.sleep(0.01)
+        wait_until(
+            lambda: isolated_controller._client_proc is fake_proc,
+            timeout=2.0,
+            message="_client_proc did not attach before stop_session",
+        )
         assert isolated_controller._client_proc is fake_proc
 
         state = isolated_controller.stop_session()
@@ -1176,12 +1183,11 @@ class TestStage2SecurityHardening:
         )
         ok, err = isolated_controller.start_session({"provider": "aimlapi"})
         assert ok and err is None
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            st = isolated_controller.get_state()["session"]
-            if st["status"] == "error":
-                break
-            time.sleep(0.01)
+        wait_until(
+            lambda: isolated_controller.get_state()["session"]["status"] == "error",
+            timeout=2.0,
+            message="Session did not transition to error for require_apparmor",
+        )
         st = isolated_controller.get_state()["session"]
         assert st["status"] == "error"
         assert "require_apparmor" in (st["last_error"] or "")
@@ -1491,9 +1497,7 @@ class TestStage3ReliabilityAndPerf:
         self, running_server, monkeypatch
     ):
         srv, ctrl, base = running_server
-        with ctrl._lock:
-            ctrl._session_gen = 1
-            ctrl._session["status"] = "running"
+        seed_running_session(ctrl, session_gen=1)
 
         q, _ = ctrl.subscribe_with_snapshot()
         try:
@@ -1541,7 +1545,7 @@ class TestStage3ReliabilityAndPerf:
             assert msg_payload["finish_reason"] == "stop"
             assert ctrl._streaming_msg_by_id == {}
 
-            huge_output = "A" * (MAX_TOOL_OUTPUT_CHARS + 5000)
+            huge_output = "A " * ((MAX_TOOL_OUTPUT_CHARS // 2) + 2500)
             ctrl._handle_rpc_event(
                 1,
                 {
@@ -1560,8 +1564,11 @@ class TestStage3ReliabilityAndPerf:
         finally:
             ctrl.remove_subscriber(q)
 
-        # Verify MAX_MESSAGES retention bound
-        for idx in range(MAX_MESSAGES + 20):
+        # Verify MAX_MESSAGES retention bound using a small monkeypatched cap
+        small_cap = 40
+        monkeypatch.setattr("qwen_ui_server.controller.MAX_MESSAGES", small_cap)
+        monkeypatch.setattr("qwen_ui_server.rpc_reducer.MAX_MESSAGES", small_cap)
+        for idx in range(small_cap + 20):
             ctrl._handle_rpc_event(
                 1,
                 {
@@ -1571,9 +1578,9 @@ class TestStage3ReliabilityAndPerf:
                 },
             )
         msgs = ctrl.get_state()["messages"]
-        assert len(msgs) == MAX_MESSAGES
+        assert len(msgs) == small_cap
         assert msgs[0]["id"] == "cap-20"
-        assert msgs[-1]["id"] == f"cap-{MAX_MESSAGES + 19}"
+        assert msgs[-1]["id"] == f"cap-{small_cap + 19}"
 
         # Verify MAX_SSE_SUBSCRIBERS cap -> TooManySubscribersError & HTTP 503
         assert MAX_SSE_SUBSCRIBERS == 32
@@ -5009,10 +5016,11 @@ class TestP0ServerAssessmentSecurityAndCancelFixes:
                     daemon=True,
                 )
                 worker_a.start()
-                deadline = time.monotonic() + 2.0
-                while not isolated_controller._assessment_lock.locked():
-                    assert time.monotonic() < deadline
-                    time.sleep(0.005)
+                wait_until(
+                    isolated_controller._assessment_lock.locked,
+                    timeout=2.0,
+                    message="worker_a did not acquire _assessment_lock",
+                )
                 assert isolated_controller._cancel_active_assessment_unlocked() is True
             worker_a.join(timeout=2.0)
 
@@ -6850,9 +6858,11 @@ def test_wave3_state_since_seq_and_sse_fast_disconnect_cleanup(running_server):
     assert len(ctrl._subscribers) == 1
 
     sock.close()
-    release_deadline = time.monotonic() + 3.5
-    while len(ctrl._subscribers) > 0 and time.monotonic() < release_deadline:
-        time.sleep(0.05)
+    wait_until(
+        lambda: len(ctrl._subscribers) == 0,
+        timeout=3.5,
+        message="Disconnected SSE subscriber was not removed",
+    )
     assert len(ctrl._subscribers) == 0
 
     # Slot is immediately reusable for a new subscriber
@@ -7163,7 +7173,6 @@ def _read_http_response_head(sock: socket.socket, *, timeout: float = 3.0) -> tu
 
 def test_http_server_browser_ws_takeover_ticket_head_and_cswh_guards(running_server, tmp_path):
     import base64
-    from qwen_ui_server.docker_ops import VncSocketDir
 
     _srv, ctrl, base = running_server
     with httpx.Client(trust_env=False) as client:
@@ -7205,15 +7214,13 @@ def test_http_server_browser_ws_takeover_ticket_head_and_cswh_guards(running_ser
         def flush(self) -> None:
             return
 
-    vnc_sock = tmp_path / "vnc.sock"
-    with ctrl._lock:
-        ctrl._session_gen = 55
-        ctrl._session["status"] = "running"
-        ctrl._session["browser_enabled"] = True
-        ctrl._vnc_socket_dir = VncSocketDir(
-            parent_dir=str(tmp_path), vnc_dir=str(tmp_path), socket_path=str(vnc_sock)
-        )
-        ctrl._client_proc = types.SimpleNamespace(stdin=_Stdin(), poll=lambda: None)
+    attach_mock_vnc(
+        ctrl,
+        tmp_path,
+        session_gen=55,
+        client_proc=types.SimpleNamespace(stdin=_Stdin(), poll=lambda: None),
+        socket_name="vnc.sock",
+    )
 
     with httpx.Client(trust_env=False) as client:
         r_tk = client.post(
@@ -7289,7 +7296,6 @@ def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_s
     import base64
     import hashlib
     from qwen_ui_server.constants import SECURITY_HEADERS
-    from qwen_ui_server.docker_ops import VncSocketDir
 
     _srv, ctrl, base = running_server
     sock_path = tmp_path / "vnc.sock"
@@ -7298,6 +7304,7 @@ def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_s
     server_uds.listen(4)
 
     received_by_uds: list[bytes] = []
+    recv_cond = threading.Condition()
     uds_accepted = threading.Event()
     stop_uds = threading.Event()
 
@@ -7314,7 +7321,9 @@ def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_s
                     break
                 if not data:
                     break
-                received_by_uds.append(data)
+                with recv_cond:
+                    received_by_uds.append(data)
+                    recv_cond.notify_all()
         except OSError:
             pass
         finally:
@@ -7353,13 +7362,7 @@ def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_s
     uds_thread.start()
 
     try:
-        with ctrl._lock:
-            ctrl._session_gen = 77
-            ctrl._session["status"] = "running"
-            ctrl._session["browser_enabled"] = True
-            ctrl._vnc_socket_dir = VncSocketDir(
-                parent_dir=str(tmp_path), vnc_dir=str(tmp_path), socket_path=str(sock_path)
-            )
+        attach_mock_vnc(ctrl, tmp_path, session_gen=77, socket_name=sock_path.name)
 
         with httpx.Client(trust_env=False) as client:
             r1 = client.post(
@@ -7416,10 +7419,12 @@ def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_s
             assert payload == b"RFB 003.008\n"
 
             # Pipelined client->UDS frame MUST have been drained and forwarded without deadlock
-            deadline = time.monotonic() + 2.0
-            while b"RFB 003.008\n" not in b"".join(received_by_uds) and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert b"RFB 003.008\n" in b"".join(received_by_uds)
+            with recv_cond:
+                ok_rfb = recv_cond.wait_for(
+                    lambda: b"RFB 003.008\n" in b"".join(received_by_uds),
+                    timeout=2.0,
+                )
+            assert ok_rfb and b"RFB 003.008\n" in b"".join(received_by_uds)
 
             # Ping -> Pong roundtrip
             ws_sock.sendall(_make_ws_masked_frame(0x9, b"hb"))
@@ -7461,13 +7466,12 @@ def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_s
                 ctrl._vnc_socket_dir = None
                 ctrl.close_all_ws_connections_unlocked()
 
-            # Wait briefly for proxy thread to unregister
-            t_wait = time.monotonic() + 2.0
-            while time.monotonic() < t_wait:
+            # Wait for proxy thread to unregister cleanly
+            def _ws_empty() -> bool:
                 with ctrl._lock:
-                    if not ctrl._active_ws_sockets:
-                        break
-                time.sleep(0.02)
+                    return not ctrl._active_ws_sockets
+
+            wait_until(_ws_empty, timeout=2.0, message="WS sockets still tracked after close")
             with ctrl._lock:
                 assert len(ctrl._active_ws_sockets) == 0
         finally:
@@ -7485,6 +7489,1463 @@ def test_http_server_browser_ws_proxy_ticket_origin_drain_and_teardown(running_s
             ctrl._vnc_socket_dir = None
             ctrl.close_all_ws_connections_unlocked()
 
+
+def test_http_server_browser_ws_rfb_write_gate(running_server, tmp_path):
+    """Server WS proxy gates RFB KeyEvent/PointerEvent/ClientCutText behind browser_takeover."""
+    import base64
+    import hashlib
+    import struct
+
+    _srv, ctrl, base = running_server
+    sock_path = tmp_path / "vnc-gate.sock"
+    server_uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server_uds.bind(str(sock_path))
+    server_uds.listen(4)
+
+    received_by_uds: list[bytes] = []
+    recv_cond = threading.Condition()
+    stop_uds = threading.Event()
+
+    def _handle_uds_conn(c: socket.socket) -> None:
+        try:
+            c.sendall(b"RFB 003.008\n")
+            c.settimeout(0.2)
+            while not stop_uds.is_set():
+                try:
+                    data = c.recv(4096)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                with recv_cond:
+                    received_by_uds.append(data)
+                    recv_cond.notify_all()
+        except OSError:
+            pass
+        finally:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def _mock_x11vnc():
+        conns = []
+        conn_threads = []
+        server_uds.settimeout(0.2)
+        try:
+            while not stop_uds.is_set():
+                try:
+                    c, _ = server_uds.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conns.append(c)
+                t = threading.Thread(target=_handle_uds_conn, args=(c,), daemon=True)
+                t.start()
+                conn_threads.append(t)
+        finally:
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            for t in conn_threads:
+                t.join(timeout=1.0)
+
+    uds_thread = threading.Thread(target=_mock_x11vnc, daemon=True)
+    uds_thread.start()
+
+    try:
+        attach_mock_vnc(ctrl, tmp_path, session_gen=88, takeover=False, socket_name=sock_path.name)
+
+        with httpx.Client(trust_env=False) as client:
+            r1 = client.post(
+                f"{base}/api/browser/ws-ticket",
+                headers={"X-Qwen-Token": ctrl.token, "Origin": base},
+            )
+            assert r1.status_code == 200
+            ticket = r1.json()["ticket"]
+
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+
+        def _received_all() -> bytes:
+            with recv_cond:
+                return b"".join(received_by_uds)
+
+        def _wait_for(needle: bytes) -> None:
+            with recv_cond:
+                matched = recv_cond.wait_for(
+                    lambda: needle in b"".join(received_by_uds),
+                    timeout=2.0,
+                )
+            assert matched and needle in _received_all()
+
+        set_pf = b"\x00" + (b"\x00" * 18) + b"\x11"
+        set_enc = struct.pack("!BBHi", 2, 0, 1, -223)
+        fb_req_ro = struct.pack("!BBHHHH", 3, 1, 10, 20, 300, 200)
+        key_blocked = struct.pack("!BBHI", 4, 1, 0, 0x4B455931)  # "KEY1"
+        ptr_blocked = struct.pack("!BBHH", 5, 1, 0x5054, 0x5231)  # "PTR1"
+        cut_blocked = struct.pack("!BBHI", 6, 0, 0, 9) + b"CUTBLOCK1"
+        fb_req_after = struct.pack("!BBHHHH", 3, 1, 30, 40, 640, 480)
+
+        with socket.create_connection(("127.0.0.1", ctrl.port), timeout=4.0) as ws_sock:
+            ws_sock.sendall(
+                (
+                    f"GET /api/browser/ws?ticket={ticket} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{ctrl.port}\r\n"
+                    f"Origin: {base}\r\n"
+                    f"Sec-Fetch-Site: same-origin\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n\r\n"
+                ).encode("ascii")
+            )
+            head_bytes, rest_buf = _read_http_response_head(ws_sock)
+            assert head_bytes.startswith(b"HTTP/1.1 101")
+            assert expected_accept.encode("ascii") in head_bytes
+            op, payload = _read_ws_frame(ws_sock, rest_buf)
+            assert op == 0x2 and payload == b"RFB 003.008\n"
+
+            # Handshake + batched read-only RFB messages + blocked inputs (including split KeyEvent)
+            ws_sock.sendall(
+                _make_ws_masked_frame(0x2, b"RFB 003.008\n\x01\x01")
+                + _make_ws_masked_frame(0x2, set_pf + set_enc + fb_req_ro)
+                + _make_ws_masked_frame(0x2, key_blocked[:4])
+                + _make_ws_masked_frame(0x2, key_blocked[4:] + ptr_blocked + cut_blocked + fb_req_after)
+            )
+            _wait_for(fb_req_after)
+            captured_ro = _received_all()
+            assert b"RFB 003.008\n\x01\x01" in captured_ro
+            assert set_pf in captured_ro
+            assert set_enc in captured_ro
+            assert fb_req_ro in captured_ro
+            assert key_blocked not in captured_ro
+            assert ptr_blocked not in captured_ro
+            assert cut_blocked not in captured_ro
+
+            # Enabling browser_takeover dynamically unlocks KeyEvent/PointerEvent/ClientCutText
+            key_allowed = struct.pack("!BBHI", 4, 1, 0, 0x4B455932)  # "KEY2"
+            ptr_allowed = struct.pack("!BBHH", 5, 2, 0x5054, 0x5232)  # "PTR2"
+            cut_allowed = struct.pack("!BBHI", 6, 0, 0, 8) + b"CUTALLOW"
+            with ctrl._lock:
+                ctrl._session["browser_takeover"] = True
+            ws_sock.sendall(_make_ws_masked_frame(0x2, key_allowed + ptr_allowed + cut_allowed))
+            _wait_for(cut_allowed)
+            captured_rw = _received_all()
+            assert key_allowed in captured_rw
+            assert ptr_allowed in captured_rw
+            assert cut_allowed in captured_rw
+
+            # Disabling takeover drops input again while keeping stream synchronized
+            key_blocked_2 = struct.pack("!BBHI", 4, 1, 0, 0x4B455933)  # "KEY3"
+            fb_req_final = struct.pack("!BBHHHH", 3, 1, 50, 60, 800, 600)
+            with ctrl._lock:
+                ctrl._session["browser_takeover"] = False
+            ws_sock.sendall(_make_ws_masked_frame(0x2, key_blocked_2 + fb_req_final))
+            _wait_for(fb_req_final)
+            assert key_blocked_2 not in _received_all()
+
+            # Unknown RFB opcode terminates WS cleanly with 1002
+            ws_sock.sendall(_make_ws_masked_frame(0x2, b"\x7f\x00\x00\x00"))
+            op_close, payload_close = _read_ws_frame(ws_sock, rest_buf)
+            assert op_close == 0x8 and len(payload_close) >= 2
+            assert int.from_bytes(payload_close[:2], "big") == 1002
+    finally:
+        stop_uds.set()
+        try:
+            server_uds.close()
+        except OSError:
+            pass
+        uds_thread.join(timeout=2.0)
+        with ctrl._lock:
+            ctrl._session["status"] = "stopped"
+            ctrl._session["browser_enabled"] = False
+            ctrl._session["browser_takeover"] = False
+            ctrl._vnc_socket_dir = None
+            ctrl.close_all_ws_connections_unlocked()
+
+
+def test_start_loopback_uds_relay_nested_0700_dir_and_stderr_drain(monkeypatch, tmp_path):
+    """UDS relay nests llm.sock inside a 0700 parent dir on fallback and drains/closes stderr."""
+    import stat
+    from qwen_ui_server import docker_ops
+
+    r_fd, w_fd = os.pipe()
+    stderr_stream = os.fdopen(r_fd, "r", encoding="utf-8")
+    os.write(w_fd, b"socat startup warning\n")
+    fake_proc = types.SimpleNamespace(
+        returncode=None,
+        stdin=None,
+        stdout=None,
+        stderr=stderr_stream,
+    )
+
+    def _poll():
+        return fake_proc.returncode
+
+    def _terminate():
+        fake_proc.returncode = 0
+        try:
+            os.close(w_fd)
+        except OSError:
+            pass
+
+    fake_proc.poll = _poll
+    fake_proc.terminate = _terminate
+    fake_proc.wait = lambda timeout=None: 0
+    fake_proc.kill = _terminate
+
+    def _fake_popen(cmd, **_kwargs):
+        unix_arg = cmd[1]
+        sock_p = unix_arg.split("UNIX-LISTEN:", 1)[1].split(",", 1)[0]
+        Path(sock_p).write_text("", encoding="utf-8")
+        return fake_proc
+
+    monkeypatch.setattr(docker_ops.shutil, "which", lambda _name: "/usr/bin/socat")
+    monkeypatch.setattr(docker_ops.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(docker_ops, "_try_setfacl_uid_10001", lambda *_a, **_kw: False)
+
+    relay = docker_ops.start_loopback_uds_relay(
+        "TCP4:127.0.0.1:11434",
+        target_port=11434,
+        listen_port=11434,
+        rootless=True,
+    )
+    try:
+        assert Path(relay.parent_dir).is_dir()
+        assert relay.socket_dir == os.path.join(relay.parent_dir, "uds")
+        assert stat.S_IMODE(os.stat(relay.parent_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(relay.socket_dir).st_mode) == 0o711
+        assert stat.S_IMODE(os.stat(relay.socket_path).st_mode) == 0o666
+    finally:
+        relay.close()
+
+    assert not Path(relay.parent_dir).exists()
+    assert stderr_stream.closed
+
+
+def test_build_client_container_cmd_forwards_qwen_security(tmp_path, monkeypatch):
+    """Client container env receives resolved QWEN_SECURITY matching isolation mode."""
+    scope_file = tmp_path / "SCOPE.md"
+    scope_file.write_text("", encoding="utf-8")
+    (tmp_path / "browser-seccomp.json").write_text("{}", encoding="utf-8")
+    no_seccomp_dir = tmp_path / "no-profile"
+    no_seccomp_dir.mkdir()
+    (no_seccomp_dir / "SCOPE.md").write_text("", encoding="utf-8")
+    monkeypatch.setenv("QWEN_SECURITY", "stale-host-value")
+
+    cmd_seccomp = build_client_container_cmd(
+        client_name="c1",
+        ipc_vol="ipc1",
+        flags={"security": "seccomp", "provider": "aimlapi"},
+        apparmor_loaded=True,
+        apparmor_enabled=False,
+        selinux_enforcing=False,
+        client_image="qwen-client:test",
+        scope_path=scope_file,
+        base_dir=tmp_path,
+    )
+    cmd_auto_unconfined = build_client_container_cmd(
+        client_name="c2",
+        ipc_vol="ipc2",
+        flags={"security": "auto", "provider": "aimlapi"},
+        apparmor_loaded=False,
+        apparmor_enabled=False,
+        selinux_enforcing=False,
+        client_image="qwen-client:test",
+        scope_path=scope_file,
+        base_dir=tmp_path,
+    )
+    cmd_auto_seccomp = build_client_container_cmd(
+        client_name="c3",
+        ipc_vol="ipc3",
+        flags={"security": "auto", "provider": "aimlapi"},
+        apparmor_loaded=False,
+        apparmor_enabled=False,
+        selinux_enforcing=False,
+        client_image="qwen-client:test",
+        scope_path=no_seccomp_dir / "SCOPE.md",
+        base_dir=no_seccomp_dir,
+    )
+    cmd_apparmor = build_client_container_cmd(
+        client_name="c4",
+        ipc_vol="ipc4",
+        flags={"security": "auto", "provider": "aimlapi"},
+        apparmor_loaded=True,
+        apparmor_enabled=True,
+        selinux_enforcing=False,
+        client_image="qwen-client:test",
+        scope_path=scope_file,
+        base_dir=tmp_path,
+    )
+    assert "QWEN_SECURITY=seccomp" in cmd_seccomp
+    assert "QWEN_SECURITY=unconfined" in cmd_auto_unconfined
+    assert "QWEN_SECURITY=seccomp" in cmd_auto_seccomp
+    assert "QWEN_SECURITY=apparmor" in cmd_apparmor
+
+    child_env = build_child_env(
+        provider="aimlapi",
+        model="",
+        base_url="",
+        api_key_override=None,
+    )
+    assert "QWEN_SECURITY" not in child_env
+
+
+def test_saved_key_endpoint_mismatch_never_falls_back_to_host_env(tmp_path, monkeypatch):
+    """Saved API key target mismatch never leaks host env keys to a custom base_url."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-host-env-secret-999")
+    ctrl = AppController(
+        base_dir=tmp_path,
+        state_file=None,
+        initial_flags={"provider": "openai"},
+    )
+    try:
+        st, _ = ctrl.set_api_key("sk-saved-default-openai", "openai", remember=False)
+        assert st == 200
+        with ctrl._lock:
+            from qwen_ui_server.key_store import endpoint_id
+            ctrl._saved_key_targets["openai"] = endpoint_id("https://api.openai.com/v1")
+
+            assert ctrl._effective_api_key_unlocked(
+                "openai", base_url="https://api.openai.com/v1"
+            ) == ("sk-saved-default-openai", "saved")
+            assert ctrl._effective_api_key_unlocked(
+                "openai", base_url="https://evil-proxy.invalid/v1"
+            ) == ("", "none")
+
+            ctrl._session["flags"]["base_url"] = "https://evil-proxy.invalid/v1"
+            keys_set, key_sources = ctrl._llm_key_maps_unlocked()
+            assert keys_set["openai"] is False
+            assert key_sources["openai"] == "other_url"
+    finally:
+        ctrl.shutdown()
+
+
+def test_userns_disabled_falls_back_to_seccomp_and_explicit_ui_port_scope(tmp_path):
+    """Disabled unprivileged userns falls back to seccomp in auto mode; explicit UI port leaves 8765 open."""
+    from qwen_ui_server.docker_ops import resolve_security_mode
+    from qwen_ui_server.http_client import (
+        get_blocked_loopback_ports,
+        resolve_and_validate_host,
+        scoped_blocked_loopback_ports,
+        SSRFBlockedError,
+    )
+
+    (tmp_path / "SCOPE.md").write_text("", encoding="utf-8")
+    (tmp_path / "browser-seccomp.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "seccomp.json").write_text("{}", encoding="utf-8")
+
+    # 1. Direct resolve_security_mode & SessionSupervisor caps propagation
+    assert (
+        resolve_security_mode(
+            tmp_path, "auto", False, unprivileged_userns_disabled=True
+        )
+        == "seccomp"
+    )
+    assert (
+        resolve_security_mode(
+            tmp_path, "auto", True, unprivileged_userns_disabled=True
+        )
+        == "apparmor"
+    )
+
+    ctrl = AppController(base_dir=tmp_path, state_file=None)
+    try:
+        with ctrl._lock:
+            ctrl._host_caps = {
+                "apparmor_enabled": False,
+                "apparmor_restrict_userns": False,
+                "unprivileged_userns_disabled": True,
+                "selinux_enforcing": False,
+                "rootless": False,
+            }
+        assert ctrl._resolve_security_mode("auto", False) == "seccomp"
+        cmd = ctrl.build_client_container_cmd(
+            client_name="userns-client",
+            ipc_vol="userns-ipc",
+            flags={"security": "auto", "provider": "aimlapi"},
+            apparmor_loaded=False,
+            client_image="qwen-client:test",
+        )
+        assert "QWEN_SECURITY=seccomp" in cmd
+        assert f"seccomp={tmp_path / 'seccomp.json'}" in cmd
+        assert not any("apparmor=unconfined" in part for part in cmd)
+    finally:
+        ctrl.shutdown()
+
+    # 2. Explicit UI port blocks ONLY that port, not unconditionally 8765
+    with scoped_blocked_loopback_ports(9876):
+        assert get_blocked_loopback_ports() == frozenset({9876})
+        assert resolve_and_validate_host("127.0.0.1", 8765)
+        with pytest.raises(SSRFBlockedError, match="порту UI"):
+            resolve_and_validate_host("127.0.0.1", 9876)
+
+
+def test_http_head_history_error_and_sse_half_closed_probe_recovery():
+    """do_HEAD handles HistoryError with 500 JSON; SSE half-closed probe re-probes on subsequent idles."""
+    from qwen_ui_server.chat_history import HistoryError
+    from qwen_ui_server.http_server import QwenUIHandler
+
+    # 1. do_HEAD returns 500 JSON when HistoryError is raised inside _handle_get
+    sent_json: list[tuple[int, dict]] = []
+    handler = QwenUIHandler.__new__(QwenUIHandler)
+    handler.path = "/api/state"
+    handler._is_valid_host = lambda: True
+    handler._send_json = lambda code, body, **_kw: sent_json.append((code, body))
+    handler._handle_get = lambda: (_ for _ in ()).throw(HistoryError("db locked"))
+    handler.do_HEAD()
+    assert sent_json == [(500, {"error": "db locked"})]
+
+    # 2. _is_sse_client_disconnected continues probing peek==b"" even when probe_half_closed=True
+    left, right = socket.socketpair()
+    try:
+        right.shutdown(socket.SHUT_WR)
+        handler2 = QwenUIHandler.__new__(QwenUIHandler)
+        handler2.connection = left
+        writes = []
+        handler2.wfile = types.SimpleNamespace(
+            write=lambda data: writes.append(data),
+            flush=lambda: None,
+        )
+        disc1, half1 = handler2._is_sse_client_disconnected(probe_half_closed=False)
+        assert disc1 is False and half1 is True
+        assert writes == [b":\n\n"]
+        disc2, half2 = handler2._is_sse_client_disconnected(probe_half_closed=True)
+        assert disc2 is False and half2 is True
+        assert writes == [b":\n\n", b":\n\n"]
+        right.close()
+
+        def _broken_write(_data):
+            raise BrokenPipeError("client closed")
+
+        handler2.wfile = types.SimpleNamespace(write=_broken_write, flush=lambda: None)
+        disc3, _ = handler2._is_sse_client_disconnected(probe_half_closed=True)
+        assert disc3 is True
+    finally:
+        left.close()
+        right.close()
+
+
+def test_client_watch_files_dynamically_includes_all_qwen_client_py_modules():
+    """CLIENT_WATCH_FILES discovers all non-pycache qwen_client Python files dynamically."""
+    from qwen_ui_server.constants import BASE_DIR, CLIENT_WATCH_FILES, _discover_client_watch_files
+
+    expected_py = {
+        p.relative_to(BASE_DIR).as_posix()
+        for p in (BASE_DIR / "qwen_client").rglob("*.py")
+        if "__pycache__" not in p.parts and p.is_file()
+    }
+    assert expected_py.issubset(set(CLIENT_WATCH_FILES))
+    assert set(_discover_client_watch_files(BASE_DIR)) == set(CLIENT_WATCH_FILES)
+
+
+def test_wave3_loopback_empty_api_key_parity_for_prompt_probe_and_models(tmp_path, monkeypatch):
+    """Empty API keys are permitted on loopback URLs (including *.localhost) and --local-llm-uds."""
+    from qwen_ui_server.llm_probe import allows_empty_api_key_for_url, probe_llm
+
+    assert allows_empty_api_key_for_url("http://127.0.0.1:11434/v1") is True
+    assert allows_empty_api_key_for_url("http://localhost:8000/v1") is True
+    assert allows_empty_api_key_for_url("http://vllm.localhost:8000/v1") is True
+    assert allows_empty_api_key_for_url("http://[::1]:8000/v1") is True
+    assert allows_empty_api_key_for_url("https://api.openai.com/v1", local_llm_uds=True) is True
+    assert allows_empty_api_key_for_url("https://api.openai.com/v1", local_llm_uds=False) is False
+
+    seen_auth_headers: list[str | None] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, body: bytes):
+            self._body = io.BytesIO(body)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self._body.close()
+
+        def read(self, n=-1):
+            return self._body.read(n)
+
+    class _FakeOpener:
+        def open(self, req, timeout=10.0):
+            auth = next((v for k, v in req.header_items() if k.lower() == "authorization"), None)
+            seen_auth_headers.append(auth)
+            return _FakeResp(b'{"data":[{"id":"qwen2.5-coder"}]}')
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+    ctrl = AppController(
+        base_dir=tmp_path,
+        token="wave3-loopback-tok",
+        initial_flags={"provider": "openai", "base_url": "http://sub.localhost:8000/v1"},
+        state_file=None,
+        key_store=None,
+    )
+    try:
+        ctrl._opener = _FakeOpener()
+        # 1. Model fetch succeeds without Authorization header on loopback *.localhost
+        st_m, pay_m = ctrl.fetch_llm_models()
+        assert st_m == 200 and pay_m["ok"] is True
+        assert pay_m["models"] == ["qwen2.5-coder"]
+        assert seen_auth_headers[-1] is None
+
+        # 2. probe_llm succeeds without key on loopback *.localhost and local_llm_uds
+        pr = probe_llm(
+            _FakeOpener(),
+            provider="openai",
+            active_url="http://sub.localhost:8000/v1",
+            active_model="qwen2.5-coder",
+            api_key="",
+            key_source="none",
+        )
+        assert pr["ok"] is True
+        assert seen_auth_headers[-1] is None
+
+        pr_uds = probe_llm(
+            _FakeOpener(),
+            provider="openai",
+            active_url="https://api.openai.com/v1",
+            active_model="gpt-4o",
+            api_key="",
+            key_source="none",
+            cur_flags={"local_llm_uds": True},
+        )
+        assert pr_uds["ok"] is True
+        assert seen_auth_headers[-1] is None
+
+        # 3. send_prompt permits empty API key on loopback base_url when session is running
+        written_cmds: list[str] = []
+
+        class _StdinPipe:
+            closed = False
+
+            def write(self, data: str):
+                written_cmds.append(data)
+                return len(data)
+
+            def flush(self):
+                pass
+
+        with ctrl._lock:
+            ctrl._session["status"] = "running"
+            ctrl._session["phase"] = "idle"
+            ctrl._client_proc = types.SimpleNamespace(stdin=_StdinPipe())
+
+        st_p, pay_p = ctrl.send_prompt("hello local model")
+        assert st_p == 200 and pay_p["ok"] is True
+        assert any("hello local model" in c for c in written_cmds)
+
+        # 4. Non-loopback URL without local_llm_uds STILL enforces non-empty API key
+        with ctrl._lock:
+            ctrl._session["phase"] = "idle"
+            ctrl._session["flags"]["base_url"] = "https://api.openai.com/v1"
+        st_rem, err_rem = ctrl.send_prompt("should require key")
+        assert st_rem == 400 and "OPENAI_API_KEY" in err_rem["error"]
+    finally:
+        ctrl.shutdown()
+
+
+def test_wave3_cli_login_vnc_guidance_and_docker_probe_coalescing(tmp_path, monkeypatch, capsys):
+    """cli --login shows embedded VNC info unless seccomp disables it; startup/start coalesce Docker probe."""
+    from qwen_ui_server import cli, health_coordinator, session_supervisor
+
+    monkeypatch.delenv("QWEN_XAUTH", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+
+    created_ctrls = []
+
+    class _DummyCtrl:
+        def __init__(self, **_kw):
+            self.port = 0
+            self.token = "tok"
+            self._shutdown_event = threading.Event()
+            self.refresh_called = threading.Event()
+            created_ctrls.append(self)
+
+        def refresh_health(self):
+            self.refresh_called.set()
+            return {}
+
+        def start_session(self, _flags, **_kw):
+            return True, None
+
+        def get_state(self):
+            return {"session": {"flags": {}}}
+
+        def shutdown(self):
+            self._shutdown_event.set()
+            self.refresh_called.wait(timeout=1.0)
+
+    class _DummyServer:
+        server_address = ("127.0.0.1", 18765)
+
+        def serve_forever(self):
+            raise KeyboardInterrupt()
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(cli, "AppController", _DummyCtrl)
+    monkeypatch.setattr(cli, "create_http_server", lambda _c, _p: _DummyServer())
+    monkeypatch.setattr(cli, "resolve_ui_state_file", lambda: None)
+
+    # 1. --login with default sandbox prints embedded VNC info, not stale headless warning
+    rc_app = cli.main(["--login", "--no-open", "--temporary", "--port", "0"])
+    assert rc_app == 0
+    err_app = capsys.readouterr().err
+    assert "встроенный VNC-браузер" in err_app
+    assert "встроенный VNC отключён" not in err_app
+
+    # 2. --login with --security seccomp warns that embedded VNC is disabled
+    rc_sec = cli.main(["--login", "--security", "seccomp", "--no-open", "--temporary", "--port", "0"])
+    assert rc_sec == 0
+    err_sec = capsys.readouterr().err
+    assert "seccomp" in err_sec and "headless" in err_sec
+
+    # 3. Docker probe coalescing: startup refresh_health + start_session share single probe within max_age
+    docker_calls = []
+
+    def _counting_docker_probe(_base_dir, *, building=False, cached_apparmor_ok=None):
+        docker_calls.append(building)
+        return (
+            {"ok": False, "detail": "docker daemon test stop"},
+            {"apparmor_loaded": False, "apparmor_enabled": False, "selinux_enforcing": False},
+            True,
+        )
+
+    from qwen_ui_server import controller as ctrl_mod
+
+    monkeypatch.setattr(health_coordinator, "probe_docker", _counting_docker_probe)
+    monkeypatch.setattr(health_coordinator, "probe_llm", lambda *_a, **_kw: {"ok": True, "detail": "ok"})
+    monkeypatch.setattr(
+        ctrl_mod,
+        "ensure_scope_file",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setattr(ctrl_mod, "cleanup_session_resources", lambda *_a, **_kw: None)
+
+    ctrl = AppController(base_dir=tmp_path, token="wave3-coalesce", state_file=None, key_store=None)
+    try:
+        ctrl.refresh_health()
+        assert len(docker_calls) == 1
+        ok, err = ctrl.start_session({"provider": "aimlapi"})
+        assert ok and err is None
+        wait_until(
+            lambda: ctrl.get_state()["session"]["status"] == "error",
+            timeout=3.0,
+            message="Session did not reach error status",
+        )
+        assert ctrl.get_state()["session"]["status"] == "error"
+        assert len(docker_calls) == 1
+    finally:
+        ctrl.shutdown()
+
+
+def test_wave3_assessment_progress_sse_events_on_multi_check_runs(tmp_path, monkeypatch):
+    """Multi-check HTTP/API runs emit assessment_progress SSE events; single-check runs do not."""
+    from contextlib import contextmanager
+    from qwen_ui_server import api_assessment, assessment_runner
+
+    class _FakeResp:
+        def __init__(self, status=200, headers=None, body=b'{"items":[{"id":1}]}'):
+            self.status = status
+            self.headers = dict(headers or {"Content-Type": "text/html"})
+            self._body = io.BytesIO(body)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self._body.close()
+
+        def read(self, n=-1):
+            return self._body.read(n)
+
+        def getcode(self):
+            return self.status
+
+    class _FakeClient:
+        def open(self, _req, timeout=10.0):
+            return _FakeResp(200, {"Content-Type": "text/html"}, b"<html>ok</html>")
+
+    @contextmanager
+    def _opener():
+        yield _FakeClient()
+
+    monkeypatch.setattr(assessment_runner, "_opener", _opener)
+    monkeypatch.setattr(api_assessment, "_opener", _opener)
+
+    ctrl = AppController(base_dir=tmp_path, token="wave3-sse-prog", state_file=None, key_store=None)
+    ctrl.scope_path.write_text("## Разрешённые цели\n- https://staging.example.org/\n", encoding="utf-8")
+    q, _ = ctrl.subscribe_with_snapshot()
+    try:
+        secret_tok = "sse-progress-secret-xyz987"
+        # 1. Single-check run must not emit assessment_progress
+        st1, _ = ctrl.run_http_assessment(
+            {"mode": "http", "url": "https://staging.example.org/app", "scenarios": ["headers"]},
+            source="ui",
+        )
+        assert st1 == 200
+        single_evs = []
+        while True:
+            try:
+                single_evs.append(q.get_nowait())
+            except queue.Empty:
+                break
+        assert [n for n, _ in single_evs if n.startswith("assessment_")] == [
+            "assessment_started",
+            "assessment_finished",
+        ]
+
+        # 2. Multi-check HTTP run emits ordered assessment_progress frames without leaking secrets
+        st2, _ = ctrl.run_http_assessment(
+            {
+                "mode": "http",
+                "url": f"https://staging.example.org/app?q=1&token={secret_tok}",
+                "parameter": "q",
+                "scenarios": ["headers", "reflection"],
+            },
+            source="ui",
+        )
+        assert st2 == 200
+        multi_evs = []
+        while True:
+            try:
+                ev_n, raw_d = q.get_nowait()
+                if ev_n.startswith("assessment_"):
+                    multi_evs.append((ev_n, json.loads(raw_d)))
+            except queue.Empty:
+                break
+        assert [n for n, _ in multi_evs] == [
+            "assessment_started",
+            "assessment_progress",
+            "assessment_progress",
+            "assessment_finished",
+        ]
+        p1, p2 = multi_evs[1][1], multi_evs[2][1]
+        assert (p1["completed"], p1["total"], p1["check"]) == (1, 2, "headers")
+        assert (p2["completed"], p2["total"], p2["check"]) == (2, 2, "reflection")
+        assert secret_tok not in json.dumps(multi_evs)
+    finally:
+        ctrl.remove_subscriber(q)
+        ctrl.shutdown()
+
+
+def test_wave3_controller_helper_decomposition_preserves_hooks_and_crud(tmp_path, monkeypatch):
+    """Controller delegation to llm_config_ops and session_state_ops preserves public CRUD and test hooks."""
+    ctrl = AppController(
+        base_dir=tmp_path / "app",
+        token="wave3-decomp-tok",
+        state_file=tmp_path / "app" / "ui_state.sqlite3",
+        key_store=None,
+    )
+    try:
+        # 1. set_api_key + fetch_llm_models preserve instance hooks
+        st_k, res_k = ctrl.set_api_key("sk-decomp-key-123", provider="openai")
+        assert st_k == 200 and res_k["ok"] is True
+        hook_calls = []
+
+        class _FailingOpener:
+            def open(self, _req, timeout=10.0):
+                hook_calls.append("opener")
+                raise OSError("offline model probe")
+
+        ctrl._opener = _FailingOpener()
+        st_m, res_m = ctrl.fetch_llm_models(provider="openai")
+        assert st_m == 200 and hook_calls == ["opener"] and res_m["ok"] is False
+
+        # 2. Session save / list / rename / load / new_chat / delete round-trip cleanly
+        with ctrl._lock:
+            ctrl._append_message_unlocked({"id": "m1", "role": "user", "content": "First chat", "ts": "12:00"})
+            ctrl._dirty = True
+        st_s, res_s = ctrl.save_current_session("Session Alpha")
+        assert st_s == 200
+        sid1 = res_s["session"]["id"]
+
+        st_n, _ = ctrl.new_chat()
+        assert st_n == 200 and ctrl.get_state()["messages"] == []
+
+        st_r, res_r = ctrl.rename_session(sid1, "Session Beta")
+        assert st_r == 200 and res_r["session"]["title"] == "Session Beta"
+
+        st_l, res_l = ctrl.load_session(sid1)
+        assert st_l == 200 and len(res_l["state"]["messages"]) == 1
+
+        st_d, res_d = ctrl.delete_session(sid1)
+        assert st_d == 200 and all(s["id"] != sid1 for s in res_d["sessions"])
+    finally:
+        ctrl.shutdown()
+
+
+def test_wave4_ws_vnc_proxy_extraction_and_handler_compat():
+    from qwen_ui_server import http_server, ws_vnc_proxy
+
+    assert http_server._RfbClientGate is ws_vnc_proxy.RfbClientGate
+    assert http_server._WsProtocolError is ws_vnc_proxy.WsProtocolError
+    assert http_server._ws_encode_frame is ws_vnc_proxy.ws_encode_frame
+    assert http_server._ws_send_close is ws_vnc_proxy.ws_send_close
+    assert http_server._ws_try_decode_frame is ws_vnc_proxy.ws_try_decode_frame
+    assert callable(ws_vnc_proxy.validate_ws_upgrade_headers)
+    assert callable(ws_vnc_proxy.connect_vnc_uds_with_wait)
+    assert callable(ws_vnc_proxy.handle_browser_ws)
+
+
+def test_wave4_read_json_body_slowloris_deadline():
+    from email.message import Message
+    from qwen_ui_server.http_server import QwenUIHandler
+
+    handler = object.__new__(QwenUIHandler)
+    handler.headers = Message()
+    handler.headers["Content-Length"] = "20"
+
+    class _SlowTrickleRfile:
+        def read1(self, _n):
+            time.sleep(0.025)
+            return b"{"
+
+    handler.rfile = _SlowTrickleRfile()
+    obj, err, status = handler._read_json_body(timeout_seconds=0.06)
+    assert obj is None and status == 408 and "тайм-аут" in (err or "").lower()
+
+
+def test_wave4_heavy_endpoints_semaphore_returns_503_retry_after(running_server):
+    srv, ctrl, base = running_server
+    headers = {
+        "Origin": base,
+        "X-Qwen-Token": ctrl.token,
+        "X-Qwen-CSRF": ctrl.csrf_token,
+        "Content-Type": "application/json",
+    }
+    caps = {"attachments": 2, "openapi": 2, "assessment": 4}
+    for slot, count in caps.items():
+        sem = srv._heavy_semaphores[slot]
+        for _ in range(count):
+            assert sem.acquire(blocking=False) is True
+    try:
+        with httpx.Client(trust_env=False) as client:
+            for endpoint in (
+                "/api/chat/attachments",
+                "/api/assessment/openapi-parse",
+                "/api/assessment/run",
+            ):
+                resp = client.post(f"{base}{endpoint}", json={"noop": True}, headers=headers)
+                assert resp.status_code == 503
+                assert resp.headers.get("Retry-After") == "2"
+    finally:
+        for slot, count in caps.items():
+            sem = srv._heavy_semaphores[slot]
+            for _ in range(count):
+                sem.release()
+
+
+def test_wave4_cancel_turn_preserves_ui_assessment_while_cancelling_chat(tmp_path, monkeypatch):
+    ctrl = AppController(base_dir=tmp_path, token="wave4-cancel-tok")
+    ctrl.scope_path.write_text("", encoding="utf-8")
+    started = threading.Event()
+    release = threading.Event()
+    outcomes = []
+
+    def slow_api_assessment(data, scope_text, *, cancel_event=None, **kwargs):
+        started.set()
+        release.wait(timeout=3.0)
+        return {
+            "mode": "api",
+            "url": data["url"],
+            "method": "GET",
+            "requests": 1,
+            "findings": [],
+            "results": [{"scenario": "json_exposure", "status": "clear"}],
+            "summary": "clear",
+            "cancelled": bool(cancel_event and cancel_event.is_set()),
+        }
+
+    monkeypatch.setattr("qwen_ui_server.controller.run_api_assessment", slow_api_assessment)
+    try:
+        # 1. UI assessment stays uncancelled when chat cancel_turn() runs
+        th = threading.Thread(
+            target=lambda: outcomes.append(
+                ctrl.run_http_assessment(
+                    {"mode": "api", "url": "https://staging.example.org/orders", "checks": ["json_exposure"]},
+                    source="ui",
+                )
+            ),
+            daemon=True,
+        )
+        th.start()
+        assert started.wait(timeout=2.0)
+
+        seed_running_session(ctrl, session_gen=None, phase="streaming")
+        ctrl.cancel_turn()
+
+        with ctrl._lock:
+            active = ctrl._assessment_coordinator.active_assessment
+            assert active is not None and active["source"] == "ui"
+            assert not active["cancel_event"].is_set()
+            assert not ctrl._assessment_cancel_event.is_set()
+
+        release.set()
+        th.join(timeout=2.0)
+        assert outcomes and outcomes[0][0] == 200
+        assert not outcomes[0][1].get("cancelled")
+
+        # 2. Chat assessment IS still cancelled by cancel_turn()
+        started.clear()
+        release.clear()
+        outcomes.clear()
+        th_chat = threading.Thread(
+            target=lambda: outcomes.append(
+                ctrl.run_http_assessment(
+                    {"mode": "api", "url": "https://staging.example.org/orders", "checks": ["json_exposure"]},
+                    source="chat",
+                )
+            ),
+            daemon=True,
+        )
+        th_chat.start()
+        assert started.wait(timeout=2.0)
+        ctrl.cancel_turn()
+        with ctrl._lock:
+            active_chat = ctrl._assessment_coordinator.active_assessment
+            assert active_chat is not None and active_chat["source"] == "chat"
+            assert active_chat["cancel_event"].is_set()
+        release.set()
+        th_chat.join(timeout=2.0)
+        assert outcomes and outcomes[0][0] == 200
+        assert outcomes[0][1]["cancelled"] is True
+    finally:
+        release.set()
+        ctrl.shutdown()
+
+
+def test_wave6_health_timeout_batched_docker_inspect_runtime_env_and_shutdown(
+    isolated_controller, tmp_path, monkeypatch
+):
+    """HealthCoordinator bounds probe hangs; batched inspect halves subprocess calls; runtime env hints cover WSL2/Desktop."""
+    from qwen_ui_server import docker_probe, host_probe
+
+    # 1. AppController.is_shutting_down() + HealthCoordinator.refresh_health(timeout=...) non-blocking recovery
+    assert isolated_controller.is_shutting_down() is False
+    stuck_release = threading.Event()
+    entered_stuck = threading.Event()
+
+    def slow_docker():
+        entered_stuck.set()
+        stuck_release.wait(timeout=1.0)
+        return {"ok": True, "image": "qwen-caido:1", "detail": "ok"}
+
+    monkeypatch.setattr(isolated_controller, "_probe_docker", slow_docker)
+    monkeypatch.setattr(
+        isolated_controller,
+        "_probe_llm",
+        lambda: {"ok": True, "provider": "aimlapi", "url": "https://api.aimlapi.com/v1", "model": "m", "api_key_set": False, "key_source": "none", "detail": "ok"},
+    )
+    t0 = time.monotonic()
+    try:
+        timed_health = isolated_controller.refresh_health(timeout=0.05)
+    finally:
+        stuck_release.set()
+    elapsed = time.monotonic() - t0
+    assert entered_stuck.is_set()
+    assert elapsed < 0.6
+    assert timed_health["docker"]["ok"] is False
+    assert "таймаут" in timed_health["docker"]["detail"].lower()
+    assert isolated_controller._health_inflight is False
+
+    # 2. Batched docker image inspect executes once across split resolution + timestamp probe (including exit=1 partial output)
+    monkeypatch.delenv("QWEN_IMAGE", raising=False)
+    monkeypatch.delenv("QWEN_CLIENT_IMAGE", raising=False)
+    monkeypatch.delenv("QWEN_SHELL_IMAGE", raising=False)
+    inspect_calls = []
+
+    def fake_subprocess_run(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            inspect_calls.append(cmd)
+            return types.SimpleNamespace(
+                returncode=1,  # fallback image absent while split client & shell exist
+                stdout=f'["{CLIENT_IMAGE_NAME}"]\t2026-06-01T00:00:00Z\n["{SHELL_IMAGE_NAME}"]\t2026-06-01T00:00:00Z\n',
+                stderr=f"Error: No such image: {IMAGE_NAME}",
+            )
+        if cmd[:2] == ["docker", "info"]:
+            return types.SimpleNamespace(returncode=0, stdout='["name=seccomp"]', stderr="")
+        raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+    monkeypatch.setattr(host_probe.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(docker_probe.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(
+        docker_probe,
+        "detect_host_capabilities",
+        lambda _opts=None: {
+            "apparmor_enabled": False,
+            "apparmor_restrict_userns": False,
+            "unprivileged_userns_disabled": False,
+            "selinux_enforcing": False,
+            "rootless": False,
+        },
+    )
+    monkeypatch.setattr(docker_probe, "detect_apparmor_loaded", lambda: False)
+    monkeypatch.setattr(docker_probe, "resolve_apparmor_status", lambda *_a, **_kw: (False, False))
+    (tmp_path / "browser-seccomp.json").write_text("{}", encoding="utf-8")
+
+    # Verify host_probe.detect_runtime_env_hint distinguishes WSL2 and Docker Desktop
+    import platform
+    with monkeypatch.context() as mp:
+        mp.setattr(host_probe.sys, "platform", "linux")
+        mp.setattr(platform, "release", lambda: "5.15.153.1-microsoft-standard-WSL2")
+        assert host_probe.detect_runtime_env_hint(["name=seccomp"]) == "wsl2"
+        mp.setattr(host_probe.sys, "platform", "darwin")
+        assert host_probe.detect_runtime_env_hint(["name=seccomp"]) == "docker-desktop"
+
+    # WSL2 note
+    monkeypatch.setattr(docker_probe, "detect_runtime_env_hint", lambda _opts=None: "wsl2")
+    info_wsl, _, _ = docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=False)
+    assert len(inspect_calls) == 1
+    assert info_wsl["ok"] is True
+    assert info_wsl["client_image"] == CLIENT_IMAGE_NAME
+    assert info_wsl["shell_image"] == SHELL_IMAGE_NAME
+    assert "WSL2" in info_wsl["detail"] and "browser-seccomp" in info_wsl["detail"]
+
+    # Docker Desktop note
+    monkeypatch.setattr(docker_probe, "detect_runtime_env_hint", lambda _opts=None: "docker-desktop")
+    info_dd, _, _ = docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=False)
+    assert "Docker Desktop" in info_dd["detail"] and "browser-seccomp" in info_dd["detail"]
+
+    # Shutdown flips is_shutting_down()
+    isolated_controller.shutdown()
+    assert isolated_controller.is_shutting_down() is True
+
+
+def test_wave7_dns_starvation_isolation_ttl_cache_and_coordinator_shutdown(
+    isolated_controller, monkeypatch
+):
+    """Hung DNS lookups must not starve unrelated hosts when pool headroom remains, and coordinator honors shutdown."""
+    import socket
+    from qwen_ui_server import http_client
+
+    gate = threading.Event()
+    calls = {"slow": 0, "fast": 0}
+
+    def fake_getaddrinfo(host, port, *_a, **_kw):
+        if str(host).startswith("hung-"):
+            calls["slow"] += 1
+            gate.wait(timeout=1.5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+        calls["fast"] += 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    try:
+        # Exhaust 8 distinct hung lookups (old pool limit) -> fast lookup still resolves cleanly!
+        threads = []
+        for idx in range(8):
+            t = threading.Thread(
+                target=lambda i=idx: pytest.raises(
+                    TimeoutError,
+                    http_client.resolve_and_validate_host,
+                    f"hung-{i}.invalid",
+                    80,
+                    timeout=0.05,
+                ),
+                daemon=True,
+            )
+            t.start()
+            threads.append(t)
+        fast = http_client.resolve_and_validate_host("fast.example.org", 80, timeout=0.5)
+        assert fast[0][4][:2] == ("93.184.216.34", 80)
+        assert calls["fast"] == 1
+        for t in threads:
+            t.join(timeout=1.0)
+    finally:
+        gate.set()
+
+    # Inflight dedup shares 1 lookup slot across concurrent identical callers
+    calls["dedup"] = 0
+    dedup_entered = threading.Event()
+    dedup_release = threading.Event()
+
+    def slow_shared(host, port, *_a, **_kw):
+        calls["dedup"] += 1
+        dedup_entered.set()
+        dedup_release.wait(timeout=1.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_shared)
+    shared_out = []
+    shared_threads = [
+        threading.Thread(
+            target=lambda: shared_out.append(
+                http_client.resolve_and_validate_host("shared.example.org", 443, timeout=1.0)
+            ),
+            daemon=True,
+        )
+        for _ in range(4)
+    ]
+    for t in shared_threads:
+        t.start()
+    assert dedup_entered.wait(timeout=1.0)
+    time.sleep(0.03)
+    dedup_release.set()
+    for t in shared_threads:
+        t.join(timeout=1.0)
+    assert len(shared_out) == 4
+    assert calls["dedup"] == 1
+
+    # Default resolver uses short-TTL _DNS_CACHE cleanly
+    http_client._DNS_CACHE.clear()
+    http_client._DNS_CACHE[("cached-host.example", 80)] = (
+        time.monotonic() + 5.0,
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+    )
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", http_client._ORIG_GETADDRINFO)
+    cached_res = http_client.resolve_and_validate_host("cached-host.example", 80, timeout=0.5)
+    assert cached_res[0][4][:2] == ("93.184.216.34", 80)
+    http_client._DNS_CACHE.clear()
+
+    # AssessmentCoordinator uses ctrl.is_shutting_down() uniformly across assessment endpoints
+    isolated_controller.shutdown()
+    assert isolated_controller.run_http_assessment({"url": "https://staging.example.org/", "scenarios": ["headers"]})[0] == 503
+    assert isolated_controller.run_http_replay({"url": "https://staging.example.org/"})[0] == 503
+    assert isolated_controller.ingest_scan({"tool": "auto", "content": "{}"})[0] == 503
+    assert isolated_controller.parse_openapi({"spec_text": "{}"})[0] == 503
+
+
+def test_wave8_db_backup_auth_csrf_bounded_http_pool_sse_nonstarving_and_drain(
+    tmp_path, monkeypatch
+):
+    """Verify /api/chat/db-backup auth/CSRF, bounded HTTP pool, SSE stream isolation, and graceful drain."""
+    import sqlite3
+    from qwen_ui_server import controller as ctrl_mod
+    from qwen_ui_server.http_server import create_http_server
+
+    # 1. JSON backend returns 409 for /api/chat/db-backup
+    json_ctrl = AppController(base_dir=tmp_path / "json_srv", token="json-tok", state_file=tmp_path / "json_srv" / "ui_state.json")
+    json_srv = create_http_server(json_ctrl, 0)
+    json_thread = threading.Thread(target=json_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    json_thread.start()
+    try:
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            r_json = client.get(
+                f"http://127.0.0.1:{json_ctrl.port}/api/chat/db-backup",
+                headers={"X-Qwen-Token": json_ctrl.token},
+            )
+            assert r_json.status_code == 409
+    finally:
+        json_srv.shutdown()
+        json_srv.server_close()
+        json_thread.join(timeout=2.0)
+        json_ctrl.shutdown()
+
+    # 2. Live SQLite server with tiny 2-worker REST pool
+    ctrl = AppController(
+        base_dir=tmp_path / "sqlite_srv",
+        token="wave8-tok",
+        state_file=tmp_path / "sqlite_srv" / "ui_state.sqlite3",
+    )
+    ctrl.web_dir = REPO_ROOT / "web"
+    ctrl._messages = [{"id": "m-w8", "role": "user", "content": "wave8 backup payload", "ts": "2026-12-14T19:55:00"}]
+    ctrl._dirty = True
+    assert ctrl.save_current_session("Wave8 Hot Backup")[0] == 200
+
+    srv = create_http_server(ctrl, 0, max_workers=2)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{ctrl.port}"
+
+    sse_clients: list[tuple] = []
+    try:
+        with httpx.Client(trust_env=False, timeout=3.0) as client:
+            # Unauth rejected (403)
+            assert client.get(f"{base}/api/chat/db-backup").status_code == 403
+
+            # Cookie without X-Qwen-CSRF rejected (403)
+            assert client.get(f"{base}/?token={ctrl.token}").status_code == 200
+            r_cookie_only = client.get(
+                f"{base}/api/chat/db-backup",
+                headers={"Origin": base, "Sec-Fetch-Site": "same-origin"},
+            )
+            assert r_cookie_only.status_code == 403
+
+            # Cookie + X-Qwen-CSRF succeeds (200)
+            r_csrf = client.get(
+                f"{base}/api/chat/db-backup",
+                headers={
+                    "Origin": base,
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Qwen-CSRF": ctrl.csrf_token,
+                },
+            )
+            assert r_csrf.status_code == 200
+            assert "qwen-history-backup.sqlite3" in r_csrf.headers.get("content-disposition", "")
+            assert r_csrf.content.startswith(b"SQLite format 3\x00")
+            snap_file = tmp_path / "downloaded.sqlite3"
+            snap_file.write_bytes(r_csrf.content)
+            with sqlite3.connect(snap_file) as db:
+                row = db.execute("SELECT payload FROM bodies").fetchone()
+                assert row is not None and "wave8 backup payload" in row[0]
+
+            # Header X-Qwen-Token also succeeds
+            r_tok = client.get(
+                f"{base}/api/chat/db-backup",
+                headers={"X-Qwen-Token": ctrl.token},
+            )
+            assert r_tok.status_code == 200 and r_tok.content.startswith(b"SQLite format 3\x00")
+
+        # 3. 4 concurrent SSE streams (> max_workers=2) MUST NOT starve regular REST calls!
+        for _ in range(4):
+            sc = httpx.Client(trust_env=False, timeout=3.0)
+            ctx = sc.stream("GET", f"{base}/api/events", headers={"X-Qwen-Token": ctrl.token})
+            resp = ctx.__enter__()
+            assert resp.status_code == 200
+            first_chunk = next(resp.iter_lines())
+            assert first_chunk is not None
+            sse_clients.append((sc, ctx, resp))
+
+        with httpx.Client(trust_env=False, timeout=1.5) as client:
+            r_state = client.get(f"{base}/api/state", headers={"X-Qwen-Token": ctrl.token})
+            assert r_state.status_code == 200
+            assert r_state.json()["session"]["active_session_title"] == "Wave8 Hot Backup"
+
+        # 4. Graceful shutdown drain waits for an active in-flight HTTP request and wakes SSE
+        req_entered = threading.Event()
+        req_release = threading.Event()
+
+        def slow_replay(*_a, **_kw):
+            req_entered.set()
+            req_release.wait(timeout=3.0)
+            return {
+                "method": "GET",
+                "url": "https://staging.example.org/",
+                "status": 200,
+                "headers": {},
+                "body_preview": "ok",
+                "body_bytes": 2,
+                "truncated": False,
+                "elapsed_ms": 1,
+                "redirects": [],
+                "diff": None,
+            }
+
+        monkeypatch.setattr(ctrl_mod, "run_http_replay", slow_replay)
+        replay_res: list = []
+
+        def _do_slow_replay():
+            with httpx.Client(trust_env=False, timeout=5.0) as c_rep:
+                r = c_rep.post(
+                    f"{base}/api/assessment/replay",
+                    json={"method": "GET", "url": "https://staging.example.org/"},
+                    headers={"X-Qwen-Token": ctrl.token},
+                )
+                replay_res.append((r.status_code, r.headers.get("connection", ""), r.json()))
+
+        rep_thread = threading.Thread(target=_do_slow_replay, daemon=True)
+        rep_thread.start()
+        try:
+            assert req_entered.wait(timeout=2.0)
+
+            drain_results: list[bool] = []
+            drain_done = threading.Event()
+
+            def _drain():
+                drain_results.append(srv.drain_connections(timeout=2.0))
+                drain_done.set()
+
+            drain_thread = threading.Thread(target=_drain, daemon=True)
+            drain_thread.start()
+            wait_until(lambda: srv.is_draining, timeout=1.0)
+            assert not drain_done.is_set()
+
+            # New requests while draining receive 503 cleanly
+            with httpx.Client(trust_env=False, timeout=1.5) as c_reject:
+                r_503 = c_reject.get(f"{base}/api/state", headers={"X-Qwen-Token": ctrl.token})
+                assert r_503.status_code == 503
+
+            # Release the in-flight request -> completes 200 with Connection: close and drain finishes True!
+            req_release.set()
+            rep_thread.join(timeout=2.0)
+            drain_thread.join(timeout=2.0)
+            assert drain_done.is_set() and drain_results == [True]
+            assert replay_res and replay_res[0][0] == 200
+            assert replay_res[0][1].lower() == "close"
+        finally:
+            req_release.set()
+            rep_thread.join(timeout=2.0)
+    finally:
+        for sc, ctx, _ in sse_clients:
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            sc.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+        ctrl.shutdown()
+
+
+def test_wave9_watch_sha256_parity_docker_probe_and_build_runner_labels(tmp_path, monkeypatch):
+    """Verify qwen-ui watch_sha256 parity, inspect Config.Labels freshness logic, and BuildRunner --label args."""
+    import hashlib
+    import shutil
+    from qwen_ui_server import constants as c
+    from qwen_ui_server import docker_probe, host_probe
+    from qwen_ui_server.runners import BuildRunner
+
+    # 1. Parity with qwen-ui shell compute_watch_sha256 under LC_ALL=C and empty fallback
+    assert c.compute_watch_sha256(tmp_path, ("missing.txt",)) == hashlib.sha256(b"\n").hexdigest()
+    bash_bin = shutil.which("bash")
+    if bash_bin and (REPO_ROOT / "qwen-ui").is_file():
+        parity_script = (
+            "set -euo pipefail\n"
+            "source <(sed -n '/^qwen_hash_stream_sha256()/,/^image_watch_sha256_label()/p' qwen-ui | sed '$d')\n"
+            "mapfile -t qf < <(find qwen_client -type f ! -path '*/__pycache__/*' ! -name '*.py[cod]' | LC_ALL=C sort)\n"
+            "sw=(Dockerfile requirements-shell.txt qwen_common.py shell.py start)\n"
+            "cw=(Dockerfile requirements-shell.txt requirements.txt qwen_common.py client.py start package.json)\n"
+            "if [[ -f package-lock.json ]]; then cw+=(package-lock.json); fi\n"
+            "cw+=(\"${qf[@]}\")\n"
+            "compute_watch_sha256 \"${sw[@]}\"\n"
+            "compute_watch_sha256 \"${cw[@]}\"\n"
+        )
+        res_sh = subprocess.run(
+            [bash_bin, "-c", parity_script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        sh_shell, sh_client = [l.strip() for l in res_sh.stdout.splitlines() if l.strip()]
+        py_shell = c.compute_watch_sha256(REPO_ROOT, c.discover_watch_files_for_target(REPO_ROOT, "shell"))
+        py_client = c.compute_watch_sha256(REPO_ROOT, c.discover_watch_files_for_target(REPO_ROOT, "client"))
+        assert py_shell == sh_shell
+        assert py_client == sh_client
+
+    # 2. Seed synthetic repo workspace in tmp_path (including __pycache__ noise that must be ignored)
+    (tmp_path / "qwen_client" / "__pycache__").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "qwen_client" / "__pycache__" / "app.cpython-314.pyc").write_bytes(b"\x00\x01")
+    (tmp_path / "qwen_client" / "app.py").write_text("# client v1\n", encoding="utf-8")
+    (tmp_path / "browser-seccomp.json").write_text("{}", encoding="utf-8")
+    for rel in (
+        "Dockerfile",
+        "requirements-shell.txt",
+        "requirements.txt",
+        "qwen_common.py",
+        "shell.py",
+        "client.py",
+        "start",
+        "package.json",
+    ):
+        (tmp_path / rel).write_text(f"# {rel}\n", encoding="utf-8")
+
+    shell_sha = c.compute_watch_sha256(tmp_path, c.discover_watch_files_for_target(tmp_path, "shell"))
+    client_sha = c.compute_watch_sha256(tmp_path, c.discover_watch_files_for_target(tmp_path, "client"))
+
+    monkeypatch.delenv("QWEN_IMAGE", raising=False)
+    monkeypatch.delenv("QWEN_CLIENT_IMAGE", raising=False)
+    monkeypatch.delenv("QWEN_SHELL_IMAGE", raising=False)
+
+    label_state = {"client": client_sha, "shell": shell_sha}
+    inspect_calls = []
+
+    def fake_run(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            inspect_calls.append(cmd)
+            out_lines = [
+                f'["{CLIENT_IMAGE_NAME}"]\t2025-01-01T00:00:00Z\t{label_state["client"]}',
+                f'["{SHELL_IMAGE_NAME}"]\t2025-01-01T00:00:00Z\t{label_state["shell"]}',
+            ]
+            return types.SimpleNamespace(returncode=1, stdout="\n".join(out_lines) + "\n", stderr="")
+        if cmd[:2] == ["docker", "info"]:
+            return types.SimpleNamespace(returncode=0, stdout='["name=seccomp"]', stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(host_probe.subprocess, "run", fake_run)
+    monkeypatch.setattr(docker_probe.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        docker_probe,
+        "detect_host_capabilities",
+        lambda _opts=None: {
+            "apparmor_enabled": False,
+            "apparmor_restrict_userns": False,
+            "unprivileged_userns_disabled": False,
+            "selinux_enforcing": False,
+            "rootless": False,
+        },
+    )
+    monkeypatch.setattr(docker_probe, "detect_apparmor_loaded", lambda: False)
+    monkeypatch.setattr(docker_probe, "resolve_apparmor_status", lambda *_a, **_kw: (False, False))
+
+    # 2a. Matching Config.Labels["qwen.watch_sha256"] overrides newer host file mtimes cleanly in 1 inspect call
+    for rel in c.discover_watch_files_for_target(tmp_path, None):
+        fpath = tmp_path / rel
+        if fpath.is_file():
+            os.utime(fpath, (1890000000, 1890000000))
+    info_match, _, _ = docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=False)
+    assert len(inspect_calls) == 1
+    assert info_match["ok"] is True
+    assert info_match["image_stale"] is False
+    assert "Образ актуален" in info_match["detail"]
+
+    # 2b. Mismatched SHA-256 label triggers staleness even when edited file mtime is backdated < Created
+    (tmp_path / "qwen_client" / "app.py").write_text("# client v2\n", encoding="utf-8")
+    new_client_sha = c.compute_watch_sha256(tmp_path, c.discover_watch_files_for_target(tmp_path, "client"))
+    assert new_client_sha != client_sha
+    for rel in c.discover_watch_files_for_target(tmp_path, None):
+        fpath = tmp_path / rel
+        if fpath.is_file():
+            os.utime(fpath, (1600000000, 1600000000))
+    info_mismatch, _, _ = docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=False)
+    assert info_mismatch["image_stale"] is True
+    assert CLIENT_IMAGE_NAME in info_mismatch["detail"]
+    assert "SHA-256" in info_mismatch["detail"]
+
+    # 2c. Legacy missing/invalid labels fall back cleanly to mtime > created_ts
+    label_state["client"] = "invalid-label"
+    label_state["shell"] = ""
+    info_legacy_ok, _, _ = docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=False)
+    assert info_legacy_ok["image_stale"] is False
+
+    os.utime(tmp_path / "shell.py", (1890000000, 1890000000))
+    info_legacy_stale, _, _ = docker_probe.probe_docker(tmp_path, building=False, cached_apparmor_ok=False)
+    assert info_legacy_stale["image_stale"] is True
+    assert "shell.py" in info_legacy_stale["detail"]
+
+    # 3. BuildRunner.run() stamps --label qwen.watch_sha256=<hash> on both shell & client builds
+    build_cmds = []
+
+    class _Stdout:
+        closed = False
+        def __iter__(self):
+            return iter(["built\n"])
+        def close(self):
+            self.closed = True
+
+    class _Proc:
+        def __init__(self, cmd, **_kw):
+            build_cmds.append(cmd)
+            self.stdout = _Stdout()
+        def poll(self):
+            return 0
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr("qwen_ui_server.runners.subprocess.Popen", _Proc)
+    ctrl = AppController(base_dir=tmp_path, token="build-sha-tok")
+    try:
+        monkeypatch.setattr(ctrl, "refresh_health", lambda: {})
+        runner = BuildRunner(ctrl)
+        runner.run(builds=(("shell", SHELL_IMAGE_NAME), ("client", CLIENT_IMAGE_NAME)), no_cache=True)
+        assert len(build_cmds) == 2
+        assert "--label" in build_cmds[0] and f"qwen.watch_sha256={shell_sha}" in build_cmds[0]
+        assert "--label" in build_cmds[1] and f"qwen.watch_sha256={new_client_sha}" in build_cmds[1]
+    finally:
+        ctrl.shutdown()
 
 
 

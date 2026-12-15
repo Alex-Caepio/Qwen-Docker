@@ -23,11 +23,32 @@ from .constants import (
 from .http_client import (  # noqa: F401
     NoRedirectHandler,
     build_safe_opener,
+    is_loopback_host,
     should_send_api_key,
+    strip_host_brackets_and_zone,
 )
 
 DEFAULT_LLM_PROBE_TIMEOUT = 10.0
 ACTIVE_SESSION_PHASES = frozenset({"thinking", "streaming", "running_tool"})
+
+
+def allows_empty_api_key_for_url(
+    url: str, *, local_llm_uds: bool = False
+) -> bool:
+    """Return True when empty API keys are permitted (loopback host or local UDS tunnel)."""
+    if local_llm_uds:
+        return True
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return False
+    host = strip_host_brackets_and_zone((parsed.hostname or "").strip().lower().rstrip("."))
+    if not host:
+        return False
+    return is_loopback_host(host) or host.endswith(".localhost")
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -84,6 +105,7 @@ def fetch_llm_models(
     provider: str,
     resolved_url: str,
     api_key: str,
+    local_llm_uds: bool = False,
     extra_secrets: tuple[str, ...] = (),
 ) -> tuple[int, dict]:
     """Fetch available models for provider from resolved_url (HTTP 200 on upstream errors)."""
@@ -106,7 +128,10 @@ def fetch_llm_models(
         }
 
     cleaned_key = str(api_key or "").strip()
-    if not cleaned_key:
+    loopback_no_key = not cleaned_key and allows_empty_api_key_for_url(
+        resolved_url, local_llm_uds=local_llm_uds
+    )
+    if not cleaned_key and not loopback_no_key:
         return 200, {
             "ok": False,
             "provider": provider,
@@ -118,18 +143,19 @@ def fetch_llm_models(
         DEFAULT_AIMLAPI_URL if provider == "aimlapi" else DEFAULT_OPENAI_URL
     )
     models_url = openai_models_url(resolved_url, default_base=default_base)
-    if not should_send_api_key(models_url):
-        return 400, {
-            "ok": False,
-            "provider": provider,
-            "error": "Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS или localhost)",
-            "models": fallback,
-        }
     headers = {
         "Accept": "application/json",
         "User-Agent": "Qwen-Docker/1.0",
-        "Authorization": f"Bearer {cleaned_key}",
     }
+    if cleaned_key:
+        if not should_send_api_key(models_url):
+            return 400, {
+                "ok": False,
+                "provider": provider,
+                "error": "Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS или localhost)",
+                "models": fallback,
+            }
+        headers["Authorization"] = f"Bearer {cleaned_key}"
 
     try:
         raw_data = http_get_json(
@@ -248,7 +274,11 @@ def probe_llm(
             ok=False, detail="Некорректный Base URL провайдера"
         )
 
-    if not cleaned_key:
+    local_uds = bool((cur_flags or {}).get("local_llm_uds"))
+    loopback_no_key = not cleaned_key and allows_empty_api_key_for_url(
+        active_url, local_llm_uds=local_uds
+    )
+    if not cleaned_key and not loopback_no_key:
         return _cloud_result(
             ok=False,
             detail=f"Не задан API-ключ {provider_env_key_name(provider)}",
@@ -258,16 +288,17 @@ def probe_llm(
         DEFAULT_AIMLAPI_URL if provider == "aimlapi" else DEFAULT_OPENAI_URL
     )
     models_url = openai_models_url(active_url, default_base=default_base)
-    if not should_send_api_key(models_url):
-        return _cloud_result(
-            ok=False,
-            detail="Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS)",
-        )
     headers = {
         "Accept": "application/json",
         "User-Agent": "Qwen-Docker/1.0",
-        "Authorization": f"Bearer {cleaned_key}",
     }
+    if cleaned_key:
+        if not should_send_api_key(models_url):
+            return _cloud_result(
+                ok=False,
+                detail="Передача API-ключа по открытому HTTP на удалённый хост запрещена (используйте HTTPS)",
+            )
+        headers["Authorization"] = f"Bearer {cleaned_key}"
 
     try:
         req = urllib.request.Request(models_url, headers=headers, method="GET")
@@ -312,6 +343,8 @@ def probe_llm(
         safe_err = redact_secret(str(exc), cleaned_key, extra_secrets=extra_secrets)
         return _cloud_result(ok=False, detail=f"Недоступен ({safe_err})")
 
+    if not cleaned_key:
+        return _cloud_result(ok=True, detail="Доступен (локальный loopback без API-ключа)")
     src_label = {"session": "в памяти сессии", "saved": "из системного хранилища"}.get(key_source, "из env")
     return _cloud_result(ok=True, detail=f"Доступен (ключ {src_label})")
 

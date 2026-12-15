@@ -22,7 +22,7 @@ from qwen_client.config import (
     DEFAULT_ASSESSMENT_RPC_TIMEOUT,
     resolve_positive_float_env,
 )
-from qwen_client.redaction import extract_assessment_secrets, is_secret_query_param
+from qwen_client.redaction import extract_assessment_secrets
 from qwen_client.rpc_protocol import (
     _rpc_emit,
     get_assessment_dispatcher,
@@ -144,18 +144,27 @@ CATALOG = {
 }
 
 _BASE_REQUEST_PROPERTIES = {
-    "url": {"type": "string"},
-    "request_method": {"type": "string", "enum": list(REQUEST_METHODS)},
-    "parameter_location": {"type": "string", "enum": ["query", "json", "form"]},
-    "body": {"type": "string"},
-    "content_type": {"type": "string"},
-    "raw_request": {"type": "string"},
+    "url": {"type": "string", "description": "Target HTTP(S) URL inside authorized SCOPE.md."},
+    "request_method": {
+        "type": "string",
+        "enum": list(REQUEST_METHODS),
+        "description": "HTTP method to send for this request.",
+    },
+    "parameter_location": {
+        "type": "string",
+        "enum": ["query", "json", "form"],
+        "description": "Where tested parameter values are injected.",
+    },
+    "body": {"type": "string", "description": "Raw request body text or form payload."},
+    "content_type": {"type": "string", "description": "Explicit Content-Type request header."},
+    "raw_request": {"type": "string", "description": "Raw HTTP request head/body overriding structured fields."},
     "custom_headers": {
         "type": "object",
         "additionalProperties": {"type": "string"},
+        "description": "Additional HTTP header name/value pairs.",
     },
-    "authorization": {"type": "string"},
-    "cookie": {"type": "string"},
+    "authorization": {"type": "string", "description": "Authorization header value (automatically redacted from logs)."},
+    "cookie": {"type": "string", "description": "Cookie header string (automatically redacted from logs)."},
 }
 
 _ACCOUNT_SCHEMA = {
@@ -168,15 +177,21 @@ _SETUP_REQUEST_SCHEMA = {
     "type": "object",
     "properties": {
         **_BASE_REQUEST_PROPERTIES,
-        "method": {"type": "string", "enum": list(REQUEST_METHODS)},
+        "method": {
+            "type": "string",
+            "enum": list(REQUEST_METHODS),
+            "description": "Alias for request_method on setup_request.",
+        },
         "headers": {
             "type": "object",
             "additionalProperties": {"type": "string"},
+            "description": "Alias for custom_headers on setup_request.",
         },
-        "json_body": {"type": "string"},
+        "json_body": {"type": "string", "description": "JSON request body string for setup_request."},
         "extract": {
             "type": "object",
             "additionalProperties": {"type": "string"},
+            "description": "Mapping of variable names to extraction rules from setup response.",
         },
     },
     "additionalProperties": False,
@@ -201,64 +216,136 @@ TOOL_DEFINITIONS = {
             "name": "assessment_run",
             "description": (
                 "Запустить выбранные активные проверки указанного пользователем URL. "
-                "Сервер проверяет SCOPE.md и лимиты. Режим http: scenarios и при проверке параметров parameter; "
-                "поддерживаются GET/POST/PUT/PATCH/DELETE, body/content_type и parameter_location json/form, custom_headers, "
-                "raw_request для сырого HTTP-запроса, setup_request для предзапроса с извлечением переменных. "
-                "Режим access: access_kind (object/function), учётные записи owner/other (с отдельными url/method/body/raw_request), "
-                "other_url, include_unauth, verb_tampering. "
-                "Режим api: checks (включая rate_limit, ssrf_probe, openapi_inventory), json_body/field, readback_url, "
-                "extra_fields/cleanup для mass_assignment, openapi_spec/openapi_url. "
-                "Для авторизованных проверок можно передать authorization/cookie/custom_headers. "
+                "Сервер проверяет SCOPE.md и лимиты. Режим http (устар. алиас assessment): scenarios и parameter; "
+                "режим access: access_kind (object/function), owner/other, other_url, include_unauth, verb_tampering; "
+                "режим api: checks, json_body/field, readback_url, extra_fields/cleanup, openapi_spec/openapi_url. "
                 "Не повторяй запрос без просьбы пользователя."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["http", "assessment", "access", "api"]},
-                    "url": {"type": "string"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["http", "assessment", "access", "api"],
+                        "description": "Assessment mode: 'http' (legacy alias 'assessment'), 'access', or 'api'.",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Primary in-scope HTTP(S) target URL.",
+                    },
                     "scenarios": {
                         "type": "array",
                         "items": {"type": "string", "enum": list(SCENARIOS)},
+                        "description": "HTTP scenarios to execute when mode='http'.",
                     },
                     "checks": {
                         "type": "array",
                         "items": {"type": "string", "enum": list(API_CHECKS)},
+                        "description": "API security checks to execute when mode='api'.",
                     },
-                    "parameter": {"type": "string"},
-                    "request_method": {"type": "string", "enum": list(REQUEST_METHODS)},
+                    "parameter": {
+                        "type": "string",
+                        "description": "Parameter name for parameterized http scenarios.",
+                    },
+                    "request_method": {
+                        "type": "string",
+                        "enum": list(REQUEST_METHODS),
+                        "description": "HTTP method for primary target probes.",
+                    },
                     "parameter_location": {
                         "type": "string",
                         "enum": ["query", "json", "form"],
+                        "description": "Location of tested parameter ('query', 'json', or 'form').",
                     },
-                    "body": {"type": "string"},
-                    "content_type": {"type": "string"},
-                    "raw_request": {"type": "string"},
-                    "authorization": {"type": "string"},
-                    "cookie": {"type": "string"},
+                    "body": {
+                        "type": "string",
+                        "description": "Raw or form-encoded request body.",
+                    },
+                    "content_type": {
+                        "type": "string",
+                        "description": "Request Content-Type header override.",
+                    },
+                    "raw_request": {
+                        "type": "string",
+                        "description": "Raw HTTP request message overriding structured HTTP fields.",
+                    },
+                    "authorization": {
+                        "type": "string",
+                        "description": "Authorization header value for authenticated probes.",
+                    },
+                    "cookie": {
+                        "type": "string",
+                        "description": "Cookie header string for authenticated probes.",
+                    },
                     "custom_headers": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
+                        "description": "Additional custom HTTP headers.",
                     },
-                    "access_kind": {"type": "string", "enum": ["object", "function"]},
-                    "include_unauth": {"type": "boolean"},
-                    "other_url": {"type": "string"},
-                    "verb_tampering": {"type": "boolean"},
-                    "owner": _ACCOUNT_SCHEMA,
-                    "other": _ACCOUNT_SCHEMA,
-                    "json_body": {"type": "string"},
-                    "field": {"type": "string"},
-                    "readback_url": {"type": "string"},
+                    "access_kind": {
+                        "type": "string",
+                        "enum": ["object", "function"],
+                        "description": "Access control check focus for mode='access'.",
+                    },
+                    "include_unauth": {
+                        "type": "boolean",
+                        "description": "Include an unauthenticated baseline probe in access mode.",
+                    },
+                    "other_url": {
+                        "type": "string",
+                        "description": "Cross-tenant or secondary object URL for access mode.",
+                    },
+                    "verb_tampering": {
+                        "type": "boolean",
+                        "description": "Test alternative HTTP methods in access mode.",
+                    },
+                    "owner": {
+                        **_ACCOUNT_SCHEMA,
+                        "description": "Owner/privileged account request context for access mode.",
+                    },
+                    "other": {
+                        **_ACCOUNT_SCHEMA,
+                        "description": "Secondary/unprivileged account request context for access mode.",
+                    },
+                    "json_body": {
+                        "type": "string",
+                        "description": "Baseline JSON payload string for API checks.",
+                    },
+                    "field": {
+                        "type": "string",
+                        "description": "Target JSON/query field name for API checks (e.g. ssrf_probe, nosql_operator).",
+                    },
+                    "readback_url": {
+                        "type": "string",
+                        "description": "Follow-up GET URL to verify persistence (e.g. mass_assignment).",
+                    },
                     "extra_fields": {
-                        "anyOf": [
-                            {"type": "boolean"},
-                            {"type": "object", "additionalProperties": True},
-                        ]
+                        "type": ["boolean", "object"],
+                        "additionalProperties": True,
+                        "description": "For mass_assignment: True to test default privilege fields, or object mapping fields to inject.",
                     },
-                    "cleanup": {"type": "boolean"},
-                    "openapi_spec": {"type": "string"},
-                    "openapi_url": {"type": "string"},
-                    "setup_request": _SETUP_REQUEST_SCHEMA,
-                    "delay_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
+                    "cleanup": {
+                        "type": "boolean",
+                        "description": "Attempt best-effort revert after mutating mass_assignment probe.",
+                    },
+                    "openapi_spec": {
+                        "type": "string",
+                        "description": "Inline OpenAPI JSON/YAML spec text for openapi_inventory.",
+                    },
+                    "openapi_url": {
+                        "type": "string",
+                        "description": "In-scope URL serving the OpenAPI document for openapi_inventory.",
+                    },
+                    "setup_request": {
+                        **_SETUP_REQUEST_SCHEMA,
+                        "description": "Pre-request executed before probes to extract fresh tokens or state.",
+                    },
+                    "delay_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "Optional inter-request pacing delay in milliseconds (0-2000).",
+                    },
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -266,8 +353,6 @@ TOOL_DEFINITIONS = {
         },
     },
 }
-
-_is_secret_query_param = is_secret_query_param
 
 
 def load_assessment_runtime() -> tuple[str, int] | None:
@@ -295,18 +380,25 @@ def _collect_call_secrets(
     return tuple(dict.fromkeys((*tuple(extra_secrets or ()), *bound_secrets, *arg_secrets)))
 
 
+def _emit_assessment_cancel(dispatcher: Any, req_id: str) -> None:
+    if hasattr(dispatcher, "emit_assessment_cancel"):
+        dispatcher.emit_assessment_cancel(req_id)
+    else:
+        _rpc_emit({"event": "assessment_cancel", "request_id": req_id})
+
+
 async def _call_rpc_catalog(
     dispatcher: Any,
     timeout: float | None,
     all_secrets: tuple[str, ...],
-) -> tuple[str, bool] | None:
-    """Fetch live assessment catalog over RPC, falling back to None on timeout/absence."""
+) -> tuple[tuple[str, bool] | None, str, str]:
+    """Fetch live assessment catalog over RPC, returning (result_or_none, fallback_reason, detail)."""
     active_dispatcher = dispatcher if dispatcher is not None else get_assessment_dispatcher()
     if active_dispatcher is None:
-        return None
+        return None, "rpc_unavailable", ""
     use_catalog_reg = hasattr(active_dispatcher, "register_catalog")
     if not use_catalog_reg and not hasattr(active_dispatcher, "register_assessment"):
-        return None
+        return None, "rpc_unavailable", ""
 
     cat_timeout = ASSESSMENT_CATALOG_RPC_TIMEOUT if timeout is None else timeout
     req_id = uuid.uuid4().hex
@@ -321,15 +413,22 @@ async def _call_rpc_catalog(
         _rpc_emit({"event": "assessment_catalog_request", "request_id": req_id})
         status, payload = await asyncio.wait_for(fut, timeout=cat_timeout)
         if status == 200 and isinstance(payload, dict) and payload:
-            return _bounded_assessment_json(payload, extra_secrets=all_secrets), False
+            return (_bounded_assessment_json(payload, extra_secrets=all_secrets), False), "", ""
+        if status != 200:
+            err_detail = ""
+            if isinstance(payload, dict) and isinstance(payload.get("error"), str):
+                err_detail = redact_secret(payload["error"], extra_secrets=all_secrets)[:160]
+            return None, f"http_{status}", err_detail
+        return None, "empty_payload", ""
     except asyncio.TimeoutError:
-        return None
+        return None, "timeout", ""
+    except asyncio.CancelledError:
+        raise
     finally:
         if use_catalog_reg and hasattr(active_dispatcher, "discard_catalog"):
             active_dispatcher.discard_catalog(req_id, fut)
         elif hasattr(active_dispatcher, "discard_assessment"):
             active_dispatcher.discard_assessment(req_id, fut)
-    return None
 
 
 async def _call_rpc_run(
@@ -352,8 +451,11 @@ async def _call_rpc_run(
             raise asyncio.CancelledError()
         _rpc_emit({"event": "assessment_request", "request_id": req_id, "args": args})
         status, payload = await asyncio.wait_for(fut, timeout=timeout)
+    except asyncio.CancelledError:
+        _emit_assessment_cancel(active_dispatcher, req_id)
+        raise
     except asyncio.TimeoutError:
-        _rpc_emit({"event": "assessment_cancel", "request_id": req_id})
+        _emit_assessment_cancel(active_dispatcher, req_id)
         return "Сервер проверок недоступен: TimeoutError", True
     finally:
         if hasattr(active_dispatcher, "discard_assessment"):
@@ -419,9 +521,21 @@ async def call_assessment_tool(
     all_secrets = _collect_call_secrets(name, args, extra_secrets)
     if name == "assessment_catalog":
         if token == "rpc" and port == 0:
-            live = await _call_rpc_catalog(dispatcher, timeout, all_secrets)
+            live, fallback_reason, fallback_detail = await _call_rpc_catalog(
+                dispatcher, timeout, all_secrets
+            )
             if live is not None:
                 return live
+            fallback_payload: dict[str, Any] = {
+                **CATALOG,
+                "catalog_source": "local_fallback",
+                "fallback_reason": fallback_reason,
+            }
+            if fallback_detail:
+                fallback_payload["fallback_detail"] = fallback_detail
+            return _bounded_assessment_json(
+                fallback_payload, extra_secrets=all_secrets
+            ), False
         return _bounded_assessment_json(CATALOG, extra_secrets=all_secrets), False
 
     if name != "assessment_run":

@@ -95,7 +95,7 @@ _AUTH_HEADER_QUOTED_RE = re.compile(
     r"(?<![A-Za-z0-9_?&.=/-])"
     r"(['\"]?(?:proxy-)?authorization['\"]?\s*[:=]\s*(['\"]))"
     r"(?!\s*(?:Bearer|Basic|Token)\s)"
-    r"((?:\\.|(?!\2)[^\r\n])+?)(?=\2)",
+    r"((?:\\.|(?!\2)[^\\\r\n])+?)(?=\2)",
     re.IGNORECASE,
 )
 _AUTH_HEADER_UNQUOTED_RE = re.compile(
@@ -124,10 +124,12 @@ _JSON_SECRET_RE = re.compile(
     r"(['\"]?(?:accessToken|refreshToken|access_token|refresh_token|id_token|"
     r"client_secret|clientSecret|api_key|apiKey|apiSecret|secret_key|password)['\"]?"
     r"\s*[:=]\s*(['\"]))"
-    r"((?:\\.|(?!\2)[^\r\n])+?)(?=\2)",
+    r"((?:\\.|(?!\2)[^\\\r\n])+?)(?=\2)",
     re.IGNORECASE,
 )
-_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"'\)\]}\`]+")
+_EMBEDDED_URL_RE = re.compile(
+    r"(?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]{0,31}://[^\s<>\"'\)\]}\`]+"
+)
 
 _QUERY_KEY_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
 _CUSTOM_HEADER_WORD_RE = re.compile(r"[A-Za-z0-9]+")
@@ -742,6 +744,13 @@ def is_metadata_host_or_ip(raw_host: str) -> bool:
         return True
     if norm.endswith((".metadata.google.internal", ".metadata.goog")):
         return True
+    lit = parse_ip_literal(norm)
+    if lit is not None:
+        ip_obj = unwrap_ip_address(lit[0])
+        classified = try_classify_ip_address(str(ip_obj))
+        if classified is not None:
+            return classified[0] in SSRF_BLOCKED_CATEGORIES
+        return False
     classified = try_classify_ip_address(norm)
     if classified is not None:
         return classified[0] in SSRF_BLOCKED_CATEGORIES
@@ -800,7 +809,9 @@ def normalized_url_origin(parsed: urllib.parse.SplitResult) -> tuple[str, str, i
     """Return normalized (scheme, host, default-resolved-port) tuple for an HTTP(S) SplitResult."""
     scheme = (parsed.scheme or "").lower()
     port = parsed.port or (443 if scheme == "https" else 80)
-    host = (parsed.hostname or "").lower().rstrip(".")
+    raw_host = strip_host_brackets_and_zone(parsed.hostname or "")
+    lit = parse_ip_literal(raw_host)
+    host = str(unwrap_ip_address(lit[0])) if lit is not None else raw_host
     return scheme, host, port
 
 
@@ -935,6 +946,45 @@ def scope_has_section(scope_text: str, section_headers: Iterable[str]) -> bool:
     return False
 
 
+_SCOPE_COMMENT_LINE_RE = re.compile(
+    r"^#(?:\s*$|\s*(?:[-*+]|##|https?://))", re.IGNORECASE
+)
+
+
+def _is_scope_comment_line(stripped: str) -> bool:
+    """Return True if a line inside a SCOPE.md section is a comment rather than content or a heading."""
+    if not stripped:
+        return True
+    if stripped.startswith("<!--") and stripped.endswith("-->"):
+        return True
+    if stripped.startswith("##"):
+        return False
+    if stripped.startswith("#"):
+        return (not stripped.startswith("# ")) or bool(
+            _SCOPE_COMMENT_LINE_RE.match(stripped)
+        )
+    return False
+
+
+def _update_scope_section_state(
+    stripped: str, wanted: set[str], in_section: bool
+) -> tuple[bool, bool]:
+    """Handle Markdown H1/H2/H3+ headings inside SCOPE.md sections.
+
+    Returns (new_in_section, is_heading_line). Top-level H1 headings (# ...)
+    terminate any open H2 section while H3+ subheadings stay inside it.
+    """
+    heading_match = _SCOPE_HEADING_RE.match(stripped)
+    if heading_match and not _is_scope_comment_line(stripped):
+        lvl = len(heading_match.group(1))
+        if lvl == 2:
+            return (_normalize_scope_heading(stripped) in wanted), True
+        if lvl == 1:
+            return False, True
+        return in_section, True
+    return in_section, False
+
+
 def parse_scope_private_ip_opt_ins(
     scope_text: str,
     *,
@@ -950,10 +1000,12 @@ def parse_scope_private_ip_opt_ins(
     in_section = False
     for line in (scope_text or "").splitlines():
         stripped = line.strip()
-        if stripped.startswith("## "):
-            in_section = _normalize_scope_heading(stripped) in wanted
+        in_section, is_heading = _update_scope_section_state(
+            stripped, wanted, in_section
+        )
+        if is_heading or not in_section or _is_scope_comment_line(stripped):
             continue
-        if not in_section or not stripped.startswith("- "):
+        if not stripped.startswith("- "):
             continue
         item = stripped[2:].strip()
         if not item:
@@ -1005,24 +1057,33 @@ def parse_scope_private_ip_opt_ins(
     return allowed_hosts, allowed_nets
 
 
-def parse_scope_target_entries(
+def _parse_scope_target_entries_and_status(
     scope_text: str,
     *,
     section_headers: tuple[str, ...] = (
         "## разрешённые цели",
         "## allowed targets",
     ),
-) -> list[urllib.parse.SplitResult]:
-    """Parse valid HTTP(S) target URL bullets under the specified SCOPE.md sections."""
+) -> tuple[list[urllib.parse.SplitResult], bool, bool]:
+    """Parse target bullets and report (entries, has_section, has_non_comment_content)."""
     wanted = {_normalize_scope_heading(h) for h in section_headers}
     entries: list[urllib.parse.SplitResult] = []
+    has_section = False
+    has_non_comment_content = False
     in_section = False
     for line in (scope_text or "").splitlines():
         stripped = line.strip()
-        if stripped.startswith("## "):
-            in_section = _normalize_scope_heading(stripped) in wanted
+        in_section, is_heading = _update_scope_section_state(
+            stripped, wanted, in_section
+        )
+        if is_heading:
+            if in_section:
+                has_section = True
             continue
-        if not in_section or not stripped.startswith("- "):
+        if not in_section or _is_scope_comment_line(stripped):
+            continue
+        has_non_comment_content = True
+        if not stripped.startswith("- "):
             continue
         candidate = stripped[2:].strip()
         try:
@@ -1038,6 +1099,40 @@ def parse_scope_target_entries(
         ):
             continue
         entries.append(entry)
+    return entries, has_section, has_non_comment_content
+
+
+def scope_target_section_is_active(
+    scope_text: str,
+    *,
+    section_headers: tuple[str, ...] = (
+        "## разрешённые цели",
+        "## allowed targets",
+    ),
+) -> bool:
+    """Return True if target allowlist has valid entries or non-comment unparseable lines (fail-closed)."""
+    entries, has_section, has_non_comment_content = (
+        _parse_scope_target_entries_and_status(
+            scope_text, section_headers=section_headers
+        )
+    )
+    if entries:
+        return True
+    return has_section and has_non_comment_content
+
+
+def parse_scope_target_entries(
+    scope_text: str,
+    *,
+    section_headers: tuple[str, ...] = (
+        "## разрешённые цели",
+        "## allowed targets",
+    ),
+) -> list[urllib.parse.SplitResult]:
+    """Parse valid HTTP(S) target URL bullets under the specified SCOPE.md sections."""
+    entries, _has_section, _has_content = _parse_scope_target_entries_and_status(
+        scope_text, section_headers=section_headers
+    )
     return entries
 
 
@@ -1068,10 +1163,85 @@ def url_in_scope_targets(
     return False
 
 
+_EXCLUDE_SECTION_HEADERS = (
+    "## исключённые цели",
+    "## out of scope",
+)
+
+
+def scope_excluded_section_is_active(
+    scope_text: str,
+    *,
+    section_headers: tuple[str, ...] = _EXCLUDE_SECTION_HEADERS,
+) -> bool:
+    """Return True if Out-of-Scope section has entries or unparseable non-comment lines (fail closed)."""
+    return scope_target_section_is_active(scope_text, section_headers=section_headers)
+
+
+def parse_scope_excluded_entries(
+    scope_text: str,
+    *,
+    section_headers: tuple[str, ...] = _EXCLUDE_SECTION_HEADERS,
+) -> list[urllib.parse.SplitResult]:
+    """Parse valid HTTP(S) target URL bullets under Out-of-Scope sections."""
+    return parse_scope_target_entries(scope_text, section_headers=section_headers)
+
+
+def url_excluded_by_scope(
+    parsed: urllib.parse.SplitResult,
+    excluded_entries: Iterable[urllib.parse.SplitResult],
+    *,
+    active_section: bool = False,
+) -> bool:
+    """Return True if parsed URL is excluded (or section is active with no valid entries)."""
+    entries_list = list(excluded_entries)
+    if active_section and not entries_list:
+        return True
+    if not entries_list:
+        return False
+    return url_in_scope_targets(parsed, entries_list, check_query=True)
+
+
+def connect_excluded_by_scope(
+    connect_host: str,
+    connect_port: int | None,
+    excluded_entries: Iterable[urllib.parse.SplitResult],
+    *,
+    active_section: bool = False,
+) -> bool:
+    """Return True if TLS CONNECT host[:port] matches an origin-wide (root path, no query) exclusion."""
+    entries_list = list(excluded_entries)
+    if active_section and not entries_list:
+        return True
+    if not entries_list:
+        return False
+    raw = strip_host_brackets_and_zone(connect_host)
+    lit = parse_ip_literal(raw)
+    canon_target = str(unwrap_ip_address(lit[0])) if lit is not None else raw
+    for entry in entries_list:
+        if entry.path not in ("", "/") or entry.query:
+            continue
+        _, entry_host, entry_port = normalized_url_origin(entry)
+        if canon_target == entry_host and (
+            connect_port is None or int(connect_port) == entry_port
+        ):
+            return True
+    return False
+
+
+_RAW_HTTP_TOKEN_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+
+
+def _split_raw_http_lines(head_text: str) -> list[str]:
+    """Split HTTP head strictly on CRLF or LF without treating CR/VT/Unicode line breaks as delimiters."""
+    return head_text.replace("\r\n", "\n").split("\n")
+
+
 def parse_raw_http_head(
     raw_http: object,
     *,
     allow_leading_empty_lines: bool = True,
+    strict: bool = False,
 ) -> tuple[str, str, str, list[tuple[str, str]], str] | None:
     """Parse a raw HTTP request into (request_line, method, target, headers, body) or None."""
     if not isinstance(raw_http, str) or not raw_http:
@@ -1085,12 +1255,30 @@ def parse_raw_http_head(
     else:
         head, body = raw_http, ""
 
+    if strict and any(
+        ch in head for ch in ("\x00", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+    ):
+        return None
+
     head_text = head.lstrip("\r\n") if allow_leading_empty_lines else head
-    lines = head_text.splitlines()
+    if strict and head_text.startswith((" ", "\t", "\r", "\n")):
+        return None
+    lines = _split_raw_http_lines(head_text)
     if not lines or not lines[0].strip():
         return None
     request_line = lines[0]
-    parts = request_line.strip().split()
+    if strict:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in request_line):
+            return None
+        parts = request_line.split(" ")
+        if len(parts) not in (2, 3) or any(not p for p in parts):
+            return None
+        if not _RAW_HTTP_TOKEN_RE.fullmatch(parts[0]):
+            return None
+        if len(parts) == 3 and not parts[2].upper().startswith("HTTP/"):
+            return None
+    else:
+        parts = request_line.strip().split()
     method = parts[0].upper() if parts else ""
     target = parts[1] if len(parts) >= 2 else ""
     headers: list[tuple[str, str]] = []
@@ -1098,18 +1286,31 @@ def parse_raw_http_head(
         if line == "":
             break
         if ":" not in line:
+            if strict:
+                return None
             continue
         hdr_name, hdr_val = line.split(":", 1)
+        if strict:
+            if (
+                not hdr_name
+                or not _RAW_HTTP_TOKEN_RE.fullmatch(hdr_name)
+                or any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in hdr_val)
+            ):
+                return None
         headers.append((hdr_name, hdr_val))
     return request_line, method, target, headers, body
 
 
 def _redact_malformed_url(url: str) -> str:
     """Best-effort redaction when urlsplit raises ValueError on a malformed URL."""
-    scrubbed = re.sub(
-        r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@#?]+@",
-        r"\1***@",
-        url,
+    scrubbed = (
+        re.sub(
+            r"^([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)[^/\s@#?]+@",
+            r"\1***@",
+            url,
+        )
+        if "://" in url
+        else url
     )
     if "#" in scrubbed:
         before_frag, frag = scrubbed.split("#", 1)
@@ -1188,7 +1389,8 @@ def redact_secret(
     if not s:
         return s
 
-    s = _EMBEDDED_URL_RE.sub(_redact_embedded_url, s)
+    if "://" in s:
+        s = _EMBEDDED_URL_RE.sub(_redact_embedded_url, s)
     s = _BEARER_RE.sub(r"\1***", s)
     s = _AUTH_HEADER_RE.sub(r"\1***", s)
     s = _AUTH_HEADER_QUOTED_RE.sub(r"\1***", s)
@@ -1233,3 +1435,92 @@ def decode_utf8_bounded(data: bytes, *, truncated: bool = False) -> str:
             if expected > 1 and (n - idx) < expected:
                 buf = buf[:idx]
     return buf.decode("utf-8", errors="replace")
+
+
+DEFAULT_MAX_CUSTOM_HEADERS = 16
+DEFAULT_MAX_CUSTOM_HEADER_BYTES = 8192
+DEFAULT_MAX_HEADER_VALUE_LEN = 2048
+HOP_BY_HOP_HEADER_NAMES = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+DISALLOWED_TRANSPORT_HEADER_NAMES = HOP_BY_HOP_HEADER_NAMES | frozenset({"content-length"})
+
+
+def is_disallowed_transport_header(
+    hdr_lower: str,
+    *,
+    disallowed_names: frozenset[str] = DISALLOWED_TRANSPORT_HEADER_NAMES,
+    disallowed_prefixes: tuple[str, ...] = ("proxy-", "x-qwen-"),
+) -> bool:
+    """Return True if lower-cased header name is blocked by transport smuggling or prefix rules."""
+    return hdr_lower in disallowed_names or any(
+        hdr_lower.startswith(pfx) for pfx in disallowed_prefixes
+    )
+
+
+def validate_custom_headers_core(
+    raw_headers: object,
+    *,
+    max_headers: int = DEFAULT_MAX_CUSTOM_HEADERS,
+    max_total_bytes: int = DEFAULT_MAX_CUSTOM_HEADER_BYTES,
+    max_value_len: int = DEFAULT_MAX_HEADER_VALUE_LEN,
+    max_name_len: int = 128,
+    disallowed_names: frozenset[str] = DISALLOWED_TRANSPORT_HEADER_NAMES,
+    disallowed_prefixes: tuple[str, ...] = ("proxy-", "x-qwen-"),
+    ascii_names_only: bool = False,
+    ascii_values_only: bool = False,
+) -> tuple[dict[str, str] | None, str | None, str]:
+    """Validate optional custom_headers structure, token syntax, size bounds, and smuggling headers.
+
+    Returns (cleaned_lower_dict, err_code, detail).
+    """
+    if raw_headers is None:
+        return {}, None, ""
+    if not isinstance(raw_headers, dict):
+        return None, "not_dict", ""
+    if len(raw_headers) > max_headers:
+        return None, "too_many", str(max_headers)
+    cleaned: dict[str, str] = {}
+    total_bytes = 0
+    for raw_name, raw_value in raw_headers.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_value, str):
+            return None, "invalid_type", ""
+        if (
+            not raw_name
+            or len(raw_name) > max_name_len
+            or not _RAW_HTTP_TOKEN_RE.fullmatch(raw_name)
+            or (ascii_names_only and any(not (ch.isalnum() or ch == "-") for ch in raw_name))
+        ):
+            return None, "invalid_name", raw_name.strip()[:64]
+        if len(raw_value) > max_value_len or any(
+            ord(ch) < 32
+            or ord(ch) == 127
+            or (ascii_values_only and ord(ch) > 126)
+            for ch in raw_value
+        ):
+            return None, "invalid_value", raw_name
+        hdr_lower = raw_name.lower()
+        if hdr_lower in cleaned:
+            return None, "duplicate", raw_name
+        if is_disallowed_transport_header(
+            hdr_lower,
+            disallowed_names=disallowed_names,
+            disallowed_prefixes=disallowed_prefixes,
+        ):
+            return None, "disallowed", raw_name
+        total_bytes += len(raw_name.encode("utf-8")) + len(raw_value.encode("utf-8"))
+        if total_bytes > max_total_bytes:
+            return None, "too_large", str(max_total_bytes)
+        cleaned[hdr_lower] = raw_value
+    return cleaned, None, ""

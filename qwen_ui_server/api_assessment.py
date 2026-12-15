@@ -7,7 +7,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from .api_probes import (
     API_CHECK_HANDLERS,
@@ -16,12 +16,15 @@ from .api_probes import (
     CheckOutcome,
     INCONCLUSIVE_STATUSES,
     MARKER_FIELD,
+    extract_cookie_jwt,
     json_object,
     nested_get,
     nested_string,
     resolve_mass_assignment_path,
     resolve_ssrf_target,
+    rewrite_cookie_header,
     unsigned_jwt,
+    unsigned_raw_jwt,
     validate_extra_fields,
 )
 from .assessment_runner import (
@@ -54,6 +57,7 @@ from .scope_policy import (
     AssessmentInputError,
     AssessmentTimedOut,
     ScopePolicy,
+    emit_assessment_progress,
     mutation_allowed,
     parse_scope_policy,
     scoped_ip_policy,
@@ -132,12 +136,36 @@ def _prepare_request_state(
 
     u_jwt = ""
     u_jwt_mixed = ""
+    u_jwt_upper = ""
+    jwt_carrier = "authorization"
+    jwt_cookie_name = ""
+    jwt_unauth_cookie = ""
+    jwt_cookie_none = ""
+    jwt_cookie_mixed = ""
+    jwt_cookie_upper = ""
     if "jwt_none" in checks:
-        if ck:
+        if auth and ck:
             raise AssessmentInputError("Для JWT-пробы уберите Cookie, чтобы исключить авторизацию через сессию.")
-        if not (deferred and "{{" in auth):
+        if not auth and ck:
+            if not (deferred and "{{" in ck):
+                extracted_jwt = extract_cookie_jwt(ck)
+                if extracted_jwt is None:
+                    raise AssessmentInputError(
+                        "Для JWT-пробы нужен подписанный Bearer JWT или JWT в Cookie из трёх частей."
+                    )
+                jwt_carrier = "cookie"
+                jwt_cookie_name, raw_cookie_jwt = extracted_jwt
+                tok_none = unsigned_raw_jwt(raw_cookie_jwt, alg_value="none")
+                tok_mixed = unsigned_raw_jwt(raw_cookie_jwt, alg_value="None")
+                tok_upper = unsigned_raw_jwt(raw_cookie_jwt, alg_value="NONE")
+                jwt_unauth_cookie = rewrite_cookie_header(ck, jwt_cookie_name, None)
+                jwt_cookie_none = rewrite_cookie_header(ck, jwt_cookie_name, tok_none)
+                jwt_cookie_mixed = rewrite_cookie_header(ck, jwt_cookie_name, tok_mixed)
+                jwt_cookie_upper = rewrite_cookie_header(ck, jwt_cookie_name, tok_upper)
+        elif not (deferred and "{{" in auth):
             u_jwt = unsigned_jwt(auth, alg_value="none")
             u_jwt_mixed = unsigned_jwt(auth, alg_value="None")
+            u_jwt_upper = unsigned_jwt(auth, alg_value="NONE")
 
     raw_field = cur_data.get("field", "")
     if raw_field is None:
@@ -146,9 +174,26 @@ def _prepare_request_state(
         raise AssessmentInputError("Поле field должно быть строкой.")
     if raw_field and not is_valid_field_path(raw_field, allow_digit_start=False):
         raise AssessmentInputError("Укажите корректный путь к полю JSON длиной до 64 символов.")
+    raw_param = cur_data.get("parameter", "")
+    if raw_param is None:
+        raw_param = ""
+    if not isinstance(raw_param, str):
+        raise AssessmentInputError("Поле parameter должно быть строкой.")
+    if raw_param and not is_valid_field_path(raw_param, allow_digit_start=False):
+        raise AssessmentInputError("Укажите корректное имя параметра до 64 символов.")
 
+    explicit_loc = str(cur_data.get("parameter_location") or "").strip().lower()
+    nosql_bracket_mode = (
+        "nosql_operator" in checks
+        and (
+            loc == "form"
+            or explicit_loc == "query"
+            or (loc == "query" and bool(raw_param) and not cur_data.get("json_body"))
+        )
+    )
+    nosql_json_needed = "nosql_operator" in checks and not nosql_bracket_mode
     j_body = None
-    if any(item in checks for item in ("nosql_operator", "mass_assignment")) or (
+    if nosql_json_needed or "mass_assignment" in checks or (
         "ssrf_probe" in checks
         and (loc == "json" or (m in MUTATING_METHOD_SET and cur_data.get("json_body") and loc != "query"))
     ):
@@ -158,15 +203,35 @@ def _prepare_request_state(
         if not (deferred and isinstance(raw_jb, str) and "{{" in raw_jb):
             j_body = json_object(raw_jb)
 
+    nosql_target = None
     if "nosql_operator" in checks:
-        if not raw_field:
-            raise AssessmentInputError("Укажите путь к строковому полю JSON до 64 символов.")
-        if j_body is not None:
-            nested_string(j_body, raw_field)
+        if nosql_bracket_mode:
+            candidate = raw_param or raw_field
+            if not candidate:
+                raise AssessmentInputError("Укажите параметр (parameter или field) для NoSQL-пробы.")
+            if loc == "form":
+                form_pairs = dict(parse_qsl(t_body, keep_blank_values=True))
+                if candidate not in form_pairs:
+                    raise AssessmentInputError("Указанный параметр не найден в теле form.")
+                nosql_target = ("form", candidate, form_pairs[candidate])
+            else:
+                query_pairs = dict(parse_qsl(cur_parsed.query, keep_blank_values=True))
+                nosql_target = ("query", candidate, query_pairs.get(candidate, ""))
+        else:
+            if not raw_field:
+                raise AssessmentInputError("Укажите путь к строковому полю JSON до 64 символов.")
+            if j_body is not None:
+                _, _, orig_val = nested_string(j_body, raw_field)
+                nosql_target = ("json", raw_field, orig_val)
+            else:
+                nosql_target = ("json", raw_field, "")
 
     cleanup_flag = cur_data.get("cleanup", False)
     if not isinstance(cleanup_flag, bool):
         raise AssessmentInputError("Поле cleanup должно быть булевым.")
+    allow_existing_flag = cur_data.get("allow_existing_field", False)
+    if not isinstance(allow_existing_flag, bool):
+        raise AssessmentInputError("Поле allow_existing_field должно быть булевым.")
     has_extra, extra_map = validate_extra_fields(cur_data.get("extra_fields"))
 
     rb_url = cur_data.get("readback_url", "")
@@ -178,7 +243,9 @@ def _prepare_request_state(
     ma_target_path = MARKER_FIELD
     if "mass_assignment" in checks:
         if j_body is not None:
-            ma_target_path = resolve_mass_assignment_path(j_body, raw_field)
+            ma_target_path = resolve_mass_assignment_path(
+                j_body, raw_field, allow_existing=allow_existing_flag
+            )
             existing_val, exists = nested_get(j_body, ma_target_path)
             if ma_target_path == MARKER_FIELD and MARKER_FIELD in j_body:
                 raise AssessmentInputError(f"Тело запроса уже содержит поле {MARKER_FIELD}.")
@@ -238,7 +305,15 @@ def _prepare_request_state(
         "graphql_is_get": gql_get,
         "unsigned_jwt": u_jwt,
         "unsigned_jwt_mixed": u_jwt_mixed,
+        "unsigned_jwt_upper": u_jwt_upper,
+        "jwt_carrier": jwt_carrier,
+        "jwt_cookie_name": jwt_cookie_name,
+        "jwt_unauth_cookie": jwt_unauth_cookie,
+        "jwt_cookie_none": jwt_cookie_none,
+        "jwt_cookie_mixed": jwt_cookie_mixed,
+        "jwt_cookie_upper": jwt_cookie_upper,
         "field": raw_field,
+        "nosql_target": nosql_target,
         "json_body": j_body,
         "readback_url": rb_url,
         "readback": rb_parsed,
@@ -257,7 +332,12 @@ def _api_check_default_method(chk: str, state: dict) -> str:
     method = state["method"]
     if chk == "graphql_schema":
         return "GET" if state["graphql_is_get"] else "POST"
-    if chk in ("nosql_operator", "mass_assignment"):
+    if chk == "nosql_operator":
+        nt = state.get("nosql_target")
+        if nt and nt[0] == "query" and method not in MUTATING_METHOD_SET:
+            return method
+        return method if method in ("POST", "PUT", "PATCH") else "POST"
+    if chk == "mass_assignment":
         return method if method in ("POST", "PUT", "PATCH") else "POST"
     if chk == "ssrf_probe":
         ssrf_t = state.get("ssrf_target")
@@ -459,7 +539,8 @@ def run_api_assessment(
             findings=findings,
         )
 
-        for check in checks:
+        total_checks = len(checks)
+        for check_idx, check in enumerate(checks, 1):
             default_method = _api_check_default_method(check, state)
             outcome = CheckOutcome(
                 primary_method=default_method,
@@ -475,6 +556,15 @@ def run_api_assessment(
                         check, outcome, fallback_path=fallback_path, duration_ms=0, added_findings=[]
                     ),
                 })
+                if total_checks > 1:
+                    emit_assessment_progress(
+                        completed=check_idx,
+                        total=total_checks,
+                        check=check,
+                        check_status="error",
+                        findings_count=len(findings),
+                        requests=count,
+                    )
                 continue
             if budget_detail:
                 results.append({
@@ -485,6 +575,15 @@ def run_api_assessment(
                         check, outcome, fallback_path=fallback_path, duration_ms=0, added_findings=[]
                     ),
                 })
+                if total_checks > 1:
+                    emit_assessment_progress(
+                        completed=check_idx,
+                        total=total_checks,
+                        check=check,
+                        check_status="inconclusive",
+                        findings_count=len(findings),
+                        requests=count,
+                    )
                 continue
             if cancel_event is not None and cancel_event.is_set():
                 aborted_detail = "Проверка отменена"
@@ -496,6 +595,15 @@ def run_api_assessment(
                         check, outcome, fallback_path=fallback_path, duration_ms=0, added_findings=[]
                     ),
                 })
+                if total_checks > 1:
+                    emit_assessment_progress(
+                        completed=check_idx,
+                        total=total_checks,
+                        check=check,
+                        check_status="error",
+                        findings_count=len(findings),
+                        requests=count,
+                    )
                 continue
             if time.monotonic() > overall_deadline:
                 aborted_detail = "Превышен общий лимит времени проверки"
@@ -507,6 +615,15 @@ def run_api_assessment(
                         check, outcome, fallback_path=fallback_path, duration_ms=0, added_findings=[]
                     ),
                 })
+                if total_checks > 1:
+                    emit_assessment_progress(
+                        completed=check_idx,
+                        total=total_checks,
+                        check=check,
+                        check_status="error",
+                        findings_count=len(findings),
+                        requests=count,
+                    )
                 continue
 
             before = len(findings)
@@ -556,6 +673,15 @@ def run_api_assessment(
                     added_findings=findings[before:],
                 ),
             })
+            if total_checks > 1:
+                emit_assessment_progress(
+                    completed=check_idx,
+                    total=total_checks,
+                    check=check,
+                    check_status=status_label,
+                    findings_count=len(findings),
+                    requests=count,
+                )
 
     if len(executed_primary_methods) == 1:
         top_method = executed_primary_methods[0]

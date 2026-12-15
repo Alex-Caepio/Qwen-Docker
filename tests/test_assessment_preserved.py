@@ -2,29 +2,9 @@
 
 from __future__ import annotations
 
-from html.parser import HTMLParser
-from pathlib import Path
 import re
 
 from tests.conftest import REPO_ROOT
-
-
-class _AssessmentHtmlInspector(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.csp_metas: list[str] = []
-        self.inline_styles: list[str] = []
-        self.inline_handlers: list[tuple[str, str]] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = dict(attrs)
-        if "style" in attr_map:
-            self.inline_styles.append(tag)
-        for k in attr_map:
-            if k.lower().startswith("on"):
-                self.inline_handlers.append((tag, k))
-        if tag.lower() == "meta" and (attr_map.get("http-equiv") or "").lower() == "content-security-policy":
-            self.csp_metas.append(attr_map.get("content") or "")
 
 
 def test_assessment_files_exist():
@@ -35,25 +15,9 @@ def test_assessment_files_exist():
         assert path.stat().st_size > 0
 
 
-def test_assessment_html_csp_and_no_inline_handlers():
-    """web/assessment.html enforces strict CSP parity and contains no inline handlers/styles."""
+def test_assessment_html_preserves_unique_panels_and_copy():
+    """web/assessment.html preserves panel/control IDs and scope guidance beyond CSP/contract checks."""
     html = (REPO_ROOT / "web" / "assessment.html").read_text(encoding="utf-8")
-    inspector = _AssessmentHtmlInspector()
-    inspector.feed(html)
-    assert not inspector.inline_styles, f"Inline style= found on: {inspector.inline_styles}"
-    assert not inspector.inline_handlers, f"Inline on*= handlers found: {inspector.inline_handlers}"
-    assert inspector.csp_metas, "Missing <meta http-equiv='Content-Security-Policy'> in web/assessment.html"
-    csp = inspector.csp_metas[0]
-    for directive in (
-        "default-src 'self'",
-        "script-src 'self'",
-        "style-src 'self'",
-        "object-src 'none'",
-        "base-uri 'none'",
-        "form-action 'self'",
-    ):
-        assert directive in csp, f"Missing {directive!r} in assessment.html CSP"
-    assert '<script type="module" src="/assessment.js"></script>' in html
     for elem_id in (
         "assessment-theme-toggle",
         "assessment-auth-banner",
@@ -65,10 +29,6 @@ def test_assessment_html_csp_and_no_inline_handlers():
         "assessment-rename-asset",
         "assessment-delete-asset",
         "assessment-severity-bar",
-        "assessment-severity-filter",
-        "assessment-owasp-filter",
-        "assessment-source-filter",
-        "assessment-status-filter",
         "assessment-scope-viewer",
         "assessment-scope-refresh",
         "assessment-scope-targets",
@@ -100,17 +60,12 @@ def test_assessment_html_csp_and_no_inline_handlers():
         "assessment-access-body",
         "assessment-access-raw",
         "assessment-access-include-unauth",
-        "assessment-access-delay",
         "assessment-api-method",
         "assessment-api-headers",
         "assessment-api-raw",
         "assessment-api-hints",
-        "assessment-api-delay",
     ):
         assert f'id="{elem_id}"' in html, f"Missing #{elem_id} in web/assessment.html"
-    for check_val in ("rate_limit", "ssrf_probe", "openapi_inventory"):
-        assert f'value="{check_val}"' in html, f"Missing api-check {check_val!r} in web/assessment.html"
-    assert "требуют точного URL в разделе «Разрешённые изменения»" not in html
     assert "Раздел «Разрешённые цели» в SCOPE.md необязателен" in html
 
 

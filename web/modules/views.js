@@ -1,5 +1,6 @@
 import { refreshUsageIfChanged } from "./chat_data.js";
 import { renderAttachments } from "./attachments.js";
+import { formatAssessmentProgressText } from "./assessment_helpers.js";
 import {
   LLM_PROVIDER_META,
   normalizeNullableNumber,
@@ -81,18 +82,30 @@ export function renderHeader() {
       renderPhaseTimersOnly();
     }
   }
+  syncBrowserHeaderButton();
+}
+
+export function syncBrowserHeaderButton() {
+  const st = store.state.session.status;
+  const ph = store.state.session.phase;
+  const browserTakeover = Boolean(st === "running" && store.state.session.browser_takeover);
   if (els.toggleBrowserBtn) {
     els.toggleBrowserBtn.setAttribute("aria-pressed", String(Boolean(store.browserPaneOpen)));
-    if (els.browserBadge) {
-      els.browserBadge.hidden = !(
-        st === "running" &&
-        (store.state.session.browser_enabled || ph === "waiting_takeover")
-      );
-    }
+    els.toggleBrowserBtn.classList.toggle("is-takeover", browserTakeover);
+    els.toggleBrowserBtn.title = browserTakeover
+      ? "Встроенный браузер (ручное управление активно)"
+      : "Встроенный браузер";
+  }
+  if (els.browserBadge) {
+    els.browserBadge.hidden = !(
+      st === "running" &&
+      (store.state.session.browser_enabled || ph === "waiting_takeover")
+    );
+    els.browserBadge.classList.toggle("is-takeover", browserTakeover);
   }
 }
 
-export function renderLlmKeyControls() {
+function renderLlmKeyControls() {
   const busy = Boolean(store.inFlight.llmKey);
   const canSave = canRememberLlmKey();
   if (els.llmKeyRememberRow) els.llmKeyRememberRow.hidden = !canSave;
@@ -157,7 +170,7 @@ export function renderModelDatalist() {
   }
 }
 
-export function renderApparmorBanner() {
+function renderApparmorBanner() {
   if (!els.apparmorBanner) return;
   const banner = getApparmorBannerState();
   const bannerKey = banner.stateTag || `${banner.apparmorLoaded}:${banner.securityMode}`;
@@ -819,12 +832,21 @@ export function renderPhaseBanner() {
   } else if (ph === "waiting_approval") {
     els.phaseBannerTitle.textContent = "Ожидает подтверждения...";
     els.phaseBannerSub.textContent = "Проверьте инструмент и параметры перед запуском";
+  } else if (ph === "waiting_takeover") {
+    els.phaseBannerTitle.textContent = "Пауза: браузер у пользователя";
+    els.phaseBannerSub.textContent =
+      "Выполните нужное действие в браузере и нажмите «Вернуть агенту»";
   } else if (ph === "running_tool") {
     els.phaseBannerTitle.textContent = "Выполняет инструмент...";
     const activeAssess = store.activeAssessment;
+    const progressText = activeAssess?.progress
+      ? formatAssessmentProgressText(activeAssess.progress, { includeMode: false })
+      : "";
     els.phaseBannerSub.textContent =
       activeAssess && activeAssess.source === "chat"
-        ? `Выполняется проверка (${String(activeAssess.mode || "http")})…`
+        ? progressText
+          ? `Выполняется проверка (${String(activeAssess.mode || "http")}): ${progressText}`
+          : `Выполняется проверка (${String(activeAssess.mode || "http")})…`
         : "Ожидание результата выполнения MCP-команды";
   } else if (ph === "streaming") {
     els.phaseBannerTitle.textContent = "Генерация ответа...";
@@ -1095,6 +1117,9 @@ export function renderComposer() {
     } else if (store.state.pending_approval || ph === "waiting_approval") {
       els.composerInput.placeholder =
         "Подтвердите или отклоните запуск инструмента выше (Y / N / Esc)...";
+    } else if (ph === "waiting_takeover") {
+      els.composerInput.placeholder =
+        "Пауза: браузер у пользователя — завершите действие и нажмите «Вернуть агенту»...";
     } else if (ph === "streaming") {
       els.composerInput.placeholder = "Qwen генерирует ответ... Можно подготовить следующий запрос";
     } else if (ph !== "idle") {

@@ -57,6 +57,7 @@ export const store = {
   bypassConfirmTimerId: null,
   browserPaneOpen: false,
   browserMasked: false,
+  browserNativeScale: false,
   browserAutoOpenedKey: "",
   browserUserDismissedKey: "",
 
@@ -199,6 +200,7 @@ export function resetStateStoreForTest() {
   store.bypassConfirmPending = false;
   store.browserPaneOpen = false;
   store.browserMasked = false;
+  store.browserNativeScale = false;
   store.browserAutoOpenedKey = "";
   store.browserUserDismissedKey = "";
   store.sessionsPage = 0;
@@ -703,6 +705,38 @@ export function applyIncrementalEvent(eventName, raw) {
     store.activeAssessment = { ...raw };
     store.lastAssessmentEvent = { event: "assessment_started", ...raw };
     callbacks.onAssessmentEvent("assessment_started", raw);
+    return true;
+  }
+
+  if (eventName === "assessment_progress") {
+    const seq = Number(raw.state_seq);
+    if (Number.isFinite(seq) && seq > 0) {
+      if (store.lastAssessmentSeq > 0 && seq <= store.lastAssessmentSeq) {
+        return false;
+      }
+      store.lastAssessmentSeq = seq;
+    }
+    if (
+      store.activeAssessment?.run_id &&
+      raw.run_id &&
+      store.activeAssessment.run_id !== raw.run_id
+    ) {
+      return false;
+    }
+    store.activeAssessment = {
+      ...(store.activeAssessment || {}),
+      ...raw,
+      progress: {
+        completed: Number(raw.completed) || 0,
+        total: Number(raw.total) || 0,
+        check: typeof raw.check === "string" ? raw.check : "",
+        check_status: typeof raw.check_status === "string" ? raw.check_status : "",
+        findings_count: Number(raw.findings_count) || 0,
+        requests: Number(raw.requests) || 0,
+      },
+    };
+    store.lastAssessmentEvent = { event: "assessment_progress", ...raw };
+    callbacks.onAssessmentEvent("assessment_progress", raw);
     return true;
   }
 

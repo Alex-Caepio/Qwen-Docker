@@ -40,6 +40,8 @@ usage() {
   --rpc                 Запустить JSON-RPC режим (для qwen-ui)
   --bypass-permissions  Включить авто-подтверждение инструментов (по умолчанию выключено)
   --no-bypass           Явно отключить авто-подтверждение инструментов (по умолчанию)
+  --security <auto|apparmor|unconfined|seccomp>
+                        Режим изоляции контейнера (по умолчанию auto)
   --require-apparmor    Запретить откат на apparmor=unconfined (fail-closed)
   --provider <id>       Провайдер LLM: aimlapi (по умолч.), openai
   --model <id>          Идентификатор модели LLM
@@ -52,8 +54,9 @@ usage() {
   LLM_TIMEOUT, LLM_READ_TIMEOUT, LLM_TEMPERATURE
                         Параметры контекста, лимита шагов, таймаутов и температуры LLM
   QWEN_TOOL_CALL_TIMEOUT, QWEN_TOOL_OUTPUT_MAX_CHARS,
-  QWEN_MAX_ASSESSMENT_RUNS, QWEN_ASSESSMENT_RPC_TIMEOUT, SSL_CERT_FILE
-                        Лимиты инструментов/оценки клиента и путь к CA-сертификату
+  QWEN_MAX_ASSESSMENT_RUNS, QWEN_ASSESSMENT_RPC_TIMEOUT,
+  SSL_CERT_FILE, NODE_EXTRA_CA_CERTS
+                        Лимиты инструментов/оценки клиента и пути к CA-сертификатам
   QWEN_SHELL_TIMEOUT, QWEN_SHELL_MAX_OUTPUT_BYTES,
   QWEN_SHELL_RLIMIT_AS, QWEN_SHELL_RLIMIT_FSIZE,
   QWEN_SHELL_RLIMIT_NOFILE, QWEN_SHELL_RLIMIT_NPROC
@@ -294,6 +297,21 @@ while [[ $idx -lt $# ]]; do
             has_login=1
             forward_args+=("$arg")
             ;;
+        --security)
+            if [[ $((idx + 1)) -ge $# || -z "${args[$((idx + 1))]}" ]]; then
+                echo "Ошибка: флаг --security требует значение." >&2
+                exit 2
+            fi
+            idx=$((idx + 1))
+            sec_mode="${args[$idx]}"
+            ;;
+        --security=*)
+            sec_mode="${arg#--security=}"
+            if [[ -z "$sec_mode" ]]; then
+                echo "Ошибка: флаг --security требует значение." >&2
+                exit 2
+            fi
+            ;;
         --require-apparmor)
             require_apparmor=1
             ;;
@@ -355,12 +373,21 @@ if [[ -z "$active_provider" ]]; then
 fi
 active_provider="$(qwen_validate_provider "$active_provider" "провайдер")"
 qwen_validate_client_net "$client_net"
-qwen_validate_sec_mode "$sec_mode" "режим безопасности QWEN_SECURITY"
+qwen_validate_sec_mode "$sec_mode" "режим безопасности (--security / QWEN_SECURITY)"
 
 if [[ $require_apparmor -eq 1 && ( "$sec_mode" == "unconfined" || "$sec_mode" == "seccomp" ) ]]; then
     echo "Ошибка: --require-apparmor / QWEN_REQUIRE_APPARMOR=1 несовместим с режимом '$sec_mode'." >&2
     exit 2
 fi
+
+_qwen_is_loopback_base_url() {
+    local raw_url="${1:-}"
+    raw_url="$(qwen_lowercase "$raw_url")"
+    raw_url="${raw_url#"${raw_url%%[![:space:]]*}"}"
+    raw_url="${raw_url%"${raw_url##*[![:space:]]}"}"
+    [[ -n "$raw_url" && "$raw_url" != *"@"* ]] || return 1
+    [[ "$raw_url" =~ ^https?://(127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|localhost|\[::1\])(:[0-9]+)?(/.*)?$ ]]
+}
 
 if [[ $is_rpc -eq 0 && $is_check -eq 0 ]]; then
     required_api_key_var=""
@@ -372,8 +399,34 @@ if [[ $is_rpc -eq 0 && $is_check -eq 0 ]]; then
     required_api_key_val="${required_api_key_val#"${required_api_key_val%%[![:space:]]*}"}"
     required_api_key_val="${required_api_key_val%"${required_api_key_val##*[![:space:]]}"}"
     if [[ -z "$required_api_key_val" ]]; then
-        echo "Ошибка: не задан API-ключ $required_api_key_var для провайдера '$active_provider'. Задайте $required_api_key_var в окружении или используйте Web UI (./qwen-ui)." >&2
-        exit 2
+        active_base_url=""
+        if [[ ${#forward_args[@]} -gt 0 ]]; then
+            b_idx=0
+            while [[ $b_idx -lt ${#forward_args[@]} ]]; do
+                b_arg="${forward_args[$b_idx]}"
+                if [[ "$b_arg" == "--base-url" && $((b_idx + 1)) -lt ${#forward_args[@]} ]]; then
+                    b_idx=$((b_idx + 1))
+                    active_base_url="${forward_args[$b_idx]}"
+                elif [[ "$b_arg" == --base-url=* ]]; then
+                    active_base_url="${b_arg#--base-url=}"
+                fi
+                b_idx=$((b_idx + 1))
+            done
+        fi
+        if [[ -z "$active_base_url" ]]; then
+            active_base_url="${LLM_BASE_URL:-}"
+        fi
+        if [[ -z "$active_base_url" ]]; then
+            if [[ "$active_provider" == "openai" ]]; then
+                active_base_url="${OPENAI_BASE_URL:-}"
+            else
+                active_base_url="${AIMLAPI_BASE_URL:-}"
+            fi
+        fi
+        if ! _qwen_is_loopback_base_url "$active_base_url"; then
+            echo "Ошибка: не задан API-ключ $required_api_key_var для провайдера '$active_provider'. Задайте $required_api_key_var в окружении или используйте Web UI (./qwen-ui)." >&2
+            exit 2
+        fi
     fi
 fi
 
@@ -508,7 +561,13 @@ if [[ $require_apparmor -eq 1 || "$sec_mode" == "apparmor" ]]; then
     fi
 fi
 
+unpriv_userns_clone=1
+if [[ -r /proc/sys/kernel/unprivileged_userns_clone ]] && [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)" == "0" ]]; then
+    unpriv_userns_clone=0
+fi
+
 sec_opts=()
+effective_sec_mode="$sec_mode"
 case "$sec_mode" in
     apparmor)
         sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json" --security-opt apparmor=qwen-browser)
@@ -521,26 +580,34 @@ case "$sec_mode" in
         ;;
     seccomp)
         sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
+        effective_sec_mode="seccomp"
         ;;
     auto)
         if [[ $aa_loaded -eq 1 ]] && [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
             sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json" --security-opt apparmor=qwen-browser)
+            effective_sec_mode="apparmor"
+        elif [[ $unpriv_userns_clone -eq 0 && $require_apparmor -eq 0 ]]; then
+            echo "Внимание: kernel.unprivileged_userns_clone=0 — режим auto использует seccomp.json с --no-sandbox для Chromium." >&2
+            sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
+            effective_sec_mode="seccomp"
+        elif [[ $aa_enabled -eq 1 && $restrict_userns -eq 1 && $require_apparmor -eq 0 ]] && [[ -f "$SCRIPT_DIR/seccomp.json" ]]; then
+            echo "Внимание: apparmor_restrict_unprivileged_userns=1, а профиль AppArmor 'qwen-browser' не загружен — режим auto использует seccomp.json с --no-sandbox для Chromium." >&2
+            qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
+            sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
+            effective_sec_mode="seccomp"
         elif [[ -f "$SCRIPT_DIR/browser-seccomp.json" ]]; then
             sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/browser-seccomp.json")
             if [[ $aa_enabled -eq 1 ]]; then
                 sec_opts+=(--security-opt apparmor=unconfined)
-                if [[ $restrict_userns -eq 1 ]]; then
-                    echo "Внимание: apparmor_restrict_unprivileged_userns=1, а профиль AppArmor 'qwen-browser' не загружен — Chromium может не запуститься." >&2
-                    qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
-                else
-                    echo "Внимание: профиль AppArmor 'qwen-browser' не загружен — режим auto использует browser-seccomp с apparmor=unconfined." >&2
-                    qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
-                fi
+                echo "Внимание: профиль AppArmor 'qwen-browser' не загружен — режим auto использует browser-seccomp с apparmor=unconfined." >&2
+                qwen_print_apparmor_load_hint "$SCRIPT_DIR" "$has_abi4" "$restrict_userns"
             else
                 echo "Внимание: AppArmor в Docker не активен — режим auto использует browser-seccomp без профиля qwen-browser." >&2
             fi
+            effective_sec_mode="unconfined"
         else
             sec_opts=(--security-opt "seccomp=$SCRIPT_DIR/seccomp.json")
+            effective_sec_mode="seccomp"
         fi
         ;;
 esac
@@ -587,25 +654,44 @@ elif [[ $has_login -eq 1 && $is_rpc -eq 0 ]]; then
     echo "Примечание: CLI run --login без QWEN_XAUTH/DISPLAY запускает браузер в headless-режиме; для встроенного VNC-браузера используйте ./qwen-ui --login." >&2
 fi
 
-if [[ -n "${SSL_CERT_FILE:-}" ]]; then
-    if [[ "$SSL_CERT_FILE" != /* ]]; then
-        echo "Ошибка: SSL_CERT_FILE должен быть абсолютным путём: $SSL_CERT_FILE" >&2
+mount_custom_ca_env() {
+    local var_name="$1"
+    local var_val="$2"
+    local container_dest="$3"
+    if [[ "$var_val" != /* ]]; then
+        echo "Ошибка: $var_name должен быть абсолютным путём: $var_val" >&2
         exit 1
     fi
-    if [[ -d "$SSL_CERT_FILE" ]]; then
-        echo "Ошибка: SSL_CERT_FILE указывает на директорию, а не файл: $SSL_CERT_FILE" >&2
+    if [[ -d "$var_val" ]]; then
+        echo "Ошибка: $var_name указывает на директорию, а не файл: $var_val" >&2
         exit 1
     fi
-    if [[ -f "$SSL_CERT_FILE" ]]; then
-        resolved_ssl_cert="$(resolve_realpath "$SSL_CERT_FILE" 2>/dev/null || printf '%s' "$SSL_CERT_FILE")"
-        if [[ ! -f "$resolved_ssl_cert" ]] || ! is_container_readable "$resolved_ssl_cert"; then
-            echo "Ошибка: файл SSL_CERT_FILE должен быть читаем для UID 10001 (setfacl -m u:10001:r или chmod a+r): $SSL_CERT_FILE" >&2
+    if [[ -f "$var_val" ]]; then
+        local resolved_ca=""
+        resolved_ca="$(resolve_realpath "$var_val" 2>/dev/null || printf '%s' "$var_val")"
+        if [[ ! -f "$resolved_ca" ]] || ! is_container_readable "$resolved_ca"; then
+            echo "Ошибка: файл $var_name должен быть читаем для UID 10001 (setfacl -m u:10001:r или chmod a+r): $var_val" >&2
             exit 1
         fi
-        extra+=(-v "$resolved_ssl_cert:/etc/ssl/certs/qwen-custom-ca.pem:$ro_opt" -e "SSL_CERT_FILE=/etc/ssl/certs/qwen-custom-ca.pem")
-    else
-        extra+=(-e SSL_CERT_FILE)
+        extra+=(-v "$resolved_ca:$container_dest:$ro_opt" -e "$var_name=$container_dest")
+        return 0
     fi
+    extra+=(-e "$var_name")
+    return 1
+}
+
+if [[ -n "${SSL_CERT_FILE:-}" ]]; then
+    if mount_custom_ca_env "SSL_CERT_FILE" "$SSL_CERT_FILE" "/etc/ssl/certs/qwen-custom-ca.pem"; then
+        if [[ -z "${NODE_EXTRA_CA_CERTS:-}" ]]; then
+            extra+=(-e "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/qwen-custom-ca.pem")
+        fi
+    elif [[ -z "${NODE_EXTRA_CA_CERTS:-}" ]]; then
+        extra+=(-e "NODE_EXTRA_CA_CERTS=$SSL_CERT_FILE")
+    fi
+fi
+
+if [[ -n "${NODE_EXTRA_CA_CERTS:-}" ]]; then
+    mount_custom_ca_env "NODE_EXTRA_CA_CERTS" "$NODE_EXTRA_CA_CERTS" "/etc/ssl/certs/qwen-node-extra-ca.pem" || true
 fi
 
 shell_memory="${QWEN_SHELL_MEMORY:-2g}"
@@ -627,6 +713,7 @@ uds_target_port=""
 uds_listen_port=""
 client_net_args=()
 common_llm_env_args=(
+    -e "QWEN_SECURITY=$effective_sec_mode"
     -e LLM_HISTORY_LIMIT -e LLM_MAX_STEPS -e LLM_MAX_TOKENS
     -e LLM_TIMEOUT -e LLM_READ_TIMEOUT -e LLM_TEMPERATURE -e LLM_TOKEN_LIMIT
     -e QWEN_TOOL_CALL_TIMEOUT -e QWEN_TOOL_OUTPUT_MAX_CHARS
@@ -719,7 +806,10 @@ else
             fi
             uds_dir="$(mktemp -d "${TMPDIR:-/tmp}/qwen-llm-uds.XXXXXX")"
             chmod 0700 "$uds_dir"
-            uds_sock="$uds_dir/llm.sock"
+            uds_sock_dir="$uds_dir/uds"
+            mkdir -m 0700 "$uds_sock_dir"
+            chmod 0700 "$uds_sock_dir"
+            uds_sock="$uds_sock_dir/llm.sock"
             socat "UNIX-LISTEN:${uds_sock},fork,reuseaddr,unlink-early,mode=0600" "$uds_socat_target" >/dev/null 2>&1 &
             uds_pid=$!
             uds_sock_ready=0
@@ -744,15 +834,16 @@ else
             fi
             acl_applied=0
             if [[ $is_rootless -eq 0 ]] && command -v setfacl >/dev/null 2>&1; then
-                if setfacl -m u:10001:rx "$uds_dir" 2>/dev/null && setfacl -m u:10001:rw "$uds_sock" 2>/dev/null; then
+                if setfacl -m u:10001:rx "$uds_sock_dir" 2>/dev/null && setfacl -m u:10001:rw "$uds_sock" 2>/dev/null; then
                     acl_applied=1
                 fi
             fi
             if [[ $acl_applied -eq 0 ]]; then
-                chmod 0711 "$uds_dir"
+                # Outer uds_dir remains 0700 on host; Docker bind-mounts inner uds/ directly.
+                chmod 0711 "$uds_sock_dir"
                 chmod 0666 "$uds_sock"
             fi
-            extra+=(-v "$uds_dir:/llm-uds:$ro_opt" -e "QWEN_LLM_UDS_SOCKET=/llm-uds/llm.sock" -e "QWEN_LLM_UDS_PORT=$uds_listen_port")
+            extra+=(-v "$uds_sock_dir:/llm-uds:$ro_opt" -e "QWEN_LLM_UDS_SOCKET=/llm-uds/llm.sock" -e "QWEN_LLM_UDS_PORT=$uds_listen_port")
             echo "Примечание: включён локальный UDS-туннель (socat) для 127.0.0.1:${uds_listen_port} в режиме --network bridge." >&2
         fi
     fi
@@ -846,6 +937,32 @@ fi
 
 tty_flag=(-i)
 if [[ -t 0 && -t 1 ]]; then tty_flag=(-it); fi
+
+prune_stale_ephemeral_volumes() {
+    local stale_vols=""
+    local stale_vol=""
+    local refs=""
+    local now_ts=""
+    local vol_ts=""
+    stale_vols="$(docker volume ls -q --filter label=qwen.ephemeral=1 2>/dev/null || true)"
+    [[ -n "$stale_vols" ]] || return 0
+    now_ts="$(date +%s 2>/dev/null || echo 0)"
+    while IFS= read -r stale_vol; do
+        [[ -n "$stale_vol" ]] || continue
+        if [[ "$now_ts" =~ ^[0-9]+$ ]] && [[ "$stale_vol" =~ ^qwen-ipc-[0-9]+-([0-9]+)$ ]]; then
+            vol_ts="${BASH_REMATCH[1]:-}"
+            if [[ -n "$vol_ts" ]] && (( now_ts > 0 && now_ts >= vol_ts && (now_ts - vol_ts) < 30 )); then
+                continue
+            fi
+        fi
+        refs="$(docker ps -a -q --filter "volume=$stale_vol" 2>/dev/null || true)"
+        if [[ -z "$refs" ]]; then
+            docker volume rm "$stale_vol" >/dev/null 2>&1 || true
+        fi
+    done <<<"$stale_vols"
+}
+
+prune_stale_ephemeral_volumes
 
 ipc_name="qwen-ipc-$$-$(date +%s)"
 ipc=$(docker volume create --label qwen.ephemeral=1 "$ipc_name")

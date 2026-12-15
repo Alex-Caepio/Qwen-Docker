@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
+import concurrent.futures
 import socket
+import threading
+import time
 import urllib.parse
 
 from qwen_common import (
@@ -19,6 +23,43 @@ from qwen_common import (
     unwrap_ip_address,
 )
 
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_DNS_RESOLVE_TIMEOUT = 3.0
+_DNS_CACHE_TTL = 10.0
+_DNS_CACHE_MAX = 256
+_MAX_DNS_WORKERS = 16
+_DNS_EXECUTOR_LOCK = threading.RLock()
+_DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_DNS_SLOTS = threading.BoundedSemaphore(_MAX_DNS_WORKERS)
+_DNS_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
+_DNS_INFLIGHT: dict[tuple[int, str], concurrent.futures.Future] = {}
+
+
+def _get_dns_executor_unlocked() -> concurrent.futures.ThreadPoolExecutor:
+    global _DNS_EXECUTOR
+    if _DNS_EXECUTOR is None:
+        _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_MAX_DNS_WORKERS, thread_name_prefix="qwen-dns"
+        )
+        atexit.register(_shutdown_dns_executor)
+    return _DNS_EXECUTOR
+
+
+def _shutdown_dns_executor() -> None:
+    """Shutdown DNS worker pool cleanly on interpreter exit."""
+    global _DNS_EXECUTOR
+    with _DNS_EXECUTOR_LOCK:
+        pool = _DNS_EXECUTOR
+        _DNS_EXECUTOR = None
+        _DNS_CACHE.clear()
+        _DNS_INFLIGHT.clear()
+    if pool is not None:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
 _URL_ERROR_MESSAGES = {
     "empty": "Ошибка безопасности: пустой URL в {tool}.",
     "whitespace": "Ошибка безопасности: недопустимый URL в {tool}.",
@@ -34,22 +75,103 @@ def canonical_host_candidates(raw_host: str) -> set[str]:
     return candidates
 
 
-def resolve_host_ips(host: str) -> set[str]:
-    """Best-effort DNS resolution for hostnames; returns canonical resolved IP strings."""
-    cleaned = host.strip().lower().rstrip(".")
-    if not cleaned:
-        return set()
-    try:
-        infos = socket.getaddrinfo(cleaned, None)
-    except (socket.gaierror, OSError, ValueError):
-        return set()
+def _resolve_infos_to_ips(infos) -> set[str]:
     resolved: set[str] = set()
-    for info in infos:
+    for info in infos or ():
         sockaddr = info[4] if len(info) >= 5 else None
         if isinstance(sockaddr, tuple) and sockaddr:
             cands, _ = parse_ip_candidates(str(sockaddr[0]))
             resolved.update(cands)
     return resolved
+
+
+def resolve_host_ips(
+    host: str, *, timeout: float = _DNS_RESOLVE_TIMEOUT
+) -> set[str]:
+    """Bounded-timeout best-effort DNS resolution with inflight dedupe and short OS-DNS TTL cache."""
+    cleaned = host.strip().lower().rstrip(".")
+    if not cleaned:
+        return set()
+    getaddrinfo_fn = socket.getaddrinfo
+    is_default_resolver = getaddrinfo_fn is _ORIG_GETADDRINFO
+    now = time.monotonic()
+    if is_default_resolver:
+        with _DNS_EXECUTOR_LOCK:
+            cached = _DNS_CACHE.get(cleaned)
+            if cached is not None:
+                if now < cached[0]:
+                    return set(cached[1])
+                _DNS_CACHE.pop(cleaned, None)
+
+    inflight_key = (id(getaddrinfo_fn), cleaned)
+    created_future = False
+    with _DNS_EXECUTOR_LOCK:
+        fut = _DNS_INFLIGHT.get(inflight_key)
+        if fut is None:
+            if not _DNS_SLOTS.acquire(blocking=False):
+                return set()
+
+            def _lookup():
+                try:
+                    return getaddrinfo_fn(cleaned, None)
+                except (socket.gaierror, OSError, ValueError):
+                    return []
+                finally:
+                    _DNS_SLOTS.release()
+
+            try:
+                fut = _get_dns_executor_unlocked().submit(_lookup)
+            except (OSError, RuntimeError):
+                _DNS_SLOTS.release()
+                return set()
+            _DNS_INFLIGHT[inflight_key] = fut
+            created_future = True
+
+            def _cleanup(_done_fut, key=inflight_key) -> None:
+                with _DNS_EXECUTOR_LOCK:
+                    if _DNS_INFLIGHT.get(key) is _done_fut:
+                        _DNS_INFLIGHT.pop(key, None)
+
+            fut.add_done_callback(_cleanup)
+
+    try:
+        infos = fut.result(timeout=max(0.05, float(timeout)))
+    except (concurrent.futures.TimeoutError, OSError, RuntimeError, ValueError):
+        return set()
+    finally:
+        if created_future and fut.done():
+            with _DNS_EXECUTOR_LOCK:
+                if _DNS_INFLIGHT.get(inflight_key) is fut:
+                    _DNS_INFLIGHT.pop(inflight_key, None)
+
+    resolved = _resolve_infos_to_ips(infos)
+    if is_default_resolver and resolved:
+        with _DNS_EXECUTOR_LOCK:
+            if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                _DNS_CACHE.clear()
+            _DNS_CACHE[cleaned] = (time.monotonic() + _DNS_CACHE_TTL, frozenset(resolved))
+    return resolved
+
+
+def _check_noncanonical_or_ssrf_ip_literal(
+    tool_name: str,
+    raw_host: str,
+    lit: tuple,
+) -> str | None:
+    """Reject SSRF-blocked IPs and all non-canonical/obfuscated IPv4 literals uniformly."""
+    ip_obj = unwrap_ip_address(lit[0])
+    classified = try_classify_ip_address(str(ip_obj))
+    if classified is not None and classified[0] in SSRF_BLOCKED_CATEGORIES:
+        return (
+            f"Ошибка безопасности: запрос к запрещённому адресу ({classified[0]}) "
+            f"{classified[1]} заблокирован для {tool_name}."
+        )
+    if not lit[1]:
+        return (
+            f"Ошибка безопасности: некорректный/обфусцированный IP-литерал "
+            f"{raw_host} заблокирован для {tool_name}."
+        )
+    return None
 
 
 def build_assessment_ip_validator(scope_text: str = "", *explicit_targets):
@@ -93,19 +215,10 @@ def check_assessment_host(
         )
     lit = parse_ip_literal(raw_host)
     if lit is not None:
+        lit_err = _check_noncanonical_or_ssrf_ip_literal(tool_name, raw_host, lit)
+        if lit_err is not None:
+            return lit_err
         ip_obj = unwrap_ip_address(lit[0])
-        if not lit[1]:
-            classified = try_classify_ip_address(str(ip_obj))
-            if classified is not None and classified[0] in SSRF_BLOCKED_CATEGORIES:
-                return (
-                    f"Ошибка безопасности: запрос к запрещённому адресу ({classified[0]}) "
-                    f"{ip_obj} заблокирован для {tool_name}."
-                )
-            if classified is not None and classified[0] != "public":
-                return (
-                    f"Ошибка безопасности: некорректный/обфусцированный IP-литерал "
-                    f"{raw_host} заблокирован для {tool_name}."
-                )
         return ip_validator(tool_name, norm_host, str(ip_obj))
 
     for resolved_ip in resolve_host_ips(norm_host):
@@ -145,21 +258,7 @@ def check_metadata_host(
         )
     lit = parse_ip_literal(raw_host)
     if lit is not None:
-        ip_obj = unwrap_ip_address(lit[0])
-        classified = try_classify_ip_address(str(ip_obj))
-        if classified is not None:
-            category, norm_ip = classified
-            if category in SSRF_BLOCKED_CATEGORIES:
-                return (
-                    f"Ошибка безопасности: запрос к запрещённому адресу ({category}) "
-                    f"{norm_ip} заблокирован для {tool_name}."
-                )
-            if not lit[1] and category != "public":
-                return (
-                    f"Ошибка безопасности: некорректный/обфусцированный IP-литерал "
-                    f"{raw_host} заблокирован для {tool_name}."
-                )
-        return None
+        return _check_noncanonical_or_ssrf_ip_literal(tool_name, raw_host, lit)
     for resolved_ip in resolve_host_ips(norm_host):
         if is_metadata_host_or_ip(resolved_ip):
             return (
@@ -169,7 +268,7 @@ def check_metadata_host(
     return None
 
 
-def split_http_url(
+def split_tool_http_url(
     tool_name: str,
     raw_url: str,
     *,
@@ -207,7 +306,7 @@ def parse_valid_http_url(
     tool_name: str, raw_url: str
 ) -> tuple[urllib.parse.SplitResult | None, str | None]:
     """Parse strict HTTP(S) URL with path traversal checks."""
-    parsed, err, _ = split_http_url(
+    parsed, err, _ = split_tool_http_url(
         tool_name,
         raw_url,
         allow_about_blank=False,
@@ -225,7 +324,7 @@ def check_single_url_value(
     assessment_policy: tuple | None = None,
 ) -> str | None:
     """Validate a single URL argument for format and host SSRF policy."""
-    parsed, err, is_blank = split_http_url(
+    parsed, err, is_blank = split_tool_http_url(
         tool_name,
         raw_url,
         allow_about_blank=allow_about_blank,
@@ -260,6 +359,6 @@ __all__ = [
     "parse_valid_http_url",
     "resolve_host_ips",
     "safe_url_path",
-    "split_http_url",
+    "split_tool_http_url",
     "strip_host_port",
 ]

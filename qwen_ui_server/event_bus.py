@@ -43,36 +43,39 @@ class EventBus:
             self._subscribers.discard(q)
 
     def publish(self, event_name: str, payload_json: str, *, state_seq: int) -> None:
-        """Enqueue an event to every subscriber atomically, collapsing overflows to resync."""
+        """Enqueue an event to every subscriber without holding _sub_lock during queue I/O."""
         item = (event_name, payload_json)
-        resync_payload: str | None = None
-        dead: list[queue.Queue] = []
         with self._sub_lock:
             if not self._subscribers:
                 return
-            for q in list(self._subscribers):
-                try:
-                    q.put_nowait(item)
-                except queue.Full:
-                    while True:
-                        try:
-                            q.get_nowait()
-                        except queue.Empty:
-                            break
-                    if resync_payload is None:
-                        resync_payload = json.dumps(
-                            {"state_seq": state_seq}, ensure_ascii=False
-                        )
+            subs = list(self._subscribers)
+        resync_payload: str | None = None
+        dead: list[queue.Queue] = []
+        for q in subs:
+            try:
+                q.put_nowait(item)
+            except queue.Full:
+                while True:
                     try:
-                        q.put_nowait(("resync", resync_payload))
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+                if resync_payload is None:
+                    resync_payload = json.dumps(
+                        {"state_seq": state_seq}, ensure_ascii=False
+                    )
+                try:
+                    q.put_nowait(("resync", resync_payload))
+                except queue.Full:
+                    try:
+                        q.put_nowait(None)
                     except queue.Full:
-                        try:
-                            q.put_nowait(None)
-                        except queue.Full:
-                            pass
-                        dead.append(q)
-            for q in dead:
-                self._subscribers.discard(q)
+                        pass
+                    dead.append(q)
+        if dead:
+            with self._sub_lock:
+                for q in dead:
+                    self._subscribers.discard(q)
 
     def shutdown(self) -> None:
         """Notify all active subscribers with an EOF sentinel."""

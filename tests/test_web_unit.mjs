@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { installMockDom, installWorkbenchElements } from "./web_dom.mjs";
+import { flushMicrotasks, waitForCondition } from "./test_helpers.mjs";
 import { refreshEls, els } from "../web/modules/dom.js";
 import {
   createCodeBlockElement,
@@ -28,7 +29,11 @@ import {
   getLlmKeyMeta,
   hasActiveLlmApiKey,
 } from "../web/modules/flags.js";
-import { getApparmorBannerState, getSecurityHint } from "../web/modules/security_hints.js";
+import {
+  getApparmorBannerState,
+  getSecurityHint,
+  readDockerSecurityContext,
+} from "../web/modules/security_hints.js";
 import {
   apiGet,
   apiPost,
@@ -43,6 +48,7 @@ import {
   initAuthToken,
   isCookielessMode,
   readJsonResponse,
+  recoverCookieRejectionAuth,
   registerTransportCallbacks,
   resetTransportStateForTest,
   setCookielessMode,
@@ -62,18 +68,24 @@ import {
   appendLogToLogsModal,
   closeModal,
   closeMobileSidebar,
+  getOpenNativeDialog,
+  getTopOpenModal,
+  hasOpenModal,
   initSidebarResponsiveness,
+  isMobileBrowserOverlayOpen,
   isScopeModalDirty,
   openModal,
   openMobileSidebar,
   openScopeModal,
   renderLogsModal,
   resetModalStateForTest,
+  syncBackgroundInertness,
   syncScopeOriginalContent,
 } from "../web/modules/modals.js";
 import {
   formatBytes,
   formatRuPlural,
+  formatTimestamp,
   getToolCategory,
   initTheme,
   parseArguments,
@@ -108,6 +120,7 @@ import {
   handleRefreshModels,
   handleRetryPrompt,
   handleSessionStart,
+  sendChatPrompt,
   switchDraftProvider,
 } from "../web/modules/actions.js";
 import {
@@ -148,7 +161,12 @@ import {
   MAX_ASSETS,
   MAX_FINDINGS,
   MAX_REPORT_BYTES,
+  buildAssessmentHandoffUrl,
+  extractUrlFromRawRequest,
+  filterAssessmentFindings,
   findMatchingAsset,
+  formatAssessmentProgressText,
+  matchesFindingTextQuery,
   normalizeChatAssessmentEvent,
   parseOpenApiSpecRequest,
   readJsonFile,
@@ -175,6 +193,7 @@ function installAssessmentDom(env) {
     ["assessment-reauth-form", "form", {}, "assessment-auth-banner"],
     ["assessment-reauth-token-input", "input", { type: "password" }, "assessment-reauth-form"],
     ["assessment-reauth-submit", "button", {}, "assessment-reauth-form"],
+    ["assessment-import-chat", "button"],
     ["assessment-open-report", "button"],
     ["assessment-report-file", "input", { type: "file" }],
     ["assessment-export", "button"],
@@ -183,6 +202,9 @@ function installAssessmentDom(env) {
     ["assessment-reset-draft", "button"],
     ["assessment-report-message", "p"],
     ["assessment-sync-message", "p"],
+    ["assessment-progress-wrap", "div", { hidden: true }],
+    ["assessment-progress-text", "span", {}, "assessment-progress-wrap"],
+    ["assessment-progress-bar", "progress", { value: 0, max: 1 }, "assessment-progress-wrap"],
     ["assessment-scope-viewer", "details"],
     ["assessment-scope-refresh", "button", {}, "assessment-scope-viewer"],
     ["assessment-scope-dirty-hint", "span", { hidden: true }, "assessment-scope-viewer"],
@@ -211,6 +233,9 @@ function installAssessmentDom(env) {
     ["assessment-openapi-url", "input", { type: "url" }, "assessment-openapi-panel"],
     ["assessment-openapi-base-url", "input", { type: "url" }, "assessment-openapi-panel"],
     ["assessment-openapi-parse", "button", {}, "assessment-openapi-panel"],
+    ["assessment-openapi-conflict", "div", { hidden: true }, "assessment-openapi-panel"],
+    ["assessment-openapi-clear-spec", "button", {}, "assessment-openapi-conflict"],
+    ["assessment-openapi-clear-url", "button", {}, "assessment-openapi-conflict"],
     ["assessment-openapi-message", "p", {}, "assessment-openapi-panel"],
     ["assessment-openapi-results", "div", { hidden: true }, "assessment-openapi-panel"],
     ["assessment-openapi-endpoint", "select", {}, "assessment-openapi-results"],
@@ -218,6 +243,30 @@ function installAssessmentDom(env) {
     ["assessment-openapi-fill-api", "button", {}, "assessment-openapi-results"],
     ["assessment-openapi-fill-active", "button", {}, "assessment-openapi-results"],
     ["assessment-openapi-fill-access", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-select-all", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-select-get", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-select-none", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-add-queue", "button", {}, "assessment-openapi-results"],
+    ["assessment-openapi-batch-list", "div", {}, "assessment-openapi-results"],
+    ["assessment-replay-panel", "section"],
+    ["assessment-replay-baseline-status", "span", {}, "assessment-replay-panel"],
+    ["assessment-replay-form", "form", {}, "assessment-replay-panel"],
+    ["assessment-replay-fields", "fieldset", {}, "assessment-replay-form"],
+    ["assessment-replay-method", "select", { value: "GET" }, "assessment-replay-fields"],
+    ["assessment-replay-url", "input", { type: "url" }, "assessment-replay-fields"],
+    ["assessment-replay-use-profile", "button", {}, "assessment-replay-fields"],
+    ["assessment-replay-authorization", "input", { type: "password" }, "assessment-replay-fields"],
+    ["assessment-replay-cookie", "input", { type: "password" }, "assessment-replay-fields"],
+    ["assessment-replay-headers", "textarea", {}, "assessment-replay-fields"],
+    ["assessment-replay-body", "textarea", {}, "assessment-replay-fields"],
+    ["assessment-replay-raw", "textarea", {}, "assessment-replay-fields"],
+    ["assessment-replay-redirects", "input", { type: "checkbox" }, "assessment-replay-fields"],
+    ["assessment-replay-send", "button", { type: "submit" }, "assessment-replay-fields"],
+    ["assessment-replay-save-baseline", "button", { disabled: true }, "assessment-replay-fields"],
+    ["assessment-replay-clear-baseline", "button", { hidden: true }, "assessment-replay-fields"],
+    ["assessment-replay-add-finding", "button", { disabled: true }, "assessment-replay-fields"],
+    ["assessment-replay-message", "p", {}, "assessment-replay-panel"],
+    ["assessment-replay-result", "div", { hidden: true }, "assessment-replay-panel"],
     ["assessment-asset-form", "form"],
     ["assessment-asset-name", "input", { type: "text" }, "assessment-asset-form"],
     ["assessment-asset-scope", "textarea", {}, "assessment-asset-form"],
@@ -243,14 +292,29 @@ function installAssessmentDom(env) {
     ["assessment-active-authorization", "input", { type: "password" }, "assessment-active-fields"],
     ["assessment-active-cookie", "input", { type: "password" }, "assessment-active-fields"],
     ["assessment-active-delay", "input", { type: "number", value: "250" }, "assessment-active-fields"],
+    ["assessment-preset-select", "select", {}, "assessment-active-fields"],
+    ["assessment-preset-apply", "button", {}, "assessment-active-fields"],
+    ["assessment-preset-delete", "button", {}, "assessment-active-fields"],
+    ["assessment-preset-name", "input", { type: "text" }, "assessment-active-fields"],
+    ["assessment-preset-save", "button", {}, "assessment-active-fields"],
     ["assessment-active-queue", "textarea", {}, "assessment-active-fields"],
     ["assessment-active-start-queue", "button", {}, "assessment-active-fields"],
     ["assessment-active-pause-queue", "button", {}, "assessment-active-fields"],
     ["assessment-active-resume-queue", "button", {}, "assessment-active-fields"],
     ["assessment-active-cancel", "button", { type: "button", disabled: true }, "assessment-active-fields"],
     ["assessment-active-cancel-queue", "button", { disabled: true }, "assessment-active-fields"],
+    ["assessment-active-retry-failed", "button", { disabled: true }, "assessment-active-fields"],
+    ["assessment-active-queue-status", "ol", { hidden: true }, "assessment-active-fields"],
     ["assessment-active-message", "p"],
     ["assessment-active-results", "ol"],
+    ["assessment-scan-panel", "section"],
+    ["assessment-scan-form", "form", {}, "assessment-scan-panel"],
+    ["assessment-scan-fields", "fieldset", {}, "assessment-scan-form"],
+    ["assessment-scan-tool", "select", { value: "auto" }, "assessment-scan-fields"],
+    ["assessment-scan-content", "textarea", {}, "assessment-scan-fields"],
+    ["assessment-scan-file", "input", { type: "file" }, "assessment-scan-fields"],
+    ["assessment-scan-submit", "button", { type: "submit", disabled: true }, "assessment-scan-fields"],
+    ["assessment-scan-message", "p", {}, "assessment-scan-panel"],
     ["assessment-access-form", "form"],
     ["assessment-access-fields", "fieldset", {}, "assessment-access-form"],
     ["assessment-access-kind", "select", { value: "object" }, "assessment-access-fields"],
@@ -303,6 +367,11 @@ function installAssessmentDom(env) {
     ["assessment-owasp-filter", "select", { value: "all" }],
     ["assessment-source-filter", "select", { value: "all" }],
     ["assessment-status-filter", "select", { value: "all" }],
+    ["assessment-search-filter", "input", { type: "search", value: "" }, "assessment-severity-bar"],
+    ["assessment-visible-count", "span", {}, "assessment-severity-bar"],
+    ["assessment-bulk-status", "select", { value: "open" }, "assessment-severity-bar"],
+    ["assessment-bulk-apply", "button", {}, "assessment-severity-bar"],
+    ["assessment-bulk-delete", "button", {}, "assessment-severity-bar"],
     ["assessment-findings-empty", "p"],
     ["assessment-findings", "ol"],
     ["assessment-history-empty", "p"],
@@ -678,6 +747,28 @@ describe("assessment_exports.js", () => {
     assert.equal(html.includes("<script"), false);
     assert.equal(html.includes("secret99"), false);
   });
+
+  it("uses assessment://target fallback for malformed https asset names in toSarif", () => {
+    const sarif = toSarif({
+      version: 1,
+      assets: [{ id: "a1", name: "https://bad host/app?token=leak", scope: "" }],
+      findings: [
+        {
+          id: "f1",
+          assetId: "a1",
+          rule: "active.headers",
+          severity: "low",
+          title: "Missing header",
+          evidence: "GET /",
+          recommendation: "Add header",
+          status: "open",
+        },
+      ],
+      checks: [],
+    });
+    const uri = sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri;
+    assert.equal(uri, "assessment://target");
+  });
 });
 
 describe("markdown.js", () => {
@@ -769,6 +860,27 @@ describe("markdown.js", () => {
     const rendered = renderMarkdown(xss.content);
     assert.equal(rendered.querySelectorAll("img").length, 0);
     assert.ok(rendered.textContent.includes("<img src=x onerror=alert(2)>"));
+  });
+
+  it("preserves <ol start> numbering and indented fenced code blocks inside list items", () => {
+    const md = [
+      "3. Third step",
+      "  ```js",
+      "  const x = 3;",
+      "  ```",
+      "4. Fourth step",
+    ].join("\n");
+    const rendered = renderMarkdown(md);
+    const ol = rendered.querySelector("ol");
+    assert.ok(ol);
+    assert.equal(ol.getAttribute("start"), "3");
+    const items = ol.querySelectorAll("li");
+    assert.equal(items.length, 2);
+    assert.match(items[0].textContent, /Third step/);
+    const code = items[0].querySelector("pre")?.querySelector("code");
+    assert.ok(code);
+    assert.equal(code.textContent, "const x = 3;");
+    assert.match(items[1].textContent, /Fourth step/);
   });
 });
 
@@ -1348,6 +1460,89 @@ describe("transport.js", () => {
     assert.equal(getCsrfToken(), "csrf-2");
   });
 
+  it("preserves cookieless sessionStorage token across same-tab navigation and recovers SSE tab auth on cookie rejection (P0)", async () => {
+    // 1. Navigating between / and /assessment with blocked cookies (cookieEnabled=true) must keep saved sessionStorage token
+    resetTransportStateForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "", cookieEnabled: true });
+    domEnv.sessionStore.setItem(TOKEN_STORAGE_KEY, "tab-blocked-tok");
+    installWorkbenchElements(domEnv);
+
+    initAuthToken();
+    assert.equal(getAuthToken(), "tab-blocked-tok");
+    assert.equal(isCookielessMode(), true);
+    assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), "tab-blocked-tok");
+
+    // 2. recoverCookieRejectionAuth persists existing token when /api/state rejects cookies
+    resetTransportStateForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "?token=persist-after-401", cookieEnabled: true });
+    installWorkbenchElements(domEnv);
+    initAuthToken();
+    assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), null);
+    globalThis.fetch = async (url) => {
+      if (url === "/api/state") return new Response(JSON.stringify({ error: "Auth required" }), { status: 401 });
+      return new Response("{}", { status: 200 });
+    };
+    const persisted = await recoverCookieRejectionAuth({ timeoutMs: 20 });
+    assert.equal(persisted.rejected, true);
+    assert.equal(persisted.token, "persist-after-401");
+    assert.equal(isCookielessMode(), true);
+    assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), "persist-after-401");
+
+    // 3. connectSSE source.onerror recovers sibling tab token in-memory when cookieEnabled=true but cookies are blocked
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "", cookieEnabled: true });
+    installWorkbenchElements(domEnv);
+    initAuthToken();
+    assert.equal(getAuthToken(), "");
+
+    const peer = new globalThis.BroadcastChannel("qwen-ui-tab-sync");
+    peer.addEventListener("message", (ev) => {
+      if (ev.data?.type === "auth-token-request") {
+        peer.postMessage({
+          type: "auth-token-response",
+          requestId: ev.data.requestId,
+          token: "sibling-tab-tok",
+        });
+      }
+    });
+
+    const sseHeadersSeen = [];
+    let capturedSource = null;
+    const OrigEventSource = globalThis.EventSource;
+    globalThis.EventSource = class extends OrigEventSource {
+      constructor(url) {
+        super(url);
+        capturedSource = this;
+      }
+    };
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+      }
+      if (url === "/api/events") {
+        sseHeadersSeen.push(init.headers);
+        return new Response("", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    try {
+      connectSSE({ silent: true });
+      assert.ok(capturedSource);
+      await capturedSource.onerror();
+      assert.equal(getAuthToken(), "sibling-tab-tok");
+      assert.equal(isCookielessMode(), true);
+      assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), null);
+      assert.equal(sseHeadersSeen[0]?.["X-Qwen-Token"], "sibling-tab-tok");
+    } finally {
+      peer.close();
+    }
+  });
+
   it("handles since_seq unchanged polling, apiPost 403 CSRF refresh retry, forceHeaderAuth SSE retry, resync dedup, and reasoning_delta SSE", async () => {
     // 1. apiPost 403 CSRF refresh retry succeeds when /api/state returns a rotated csrf_token
     let csrfStep = 0;
@@ -1417,7 +1612,7 @@ describe("transport.js", () => {
 
     try {
       startPolling({ immediate: true });
-      await new Promise((r) => origSetTimeout(r, 10));
+      await waitForCondition(() => polledUrls.length >= 1 && store.state.messages.length === 1);
       assert.equal(polledUrls[0], "/api/state?since_seq=42");
       assert.equal(store.state.messages.length, 1);
       assert.equal(store.state.messages[0].id, "m-keep");
@@ -1474,11 +1669,10 @@ describe("transport.js", () => {
       };
       pendingTimers.length = 0;
       connectSSE({ silent: true, forceHeaderAuth: true });
-      await new Promise((r) => origSetTimeout(r, 15));
-      const retryTimer = pendingTimers.find((t) => t.delay >= 10000);
+      const retryTimer = await waitForCondition(() => pendingTimers.find((t) => t.delay >= 10000));
       assert.ok(retryTimer, "Expected SSE retry timer in fallback mode");
       retryTimer.fn();
-      await new Promise((r) => origSetTimeout(r, 15));
+      await waitForCondition(() => streamDisconnectCount === 2);
       assert.equal(streamDisconnectCount, 2);
       assert.equal(sseRequestHeaders[1]["X-Qwen-Token"], "tok-header-retry");
     } finally {
@@ -1791,6 +1985,45 @@ describe("messages.js", () => {
     assert.match(card.querySelector(".tool-arg-preview").textContent, /api_key=%5BREDACTED%5D/);
     assert.match(card.textContent, /secret=%5BREDACTED%5D/);
     assert.match(card.textContent, /Другой URL: https:\/\/staging\.example\.org\/api\/orders\/2\?token=%5BREDACTED%5D&tab=items/);
+
+    const consoleLink = card.querySelectorAll("a").find((a) => a.href.startsWith("/assessment"));
+    assert.ok(consoleLink);
+    assert.doesNotMatch(consoleLink.href, /leak-primary/);
+    assert.match(consoleLink.href, /method=GET/);
+    assert.match(consoleLink.href, /mode=access/);
+    assert.equal(consoleLink.target, "_blank");
+    assert.equal(consoleLink.rel, "noopener noreferrer");
+    assert.match(consoleLink.textContent, /Открыть в консоли аудита/);
+  });
+
+  it("renderMessages uses [REDACTED_URL] fallback for malformed or unsafe assessment_run URLs", () => {
+    store.state.messages = [
+      {
+        id: "t-assess-malformed-urls",
+        role: "tool",
+        name: "assessment_run",
+        arguments: {
+          mode: "access",
+          request_method: "GET",
+          url: "https://bad host/private?token=secret-raw",
+          other_url: "javascript:alert(1)",
+        },
+        content: JSON.stringify({
+          requests: 1,
+          mode: "access",
+          results: [{ scenario: "access", status: "clear", detail: "HTTP 403" }],
+          findings: [],
+        }),
+        approved: true,
+      },
+    ];
+    renderMessages();
+    const card = els.messagesList.children[0];
+    assert.equal(card.textContent.includes("secret-raw"), false);
+    assert.equal(card.textContent.includes("bad host"), false);
+    assert.equal(card.textContent.includes("javascript:alert"), false);
+    assert.match(card.querySelector(".tool-arg-preview").textContent, /\[REDACTED_URL\]/);
+    assert.match(card.querySelector(".tool-args-block").textContent, /\[REDACTED_URL\]/);
   });
 
   it("renders live and finalized thinking blocks safely, folds <think> tags, and supports interrupted/Continue/Retry cards", () => {
@@ -2625,7 +2858,7 @@ describe("actions.js", () => {
       target: domEnv.doc.body,
       preventDefault() {},
     });
-    await new Promise((r) => setTimeout(r, 0));
+    await flushMicrotasks();
     assert.equal(approvedCalls.length, 1);
     assert.deepEqual(approvedCalls[0].body, { id: "apr-1", allow: true });
   });
@@ -2701,7 +2934,7 @@ describe("actions.js", () => {
       target: els.flagModel,
       preventDefault() {},
     });
-    await new Promise((r) => setTimeout(r, 0));
+    await flushMicrotasks();
     assert.equal(domEnv.doc.activeElement, domEnv.doc.body);
     assert.equal(submitted.length, 0);
 
@@ -2710,7 +2943,7 @@ describe("actions.js", () => {
       target: domEnv.doc.body,
       preventDefault() {},
     });
-    await new Promise((r) => setTimeout(r, 0));
+    await flushMicrotasks();
     assert.equal(submitted.length, 1);
     assert.deepEqual(submitted[0].body, { id: "apr-esc", allow: false });
   });
@@ -2953,11 +3186,11 @@ describe("actions.js", () => {
       store.state.pending_approval = { id: "apr-details", name: "bash", arguments: '{"cmd":"id"}' };
       store.approvalAppearedAt = Date.now() - 1000;
       handleGlobalKeydown({ key: "Enter", target: domEnv.doc.body, preventDefault() {} });
-      await new Promise((r) => origSetTimeout(r, 5));
+      await flushMicrotasks();
       assert.equal(calls.some((c) => c.url === "/api/chat/approve"), false);
 
       handleGlobalKeydown({ key: "y", target: els.approvalJsonDetails, preventDefault() {} });
-      await new Promise((r) => origSetTimeout(r, 10));
+      await flushMicrotasks();
       assert.ok(
         calls.some(
           (c) =>
@@ -3105,12 +3338,12 @@ describe("actions.js", () => {
     const jsonChild = domEnv.doc.createElement("pre");
     els.approvalJsonDetails.appendChild(jsonChild);
     handleGlobalKeydown({ key: "Escape", target: jsonChild, preventDefault() {} });
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     assert.equal(els.approvalJsonDetails.open, false);
     assert.equal(calls.some((c) => c.url === "/api/chat/approve"), false);
 
     handleGlobalKeydown({ key: "y", target: els.sessionStartBtn, preventDefault() {} });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.ok(
       calls.some(
         (c) => c.url === "/api/chat/approve" && c.body?.id === "apr-harden" && c.body?.allow === true
@@ -3174,8 +3407,32 @@ describe("actions.js", () => {
       assert.match(cards[1].textContent, /сокращено/);
       assert.match(cards[2].textContent, /2 строки/);
       doneCopy.click();
-      await new Promise((r) => setTimeout(r, 5));
+      await flushMicrotasks();
       assert.deepEqual(copiedTexts, ["Final answer"]);
+    } finally {
+      globalThis.navigator.clipboard = origClipboard;
+    }
+  });
+
+  it("copies filtered logs with formatted timestamps via #logs-copy-btn without ReferenceError (P0)", async () => {
+    const copiedTexts = [];
+    const origClipboard = globalThis.navigator.clipboard;
+    globalThis.navigator.clipboard = {
+      async writeText(text) {
+        copiedTexts.push(text);
+      },
+    };
+    try {
+      bindEvents();
+      const ts = 1700000000;
+      store.activeLogFilter = "mcp";
+      store.state.logs = [
+        { ts, source: "server", text: "ignore me" },
+        { ts, source: "mcp", text: "browser ready" },
+      ];
+      els.logsCopyBtn.click();
+      await flushMicrotasks();
+      assert.deepEqual(copiedTexts, [`${formatTimestamp(ts)} [mcp] browser ready`]);
     } finally {
       globalThis.navigator.clipboard = origClipboard;
     }
@@ -3508,7 +3765,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     // Create an asset
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/app";
@@ -3516,7 +3773,7 @@ describe("assessment.js", () => {
 
     // Submit initial active check that records active.csp finding
     domEnv.byId.get("assessment-active-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const savedBefore = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(savedBefore.report.findings.length, 1);
@@ -3537,7 +3794,7 @@ describe("assessment.js", () => {
       cb.checked = cb.value === "reflection";
     }
     domEnv.byId.get("assessment-active-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 0));
+    await flushMicrotasks();
     // While in flight, retest button must be disabled!
     assert.equal(
       domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").disabled,
@@ -3553,7 +3810,7 @@ describe("assessment.js", () => {
         { status: 200 }
       )
     );
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const savedMid = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(savedMid.report.findings[0].status, "open");
@@ -3576,7 +3833,7 @@ describe("assessment.js", () => {
     assert.equal(methodEl.value, "GET:query");
     assert.equal(headersCb.disabled, false);
     assert.equal(headersCb.checked, true);
-    await new Promise((r) => setTimeout(r, 0));
+    await flushMicrotasks();
 
     activeResolvers.shift()(
       new Response(
@@ -3588,7 +3845,7 @@ describe("assessment.js", () => {
         { status: 200 }
       )
     );
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const savedAfter = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(savedAfter.report.findings[0].status, "verified");
@@ -3622,7 +3879,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const assetNameEl = domEnv.byId.get("assessment-asset-name");
     assetNameEl.value = "https://staging.example.org/a1";
@@ -3663,7 +3920,7 @@ describe("assessment.js", () => {
     const accessSubmitBtn = domEnv.byId.get("assessment-access-form").querySelector('button[type="submit"]');
 
     startBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     assert.equal(runCalls, 1);
     assert.equal(startBtn.disabled, true);
     assert.equal(pauseBtn.disabled, false);
@@ -3686,11 +3943,11 @@ describe("assessment.js", () => {
         { status: 200 }
       )
     );
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.equal(runCalls, 1);
 
     cancelBtn.click();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.equal(cancelCalls, 1);
     assert.match(domEnv.byId.get("assessment-active-message").textContent, /Серия отменена после 1 проверок/);
     assert.equal(startBtn.disabled, false);
@@ -3841,7 +4098,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
 
@@ -3850,11 +4107,11 @@ describe("assessment.js", () => {
       cb.checked = cb.value === "jwt_none";
     }
     domEnv.byId.get("assessment-api-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     // Retest returns inconclusive (HTTP 429) -> must display неопределённо and keep finding open
     domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").click();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     assert.match(domEnv.byId.get("assessment-api-results").textContent, /неопределённо/);
     assert.match(domEnv.byId.get("assessment-history").textContent, /неопределённо · GET HTTP 429/);
@@ -3892,7 +4149,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
 
     assert.equal(getAuthToken(), "peer-mem-token");
     assert.equal(domEnv.sessionStore.getItem(TOKEN_STORAGE_KEY), null);
@@ -3928,7 +4185,7 @@ describe("assessment.js", () => {
 
     domEnv.byId.get("assessment-reauth-token-input").value = "valid-manual-tok";
     domEnv.byId.get("assessment-reauth-form").dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
 
     assert.equal(domEnv.byId.get("assessment-auth-banner").hidden, true);
     assert.equal(getAuthToken(), "valid-manual-tok");
@@ -4003,7 +4260,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 20));
+    await flushMicrotasks();
 
     // Also deliver the exact same run_id over BroadcastChannel -> must deduplicate cleanly
     const peer = new globalThis.BroadcastChannel("qwen-ui-tab-sync");
@@ -4012,7 +4269,7 @@ describe("assessment.js", () => {
       eventName: "assessment_finished",
       payload: finishedEvent,
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     // Second chat run on same origin with path -> must match existing asset instead of creating duplicate
     peer.postMessage({
@@ -4026,7 +4283,7 @@ describe("assessment.js", () => {
         results: [{ scenario: "jwt_none", status: "clear", detail: "GET HTTP 200/401" }],
       },
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     peer.close();
 
     const saved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
@@ -4071,7 +4328,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/v1";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
 
@@ -4082,6 +4339,7 @@ describe("assessment.js", () => {
     // Rename asset syncs all three URL inputs
     domEnv.win.prompt = () => "https://staging.example.org/v2";
     domEnv.byId.get("assessment-rename-asset").click();
+    await flushMicrotasks();
     assert.equal(domEnv.byId.get("assessment-active-url").value, "https://staging.example.org/v2");
     assert.equal(domEnv.byId.get("assessment-access-url").value, "https://staging.example.org/v2");
     assert.equal(domEnv.byId.get("assessment-api-url").value, "https://staging.example.org/v2");
@@ -4145,7 +4403,7 @@ describe("assessment.js", () => {
 
     // 400 error must NOT wipe credentials or body
     domEnv.byId.get("assessment-api-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.match(domEnv.byId.get("assessment-api-message").textContent, /Плохой запрос теста/);
     assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
     assert.equal(domEnv.byId.get("assessment-api-cookie").value, "sid=temp");
@@ -4155,7 +4413,7 @@ describe("assessment.js", () => {
     // 409 error must NOT wipe credentials or body
     runMode = "409";
     domEnv.byId.get("assessment-api-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.match(domEnv.byId.get("assessment-api-message").textContent, /уже выполняется/);
     assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer userA-mem-tok");
     assert.equal(domEnv.byId.get("assessment-api-json-body").value, '{"filter":{"name":"ok"}}');
@@ -4166,7 +4424,7 @@ describe("assessment.js", () => {
       cb.checked = cb.value === "rate_limit";
     }
     domEnv.byId.get("assessment-api-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     const okPayload = apiPayloads.at(-1);
     assert.equal(okPayload.request_method, "PATCH");
     assert.deepEqual(okPayload.custom_headers, { "X-API-Key": "k1", "X-Tenant-ID": "t9" });
@@ -4340,7 +4598,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
 
@@ -4348,7 +4606,7 @@ describe("assessment.js", () => {
     const scopeViewer = domEnv.byId.get("assessment-scope-viewer");
     scopeViewer.open = true;
     scopeViewer.dispatchEvent({ type: "toggle" });
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/staging\.example\.org\/api/);
     assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/staging\.example\.org\/api\/orders\/101/);
     assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, false);
@@ -4360,7 +4618,7 @@ describe("assessment.js", () => {
     domEnv.byId.get("assessment-openapi-spec").value = '{"openapi":"3.0.1"}';
     domEnv.byId.get("assessment-openapi-base-url").value = "https://staging.example.org";
     domEnv.byId.get("assessment-openapi-parse").click();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
 
     assert.equal(domEnv.byId.get("assessment-openapi-results").hidden, false);
     assert.match(domEnv.byId.get("assessment-openapi-endpoint-info").textContent, /Update order/);
@@ -4391,7 +4649,7 @@ describe("assessment.js", () => {
     domEnv.byId.get("assessment-access-other-auth").value = "Bearer tok-other";
     domEnv.byId.get("assessment-access-include-unauth").checked = true;
     domEnv.byId.get("assessment-access-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
 
     const runCall = seenCalls.find((c) => c.url === "/api/assessment/run");
     assert.ok(runCall);
@@ -4487,7 +4745,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
 
@@ -4501,18 +4759,18 @@ describe("assessment.js", () => {
     domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/users";
     domEnv.byId.get("assessment-api-method").value = "GET";
     apiForm.requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     // Run 2: POST /api/users
     domEnv.byId.get("assessment-api-method").value = "POST";
     apiForm.requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     // Run 3: GET /api/orders
     domEnv.byId.get("assessment-api-url").value = "https://staging.example.org/api/orders";
     domEnv.byId.get("assessment-api-method").value = "GET";
     apiForm.requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const savedMid = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(savedMid.report.findings.length, 3);
@@ -4528,7 +4786,7 @@ describe("assessment.js", () => {
     const retestBtns = domEnv.byId.get("assessment-findings").querySelectorAll(".assessment-retest-btn");
     assert.equal(retestBtns.length, 3);
     retestBtns[0].click();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     assert.equal(runHistory[3].url, "https://staging.example.org/api/users");
     assert.equal(runHistory[3].request_method, "GET");
@@ -4544,7 +4802,7 @@ describe("assessment.js", () => {
     domEnv.byId.get("assessment-access-owner-auth").value = "Bearer admin-tok";
     domEnv.byId.get("assessment-access-other-auth").value = "Bearer user-tok";
     domEnv.byId.get("assessment-access-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     // Change access-url/kind away, then click retest on active.function-access finding (sorted first because medium > low)
     domEnv.byId.get("assessment-access-kind").value = "object";
@@ -4552,7 +4810,7 @@ describe("assessment.js", () => {
     domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/other";
     const allRetests = domEnv.byId.get("assessment-findings").querySelectorAll(".assessment-retest-btn");
     allRetests[0].click();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     assert.equal(runHistory[5].mode, "access");
     assert.equal(runHistory[5].access_kind, "function");
@@ -4620,7 +4878,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
 
     assert.equal(getRetestScenario("api.custom-future"), "custom_future_probe");
     const checkboxes = domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]');
@@ -4661,7 +4919,7 @@ describe("assessment.js", () => {
     scopeViewer.open = true;
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 20));
+    await flushMicrotasks();
 
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /https:\/\/live-sse\.example\.org\/api/);
     assert.match(domEnv.byId.get("assessment-scope-mutations").textContent, /https:\/\/live-sse\.example\.org\/api\/items/);
@@ -4670,7 +4928,7 @@ describe("assessment.js", () => {
     assert.equal(domEnv.byId.get("assessment-scope-dirty-hint").hidden, false);
 
     domEnv.byId.get("assessment-scope-refresh").click();
-    await new Promise((r) => setTimeout(r, 20));
+    await flushMicrotasks();
     assert.match(domEnv.byId.get("assessment-scope-targets").textContent, /Не ограничено/);
     assert.equal(domEnv.byId.get("assessment-scope-mutations-wrap").hidden, true);
     assert.equal(domEnv.byId.get("assessment-scope-private-wrap").hidden, true);
@@ -4931,7 +5189,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
@@ -4951,7 +5209,7 @@ describe("assessment.js", () => {
       cb.checked = cb.value === "headers" || cb.value === "reflection";
     }
     domEnv.byId.get("assessment-active-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
 
     const activeResultsText = domEnv.byId.get("assessment-active-results").textContent;
     assert.match(activeResultsText, /Заголовки в порядке \(clear detail\)/);
@@ -5238,7 +5496,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     domEnv.byId.get("assessment-asset-name").value = "https://api.example.org";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
@@ -5248,7 +5506,7 @@ describe("assessment.js", () => {
     domEnv.byId.get("assessment-access-owner-auth").value = "Bearer tok1";
     domEnv.byId.get("assessment-access-other-auth").value = "Bearer tok2";
     domEnv.byId.get("assessment-access-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const accessResultsText = domEnv.byId.get("assessment-access-results").textContent;
     assert.match(accessResultsText, /Доступ ограничен \(403\)/);
@@ -5263,7 +5521,7 @@ describe("assessment.js", () => {
       cb.checked = cb.value === "openapi_inventory";
     }
     domEnv.byId.get("assessment-api-form").requestSubmit();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const apiResultsText = domEnv.byId.get("assessment-api-results").textContent;
     assert.match(apiResultsText, /Найдены недокументированные поля/);
@@ -5383,10 +5641,11 @@ describe("assessment.js", () => {
       assert.ok(valAttr >= minAttr && valAttr <= maxAttr);
     }
 
-    // 3. Disallowed custom headers parity (all 27 server-blocked headers)
-    assert.equal(DISALLOWED_CUSTOM_HEADERS.size, 27);
+    // 3. Disallowed custom headers parity (all 31 server-blocked headers + x-qwen-* prefix)
+    assert.equal(DISALLOWED_CUSTOM_HEADERS.size, 31);
     for (const hdr of [
       "Authorization",
+      "Trailers",
       "Cookie",
       "Set-Cookie",
       "Content-Type",
@@ -5400,6 +5659,13 @@ describe("assessment.js", () => {
       "X-Original-Url",
       "X-Rewrite-Url",
       "Proxy-Authorization",
+      "Proxy-Authenticate",
+      "Proxy-Host",
+      "Proxy-Custom-Forward",
+      "X-Qwen-Token",
+      "X-Qwen-Csrf",
+      "X-Qwen-Assessment-Token",
+      "X-Qwen-Internal",
     ]) {
       assert.throws(() => parseCustomHeadersInput(`${hdr}: bad-value`), /запрещён/);
       assert.throws(() => parseCustomHeadersInput({ [hdr]: "bad-value" }), /запрещён/);
@@ -5548,7 +5814,7 @@ describe("assessment.js", () => {
     };
 
     initAssessmentPage({ initAuth: true, enableLiveSync: false });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
 
@@ -5558,17 +5824,17 @@ describe("assessment.js", () => {
     const apiSubmitBtn = domEnv.byId.get("assessment-api-form").querySelector('button[type="submit"]');
     domEnv.byId.get("assessment-active-url").value = "https://staging.example.org/search";
     domEnv.byId.get("assessment-active-form").dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     const activeCancelBtn = domEnv.byId.get("assessment-active-cancel");
     assert.equal(activeCancelBtn.disabled, false);
     assert.equal(activeSubmitBtn.disabled, true);
     activeCancelBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     assert.equal(activeRunSignal?.aborted, true);
     assert.equal(activeCancelBtn.disabled, true);
     assert.equal(activeSubmitBtn.disabled, true);
     releaseCancelGate();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     assert.equal(activeSubmitBtn.disabled, false);
     assert.match(domEnv.byId.get("assessment-active-message").textContent, /отмен/i);
 
@@ -5576,16 +5842,16 @@ describe("assessment.js", () => {
     releaseCancelGate = null;
     domEnv.byId.get("assessment-access-url").value = "https://staging.example.org/orders/1";
     domEnv.byId.get("assessment-access-form").dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     const accessCancelBtn = domEnv.byId.get("assessment-access-cancel");
     assert.equal(accessCancelBtn.disabled, false);
     assert.equal(accessSubmitBtn.disabled, true);
     accessCancelBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     assert.equal(activeRunSignal?.aborted, true);
     assert.equal(accessSubmitBtn.disabled, true);
     releaseCancelGate();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     assert.equal(accessSubmitBtn.disabled, false);
 
     // 2c. API single-run cancel
@@ -5595,16 +5861,16 @@ describe("assessment.js", () => {
     const firstApiCb = apiBox.querySelector('input[type="checkbox"]');
     firstApiCb.checked = true;
     domEnv.byId.get("assessment-api-form").dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     const apiCancelBtn = domEnv.byId.get("assessment-api-cancel");
     assert.equal(apiCancelBtn.disabled, false);
     assert.equal(apiSubmitBtn.disabled, true);
     apiCancelBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     assert.equal(activeRunSignal?.aborted, true);
     assert.equal(apiSubmitBtn.disabled, true);
     releaseCancelGate();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     assert.equal(apiSubmitBtn.disabled, false);
 
     // 2d. Queue cancel awaits cancelAssessment() before clearing busy state
@@ -5612,14 +5878,14 @@ describe("assessment.js", () => {
     domEnv.byId.get("assessment-active-queue").value =
       "https://staging.example.org/q1\nhttps://staging.example.org/q2";
     domEnv.byId.get("assessment-active-start-queue").click();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     const qCancelBtn = domEnv.byId.get("assessment-active-cancel-queue");
     assert.equal(qCancelBtn.disabled, false);
     qCancelBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     assert.equal(domEnv.byId.get("assessment-active-start-queue").disabled, true);
     releaseCancelGate();
-    await new Promise((r) => setTimeout(r, 20));
+    await flushMicrotasks();
     assert.equal(domEnv.byId.get("assessment-active-start-queue").disabled, false);
   });
 
@@ -5708,7 +5974,7 @@ describe("assessment.js", () => {
     };
 
     initAssessmentPage({ initAuth: true, enableLiveSync: false });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     // Populate raw & custom header fields and enable auto-clear after 200 response
     domEnv.byId.get("assessment-active-raw").value =
@@ -5723,7 +5989,7 @@ describe("assessment.js", () => {
 
     domEnv.byId.get("assessment-active-url").value = "https://staging.example.org/app";
     domEnv.byId.get("assessment-active-form").dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 20));
+    await flushMicrotasks();
 
     // Active HTTP 200 auto-clear sanitized active-raw; #assessment-clear-secrets sanitizes access/api raw & api-headers too
     assert.equal(domEnv.byId.get("assessment-active-raw").value.includes("raw-secret"), false);
@@ -5737,7 +6003,7 @@ describe("assessment.js", () => {
     // Checks reach MAX_CHECKS, and submitting another active check enforces the MAX_CHECKS limit
     assert.equal(afterRun.report.checks.length, MAX_CHECKS);
     domEnv.byId.get("assessment-active-form").dispatchEvent({ type: "submit" });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.match(domEnv.byId.get("assessment-active-message").textContent, /Отчёт вмещает до 300 проверок/);
     // Open finding did NOT flip to verified when results/outcomes was empty
     const openFinding = afterRun.report.findings.find((f) => f.id === "f-open-1");
@@ -5764,15 +6030,17 @@ describe("assessment.js", () => {
     ];
     const prevCount = afterRun.report.findings.length;
     sarifInput.dispatchEvent({ type: "change" });
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     domEnv.byId.get("assessment-delete-asset").click();
+    domEnv.doc.getElementById("qwen-dialog-confirm")?.click();
+    await flushMicrotasks();
     releaseSarifRead(
       JSON.stringify({
         version: "2.1.0",
         runs: [{ results: [{ ruleId: "xss", level: "error", message: { text: "XSS\ndetail" } }] }],
       })
     );
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     const afterDeletedImport = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(afterDeletedImport.report.assets.length, 0);
     assert.equal(afterDeletedImport.report.findings.length, 0);
@@ -5830,7 +6098,7 @@ describe("assessment.js", () => {
     };
 
     initAssessmentPage({ initAuth: true, enableLiveSync: false });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
 
     const specTextarea = domEnv.byId.get("assessment-openapi-spec");
     const specUrlInput = domEnv.byId.get("assessment-openapi-url");
@@ -5838,7 +6106,7 @@ describe("assessment.js", () => {
     specTextarea.value = '{"openapi":"3.0.1"}';
     specUrlInput.value = "https://staging.example.org/openapi.json";
     parseBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     // Mutual exclusion blocks sending both spec_text and spec_url
     assert.equal(parseCalls.length, 0);
     assert.ok(domEnv.byId.get("assessment-openapi-message").textContent.length > 0);
@@ -5847,7 +6115,7 @@ describe("assessment.js", () => {
     const specFileInput = domEnv.byId.get("assessment-openapi-file");
     specFileInput.files = [{ name: "api.json", size: 20, text: async () => '{"openapi":"3.0.1"}' }];
     specFileInput.dispatchEvent({ type: "change" });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.equal(specUrlInput.value, "");
 
     // Use URL mode with base URL path + disabled button guard while request is in flight
@@ -5855,13 +6123,13 @@ describe("assessment.js", () => {
     specUrlInput.value = "https://staging.example.org/openapi.json";
     domEnv.byId.get("assessment-openapi-base-url").value = "https://staging.example.org/v2";
     parseBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     assert.equal(parseBtn.disabled, true);
     assert.equal(parseCalls.length, 1);
     assert.equal(parseCalls[0].spec_url, "https://staging.example.org/openapi.json");
     assert.equal(Object.hasOwn(parseCalls[0], "spec_text"), false);
     releaseParse();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     assert.equal(parseBtn.disabled, false);
 
     // Form-encoded sample_body routes to api-raw (keeping api-json-body empty), base path & {id} template preserved, hints shown
@@ -5973,7 +6241,7 @@ describe("assessment.js", () => {
       };
 
       initAssessmentPage({ initAuth: true, enableLiveSync: true });
-      await new Promise((r) => origSetTimeout(r, 25));
+      await waitForCondition(() => sseConnections >= 1 && domEnv.byId.get("assessment-sync-message").textContent.length > 0);
 
       assert.ok(sseConnections >= 1);
       // Cancelled chat run not persisted; remote UI run didn't add a duplicate check
@@ -5988,7 +6256,7 @@ describe("assessment.js", () => {
       assert.ok(activeTimer);
       const prevConns = sseConnections;
       activeTimer.fn();
-      await new Promise((r) => origSetTimeout(r, 15));
+      await flushMicrotasks();
       assert.ok(sseConnections >= prevConns);
 
       // visibilitychange & bfcache pageshow trigger recovery
@@ -6002,7 +6270,7 @@ describe("assessment.js", () => {
       });
       domEnv.doc.dispatchEvent({ type: "visibilitychange" });
       domEnv.win.dispatchEvent({ type: "pageshow", persisted: true });
-      await new Promise((r) => origSetTimeout(r, 15));
+      await waitForCondition(() => sseConnections > beforeRecoveryConns || stateCalls > beforeRecoveryStates);
       assert.ok(sseConnections > beforeRecoveryConns || stateCalls > beforeRecoveryStates);
 
       // Teardown removes listeners so subsequent pageshow/visibilitychange do nothing
@@ -6011,7 +6279,7 @@ describe("assessment.js", () => {
       const postTeardownStates = stateCalls;
       domEnv.doc.dispatchEvent({ type: "visibilitychange" });
       domEnv.win.dispatchEvent({ type: "pageshow", persisted: true });
-      await new Promise((r) => origSetTimeout(r, 15));
+      await flushMicrotasks();
       assert.equal(sseConnections, postTeardownConns);
       assert.equal(stateCalls, postTeardownStates);
     } finally {
@@ -6155,7 +6423,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true, enableLiveSync: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
 
     // Existing checkbox label synced from catalog while keeping .checked state
     assert.match(labelWrap.textContent, /OpenAPI инвентаризация и схема/);
@@ -6194,6 +6462,8 @@ describe("assessment.js", () => {
     firstDeleteBtn.focus();
     assert.equal(domEnv.doc.activeElement, firstDeleteBtn);
     firstDeleteBtn.click();
+    domEnv.doc.getElementById("qwen-dialog-confirm")?.click();
+    await flushMicrotasks();
     assert.ok(findingsList.contains(domEnv.doc.activeElement));
 
     // Delete remaining findings -> focus moves to empty fallback element
@@ -6201,6 +6471,8 @@ describe("assessment.js", () => {
       const btn = findingsList.children[0].querySelector(".assessment-finding-delete");
       btn.focus();
       btn.click();
+      domEnv.doc.getElementById("qwen-dialog-confirm")?.click();
+      await flushMicrotasks();
     }
     assert.equal(domEnv.doc.activeElement, domEnv.byId.get("assessment-findings-empty"));
 
@@ -6212,7 +6484,7 @@ describe("assessment.js", () => {
     const resumeBtn = domEnv.byId.get("assessment-active-resume-queue");
     const cancelQBtn = domEnv.byId.get("assessment-active-cancel-queue");
     startQ.click();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     pauseBtn.focus();
     pauseBtn.click();
     assert.equal(domEnv.doc.activeElement, resumeBtn);
@@ -6222,7 +6494,7 @@ describe("assessment.js", () => {
     cancelQBtn.click();
     assert.equal(domEnv.doc.activeElement, domEnv.byId.get("assessment-active-message"));
     releaseRunGate();
-    await new Promise((r) => setTimeout(r, 20));
+    await flushMicrotasks();
     assert.equal(domEnv.doc.activeElement, startQ);
 
     // 7. Switching assetSelect mid open-report read must NOT abort open-report
@@ -6239,7 +6511,7 @@ describe("assessment.js", () => {
       },
     ];
     reportFileInput.dispatchEvent({ type: "change" });
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     const assetSelectEl = domEnv.byId.get("assessment-asset");
     assetSelectEl.value = "a2";
     assetSelectEl.dispatchEvent(new Event("change"));
@@ -6251,7 +6523,9 @@ describe("assessment.js", () => {
         checks: [],
       })
     );
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
+    domEnv.doc.getElementById("qwen-dialog-confirm")?.click();
+    await flushMicrotasks();
     assert.equal(domEnv.byId.get("assessment-report-message").textContent, "Отчёт открыт.");
     const loadedSaved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(loadedSaved.report.assets[0].name, "https://imported.example.org");
@@ -6398,7 +6672,7 @@ describe("assessment.js", () => {
 
     const page = initAssessmentPage({ initAuth: true, enableLiveSync: true });
     await page.syncReady;
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
 
     domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org/orders";
     domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
@@ -6421,12 +6695,12 @@ describe("assessment.js", () => {
     const cancelBtn = domEnv.byId.get("assessment-active-cancel-queue");
 
     startBtn.click();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     pauseBtn.click();
     assert.equal(pauseBtn.disabled, true);
     assert.equal(resumeBtn.disabled, false);
 
-    await new Promise((r) => setTimeout(r, 25));
+    await waitForCondition(() => runCalls.length === 1);
     assert.equal(runCalls.length, 1);
     assert.equal(runCalls[0].request_method, "PATCH");
 
@@ -6447,12 +6721,12 @@ describe("assessment.js", () => {
         })}\n\n`
       )
     );
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     assert.equal(domEnv.byId.get("assessment-sync-message").textContent, "");
 
     // Stop paused PATCH queue -> emits /api/assessment/cancel and preserves 1 recorded check
     cancelBtn.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForCondition(() => cancelCalls === 1 && !domEnv.byId.get("assessment-active-start-queue").disabled);
     assert.equal(cancelCalls, 1);
     assert.match(domEnv.byId.get("assessment-active-message").textContent, /Серия отменена после 1 проверок/);
 
@@ -6472,7 +6746,7 @@ describe("assessment.js", () => {
         })}\n\n`
       )
     );
-    await new Promise((r) => setTimeout(r, 15));
+    await flushMicrotasks();
     assert.match(domEnv.byId.get("assessment-sync-message").textContent, /другой вкладке завершена/i);
     const saved = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1"));
     assert.equal(saved.report.checks.length, 1);
@@ -6548,7 +6822,9 @@ describe("assessment.js", () => {
       };
 
       initAssessmentPage({ initAuth: true, enableLiveSync: true });
-      await new Promise((r) => origSetTimeout(r, 25));
+      await waitForCondition(
+        () => stateUrls.length >= 1 && domEnv.byId.get("assessment-scope-raw").textContent.includes("127.0.0.1:9999")
+      );
 
       // First fallback poll hit /api/state and updated open scope viewer
       assert.equal(stateUrls[0], "/api/state");
@@ -6568,13 +6844,376 @@ describe("assessment.js", () => {
       assert.ok(sseRetry, "Expected SSE retry timer");
       clearedIds.add(sseRetry.id);
       sseRetry.fn();
-      await new Promise((r) => origSetTimeout(r, 25));
+      await waitForCondition(() => timers.filter((t) => !clearedIds.has(t.id) && t.delay === 1500).length === 0);
       const activePollTimers = timers.filter((t) => !clearedIds.has(t.id) && t.delay === 1500);
       assert.equal(activePollTimers.length, 0);
     } finally {
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;
     }
+  });
+
+  it("P0 clears stale retest override fields, locks asset/draft controls while busy, and guards clearFormCredentials on asset switch", async () => {
+    // 1. Direct prepareRetestForm unit checks: fail-closed URL validation keeps inputs, valid call clears overrides
+    const rawEl = { value: "POST /stale HTTP/1.1\n\nold" };
+    const bodyEl = { value: '{"stale":true}' };
+    const jsonBodyEl = { value: '{"old":1}' };
+    const customHeadersEl = { value: "X-Old: 1" };
+    const readbackUrlEl = { value: "https://staging.example.org/stale-readback" };
+    const paramEl = { value: "old_param" };
+    const badRes = prepareRetestForm({
+      finding: { source: "active", rule: "active.csp", target_url: "https://staging.example.org/a" },
+      urlEl: { value: "bad url", checkValidity: () => false },
+      rawEl,
+      bodyEl,
+      formEl: { querySelectorAll: () => [] },
+    });
+    assert.equal(badRes.ok, false);
+    assert.equal(rawEl.value, "POST /stale HTTP/1.1\n\nold");
+    assert.equal(bodyEl.value, '{"stale":true}');
+
+    const okRes = prepareRetestForm({
+      finding: { source: "active", rule: "active.csp", target_url: "https://staging.example.org/a" },
+      urlEl: { value: "", checkValidity: () => true },
+      methodEl: { value: "GET:query" },
+      parameterEl: paramEl,
+      rawEl,
+      bodyEl,
+      jsonBodyEl,
+      customHeadersEl,
+      readbackUrlEl,
+      formEl: { querySelectorAll: () => [{ value: "headers", checked: false, disabled: false }] },
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(rawEl.value, "");
+    assert.equal(bodyEl.value, "");
+    assert.equal(jsonBodyEl.value, "");
+    assert.equal(customHeadersEl.value, "");
+    assert.equal(readbackUrlEl.value, "");
+    assert.equal(paramEl.value, "");
+
+    // 2. Integrated assessment page: busy locks asset/draft buttons, retest clears stale overrides, asset switch preserves new secrets
+    teardownAssessmentPageForTest();
+    resetTransportStateForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "?token=assess-p0-tok", cookieEnabled: false });
+    installAssessmentDom(domEnv);
+
+    const resolvers = [];
+    const sentPayloads = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-p0-locks" }), { status: 200 });
+      }
+      if (url === "/api/assessment/run") {
+        sentPayloads.push(JSON.parse(init.body));
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    initAssessmentPage({ initAuth: true, enableLiveSync: false });
+    await flushMicrotasks();
+
+    // Create two assets (a1, a2)
+    domEnv.byId.get("assessment-asset-name").value = "https://asset-one.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+    domEnv.byId.get("assessment-asset-name").value = "https://asset-two.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+    const assetSelect = domEnv.byId.get("assessment-asset");
+    const assetOneId = assetSelect.children[0].value;
+    const assetTwoId = assetSelect.children[1].value;
+    assert.equal(assetSelect.value, assetTwoId);
+
+    // Run an API check on assetTwo to generate an api.json-exposure finding, while seeding stale fields
+    for (const cb of domEnv.byId.get("assessment-api-form").querySelectorAll('input[name="api-check"]')) {
+      cb.checked = cb.value === "json_exposure";
+    }
+    domEnv.byId.get("assessment-api-url").value = "https://asset-two.example.org/api/items";
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await flushMicrotasks();
+
+    // While in-flight, asset/rename/delete/open-report/reset-draft controls MUST be disabled
+    assert.equal(domEnv.byId.get("assessment-asset").disabled, true);
+    assert.equal(domEnv.byId.get("assessment-rename-asset").disabled, true);
+    assert.equal(domEnv.byId.get("assessment-delete-asset").disabled, true);
+    assert.equal(domEnv.byId.get("assessment-open-report").disabled, true);
+    assert.equal(domEnv.byId.get("assessment-reset-draft").disabled, true);
+
+    resolvers.shift()(
+      new Response(
+        JSON.stringify({
+          requests: 1,
+          results: [{ check: "json_exposure", status: "finding", detail: "Находок: 1" }],
+          findings: [
+            {
+              rule: "api.debug-error",
+              severity: "medium",
+              title: "Debug error exposure",
+              evidence: "GET /api/items",
+              recommendation: "Hide debug tracebacks",
+              target_url: "https://asset-two.example.org/api/items",
+              method: "GET",
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    );
+    await flushMicrotasks();
+
+    // Once finished, asset/draft controls unlock cleanly
+    assert.equal(domEnv.byId.get("assessment-asset").disabled, false);
+    assert.equal(domEnv.byId.get("assessment-delete-asset").disabled, false);
+    assert.equal(domEnv.byId.get("assessment-open-report").disabled, false);
+    assert.equal(domEnv.byId.get("assessment-reset-draft").disabled, false);
+
+    // Seed stale raw/json-body/headers/readback fields, then click Retest -> stale fields cleared before submit!
+    domEnv.byId.get("assessment-api-raw").value = "DELETE /stale HTTP/1.1\nHost: stale.example.org";
+    domEnv.byId.get("assessment-api-json-body").value = '{"stale":true}';
+    domEnv.byId.get("assessment-api-headers").value = "X-Stale: 1";
+    domEnv.byId.get("assessment-api-readback-url").value = "https://asset-two.example.org/stale-rb";
+
+    domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").click();
+    await flushMicrotasks();
+
+    assert.equal(domEnv.byId.get("assessment-api-raw").value, "");
+    assert.equal(domEnv.byId.get("assessment-api-json-body").value, "");
+    assert.equal(domEnv.byId.get("assessment-api-headers").value, "");
+    assert.equal(domEnv.byId.get("assessment-api-readback-url").value, "");
+    assert.equal(sentPayloads.at(-1).raw_request, undefined);
+    assert.equal(sentPayloads.at(-1).custom_headers, undefined);
+    assert.equal(sentPayloads.at(-1).json_body, "");
+    assert.equal(sentPayloads.at(-1).readback_url, "");
+
+    // Confirm busy guard blocks #assessment-asset change, then switch active asset via creating a new asset mid-flight
+    // and ensure completing the stale asset's check does NOT clear credentials entered for the new active asset!
+    domEnv.byId.get("assessment-auto-clear-secrets").checked = true;
+    assetSelect.disabled = false;
+    assetSelect.value = assetOneId;
+    assetSelect.dispatchEvent(new Event("change"));
+    assert.equal(assetSelect.value, assetTwoId);
+
+    domEnv.byId.get("assessment-asset-name").value = "https://asset-three.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+    assert.notEqual(assetSelect.value, assetTwoId);
+    domEnv.byId.get("assessment-api-authorization").value = "Bearer asset-three-secret";
+
+    resolvers.shift()(
+      new Response(
+        JSON.stringify({
+          requests: 1,
+          results: [{ check: "json_exposure", status: "clear", detail: "Находок: 0" }],
+          findings: [],
+        }),
+        { status: 200 }
+      )
+    );
+    await flushMicrotasks();
+    assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer asset-three-secret");
+  });
+
+  it("Wave 2 UX: raw request live extraction, Cookie hint, profile auto-save, status focus restore, OpenAPI conflict, and chat import", async () => {
+    assert.equal(
+      extractUrlFromRawRequest("POST /api/items?page=2 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"),
+      "http://127.0.0.1:8080/api/items?page=2"
+    );
+    assert.equal(
+      extractUrlFromRawRequest("PUT https://staging.example.org/v2/users HTTP/1.1\r\nHost: ignored"),
+      "https://staging.example.org/v2/users"
+    );
+
+    const sentRuns = [];
+    let fetchMode = "initial";
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/state") {
+        if (fetchMode === "chat_import") {
+          return new Response(
+            JSON.stringify({
+              csrf_token: "csrf-w2-assess",
+              messages: [
+                {
+                  id: "m-call-1",
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      id: "tc-chat-1",
+                      function: {
+                        name: "assessment_run",
+                        arguments: JSON.stringify({
+                          mode: "api",
+                          url: "https://imported.example.org/api/orders",
+                          request_method: "GET",
+                        }),
+                      },
+                    },
+                  ],
+                },
+                {
+                  id: "m-res-1",
+                  role: "tool",
+                  name: "assessment_run",
+                  tool_call_id: "tc-chat-1",
+                  ts: "2026-12-14T12:15:00Z",
+                  content: JSON.stringify({
+                    run_id: "chat-run-1",
+                    requests: 1,
+                    results: [{ check: "json_exposure", status: "finding", detail: "Found 1" }],
+                    findings: [
+                      {
+                        severity: "high",
+                        title: "Imported finding",
+                        evidence: "GET /api/orders",
+                        recommendation: "Require auth",
+                      },
+                    ],
+                  }),
+                },
+                {
+                  id: "m-res-cancel",
+                  role: "tool",
+                  name: "assessment_run",
+                  tool_call_id: "tc-chat-cancel",
+                  ts: "2026-12-14T12:16:00Z",
+                  content: JSON.stringify({ cancelled: true, status: "cancelled", results: [] }),
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ csrf_token: "csrf-w2-assess" }), { status: 200 });
+      }
+      if (url === "/api/events") return new Response("", { status: 200 });
+      if (url === "/api/assessment/catalog") return new Response("{}", { status: 200 });
+      sentRuns.push({ url, body: JSON.parse(init.body || "{}") });
+      return new Response(
+        JSON.stringify({ requests: 1, results: [{ check: "ok", status: "clear", detail: "OK" }], findings: [] }),
+        { status: 200 }
+      );
+    };
+
+    const page = initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await flushMicrotasks();
+
+    // Create asset for manual & raw checks
+    domEnv.byId.get("assessment-asset-name").value = "https://staging.example.org";
+    domEnv.byId.get("assessment-asset-form").dispatchEvent({ type: "submit" });
+
+    // 1) Profile role auto-saves dirty credentials when switching roles without clicking Save
+    const roleSelect = domEnv.byId.get("assessment-profile-role");
+    const profAuth = domEnv.byId.get("assessment-profile-auth");
+    const profCookie = domEnv.byId.get("assessment-profile-cookie");
+    roleSelect.value = "admin";
+    profAuth.value = "Bearer unsaved-admin";
+    profCookie.value = "sid=unsaved-admin";
+    roleSelect.value = "user_a";
+    roleSelect.dispatchEvent(new Event("change"));
+    assert.match(domEnv.byId.get("assessment-profile-message").textContent, /автоматически сохранён/);
+    assert.equal(profAuth.value, "");
+    roleSelect.value = "admin";
+    roleSelect.dispatchEvent(new Event("change"));
+    assert.equal(profAuth.value, "Bearer unsaved-admin");
+    assert.equal(profCookie.value, "sid=unsaved-admin");
+
+    // 2) Live raw request extraction updates method, URL, requiredness, and jwt_none Cookie hint
+    const activeUrl = domEnv.byId.get("assessment-active-url");
+    const activeRaw = domEnv.byId.get("assessment-active-raw");
+    activeUrl.value = "";
+    activeRaw.value = "POST /v1/login HTTP/1.1\r\nHost: staging.example.org\r\nContent-Type: application/json\r\n\r\n{\"u\":\"a\"}";
+    activeRaw.dispatchEvent({ type: "input" });
+    assert.equal(domEnv.byId.get("assessment-active-method").value, "POST:json");
+    assert.equal(activeUrl.value, "https://staging.example.org/v1/login");
+    assert.equal(activeUrl.required, false);
+
+    const apiRaw = domEnv.byId.get("assessment-api-raw");
+    const apiUrl = domEnv.byId.get("assessment-api-url");
+    apiUrl.value = "";
+    const jwtBox = [...domEnv.byId.get("assessment-api-checks-box").querySelectorAll('input[name="api-check"]')]
+      .find((cb) => cb.value === "jwt_none");
+    jwtBox.checked = true;
+    apiRaw.value = "PATCH /api/orders/7 HTTP/1.1\r\nHost: staging.example.org\r\nCookie: sid=demo\r\n\r\n{}";
+    apiRaw.dispatchEvent({ type: "input" });
+    assert.equal(domEnv.byId.get("assessment-api-method").value, "PATCH");
+    assert.equal(apiUrl.value, "https://staging.example.org/api/orders/7");
+    assert.equal(apiUrl.required, false);
+    assert.match(domEnv.byId.get("assessment-api-hints").textContent, /очистите поле Cookie/);
+
+    // Bugfix check: access-form and api-form submit extract overrides for their OWN panels (not active)
+    const accessUrl = domEnv.byId.get("assessment-access-url");
+    const accessRaw = domEnv.byId.get("assessment-access-raw");
+    accessUrl.value = "";
+    accessRaw.value = "DELETE /api/orders/99 HTTP/1.1\r\nHost: staging.example.org\r\n\r\n";
+    domEnv.byId.get("assessment-access-form").requestSubmit();
+    await flushMicrotasks();
+    assert.equal(accessUrl.value, "https://staging.example.org/api/orders/99");
+    assert.equal(domEnv.byId.get("assessment-access-method").value, "DELETE");
+    assert.equal(sentRuns.at(-1).url, "/api/assessment/run");
+    assert.equal(sentRuns.at(-1).body.mode, "access");
+    assert.equal(sentRuns.at(-1).body.request_method, "DELETE");
+
+    apiUrl.value = "";
+    apiRaw.value = "PUT /api/items/5 HTTP/1.1\r\nHost: staging.example.org\r\n\r\n{}";
+    domEnv.byId.get("assessment-api-form").requestSubmit();
+    await flushMicrotasks();
+    assert.equal(apiUrl.value, "https://staging.example.org/api/items/5");
+    assert.equal(domEnv.byId.get("assessment-api-method").value, "PUT");
+    assert.equal(sentRuns.at(-1).url, "/api/assessment/run");
+    assert.equal(sentRuns.at(-1).body.mode, "api");
+    assert.equal(sentRuns.at(-1).body.request_method, "PUT");
+
+    // 3) Manual finding status change re-renders and keeps focus on the finding's status select
+    domEnv.byId.get("assessment-finding-title").value = "Focus Check Finding";
+    domEnv.byId.get("assessment-finding-evidence").value = "GET /items -> 200";
+    domEnv.byId.get("assessment-finding-form").dispatchEvent({ type: "submit" });
+    const statusSel = domEnv.byId.get("assessment-findings").querySelector("select");
+    assert.ok(statusSel);
+    statusSel.focus();
+    statusSel.value = "fixed";
+    statusSel.dispatchEvent(new Event("change"));
+    const restoredSel = domEnv.byId.get("assessment-findings").querySelector("select");
+    assert.equal(domEnv.doc.activeElement, restoredSel);
+    assert.equal(restoredSel.value, "fixed");
+
+    // 4) OpenAPI conflict banner shows when both spec text and URL exist, and clear buttons resolve it
+    const specEl = domEnv.byId.get("assessment-openapi-spec");
+    const specUrlEl = domEnv.byId.get("assessment-openapi-url");
+    const conflictBox = domEnv.byId.get("assessment-openapi-conflict");
+    specEl.value = '{"openapi":"3.0.0"}';
+    specUrlEl.value = "https://staging.example.org/openapi.json";
+    specUrlEl.dispatchEvent({ type: "input" });
+    assert.equal(conflictBox.hidden, false);
+    domEnv.byId.get("assessment-openapi-clear-url").click();
+    assert.equal(specUrlEl.value, "");
+    assert.equal(conflictBox.hidden, true);
+    specUrlEl.value = "https://staging.example.org/openapi.json";
+    specUrlEl.dispatchEvent({ type: "input" });
+    assert.equal(conflictBox.hidden, false);
+    domEnv.byId.get("assessment-openapi-clear-spec").click();
+    assert.equal(specEl.value, "");
+    assert.equal(conflictBox.hidden, true);
+
+    // 5) Import chat assessments merges tool_calls + results, skips cancelled, and deduplicates repeats
+    fetchMode = "chat_import";
+    domEnv.byId.get("assessment-import-chat").click();
+    await flushMicrotasks();
+    assert.match(domEnv.byId.get("assessment-sync-message").textContent, /Импортировано проверок из чата: 1/);
+    const assetSelectEl = domEnv.byId.get("assessment-asset");
+    const importedOpt = Array.from(assetSelectEl.children || []).find((opt) =>
+      String(opt.textContent || "").includes("imported.example.org")
+    );
+    assert.ok(importedOpt, "Expected auto-created asset option for imported.example.org");
+    assetSelectEl.value = importedOpt.value;
+    assetSelectEl.dispatchEvent(new Event("change"));
+    assert.ok(
+      domEnv.byId.get("assessment-findings").textContent.includes("Imported finding")
+    );
+    domEnv.byId.get("assessment-import-chat").click();
+    await flushMicrotasks();
+    assert.match(domEnv.byId.get("assessment-sync-message").textContent, /Новых проверок из чата/);
   });
 });
 
@@ -6695,17 +7334,17 @@ describe("VncClient RFB 3.8 protocol", () => {
 
       ws.triggerOpen();
       ws.triggerMessage(new TextEncoder().encode("RFB 003.008\n"));
-      await new Promise((r) => setTimeout(r, 10));
+      await flushMicrotasks();
       assert.equal(new TextDecoder().decode(ws.sent.shift()), "RFB 003.008\n");
 
       // Security types: count=1, type=1 (None)
       ws.triggerMessage(new Uint8Array([1, 1]));
-      await new Promise((r) => setTimeout(r, 10));
+      await flushMicrotasks();
       assert.deepEqual(Array.from(ws.sent.shift()), [1]);
 
       // SecurityResult OK (0)
       ws.triggerMessage(new Uint8Array([0, 0, 0, 0]));
-      await new Promise((r) => setTimeout(r, 10));
+      await flushMicrotasks();
       // ClientInit (shared=1)
       assert.deepEqual(Array.from(ws.sent.shift()), [1]);
 
@@ -6713,7 +7352,7 @@ describe("VncClient RFB 3.8 protocol", () => {
       const initPkt = buildServerInit(4, 4, "Test");
       ws.triggerMessage(initPkt.subarray(0, 9));
       ws.triggerMessage(initPkt.subarray(9));
-      await new Promise((r) => setTimeout(r, 20));
+      await flushMicrotasks();
 
       assert.equal(canvas.width, 4);
       assert.equal(canvas.height, 4);
@@ -6755,7 +7394,7 @@ describe("VncClient RFB 3.8 protocol", () => {
       dv1.setUint16(r1Off + 12, 0, false);
       dv1.setUint16(r1Off + 14, 0, false);
       ws.triggerMessage(fbu1);
-      await new Promise((r) => setTimeout(r, 20));
+      await flushMicrotasks();
 
       assert.equal(ops[0].type, "putImageData");
       assert.equal(ops[0].data[0], 10);
@@ -6802,7 +7441,7 @@ describe("VncClient RFB 3.8 protocol", () => {
         off += 16 + zc.length;
       }
       ws.triggerMessage(fbuZ);
-      await new Promise((r) => setTimeout(r, 40));
+      await waitForCondition(() => ops.filter((o) => o.type === "putImageData").length === 3);
 
       const putOps = ops.filter((o) => o.type === "putImageData");
       assert.equal(putOps.length, 3);
@@ -6821,7 +7460,7 @@ describe("VncClient RFB 3.8 protocol", () => {
       dvR.setUint16(10, 600, false);
       dvR.setInt32(12, -223, false);
       ws.triggerMessage(fbuResize);
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForCondition(() => canvas.width === 800 && canvas.height === 600);
       assert.equal(canvas.width, 800);
       assert.equal(canvas.height, 600);
       assert.deepEqual(resizes.at(-1), [800, 600]);
@@ -6835,7 +7474,7 @@ describe("VncClient RFB 3.8 protocol", () => {
       dvER.setInt32(12, -308, false);
       fbuExtResize[16] = 1; // 1 screen struct
       ws.triggerMessage(fbuExtResize);
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForCondition(() => canvas.width === 1280 && canvas.height === 800);
       assert.equal(canvas.width, 1280);
       assert.equal(canvas.height, 800);
 
@@ -6865,12 +7504,58 @@ describe("VncClient RFB 3.8 protocol", () => {
 
       // Disconnect mid-stream after Zlib frames must NOT throw or reject with Z_BUF_ERROR
       client.disconnect();
-      await new Promise((r) => setTimeout(r, 30));
+      await flushMicrotasks(8);
       assert.deepEqual(errors, []);
       assert.deepEqual(unhandled, []);
       deflater.destroy();
     } finally {
       process.off("unhandledRejection", onUnhandled);
+      globalThis.WebSocket = origWS;
+    }
+  });
+
+  it("isPureLatin1 and typeUnicodeText encode Unicode X11 keysyms and CRLF/Tab cleanly", async () => {
+    const { VncClient, isPureLatin1 } = await import("../web/modules/vnc_client.js");
+    assert.equal(isPureLatin1("Hello, world! \xFF\n\t"), true);
+    assert.equal(isPureLatin1("Привет"), false);
+    assert.equal(isPureLatin1("abc€"), false);
+
+    const { FakeWebSocket, instances } = makeFakeWebSocketClass();
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = FakeWebSocket;
+    try {
+      const { canvas } = makeTestCanvas();
+      const client = new VncClient(canvas, { readOnly: false });
+      client.connect("ws://127.0.0.1:9999/api/browser/ws?ticket=uni");
+      const ws = instances[0];
+      ws.triggerOpen();
+      ws.triggerMessage(new TextEncoder().encode("RFB 003.008\n"));
+      await flushMicrotasks();
+      ws.triggerMessage(new Uint8Array([1, 1]));
+      await flushMicrotasks();
+      ws.triggerMessage(new Uint8Array([0, 0, 0, 0]));
+      await flushMicrotasks();
+      ws.triggerMessage(buildServerInit(8, 8, "Unicode"));
+      await flushMicrotasks();
+
+      ws.sent.length = 0;
+      client.typeUnicodeText("Aя\r\n\t");
+      const keyEvents = ws.sent.filter((m) => m[0] === 4);
+      assert.equal(keyEvents.length, 8);
+      assert.deepEqual(
+        keyEvents.map((m) => [m[1], new DataView(m.buffer).getUint32(4, false)]),
+        [
+          [1, 0x41],
+          [0, 0x41],
+          [1, 0x01000000 | "я".codePointAt(0)],
+          [0, 0x01000000 | "я".codePointAt(0)],
+          [1, 0xff0d],
+          [0, 0xff0d],
+          [1, 0xff09],
+          [0, 0xff09],
+        ]
+      );
+    } finally {
       globalThis.WebSocket = origWS;
     }
   });
@@ -6923,20 +7608,26 @@ describe("Embedded browser layout, state, and takeover banner (Task C7)", () => 
 
     renderHeader();
     renderPhaseBanner();
+    renderComposer();
 
     assert.equal(els.headerPhasePill.hidden, false);
     assert.equal(els.headerPhasePill.classList.contains("phase-waiting"), true);
+    assert.equal(els.toggleBrowserBtn.classList.contains("is-takeover"), true);
     assert.equal(els.phaseBanner.hidden, false);
     assert.equal(els.phaseBanner.classList.contains("phase-waiting"), true);
+    assert.match(els.phaseBannerTitle.textContent, /Пауза: браузер у пользователя/);
+    assert.match(els.composerInput.placeholder, /Пауза: браузер у пользователя/);
     assert.equal(els.cancelTurnBtn.hidden, false);
     assert.equal(els.phaseReturnBrowserBtn.hidden, false);
 
     // Transition back to idle: must clear both banner and #phase-return-browser-btn
     store.state.session.phase = "idle";
+    store.state.session.browser_takeover = false;
     renderHeader();
     renderPhaseBanner();
     assert.equal(els.phaseBanner.hidden, true);
     assert.equal(els.phaseReturnBrowserBtn.hidden, true);
+    assert.equal(els.toggleBrowserBtn.classList.contains("is-takeover"), false);
     assert.equal(els.cancelTurnBtn.hidden, true);
   });
 
@@ -7017,7 +7708,7 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
         preventDefault() {},
       });
     }
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.equal(submitted.length, 0);
 
     // Same key on document.body still resolves approval
@@ -7026,7 +7717,7 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
       target: domEnv.doc.body,
       preventDefault() {},
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.equal(submitted.length, 1);
     assert.deepEqual(submitted[0], { id: "apr-vnc-guard", allow: true });
   });
@@ -7035,6 +7726,7 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
     const {
       initBrowserPane,
       renderBrowserPane,
+      closeBrowserPane,
       toggleBrowserPane,
       toggleBrowserTakeover,
       setBrowserMasked,
@@ -7115,7 +7807,7 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
       // 2) Enable browser: requests single-use ticket and connects WS without auth token in URL
       store.state.session.browser_enabled = true;
       await renderBrowserPane();
-      await new Promise((r) => setTimeout(r, 20));
+      await flushMicrotasks();
       assert.equal(apiCalls.filter((c) => c.url === "/api/browser/ws-ticket").length, 1);
       assert.equal(wsInstances.length, 1);
       assert.match(wsInstances[0].url, /\/api\/browser\/ws\?ticket=ws-tick-1$/);
@@ -7124,11 +7816,11 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
       // Drive RFB handshake to connected (800x600 canvas)
       const ws = wsInstances[0];
       ws.onmessage?.({ data: new TextEncoder().encode("RFB 003.008\n").buffer });
-      await new Promise((r) => setTimeout(r, 10));
+      await flushMicrotasks();
       ws.onmessage?.({ data: new Uint8Array([1, 1]).buffer });
-      await new Promise((r) => setTimeout(r, 10));
+      await flushMicrotasks();
       ws.onmessage?.({ data: new Uint8Array([0, 0, 0, 0]).buffer });
-      await new Promise((r) => setTimeout(r, 10));
+      await flushMicrotasks();
       const si = new Uint8Array(24);
       const dv = new DataView(si.buffer);
       dv.setUint16(0, 800, false);
@@ -7136,17 +7828,27 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
       si[4] = 32; si[5] = 24; si[7] = 1;
       dv.setUint16(8, 255, false); dv.setUint16(10, 255, false); dv.setUint16(12, 255, false);
       ws.onmessage?.({ data: si.buffer });
-      await new Promise((r) => setTimeout(r, 20));
+      await flushMicrotasks();
 
       assert.equal(els.browserOfflineOverlay.hidden, true);
       assert.equal(els.browserPaneResolution.textContent, "800×600");
 
-      // 3) Read-only observation mode ignores keyboard/pointer events on canvas
+      // 3) Read-only observation mode ignores keyboard/pointer events on canvas AND does not steal focus on mousedown
       ws.sent.length = 0;
+      els.composerInput.focus();
+      els.browserCanvas.dispatchEvent({
+        type: "mousedown",
+        button: 0,
+        clientX: 200,
+        clientY: 150,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      assert.equal(domEnv.doc.activeElement, els.composerInput);
       els.browserCanvas.dispatchEvent({ type: "keydown", key: "a", code: "KeyA", preventDefault() {}, stopPropagation() {} });
       assert.equal(ws.sent.length, 0);
 
-      // 4) Toggle takeover -> enables keyboard/pointer input forwarding with scaled coordinates
+      // 4) Toggle takeover -> enables keyboard/pointer input forwarding with scaled coordinates & focuses canvas on mousedown
       await toggleBrowserTakeover(true);
       assert.equal(store.state.session.browser_takeover, true);
       assert.equal(els.browserTakeoverBtn.getAttribute("aria-pressed"), "true");
@@ -7162,6 +7864,7 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
         stopPropagation() {},
       });
       assert.equal(preventCalled, true);
+      assert.equal(domEnv.doc.activeElement, els.browserCanvas);
       const ptrPkt = ws.sent.find((b) => b[0] === 5);
       assert.ok(ptrPkt, "Expected RFB PointerEvent");
       const pdv = new DataView(ptrPkt.buffer);
@@ -7218,5 +7921,2332 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
     } finally {
       globalThis.WebSocket = origWS;
     }
+  });
+
+  it("closeBrowserPane during waiting_takeover releases takeover, prevents snap-reopen, and resets dismissal on phase change (P0)", async () => {
+    const {
+      initBrowserPane,
+      renderBrowserPane,
+      closeBrowserPane,
+      toggleBrowserTakeover,
+    } = await import("../web/modules/browser_pane.js");
+
+    els.browserCanvas.getContext = () => ({
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = class {
+      constructor() {
+        this.readyState = 1;
+      }
+      send() {}
+      close() {}
+    };
+    const takeoverPosts = [];
+    setMemoryAuthToken("tok-close-takeover");
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-close" }), { status: 200 });
+      }
+      if (url === "/api/browser/ws-ticket") {
+        return new Response(JSON.stringify({ ok: true, ticket: "ws-tick-close", ttl_seconds: 30 }), { status: 200 });
+      }
+      if (url === "/api/browser/takeover") {
+        takeoverPosts.push(body);
+        return new Response(
+          JSON.stringify({
+            state_seq: 101 + takeoverPosts.length,
+            session: {
+              ...store.state.session,
+              browser_takeover: Boolean(body?.enabled),
+              phase: body?.enabled ? "waiting_takeover" : "running_tool",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    try {
+      initBrowserPane();
+      store.state.session.status = "running";
+      store.state.session.browser_enabled = true;
+      store.state.session.phase = "running_tool";
+      await toggleBrowserTakeover(true);
+      await renderBrowserPane();
+      assert.equal(store.browserPaneOpen, true);
+      assert.equal(store.state.session.browser_takeover, true);
+
+      closeBrowserPane({ userInitiated: true });
+      assert.equal(store.browserPaneOpen, false);
+      // Immediate re-render while server response is still in flight / waiting_takeover must NOT snap-reopen
+      await renderBrowserPane();
+      assert.equal(store.browserPaneOpen, false);
+      await flushMicrotasks();
+      assert.equal(takeoverPosts.some((b) => b?.enabled === false), true);
+      assert.equal(store.state.session.browser_takeover, false);
+
+      // Leaving waiting_takeover resets dismissal so a subsequent waiting_takeover auto-opens again
+      store.state.session.phase = "running_tool";
+      await renderBrowserPane();
+      store.state.session.phase = "waiting_takeover";
+      await renderBrowserPane();
+      assert.equal(store.browserPaneOpen, true);
+    } finally {
+      globalThis.WebSocket = origWS;
+    }
+  });
+
+  it("closeBrowserPane queues takeover release when inFlight.browserTakeover is true and cancels queue if pane reopens", async () => {
+    const {
+      initBrowserPane,
+      openBrowserPane,
+      closeBrowserPane,
+      toggleBrowserTakeover,
+    } = await import("../web/modules/browser_pane.js");
+
+    els.browserCanvas.getContext = () => ({
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = class {
+      constructor() {
+        this.readyState = 1;
+      }
+      send() {}
+      close() {}
+    };
+
+    const takeoverPosts = [];
+    let stateSeq = 200;
+    let releaseEnableGate = null;
+    setMemoryAuthToken("tok-inflight-takeover");
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-inflight" }), { status: 200 });
+      }
+      if (url === "/api/browser/ws-ticket") {
+        return new Response(JSON.stringify({ ok: true, ticket: "ws-tick-inflight", ttl_seconds: 30 }), { status: 200 });
+      }
+      if (url === "/api/browser/takeover") {
+        takeoverPosts.push(body);
+        if (body?.enabled && takeoverPosts.length === 1) {
+          await new Promise((resolve) => {
+            releaseEnableGate = resolve;
+          });
+        }
+        stateSeq += 1;
+        return new Response(
+          JSON.stringify({
+            state_seq: stateSeq,
+            session: {
+              ...store.state.session,
+              browser_takeover: Boolean(body?.enabled),
+              phase: body?.enabled ? "waiting_takeover" : "running_tool",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    try {
+      initBrowserPane();
+      store.state.session.status = "running";
+      store.state.session.browser_enabled = true;
+      store.state.session.phase = "running_tool";
+
+      // 1. Start enabling takeover -> close pane while in flight -> release { enabled: false } is queued cleanly
+      const enablePromise = toggleBrowserTakeover(true);
+      await flushMicrotasks();
+      assert.equal(store.inFlight.browserTakeover, true);
+      closeBrowserPane({ userInitiated: true });
+      assert.equal(store.browserPaneOpen, false);
+
+      releaseEnableGate();
+      await enablePromise;
+      await flushMicrotasks();
+
+      assert.deepEqual(
+        takeoverPosts.map((b) => Boolean(b?.enabled)),
+        [true, false]
+      );
+      assert.equal(store.browserPaneOpen, false);
+      assert.equal(store.state.session.browser_takeover, false);
+      assert.equal(store.inFlight.browserTakeover, false);
+
+      // 2. If user closes while enable is in-flight, then reopens before enable finishes, queued release is cancelled
+      takeoverPosts.length = 0;
+      releaseEnableGate = null;
+      const enableAgain = toggleBrowserTakeover(true);
+      await flushMicrotasks();
+      closeBrowserPane({ userInitiated: true });
+      assert.equal(store.browserPaneOpen, false);
+      await openBrowserPane({ userInitiated: true });
+      assert.equal(store.browserPaneOpen, true);
+
+      releaseEnableGate();
+      await enableAgain;
+      await flushMicrotasks();
+
+      assert.deepEqual(
+        takeoverPosts.map((b) => Boolean(b?.enabled)),
+        [true]
+      );
+      assert.equal(store.browserPaneOpen, true);
+      assert.equal(store.state.session.browser_takeover, true);
+    } finally {
+      globalThis.WebSocket = origWS;
+    }
+  });
+
+  it("supports Wave 2 VNC UX: paste popover (Latin-1 vs Cyrillic), clipboard gate, snapshot, splitter, scale/fullscreen, wheel, mobile Escape, and capped reconnect", async () => {
+    const {
+      initBrowserPane,
+      openBrowserPane,
+      renderBrowserPane,
+      toggleBrowserTakeover,
+    } = await import("../web/modules/browser_pane.js");
+
+    els.browserCanvas.getContext = () => ({
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+
+    const wsInstances = [];
+    class FakeWS {
+      static OPEN = 1;
+      constructor(url) {
+        this.url = url;
+        this.binaryType = "blob";
+        this.readyState = 1;
+        this.sent = [];
+        this.closed = false;
+        wsInstances.push(this);
+        queueMicrotask(() => this.onopen?.({}));
+      }
+      send(data) {
+        this.sent.push(new Uint8Array(data));
+      }
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = 3;
+        this.onclose?.({ code: 1000, reason: "closed" });
+      }
+    }
+
+    const origWS = globalThis.WebSocket;
+    const origClipboard = domEnv.win.navigator?.clipboard;
+    const origMatchMedia = domEnv.win.matchMedia;
+    const origInnerWidth = domEnv.win.innerWidth;
+    const origSetTimeout = globalThis.setTimeout;
+    const clipboardWrites = [];
+    let failTicketCount = 0;
+
+    globalThis.WebSocket = FakeWS;
+    Object.defineProperty(globalThis.navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          clipboardWrites.push(text);
+        },
+      },
+    });
+    domEnv.win.innerWidth = 1440;
+    setMemoryAuthToken("tok-vnc-wave2");
+
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") {
+        return new Response(JSON.stringify({ csrf_token: "csrf-w2" }), { status: 200 });
+      }
+      if (url === "/api/browser/ws-ticket") {
+        if (failTicketCount > 0) {
+          failTicketCount -= 1;
+          return new Response(JSON.stringify({ error: "VNC unavailable" }), { status: 503 });
+        }
+        return new Response(JSON.stringify({ ok: true, ticket: "ws-tick-w2", ttl_seconds: 30 }), { status: 200 });
+      }
+      if (url === "/api/browser/takeover") {
+        return new Response(
+          JSON.stringify({
+            state_seq: 301,
+            session: {
+              ...store.state.session,
+              browser_takeover: Boolean(body?.enabled),
+              phase: body?.enabled ? "waiting_takeover" : "running_tool",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    try {
+      initBrowserPane();
+      assert.equal(els.appShell.style.getPropertyValue("--topbar-height"), "64px");
+
+      store.state.session.status = "running";
+      store.state.session.browser_enabled = true;
+      store.state.session.phase = "running_tool";
+      await openBrowserPane({ userInitiated: true });
+      await origSetTimeout.call(globalThis, () => {}, 0);
+      await flushMicrotasks();
+
+      const ws = wsInstances[0];
+      ws.onmessage?.({ data: new TextEncoder().encode("RFB 003.008\n").buffer });
+      await flushMicrotasks();
+      ws.onmessage?.({ data: new Uint8Array([1, 1]).buffer });
+      await flushMicrotasks();
+      ws.onmessage?.({ data: new Uint8Array([0, 0, 0, 0]).buffer });
+      await flushMicrotasks();
+      const si = new Uint8Array(24);
+      const dv = new DataView(si.buffer);
+      dv.setUint16(0, 800, false);
+      dv.setUint16(2, 600, false);
+      si[4] = 32; si[5] = 24; si[7] = 1;
+      dv.setUint16(8, 255, false); dv.setUint16(10, 255, false); dv.setUint16(12, 255, false);
+      ws.onmessage?.({ data: si.buffer });
+      await flushMicrotasks();
+
+      await toggleBrowserTakeover(true);
+      assert.equal(els.browserPasteBtn.disabled, false);
+
+      // 1) Paste popover: Cyrillic types Unicode KeyEvents via Ctrl+Enter; Latin-1 sends ClientCutText
+      els.browserPasteBtn.click();
+      assert.equal(els.browserPastePopover.hidden, false);
+      assert.equal(els.browserPasteBtn.getAttribute("aria-expanded"), "true");
+
+      ws.sent.length = 0;
+      els.browserPasteInput.value = "П";
+      els.browserPasteInput.dispatchEvent({
+        type: "keydown",
+        key: "Enter",
+        ctrlKey: true,
+        preventDefault() {},
+      });
+      const expectedCyr = 0x01000000 | "П".codePointAt(0);
+      assert.equal(ws.sent.filter((m) => m[0] === 4).length, 2);
+      assert.equal(new DataView(ws.sent[0].buffer).getUint32(4, false), expectedCyr);
+      assert.equal(els.browserPastePopover.hidden, true);
+
+      ws.sent.length = 0;
+      els.browserPasteBtn.click();
+      els.browserPasteInput.value = "hello";
+      els.browserPasteSendBtn.click();
+      // "Ввести текст" types characters uniformly as KeyEvents regardless of Latin-1 vs Unicode
+      assert.equal(ws.sent.filter((m) => m[0] === 4).length, 10);
+      assert.equal(els.browserPastePopover.hidden, true);
+
+      ws.sent.length = 0;
+      els.browserPasteBtn.click();
+      els.browserPasteInput.value = "hello";
+      els.browserPasteClipboardBtn.click();
+      const cutMsg = ws.sent.find((m) => m[0] === 6);
+      assert.ok(cutMsg);
+      assert.equal(new TextDecoder().decode(cutMsg.subarray(8)), "hello");
+
+      // Escape closes open paste popover and restores focus to canvas in takeover
+      els.browserPasteBtn.click();
+      assert.equal(els.browserPastePopover.hidden, false);
+      handleGlobalKeydown({ key: "Escape", target: els.browserPasteInput, preventDefault() {} });
+      assert.equal(els.browserPastePopover.hidden, true);
+      assert.equal(domEnv.doc.activeElement, els.browserCanvas);
+
+      // 2) ServerCutText never auto-writes navigator.clipboard; requires explicit button click
+      const remoteBytes = new TextEncoder().encode("tok42");
+      const cutPkt = new Uint8Array(8 + remoteBytes.length);
+      cutPkt[0] = 3;
+      new DataView(cutPkt.buffer).setUint32(4, remoteBytes.length, false);
+      cutPkt.set(remoteBytes, 8);
+      ws.onmessage?.({ data: cutPkt.buffer });
+      await flushMicrotasks();
+      assert.equal(clipboardWrites.length, 0);
+      assert.equal(els.browserCopyRemoteBtn.hidden, false);
+      els.browserCopyRemoteBtn.click();
+      await flushMicrotasks();
+      assert.deepEqual(clipboardWrites, ["tok42"]);
+
+      // 3) Snapshot to chat attaches PNG to store.composerFiles
+      els.browserSnapshotBtn.click();
+      assert.equal(store.composerFiles.length, 1);
+      assert.equal(store.composerFiles[0].ext, "png");
+      assert.equal(store.composerFiles[0].size, 4);
+      assert.match(store.composerFiles[0].name, /^browser-.*\.png$/);
+
+      // 4) Splitter keyboard & mouse drag + window drag release outside canvas
+      els.browserSplitter.dispatchEvent({ type: "keydown", key: "ArrowLeft", preventDefault() {} });
+      assert.equal(els.appShell.style.getPropertyValue("--browser-pane-width"), "512px");
+      els.browserSplitter.dispatchEvent({ type: "keydown", key: "Home", preventDefault() {} });
+      assert.equal(els.appShell.style.getPropertyValue("--browser-pane-width"), "");
+
+      ws.sent.length = 0;
+      els.browserCanvas.dispatchEvent({
+        type: "mousedown",
+        button: 0,
+        clientX: 100,
+        clientY: 75,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      domEnv.win.dispatchEvent({
+        type: "mousemove",
+        clientX: 200,
+        clientY: 150,
+        target: domEnv.doc.body,
+      });
+      domEnv.win.dispatchEvent({
+        type: "mouseup",
+        button: 0,
+        clientX: 200,
+        clientY: 150,
+        target: domEnv.doc.body,
+      });
+      const ptrMsgs = ws.sent.filter((m) => m[0] === 5);
+      assert.equal(ptrMsgs.length, 3);
+      assert.equal(ptrMsgs[0][1], 1);
+      assert.equal(ptrMsgs[1][1], 1);
+      assert.equal(ptrMsgs[2][1], 0);
+
+      // 5) Scale 1:1 toggle & fullscreen fallback/fullscreenchange
+      els.browserScaleBtn.click();
+      assert.equal(store.browserNativeScale, true);
+      assert.equal(els.browserPane.classList.contains("is-native-scale"), true);
+      assert.equal(els.browserScaleBtn.getAttribute("aria-pressed"), "true");
+
+      els.browserFullscreenBtn.click();
+      await waitForCondition(() => els.browserPane.classList.contains("is-fullscreen"));
+      assert.equal(els.browserPane.classList.contains("is-fullscreen"), true);
+      assert.equal(els.browserFullscreenBtn.getAttribute("aria-pressed"), "true");
+
+      // 6) Proportional wheel sends multiple steps and schedules release
+      ws.sent.length = 0;
+      els.browserCanvas.dispatchEvent({
+        type: "wheel",
+        deltaMode: 0,
+        deltaY: 120,
+        deltaX: 0,
+        clientX: 200,
+        clientY: 150,
+        preventDefault() {},
+      });
+      await waitForCondition(() => ws.sent.filter((m) => m[0] === 5 && m[1] === 16).length >= 3 && ws.sent.at(-1)?.[1] === 0);
+      const wheelPresses = ws.sent.filter((m) => m[0] === 5 && m[1] === 16);
+      assert.equal(wheelPresses.length, 3);
+      assert.equal(ws.sent.at(-1)[1], 0);
+
+      // 7) Mobile <= 1200px overlay sets role="dialog", marks mainPane inert, and Escape closes when not in takeover
+      domEnv.win.matchMedia = (q) => ({
+        matches: q === "(max-width: 1200px)",
+        addEventListener() {},
+        removeEventListener() {},
+      });
+      initSidebarResponsiveness();
+      assert.equal(isMobileBrowserOverlayOpen(), true);
+      assert.equal(els.mainPane.inert, true);
+      assert.equal(els.browserPane.getAttribute("role"), "dialog");
+      assert.equal(els.browserPane.getAttribute("aria-modal"), "true");
+
+      store.state.session.browser_takeover = false;
+      store.state.session.phase = "running_tool";
+      handleGlobalKeydown({ key: "Escape", target: domEnv.doc.body, preventDefault() {} });
+      assert.equal(store.browserPaneOpen, false);
+      assert.equal(els.mainPane.inert, false);
+
+      // 8) Reconnect caps at MAX_AUTO_RECONNECT_ATTEMPTS (6) and shows manual reconnect button
+      domEnv.win.matchMedia = origMatchMedia;
+      initSidebarResponsiveness();
+      failTicketCount = 7;
+      const recordedDelays = [];
+      const pendingTimers = [];
+      globalThis.setTimeout = (fn, delay, ...rest) => {
+        if (typeof delay === "number" && delay >= 800) {
+          recordedDelays.push(delay);
+          const id = 9000 + pendingTimers.length + 1;
+          pendingTimers.push(fn);
+          return id;
+        }
+        return origSetTimeout(fn, delay, ...rest);
+      };
+      await openBrowserPane({ userInitiated: true });
+      await flushMicrotasks();
+      while (pendingTimers.length > 0 && recordedDelays.length <= 10) {
+        const fn = pendingTimers.shift();
+        fn();
+        await flushMicrotasks();
+      }
+      assert.deepEqual(recordedDelays, [800, 1600, 3200, 6400, 12800, 25000]);
+      assert.equal(els.browserReconnectBtn.hidden, false);
+      assert.match(els.browserOfflineTitle.textContent, /Не удалось переподключиться/);
+
+      failTicketCount = 0;
+      els.browserReconnectBtn.click();
+      await waitForCondition(() => wsInstances.length === 2);
+      assert.equal(wsInstances.length, 2);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.WebSocket = origWS;
+      domEnv.win.matchMedia = origMatchMedia;
+      domEnv.win.innerWidth = origInnerWidth;
+      if (origClipboard === undefined) {
+        delete globalThis.navigator.clipboard;
+      } else {
+        Object.defineProperty(globalThis.navigator, "clipboard", {
+          configurable: true,
+          value: origClipboard,
+        });
+      }
+      initSidebarResponsiveness();
+    }
+  });
+
+  it("snapshotBrowserToChat preserves attachment rejection toasts and rapid wheel events flush pending release before next press", async () => {
+    const {
+      initBrowserPane,
+      openBrowserPane,
+      toggleBrowserTakeover,
+    } = await import("../web/modules/browser_pane.js");
+
+    domEnv.registerEl("toast-polite", "div", domEnv.doc.body);
+    domEnv.registerEl("toast-assertive", "div", domEnv.doc.body);
+    refreshEls();
+
+    els.browserCanvas.getContext = () => ({
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+
+    const wsInstances = [];
+    class FakeWS {
+      static OPEN = 1;
+      constructor(url) {
+        this.url = url;
+        this.binaryType = "blob";
+        this.readyState = 1;
+        this.sent = [];
+        wsInstances.push(this);
+        queueMicrotask(() => this.onopen?.({}));
+      }
+      send(data) {
+        this.sent.push(new Uint8Array(data));
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = FakeWS;
+    setMemoryAuthToken("tok-w3-vnc");
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") return new Response(JSON.stringify({ csrf_token: "csrf-w3" }), { status: 200 });
+      if (url === "/api/browser/ws-ticket") {
+        return new Response(JSON.stringify({ ok: true, ticket: "ws-tick-w3", ttl_seconds: 30 }), { status: 200 });
+      }
+      if (url === "/api/browser/takeover") {
+        return new Response(
+          JSON.stringify({
+            state_seq: 401,
+            session: {
+              ...store.state.session,
+              browser_takeover: Boolean(body?.enabled),
+              phase: body?.enabled ? "waiting_takeover" : "running_tool",
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    try {
+      initBrowserPane();
+      store.state.session.status = "running";
+      store.state.session.browser_enabled = true;
+      store.state.session.phase = "running_tool";
+      await openBrowserPane({ userInitiated: true });
+      await flushMicrotasks();
+
+      const ws = wsInstances[0];
+      ws.onmessage?.({ data: new TextEncoder().encode("RFB 003.008\n").buffer });
+      await flushMicrotasks();
+      ws.onmessage?.({ data: new Uint8Array([1, 1]).buffer });
+      await flushMicrotasks();
+      ws.onmessage?.({ data: new Uint8Array([0, 0, 0, 0]).buffer });
+      await flushMicrotasks();
+      const si = new Uint8Array(24);
+      const dv = new DataView(si.buffer);
+      dv.setUint16(0, 800, false);
+      dv.setUint16(2, 600, false);
+      si[4] = 32; si[5] = 24; si[7] = 1;
+      dv.setUint16(8, 255, false); dv.setUint16(10, 255, false); dv.setUint16(12, 255, false);
+      ws.onmessage?.({ data: si.buffer });
+      await flushMicrotasks();
+
+      // 1a) Rejection due to 4-file cap must NOT be overwritten by "ok" snapshot toast
+      store.composerFiles = [
+        { name: "1.txt", size: 1, ext: "txt", data: "" },
+        { name: "2.txt", size: 1, ext: "txt", data: "" },
+        { name: "3.txt", size: 1, ext: "txt", data: "" },
+        { name: "4.txt", size: 1, ext: "txt", data: "" },
+      ];
+      els.browserSnapshotBtn.click();
+      assert.equal(els.toastPolite.children.length, 0);
+      assert.equal(els.toastAssertive.children.length, 1);
+      assert.match(els.toastAssertive.children[0].textContent, /до 4 файлов/);
+
+      // 1b) Rejection while prompt inFlight must preserve amber toast
+      store.composerFiles = [];
+      store.inFlight.prompt = true;
+      els.toastPolite.replaceChildren();
+      els.toastAssertive.replaceChildren();
+      els.browserSnapshotBtn.click();
+      assert.equal(els.toastPolite.children.length, 1);
+      assert.match(els.toastPolite.children[0].textContent, /Дождитесь окончания отправки/);
+
+      // 1c) Valid snapshot succeeds and emits ok toast
+      store.inFlight.prompt = false;
+      els.toastPolite.replaceChildren();
+      els.browserSnapshotBtn.click();
+      assert.equal(store.composerFiles.length, 1);
+      assert.equal(els.toastPolite.children.length, 1);
+      assert.match(els.toastPolite.children[0].textContent, /Снимок браузера прикреплён/);
+
+      // 2) Rapid wheel events flush pending release frame for previous coordinate before next wheel press
+      await toggleBrowserTakeover(true);
+      ws.sent.length = 0;
+      els.browserCanvas.dispatchEvent({
+        type: "wheel",
+        deltaMode: 0,
+        deltaY: 40,
+        deltaX: 0,
+        clientX: 100,
+        clientY: 75,
+        preventDefault() {},
+      });
+      els.browserCanvas.dispatchEvent({
+        type: "wheel",
+        deltaMode: 0,
+        deltaY: 40,
+        deltaX: 0,
+        clientX: 200,
+        clientY: 150,
+        preventDefault() {},
+      });
+      const immediatePtrs = ws.sent.filter((m) => m[0] === 5).map((m) => [
+        m[1],
+        new DataView(m.buffer).getUint16(2, false),
+        new DataView(m.buffer).getUint16(4, false),
+      ]);
+      assert.deepEqual(immediatePtrs, [
+        [16, 200, 150],
+        [0, 200, 150],
+        [16, 400, 300],
+      ]);
+      await waitForCondition(() => ws.sent.filter((m) => m[0] === 5).length >= 4);
+      const finalPtrs = ws.sent.filter((m) => m[0] === 5).map((m) => [
+        m[1],
+        new DataView(m.buffer).getUint16(2, false),
+        new DataView(m.buffer).getUint16(4, false),
+      ]);
+      assert.deepEqual(finalPtrs, [
+        [16, 200, 150],
+        [0, 200, 150],
+        [16, 400, 300],
+        [0, 400, 300],
+      ]);
+    } finally {
+      globalThis.WebSocket = origWS;
+    }
+  });
+});
+
+describe("Wave 3 shared sse_client, assessment descriptors, and app.js startup wiring", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetStateCallbacksForTest();
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+    refreshEls();
+  });
+
+  afterEach(async () => {
+    try {
+      const bp = await import("../web/modules/browser_pane.js");
+      bp.resetBrowserPaneForTest();
+    } catch {
+      /* ignore */
+    }
+    delete globalThis.__QWEN_SKIP_AUTO_INIT__;
+    resetTransportStateForTest();
+    resetModalStateForTest();
+    resetStateCallbacksForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+    refreshEls();
+  });
+
+  it("createSseSyncClient manages transient backoff, fallback polling, recovery, ensureCookielessTabToken, and resolveCookieRejectionAuth", async () => {
+    const {
+      createSseSyncClient,
+      ensureCookielessTabToken,
+      resolveCookieRejectionAuth,
+    } = await import("../web/modules/sse_client.js");
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const timers = [];
+    const cleared = new Set();
+    let timerId = 50000;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = ++timerId;
+      timers.push({ id, fn, delay });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      if (typeof id === "number" && id >= 50000) cleared.add(id);
+      else origClearTimeout(id);
+    };
+
+    const OrigEventSource = globalThis.EventSource;
+    const sources = [];
+    globalThis.EventSource = class extends OrigEventSource {
+      constructor(url) {
+        super(url);
+        sources.push(this);
+      }
+    };
+
+    try {
+      const statuses = [];
+      let pollCount = 0;
+      let connectedCount = 0;
+      const client = createSseSyncClient({
+        path: "/api/events",
+        events: ["snapshot"],
+        transientBackoffMs: [800, 1600],
+        steadyRetryIntervalMs: 5000,
+        exhaustBackoffOnFallback: false,
+        onStatusChange: (st) => statuses.push(st),
+        onConnected: () => {
+          connectedCount += 1;
+        },
+        pollOnce: async () => {
+          pollCount += 1;
+          return true;
+        },
+      });
+
+      client.connect();
+      assert.equal(sources.length, 1);
+      assert.deepEqual(statuses, ["connecting"]);
+
+      // 1st and 2nd disconnects schedule transient backoff (800ms, then 1600ms)
+      await sources[0].onerror();
+      assert.equal(timers.find((t) => !cleared.has(t.id) && t.delay === 800)?.delay, 800);
+      timers.find((t) => !cleared.has(t.id) && t.delay === 800).fn();
+      assert.equal(sources.length, 2);
+
+      await sources[1].onerror();
+      assert.equal(timers.find((t) => !cleared.has(t.id) && t.delay === 1600)?.delay, 1600);
+      timers.find((t) => !cleared.has(t.id) && t.delay === 1600).fn();
+      assert.equal(sources.length, 3);
+
+      // 3rd disconnect exhausts transient backoff -> enters fallback polling + 5000ms steady retry
+      await sources[2].onerror();
+      await flushMicrotasks();
+      assert.equal(client.isPolling(), true);
+      assert.equal(pollCount, 1);
+      assert.equal(statuses.at(-1), "fallback");
+      const steadyTimer = timers.find((t) => !cleared.has(t.id) && t.delay === 5000);
+      assert.ok(steadyTimer);
+
+      steadyTimer.fn();
+      assert.equal(sources.length, 4);
+      for (const fn of sources[3].listeners.get("open") || []) fn();
+      assert.equal(client.isConnected(), true);
+      assert.equal(client.isPolling(), false);
+      assert.equal(connectedCount, 1);
+      assert.equal(statuses.at(-1), "connected");
+
+      client.reset();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      globalThis.EventSource = OrigEventSource;
+    }
+
+    // Shared auth recovery helpers
+    let savedTok = "";
+    let missingCalled = 0;
+    const recovered = await ensureCookielessTabToken({
+      isCookieless: () => true,
+      getToken: () => "",
+      requestTabToken: async () => "tab-tok-shared",
+      setToken: (tok) => {
+        savedTok = tok;
+      },
+      onMissingToken: () => {
+        missingCalled += 1;
+      },
+    });
+    assert.equal(recovered, "tab-tok-shared");
+    assert.equal(savedTok, "tab-tok-shared");
+    assert.equal(missingCalled, 0);
+
+    await ensureCookielessTabToken({
+      isCookieless: () => true,
+      getToken: () => "",
+      requestTabToken: async () => "",
+      onMissingToken: () => {
+        missingCalled += 1;
+      },
+    });
+    assert.equal(missingCalled, 1);
+
+    let cookielessFlag = false;
+    let persisted = "";
+    const resolved = await resolveCookieRejectionAuth({
+      probe: async () => ({ rejected: true, reachable: true }),
+      setCookieless: (v) => {
+        cookielessFlag = v;
+      },
+      getToken: () => "existing-tok",
+      persistToken: (tok) => {
+        persisted = tok;
+      },
+    });
+    assert.equal(cookielessFlag, true);
+    assert.equal(persisted, "existing-tok");
+    assert.equal(resolved.token, "existing-tok");
+  });
+
+  it("shared assessment descriptors format outcomes, diagnostics, comparison, and OpenAPI details identically", async () => {
+    const {
+      COMPARISON_TABLE_HEADERS,
+      formatComparisonDetailsSpec,
+      formatDiagnosticsDetailsSpec,
+      formatOutcomeSummaryEntry,
+      formatSpecDetailsSpec,
+    } = await import("../web/modules/assessment_helpers.js");
+    const {
+      createAssessmentOutcomesTableElement,
+    } = await import("../web/modules/assessment_renderers.js");
+
+    const entry = formatOutcomeSummaryEntry({
+      scenario: "cors",
+      status: "finding",
+      detail: "Reflected ACAO",
+      diagnostics: { owasp_api: "API8:2023", cwe: "CWE-942", method: "GET", path: "/probe", status: 200 },
+    });
+    assert.equal(entry.scenarioLabel, "CORS");
+    assert.equal(entry.owaspApi, "API8:2023");
+    assert.equal(entry.cwe, "CWE-942");
+
+    const diagSpec = formatDiagnosticsDetailsSpec(entry.diagnostics);
+    assert.ok(diagSpec);
+    assert.match(diagSpec.summaryText, /^Диагностика/);
+    assert.ok(diagSpec.items.some((it) => it.value === "GET /probe"));
+
+    const cmpSpec = formatComparisonDetailsSpec([{ role: "Owner", method: "GET", status: 200, bytes: 42 }]);
+    assert.ok(cmpSpec);
+    assert.deepEqual(cmpSpec.headers, COMPARISON_TABLE_HEADERS);
+    assert.equal(cmpSpec.rows[0].statusText, "200");
+
+    const specDetails = formatSpecDetailsSpec({ title: "Shop API", api_version: "1.2", endpoint_count: 5 });
+    assert.equal(specDetails.headline, "OpenAPI: Shop API v1.2 · endpoints: 5");
+
+    const tableWrap = createAssessmentOutcomesTableElement([
+      {
+        scenario: "cors",
+        status: "finding",
+        detail: "Reflected ACAO",
+        diagnostics: { owasp_api: "API8:2023", cwe: "CWE-942", method: "GET", path: "/probe", status: 200 },
+      },
+    ]);
+    assert.ok(tableWrap);
+    assert.match(tableWrap.textContent, /CORS/);
+    assert.match(tableWrap.textContent, /API8:2023/);
+    assert.match(tableWrap.textContent, /CWE-942/);
+  });
+
+  it("web/app.js startInitialWorkbenchSync and init wire cookieless tab recovery, auth failure, and state callbacks", async () => {
+    globalThis.__QWEN_SKIP_AUTO_INIT__ = true;
+    const { init, startInitialWorkbenchSync } = await import("../web/app.js");
+
+    // 1) Cookieless tab token recovery succeeds from sibling tab over BroadcastChannel
+    domEnv.restore();
+    domEnv = installMockDom({ search: "", cookieEnabled: false });
+    installWorkbenchElements(domEnv);
+    refreshEls();
+    initAuthToken();
+    assert.equal(isCookielessMode(), true);
+    assert.equal(getAuthToken(), "");
+
+    const peer = new globalThis.BroadcastChannel("qwen-ui-tab-sync");
+    peer.addEventListener("message", (ev) => {
+      if (ev.data?.type === "auth-token-request") {
+        peer.postMessage({ type: "auth-token-response", requestId: ev.data.requestId, token: "tab-app-tok" });
+      }
+    });
+    const OrigEventSource = globalThis.EventSource;
+    const sseSources = [];
+    globalThis.EventSource = class extends OrigEventSource {
+      constructor(url) {
+        super(url);
+        sseSources.push(this);
+      }
+    };
+    globalThis.fetch = async (url) => {
+      if (url === "/api/events") return new Response("", { status: 200 });
+      return new Response(JSON.stringify({ csrf_token: "csrf-app" }), { status: 200 });
+    };
+
+    await startInitialWorkbenchSync();
+    assert.equal(getAuthToken(), "tab-app-tok");
+    assert.equal(store.authFailed, false);
+    peer.close();
+
+    // 2) init() with cookieless mode and no sibling tab handles auth failure cleanly & wires state/browser callbacks
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    resetStateCallbacksForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "", cookieEnabled: false });
+    installWorkbenchElements(domEnv);
+    domEnv.registerEl("toast-polite", "div", domEnv.doc.body);
+    domEnv.registerEl("toast-assertive", "div", domEnv.doc.body);
+    refreshEls();
+
+    try {
+      init();
+      await waitForCondition(() => store.authFailed === true && els.authErrorBanner.hidden === false);
+      assert.equal(store.authFailed, true);
+      assert.equal(els.authErrorBanner.hidden, false);
+
+      applyState({
+        state_seq: 10,
+        session: {
+          status: "running",
+          phase: "waiting_takeover",
+          browser_enabled: true,
+          browser_takeover: true,
+        },
+        health: {},
+      });
+      assert.equal(els.toggleBrowserBtn.classList.contains("is-takeover"), true);
+      assert.equal(els.phaseBanner.hidden, false);
+    } finally {
+      globalThis.EventSource = OrigEventSource;
+    }
+  });
+});
+
+describe("Wave 4 progress SSE, search/bulk triage, handoff, and modal sync", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetStateCallbacksForTest();
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+    domEnv.registerEl("browser-send-assessment-link", "a", domEnv.byId.get("browser-pane"), {
+      hidden: true,
+    });
+    refreshEls();
+  });
+
+  afterEach(async () => {
+    teardownAssessmentPageForTest();
+    try {
+      const bp = await import("../web/modules/browser_pane.js");
+      bp.resetBrowserPaneForTest();
+    } catch {
+      /* ignore */
+    }
+    resetTransportStateForTest();
+    resetModalStateForTest();
+    resetStateCallbacksForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+  });
+
+  it("streams real-time assessment_progress on / (state monotonicity + phase banner) and /assessment (progress bar + dedup + reset)", async () => {
+    // 1) Workbench / state & phase banner
+    applyState({
+      state_seq: 10,
+      session: { status: "running", phase: "running_tool", browser_enabled: false },
+      health: {},
+    });
+    applyIncrementalEvent("assessment_started", {
+      state_seq: 11,
+      run_id: "run-chat-1",
+      source: "chat",
+      mode: "active",
+      url: "https://target.test/search",
+    });
+    renderPhaseBanner();
+    assert.match(els.phaseBannerSub.textContent, /Выполняется проверка \(active\)/);
+
+    applyIncrementalEvent("assessment_progress", {
+      state_seq: 12,
+      run_id: "run-chat-1",
+      source: "chat",
+      mode: "active",
+      completed: 2,
+      total: 5,
+      check: "cors",
+      requests: 4,
+      findings_count: 1,
+    });
+    renderPhaseBanner();
+    assert.match(els.phaseBannerSub.textContent, /2\/5/);
+    assert.match(els.phaseBannerSub.textContent, /CORS/);
+    assert.match(els.phaseBannerSub.textContent, /запросов 4, находок 1/);
+
+    // Out-of-order stale state_seq and mismatched run_id are ignored cleanly
+    applyIncrementalEvent("assessment_progress", {
+      state_seq: 9,
+      run_id: "run-chat-1",
+      source: "chat",
+      completed: 1,
+      total: 5,
+      requests: 1,
+      findings_count: 0,
+    });
+    assert.equal(store.activeAssessment.progress.completed, 2);
+
+    applyIncrementalEvent("assessment_progress", {
+      state_seq: 13,
+      run_id: "different-run",
+      source: "chat",
+      completed: 4,
+      total: 5,
+      requests: 9,
+      findings_count: 3,
+    });
+    assert.equal(store.activeAssessment.progress.completed, 2);
+
+    applyIncrementalEvent("assessment_finished", {
+      state_seq: 14,
+      run_id: "run-chat-1",
+      source: "chat",
+      mode: "active",
+    });
+    assert.equal(store.activeAssessment, null);
+
+    // 2) Standalone /assessment live progress bar + BroadcastChannel dedup + finish reset
+    domEnv.restore();
+    domEnv = installMockDom({ cookieEnabled: true });
+    installAssessmentDom(domEnv);
+
+    const sseInstances = [];
+    const OrigEventSource = globalThis.EventSource;
+    globalThis.EventSource = class extends OrigEventSource {
+      constructor(url) {
+        super(url);
+        sseInstances.push(this);
+      }
+    };
+    globalThis.fetch = async (url) => {
+      if (url === "/api/assessment/catalog") {
+        return new Response(JSON.stringify({ scenarios: {}, api_checks: {} }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ state_seq: 1, csrf_token: "csrf-w4" }), { status: 200 });
+    };
+
+    try {
+      const page = initAssessmentPage({ initAuth: true, enableLiveSync: true });
+      await page.syncReady;
+      const es = sseInstances.at(-1);
+      assert.ok(es);
+      assert.ok(es.listeners.has("assessment_progress"));
+
+      const progressWrap = domEnv.byId.get("assessment-progress-wrap");
+      const progressText = domEnv.byId.get("assessment-progress-text");
+      const progressBar = domEnv.byId.get("assessment-progress-bar");
+      const syncMsg = domEnv.byId.get("assessment-sync-message");
+      assert.equal(progressWrap.hidden, true);
+
+      const progressPayload = {
+        state_seq: 20,
+        run_id: "run-chat-2",
+        source: "chat",
+        mode: "api",
+        url: "https://api.example.com/v1/items?token=supersecret",
+        completed: 3,
+        total: 6,
+        check: "jwt_none",
+        requests: 8,
+        findings_count: 2,
+      };
+      for (const fn of es.listeners.get("assessment_progress")) {
+        fn({ data: JSON.stringify(progressPayload) });
+      }
+      assert.equal(progressWrap.hidden, false);
+      assert.equal(progressBar.value, 3);
+      assert.equal(progressBar.max, 6);
+      assert.match(progressText.textContent, /Чат:/);
+      assert.match(progressText.textContent, /3\/6/);
+      assert.doesNotMatch(syncMsg.textContent, /supersecret/);
+      assert.match(syncMsg.textContent, /%5BREDACTED%5D|\[REDACTED\]/i);
+
+      // Duplicate frame delivered over BroadcastChannel does not overwrite newer state or fail
+      const peer = new globalThis.BroadcastChannel("qwen-ui-tab-sync");
+      peer.postMessage({
+        type: "assessment-event",
+        eventName: "assessment_progress",
+        payload: { ...progressPayload, state_seq: 19, completed: 1 },
+      });
+      assert.equal(progressBar.value, 3);
+      peer.close();
+
+      // Finished event hides progress bar & resets meters
+      for (const fn of es.listeners.get("assessment_finished")) {
+        fn({
+          data: JSON.stringify({
+            state_seq: 21,
+            run_id: "run-chat-2",
+            source: "chat",
+            mode: "api",
+            url: "https://api.example.com/v1/items",
+            status: "finished",
+            results: [],
+            findings: [],
+            requests: 8,
+          }),
+        });
+      }
+      assert.equal(progressWrap.hidden, true);
+      assert.equal(progressBar.value, 0);
+      assert.equal(progressBar.max, 1);
+    } finally {
+      globalThis.EventSource = OrigEventSource;
+    }
+  });
+
+  it("supports finding text/regex search (with invalid regex fallback) and bulk status/delete triage", async () => {
+    const fXss = {
+      id: "f-xss",
+      assetId: "asset-1",
+      rule: "XSS",
+      title: "Reflected XSS in query",
+      severity: "high",
+      source: "active",
+      status: "open",
+      target_url: "https://app.test/search",
+      evidence: "<script>alert(1)</script>",
+      recommendation: "Encode output",
+      updatedAt: "2026-12-10T12:00:00.000Z",
+      cwe: "CWE-79",
+    };
+    const fSqli = {
+      id: "f-sqli",
+      assetId: "asset-1",
+      rule: "SQLI",
+      title: "SQL error on id",
+      severity: "critical",
+      source: "active",
+      status: "open",
+      target_url: "https://app.test/item",
+      evidence: "SQL syntax error",
+      recommendation: "Use parameterized queries",
+      updatedAt: "2026-12-10T12:01:00.000Z",
+      cwe: "CWE-89",
+    };
+    const fHdr = {
+      id: "f-hdr",
+      assetId: "asset-1",
+      rule: "HSTS",
+      title: "Missing HSTS header",
+      severity: "low",
+      source: "active",
+      status: "open",
+      target_url: "https://app.test/",
+      evidence: "No Strict-Transport-Security",
+      recommendation: "Enable HSTS",
+      updatedAt: "2026-12-10T12:02:00.000Z",
+      cwe: "CWE-319",
+    };
+
+    assert.equal(matchesFindingTextQuery(fXss, "cwe-79"), true);
+    assert.equal(matchesFindingTextQuery(fXss, "/xss|sqli/i"), true);
+    assert.equal(matchesFindingTextQuery(fHdr, "/xss|sqli/i"), false);
+    assert.equal(matchesFindingTextQuery({ ...fHdr, title: "Literal [unclosed" }, "/[unclosed/"), false);
+    assert.equal(matchesFindingTextQuery({ ...fHdr, title: "Has /[unclosed/ text" }, "/[unclosed/"), true);
+    assert.equal(filterAssessmentFindings([fXss, fSqli, fHdr], "asset-1", { query: "/xss|sql/i" }).length, 2);
+
+    domEnv.restore();
+    let confirmResult = false;
+    domEnv = installMockDom({ confirmFn: () => confirmResult });
+    installAssessmentDom(domEnv);
+    domEnv.sessionStore.setItem(
+      "qwen-ui-assessment-v1",
+      JSON.stringify({
+        assetId: "asset-1",
+        report: {
+          version: 1,
+          assets: [{ id: "asset-1", name: "https://app.test", scope: "" }],
+          findings: [fXss, fSqli, fHdr],
+          checks: [],
+        },
+      })
+    );
+
+    initAssessmentPage({ initAuth: false });
+
+    const searchInput = domEnv.byId.get("assessment-search-filter");
+    const visibleCount = domEnv.byId.get("assessment-visible-count");
+    const findingsList = domEnv.byId.get("assessment-findings");
+    const bulkStatus = domEnv.byId.get("assessment-bulk-status");
+    const bulkApply = domEnv.byId.get("assessment-bulk-apply");
+    const bulkDelete = domEnv.byId.get("assessment-bulk-delete");
+
+    assert.equal(findingsList.children.length, 3);
+    assert.equal(visibleCount.textContent, "Показано: 3");
+
+    searchInput.value = "/xss|sql/i";
+    searchInput.dispatchEvent({ type: "input" });
+    assert.equal(findingsList.children.length, 2);
+    assert.equal(visibleCount.textContent, "Показано: 2 из 3");
+
+    // Bulk apply updates only the 2 matching rows
+    bulkStatus.value = "verified";
+    bulkApply.click();
+    let stored = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1")).report;
+    assert.equal(stored.findings.find((f) => f.id === "f-xss").status, "verified");
+    assert.equal(stored.findings.find((f) => f.id === "f-sqli").status, "verified");
+    assert.equal(stored.findings.find((f) => f.id === "f-hdr").status, "open");
+
+    // Bulk delete cancelled by confirm() keeps all 3 findings
+    confirmResult = false;
+    bulkDelete.click();
+    await flushMicrotasks();
+    stored = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1")).report;
+    assert.equal(stored.findings.length, 3);
+
+    // Bulk delete confirmed removes only the 2 matching rows and preserves f-hdr
+    confirmResult = true;
+    bulkDelete.click();
+    await flushMicrotasks();
+    stored = JSON.parse(domEnv.sessionStore.getItem("qwen-ui-assessment-v1")).report;
+    assert.deepEqual(stored.findings.map((f) => f.id), ["f-hdr"]);
+    assert.equal(findingsList.children.length, 0);
+    assert.equal(domEnv.byId.get("assessment-findings-empty").hidden, false);
+    assert.equal(bulkApply.disabled, true);
+    assert.equal(bulkDelete.disabled, true);
+  });
+
+  it("wires contextual /assessment handoffs, tool-args copy button, URLSearchParams prefill, and native dialog focus guard", async () => {
+    // 1) buildAssessmentHandoffUrl secret redaction & unsafe scheme rejection
+    const safeHandoff = buildAssessmentHandoffUrl({
+      url: "https://app.test/api?api_key=secret123&page=2",
+      method: "post",
+      mode: "api",
+    });
+    assert.ok(safeHandoff.startsWith("/assessment?"));
+    assert.doesNotMatch(safeHandoff, /secret123/);
+    assert.match(safeHandoff, /method=POST/);
+    assert.match(safeHandoff, /mode=api/);
+    assert.equal(buildAssessmentHandoffUrl({ url: "javascript:alert(1)" }), "/assessment");
+
+    // 2) markdown.js http code block renders contextual /assessment handoff link; non-http omits it
+    const httpBlock = createCodeBlockElement("http", "POST /login HTTP/1.1\nHost: demo.local\n");
+    const httpLinks = httpBlock.querySelectorAll("a").filter((a) => a.href.startsWith("/assessment"));
+    assert.equal(httpLinks.length, 1);
+    assert.match(httpLinks[0].href, /url=https%3A%2F%2Fdemo\.local%2Flogin/);
+    assert.match(httpLinks[0].href, /method=POST/);
+
+    const pyBlock = createCodeBlockElement("python", "print('https://demo.local')");
+    assert.equal(pyBlock.querySelectorAll("a").length, 0);
+
+    // 3) messages.js assessment_run + browser_navigate handoffs & tool-args copy button
+    const clipboardWrites = [];
+    const origClipboard = globalThis.navigator.clipboard;
+    globalThis.navigator.clipboard = {
+      async writeText(text) {
+        clipboardWrites.push(text);
+      },
+    };
+    try {
+      store.state.messages = [
+        {
+          id: "m-assess-tool",
+          role: "tool",
+          name: "assessment_run",
+          arguments: JSON.stringify({ url: "https://target.test/items?token=tok99", mode: "api" }),
+          content: JSON.stringify({
+            ok: true,
+            mode: "api",
+            method: "DELETE",
+            requests: 1,
+            findings: [],
+            results: [],
+          }),
+          approved: true,
+        },
+        {
+          id: "m-nav-tool",
+          role: "tool",
+          name: "browser_navigate",
+          arguments: JSON.stringify({ url: "https://target.test/admin?secret=xyz" }),
+          content: "Navigated to /admin",
+          approved: true,
+        },
+      ];
+      renderMessages();
+      const assessCard = els.messagesList.children[0];
+      const auditLinks = assessCard.querySelectorAll("a").filter((a) => a.href.startsWith("/assessment"));
+      assert.equal(auditLinks.length, 1);
+      assert.match(auditLinks[0].href, /mode=api/);
+      assert.match(auditLinks[0].href, /method=DELETE/);
+      assert.doesNotMatch(auditLinks[0].href, /tok99/);
+
+      const copyArgsBtn = assessCard.querySelectorAll("button").find((b) => b.textContent === "Копировать параметры");
+      assert.ok(copyArgsBtn);
+      copyArgsBtn.click();
+      await flushMicrotasks();
+      assert.equal(clipboardWrites.length, 1);
+      assert.doesNotMatch(clipboardWrites[0], /tok99/);
+
+      const navCard = els.messagesList.children[1];
+      const navLinks = navCard.querySelectorAll("a").filter((a) => a.href.startsWith("/assessment"));
+      assert.equal(navLinks.length, 1);
+      assert.doesNotMatch(navLinks[0].href, /xyz/);
+    } finally {
+      globalThis.navigator.clipboard = origClipboard;
+    }
+
+    // 4) browser_pane.js #browser-send-assessment-link toggles with active browser_* HTTP(S) target
+    const bp = await import("../web/modules/browser_pane.js");
+    els.browserCanvas.getContext = () => ({
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+    const origWs = globalThis.WebSocket;
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+      }
+      close() {}
+    };
+    globalThis.fetch = async (url) => {
+      if (url === "/api/browser/ws-ticket") {
+        return new Response(JSON.stringify({ ticket: "tk-w4" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    try {
+      applyState({
+        state_seq: 30,
+        session: {
+          status: "running",
+          browser_enabled: true,
+          active_tool: { name: "browser_navigate", target: "https://shop.test/checkout?token=abc" },
+        },
+        health: {},
+      });
+      await bp.renderBrowserPane();
+      assert.equal(els.browserSendAssessmentLink.hidden, false);
+      assert.match(els.browserSendAssessmentLink.href, /^\/assessment\?url=/);
+      assert.doesNotMatch(els.browserSendAssessmentLink.href, /=abc\b/);
+
+      applyState({
+        state_seq: 31,
+        session: { status: "running", browser_enabled: true, active_tool: null },
+        health: {},
+      });
+      await bp.renderBrowserPane();
+      assert.equal(els.browserSendAssessmentLink.hidden, false);
+      assert.match(els.browserSendAssessmentLink.href, /^\/assessment\?url=/);
+
+      applyState({
+        state_seq: 32,
+        session: { status: "stopped", browser_enabled: false, active_tool: null },
+        health: {},
+      });
+      await bp.renderBrowserPane();
+      assert.equal(els.browserSendAssessmentLink.hidden, true);
+      assert.equal(els.browserSendAssessmentLink.href, "/assessment");
+    } finally {
+      bp.resetBrowserPaneForTest();
+      globalThis.WebSocket = origWs;
+    }
+
+    // 5) modals.js native <dialog> integration in getOpenNativeDialog/hasOpenModal/syncBackgroundInertness
+    const dialog = domEnv.registerEl("chat-commands", "dialog", domEnv.doc.body);
+    assert.equal(hasOpenModal(), false);
+    dialog.open = true;
+    assert.equal(getOpenNativeDialog(), dialog);
+    assert.equal(hasOpenModal(), true);
+    assert.equal(getTopOpenModal(), dialog);
+    syncBackgroundInertness();
+    assert.equal(els.appShell.inert, true);
+    dialog.open = false;
+    syncBackgroundInertness();
+    assert.equal(els.appShell.inert, false);
+
+    // 6) assessment.js startup ?url=&method=&mode= prefill + secret redaction + history.replaceState cleanup
+    domEnv.restore();
+    domEnv = installMockDom({
+      search: "?url=https%3A%2F%2Fnewapp.test%2Fv1%2Forders%3Ftoken%3Dsecret&method=patch&mode=api&keep=1",
+    });
+    installAssessmentDom(domEnv);
+    initAssessmentPage({ initAuth: false });
+
+    assert.equal(domEnv.historyCalls.length, 1);
+    assert.equal(domEnv.historyCalls[0].url, "/?keep=1");
+    assert.match(domEnv.byId.get("assessment-api-url").value, /^https:\/\/newapp\.test\/v1\/orders\?token=/);
+    assert.doesNotMatch(domEnv.byId.get("assessment-api-url").value, /secret/);
+    assert.equal(domEnv.byId.get("assessment-api-method").value, "PATCH");
+    assert.match(domEnv.byId.get("assessment-api-message").textContent, /подставлены из перехода/);
+
+    teardownAssessmentPageForTest();
+    domEnv.restore();
+    domEnv = installMockDom({ search: "?url=javascript%3Aalert(1)&method=NOPE&mode=active" });
+    installAssessmentDom(domEnv);
+    initAssessmentPage({ initAuth: false });
+    assert.equal(domEnv.historyCalls[0].url, "/");
+    assert.equal(domEnv.byId.get("assessment-active-url").value, "");
+    assert.equal(domEnv.byId.get("assessment-active-method").value, "GET:query");
+  });
+});
+
+describe("Wave 6 checks, exports, UX edge cases, and untested assessment modules", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetStateCallbacksForTest();
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+    refreshEls();
+  });
+
+  afterEach(() => {
+    teardownAssessmentPageForTest();
+    resetTransportStateForTest();
+    resetModalStateForTest();
+    resetStateCallbacksForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+  });
+
+  it("assessment_checks detects HTTP preambles/weak CSP/HSTS/Referrer/CORS/SameSite, Docker Binds/no-new-privs/null User, and multiline/new Python rules", () => {
+    const httpWithPreamble = [
+      "HTTP/1.1 100 Continue",
+      "",
+      "HTTP/1.1 200 OK",
+      "Content-Type: text/html; charset=utf-8",
+      "Content-Security-Policy: default-src *; script-src 'unsafe-inline' 'unsafe-eval'",
+      "Access-Control-Allow-Origin: *",
+      "Access-Control-Allow-Credentials: true",
+      "Set-Cookie: sid=xyz; SameSite=None; HttpOnly",
+      "",
+      "<html></html>",
+    ].join("\r\n");
+    const httpFindings = runAssessmentChecks("http", httpWithPreamble);
+    const httpByRule = Object.fromEntries(httpFindings.map((f) => [f.rule, f]));
+    assert.ok(httpByRule["http.csp-weak"]);
+    assert.ok(!httpByRule["http.csp"]);
+    assert.ok(httpByRule["http.hsts"]);
+    assert.ok(httpByRule["http.referrer-policy"]);
+    assert.equal(httpByRule["http.referrer-policy"].cwe, "CWE-116");
+    assert.equal(getRetestScenario("active.hsts"), "headers");
+    assert.equal(getRetestScenario("active.cookie-flags"), "headers");
+    assert.equal(getRetestScenario("active.referrer-policy"), "headers");
+    const hstsHeaderCb = { value: "headers", checked: false, disabled: false };
+    const hstsPrep = prepareRetestForm({
+      finding: {
+        source: "active",
+        rule: "active.hsts",
+        target_url: "https://app.example.org/login",
+        method: "GET",
+      },
+      urlEl: { value: "", checkValidity: () => true },
+      methodEl: { value: "GET:query", options: [{ value: "GET:query" }], dispatchEvent() {} },
+      parameterEl: { value: "" },
+      formEl: { querySelectorAll: () => [hstsHeaderCb] },
+    });
+    assert.equal(hstsPrep.ok, true);
+    assert.equal(hstsHeaderCb.checked, true);
+    assert.equal(httpByRule["http.cors-wildcard-credentials"].severity, "high");
+    assert.equal(httpByRule["http.cookie-samesite"].severity, "medium");
+
+    const nullOriginHttp = runAssessmentChecks(
+      "http",
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: null\r\n\r\n{}"
+    );
+    assert.ok(nullOriginHttp.some((f) => f.rule === "http.cors-null-origin"));
+
+    const dockerRes = runAssessmentChecks(
+      "docker",
+      JSON.stringify({
+        Config: {},
+        HostConfig: {
+          CapAdd: ["CAP_SYS_RAWIO"],
+          Binds: ["/var/run/docker.sock:/var/run/docker.sock:ro"],
+          SecurityOpt: [],
+        },
+      })
+    );
+    const dockerRules = new Set(dockerRes.map((f) => f.rule));
+    assert.ok(dockerRules.has("docker.root-user"));
+    assert.ok(dockerRules.has("docker.capabilities"));
+    assert.ok(dockerRules.has("docker.daemon-socket"));
+    assert.ok(dockerRules.has("docker.no-new-privileges"));
+
+    const pyCode = [
+      "# yaml.load(untrusted)",
+      "cfg = yaml.load(raw_text)",
+      "safe_cfg = yaml.load(raw_text, Loader=yaml.SafeLoader)",
+      "subprocess.run(",
+      "  'id',",
+      "  shell=True",
+      ")",
+      "requests.get(",
+      "  'https://example.org',",
+      "  verify=False",
+      ")",
+      "app.run(",
+      "  host='0.0.0.0',",
+      "  debug=True",
+      ")",
+      "obj = pickle.loads(blob)",
+    ].join("\n");
+    const pyFindings = runAssessmentChecks("source", pyCode);
+    const pyRules = new Set(pyFindings.map((f) => f.rule));
+    assert.ok(pyRules.has("source.python.unsafe-yaml"));
+    assert.ok(pyRules.has("source.python.subprocess-shell"));
+    assert.ok(pyRules.has("source.python.tls-verification"));
+    assert.ok(pyRules.has("source.python.debug"));
+    assert.ok(pyRules.has("source.python.bind-all-interfaces"));
+    assert.ok(pyRules.has("source.python.unsafe-eval-pickle"));
+  });
+
+  it("assessment_exports preserves SARIF defaultConfiguration/distinct titles/redacted summaries and emits severity-sorted printable HTML", () => {
+    const report = {
+      assets: [{ id: "a1", name: "https://app.test", scope: "" }],
+      findings: [
+        {
+          id: "f-low",
+          assetId: "a1",
+          rule: "MANUAL",
+          severity: "low",
+          status: "fixed",
+          title: "Minor banner",
+          evidence: "Server header",
+          recommendation: "Trim",
+          owasp_api: "API8:2023",
+        },
+        {
+          id: "f-crit",
+          assetId: "a1",
+          rule: "MANUAL",
+          severity: "critical",
+          status: "open",
+          title: "Critical auth bypass",
+          evidence: "Admin access without JWT",
+          recommendation: "Enforce auth",
+          owasp_api: "API2:2023",
+          cwe: "CWE-287",
+        },
+      ],
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: "2026-12-14T12:00:00.000Z",
+          count: 1,
+          summary: "Checked https://app.test/auth?token=leaked99\nline2",
+        },
+      ],
+    };
+
+    const sarif = toSarif(report);
+    const driver = sarif.runs[0].tool.driver;
+    assert.equal(driver.semanticVersion, "1.0.0");
+    assert.equal(driver.rules.length, 1);
+    assert.equal(driver.rules[0].defaultConfiguration.level, "error");
+    assert.match(driver.rules[0].fullDescription.text, /Minor banner \| Critical auth bypass/);
+    assert.equal(sarif.runs[0].results[1].properties.title, "Critical auth bypass");
+    assert.doesNotMatch(JSON.stringify(sarif), /leaked99/);
+    assert.match(sarif.runs[0].properties.checks[0].summary, /%5BREDACTED%5D/);
+
+    const html = toHtml(report);
+    assert.match(html, /@media print/);
+    assert.match(html, /break-inside:avoid/);
+    assert.match(html, /По статусам:/);
+    assert.match(html, /OWASP API:/);
+    assert.match(html, /sev-critical/);
+    // Critical finding sorted before Low finding despite reverse insertion order
+    assert.ok(html.indexOf("Critical auth bypass") < html.indexOf("Minor banner"));
+  });
+
+  it("exercises assessment_openapi.js, assessment_draft.js, assessment_queue.js, security_hints.js, flags.js saved key, and Wave 6 UX/a11y guards", async () => {
+    // 1) assessment_openapi.js
+    const openapiMod = await import("../web/modules/assessment_openapi.js");
+    assert.equal(
+      openapiMod.joinBaseAndPath("https://api.example.com/v2/", "/v2/orders?limit=10"),
+      "https://api.example.com/v2/orders?limit=10"
+    );
+    assert.equal(
+      openapiMod.joinBaseAndPath("https://api.example.com/v2", "/items"),
+      "https://api.example.com/v2/items"
+    );
+    assert.equal(
+      openapiMod.resolveEndpointUrl({ path: "/users" }, { servers: ["https://srv.example.com/api"] }),
+      "https://srv.example.com/api/users"
+    );
+    assert.equal(openapiMod.formatOpenApiSampleBody({ a: 1 }), '{\n  "a": 1\n}');
+    assert.equal(openapiMod.formatOpenApiSampleQuery({ page: 2, q: "ok" }), "page=2&q=ok");
+
+    // 2) assessment_draft.js
+    const draftMod = await import("../web/modules/assessment_draft.js");
+    const emptyRep = { version: 1, assets: [], findings: [], checks: [] };
+    assert.equal(draftMod.hasReportData(emptyRep), false);
+    const repWithAsset = {
+      version: 1,
+      assets: [{ id: "a1", name: "https://app.test", scope: "" }],
+      findings: [],
+      checks: [],
+    };
+    assert.equal(
+      draftMod.addFindingsToReport(
+        repWithAsset,
+        [{ rule: "XSS", title: "XSS", evidence: "x", severity: "high", recommendation: "fix", cwe: "CWE-79" }],
+        "a1",
+        "active"
+      ),
+      1
+    );
+    assert.equal(draftMod.hasReportData(repWithAsset), true);
+    assert.equal(draftMod.persistDraftToSession(repWithAsset, "a1"), true);
+    const loadedDraft = draftMod.loadSavedDraft({ enableLiveSync: false });
+    assert.equal(loadedDraft.loadError, false);
+    assert.equal(loadedDraft.pendingSavedDraft, null);
+    assert.equal(loadedDraft.report.findings.length, 1);
+    assert.equal(draftMod.hydrateDeferredDraft(null), null);
+    assert.equal(draftMod.hydrateDeferredDraft({ report: repWithAsset, assetId: "a1" }).report.findings.length, 1);
+
+    const lateCatalogReport = {
+      ...repWithAsset,
+      checks: [
+        {
+          assetId: "a1",
+          kind: "active",
+          at: new Date().toISOString(),
+          count: 0,
+          summary: "late catalog",
+          outcomes: [{ scenario: "late.backend.rule", status: "clear", detail: "ok" }],
+        },
+      ],
+    };
+    assert.equal(draftMod.persistDraftToSession(lateCatalogReport, "a1"), true);
+    assert.equal(draftMod.loadSavedDraft({ enableLiveSync: false }).pendingSavedDraft, null);
+    const deferred = draftMod.loadSavedDraft({ enableLiveSync: true });
+    assert.equal(deferred.loadError, true);
+    assert.ok(deferred.pendingSavedDraft);
+    assert.equal(draftMod.hydrateDeferredDraft(deferred.pendingSavedDraft), null);
+
+    // 3) assessment_queue.js
+    const queueMod = await import("../web/modules/assessment_queue.js");
+    const abortErr = queueMod.createAbortError("stop");
+    assert.equal(abortErr.name, "AbortError");
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      queueMod.waitQueueStep(10, { cancelled: true, controller: ac }),
+      (e) => e.name === "AbortError"
+    );
+    const q = { cancelled: false, paused: true, controller: new AbortController(), resumeWaiter: null };
+    const waitP = queueMod.waitWhilePausedOrDelay(0, q);
+    await flushMicrotasks();
+    assert.equal(typeof q.resumeWaiter, "function");
+    q.paused = false;
+    q.resumeWaiter();
+    await waitP;
+
+    // 4) security_hints.js readDockerSecurityContext & flags.js saved keySource
+    const ctx = readDockerSecurityContext({
+      ok: true,
+      image_exists: true,
+      apparmor_enabled: false,
+      apparmor_loaded: false,
+      apparmor_restrict_userns: false,
+      unprivileged_userns_disabled: false,
+    });
+    assert.deepEqual(ctx, {
+      dockerReady: true,
+      apparmorEnabled: false,
+      apparmorLoaded: false,
+      restrictUserns: false,
+      usernsDisabled: false,
+    });
+    assert.equal(getSecurityHint("unconfined", { ok: true, image_exists: true, apparmor_enabled: false }).cls, "is-info");
+    assert.equal(getApparmorBannerState({ ok: true, image_exists: true, apparmor_enabled: false }, "auto").visible, false);
+    assert.equal(getLlmKeyMeta({ key_sources: { openai: "saved" } }, "openai").isSet, true);
+
+    // 5) attachments.js clipboard disambiguation, specific rejections, reading label & sendChatPrompt feedback
+    els.toastPolite = domEnv.doc.createElement("div");
+    els.toastAssertive = domEnv.doc.createElement("div");
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay >= 1000) return 0;
+      return origSetTimeout(fn, delay, ...args);
+    };
+    try {
+      const attMod = await import("../web/modules/attachments.js");
+      attMod.bindAttachments(renderComposer);
+      applyState({
+        state_seq: 1,
+        session: { status: "running", phase: "idle", flags: { provider: "openai", model: "gpt-4o" } },
+        health: { llm: { provider: "openai", api_keys_set: { openai: true } } },
+      });
+      let resolveSlowBuf;
+      const slowFile = {
+        name: "",
+        type: "image/png",
+        size: 10,
+        arrayBuffer: () => new Promise((r) => { resolveSlowBuf = r; }),
+      };
+      const fastClip = new File(["img2"], "", { type: "image/png" });
+      attMod.attachFilesToComposer([slowFile, fastClip], renderComposer);
+      assert.deepEqual(
+        store.composerFiles.map((f) => f.name),
+        ["Снимок.png", "Снимок-2.png"]
+      );
+      assert.equal(els.composerSendLabel.textContent, "Чтение…");
+      els.toastPolite.replaceChildren();
+      assert.equal(await sendChatPrompt("", { clearComposer: true }), false);
+      assert.match(els.toastPolite.textContent, /считываются/);
+      resolveSlowBuf(new Uint8Array([1, 2, 3]).buffer);
+      await flushMicrotasks();
+
+      // Oversized total batch message distinguishes size limit
+      els.toastAssertive.replaceChildren();
+      assert.equal(
+        attMod.attachFilesToComposer([{ name: "huge.txt", size: 9 * 1024 * 1024, arrayBuffer: async () => new ArrayBuffer(1) }], renderComposer),
+        false
+      );
+      assert.match(els.toastAssertive.textContent, /8 МиБ/);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
+
+    // 6) messages.js keyboard-focusable scrollable tool <pre> blocks
+    store.state.messages = [
+      {
+        id: "m-scroll-a11y",
+        role: "tool",
+        name: "bash",
+        arguments: JSON.stringify({ command: "echo hi" }),
+        content: "hello",
+        approved: true,
+      },
+    ];
+    renderMessages();
+    const card = els.messagesList.children[0];
+    const argsPre = card.querySelector(".tool-args-block");
+    const outPre = card.querySelector(".tool-output-pre");
+    assert.equal(argsPre.getAttribute("tabindex"), "0");
+    assert.equal(outPre.getAttribute("tabindex"), "0");
+  });
+});
+
+describe("Wave 7 HTTP Repeater, OpenAPI multi-select, queue retry, scanner ingest, and VNC/dialog a11y", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetStateCallbacksForTest();
+    resetModalStateForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+    refreshEls();
+  });
+
+  afterEach(() => {
+    teardownAssessmentPageForTest();
+    resetTransportStateForTest();
+    resetModalStateForTest();
+    resetStateCallbacksForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+  });
+
+  it("provides accessible <dialog> confirm/prompt helpers, Ctrl+K toggle, #command-history focus return, and markdown diff compare", async () => {
+    const utilsMod = await import("../web/modules/utils.js");
+    const { bindCommands } = await import("../web/modules/chat_commands.js");
+    const { handleOpenSessionsModal } = await import("../web/modules/actions.js");
+
+    // 1) Accessible confirm & prompt <dialog> interaction + focus restoration
+    const triggerBtn = domEnv.doc.createElement("button");
+    domEnv.doc.body.appendChild(triggerBtn);
+    triggerBtn.focus();
+
+    const confirmPromise = utilsMod.openConfirmDialog({
+      title: "Delete?",
+      message: "Remove entry?",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    const confirmDlg = domEnv.doc.getElementById("qwen-confirm-dialog");
+    assert.ok(confirmDlg);
+    assert.equal(confirmDlg.open, true);
+    assert.equal(domEnv.doc.activeElement, domEnv.doc.getElementById("qwen-dialog-cancel"));
+    domEnv.doc.getElementById("qwen-dialog-confirm").click();
+    assert.equal(await confirmPromise, true);
+    assert.equal(domEnv.doc.getElementById("qwen-confirm-dialog"), null);
+    assert.equal(domEnv.doc.activeElement, triggerBtn);
+
+    const promptPromise = utilsMod.openPromptDialog({
+      title: "Rename",
+      message: "New name:",
+      defaultValue: "old-name",
+    });
+    const promptInput = domEnv.doc.getElementById("qwen-dialog-input");
+    assert.equal(promptInput.value, "old-name");
+    promptInput.value = "new-name";
+    domEnv.doc.getElementById("qwen-prompt-dialog").querySelector("form").dispatchEvent({
+      type: "submit",
+      preventDefault() {},
+    });
+    assert.equal(await promptPromise, "new-name");
+    assert.equal(domEnv.doc.activeElement, triggerBtn);
+
+    // 2) #chat-commands Ctrl+K toggle, #command-history -> #sessions-modal focus return & markdown diff summary
+    const cmdDialog = domEnv.registerEl("chat-commands", "dialog");
+    cmdDialog.open = false;
+    for (const [id, tag] of [
+      ["open-commands", "button"],
+      ["commands-title", "h3"],
+      ["commands-close", "button"],
+      ["command-history", "button"],
+      ["command-cost", "button"],
+      ["command-copy", "button"],
+      ["command-compare", "button"],
+      ["font-label", "span"],
+      ["chat-size", "select"],
+      ["commands-language", "select"],
+      ["chat-copy", "section"],
+      ["copy-label", "span"],
+      ["copy-turn", "select"],
+      ["copy-text", "textarea"],
+      ["copy-note", "p"],
+      ["copy-submit", "button"],
+      ["chat-compare", "section"],
+      ["compare-note", "p"],
+      ["compare-session-a", "select"],
+      ["compare-turn-a", "select"],
+      ["compare-answer-a", "div"],
+      ["compare-session-b", "select"],
+      ["compare-turn-b", "select"],
+      ["compare-answer-b", "div"],
+      ["compare-diff-summary", "div"],
+      ["commands-shortcuts-title", "summary"],
+      ["shortcut-commands", "dd"],
+      ["shortcut-send", "dd"],
+      ["shortcut-newline", "dd"],
+      ["shortcut-approve", "dd"],
+      ["shortcut-browser-blur", "dd"],
+      ["command-status", "p"],
+    ]) {
+      domEnv.registerEl(id, tag, cmdDialog);
+    }
+    refreshEls();
+    domEnv.byId.get("chat-size").value = "14";
+    domEnv.byId.get("commands-language").value = "ru";
+    store.state.sessions = [
+      { id: "s1", title: "A", model: "qwen" },
+      { id: "s2", title: "B", model: "gpt-4o" },
+    ];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/sessions/export") {
+        const b = JSON.parse(init.body || "{}");
+        return Response.json({
+          messages: [
+            {
+              role: "assistant",
+              content: b.id === "s1" ? "Line same\nLine A" : "Line same\nLine B",
+            },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    };
+
+    bindCommands(handleOpenSessionsModal, async () => {});
+    const openBtn = domEnv.byId.get("open-commands");
+    openBtn.focus();
+    handleGlobalKeydown({
+      key: "k",
+      code: "KeyK",
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      isComposing: false,
+      target: openBtn,
+      preventDefault() {},
+    });
+    assert.equal(cmdDialog.open, true);
+
+    // Clicking Ctrl+K while #chat-commands is open toggles it closed cleanly
+    handleGlobalKeydown({
+      key: "k",
+      code: "KeyK",
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      isComposing: false,
+      target: openBtn,
+      preventDefault() {},
+    });
+    assert.equal(cmdDialog.open, false);
+
+    // Compare answers populate markdown & diff summary
+    openBtn.click();
+    domEnv.byId.get("command-compare").click();
+    await waitForCondition(() => !domEnv.byId.get("compare-diff-summary").hidden);
+    assert.match(domEnv.byId.get("compare-diff-summary").textContent, /− 1.*• \+ 1/);
+
+    // Transitioning #command-history -> #sessions-modal restores focus to #open-commands on modal close
+    domEnv.byId.get("command-history").click();
+    assert.equal(cmdDialog.open, false);
+    assert.equal(els.sessionsModal.hidden, false);
+    closeModal(els.sessionsModal);
+    assert.equal(els.sessionsModal.hidden, true);
+    assert.equal(domEnv.doc.activeElement, openBtn);
+  });
+
+  it("supports Wave 7 VNC RFB navigation shortcuts, split paste/clipboard popover, and ARIA/Pointer splitter", async () => {
+    const bp = await import("../web/modules/browser_pane.js");
+    els.browserCanvas.getContext = () => ({
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+    els.toastPolite = domEnv.doc.createElement("div");
+    const wsInstances = [];
+    const wsSent = [];
+    const origWS = globalThis.WebSocket;
+    const origSetTimeout = globalThis.setTimeout;
+    const origInnerWidth = domEnv.win.innerWidth;
+    globalThis.setTimeout = (fn, delay = 0, ...args) =>
+      delay >= 1000 ? 0 : origSetTimeout(fn, delay, ...args);
+    domEnv.win.innerWidth = 1440;
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        this.binaryType = "arraybuffer";
+        wsInstances.push(this);
+        queueMicrotask(() => this.onopen?.({}));
+      }
+      send(data) {
+        wsSent.push(new Uint8Array(data));
+      }
+      close() {
+        this.readyState = 3;
+      }
+    };
+    setMemoryAuthToken("tok-vnc-w7");
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === "/api/browser/ws-ticket") {
+        return Response.json({ ticket: "tk-w7" });
+      }
+      if (url === "/api/browser/takeover") {
+        const body = JSON.parse(init.body || "{}");
+        return Response.json({
+          state_seq: 55,
+          session: {
+            ...store.state.session,
+            browser_takeover: Boolean(body.enabled),
+            phase: body.enabled ? "waiting_takeover" : "running_tool",
+          },
+        });
+      }
+      return Response.json({ csrf_token: "csrf-w7" });
+    };
+    const extractPressedKeysyms = (frames) =>
+      frames
+        .filter((m) => m[0] === 4 && m[1] === 1 && m.byteLength >= 8)
+        .map((m) => new DataView(m.buffer, m.byteOffset, m.byteLength).getUint32(4, false));
+    try {
+      bp.initBrowserPane();
+      store.state.session.status = "running";
+      store.state.session.browser_enabled = true;
+      await bp.openBrowserPane({ userInitiated: true });
+      await waitForCondition(() => wsInstances.length === 1);
+      const ws = wsInstances[0];
+      ws.onmessage?.({ data: new TextEncoder().encode("RFB 003.008\n").buffer });
+      await flushMicrotasks();
+      ws.onmessage?.({ data: new Uint8Array([1, 1]).buffer });
+      await flushMicrotasks();
+      ws.onmessage?.({ data: new Uint8Array([0, 0, 0, 0]).buffer });
+      await flushMicrotasks();
+      const initBuf = new Uint8Array(24);
+      const dv = new DataView(initBuf.buffer);
+      dv.setUint16(0, 800, false);
+      dv.setUint16(2, 600, false);
+      initBuf[4] = 32;
+      initBuf[5] = 24;
+      initBuf[7] = 1;
+      dv.setUint16(8, 255, false);
+      dv.setUint16(10, 255, false);
+      dv.setUint16(12, 255, false);
+      initBuf[15] = 8;
+      initBuf[16] = 16;
+      ws.onmessage?.({ data: initBuf.buffer });
+      await flushMicrotasks();
+
+      els.browserTakeoverBtn.click();
+      await waitForCondition(() => store.state.session.browser_takeover === true);
+
+      wsSent.length = 0;
+      els.browserNavBackBtn.click();
+      assert.deepEqual(extractPressedKeysyms(wsSent), [0xffe9, 0xff51]);
+
+      wsSent.length = 0;
+      els.browserNavForwardBtn.click();
+      assert.deepEqual(extractPressedKeysyms(wsSent), [0xffe9, 0xff53]);
+
+      wsSent.length = 0;
+      els.browserNavReloadBtn.click();
+      assert.deepEqual(extractPressedKeysyms(wsSent), [0xffe3, 0x0072]);
+
+      wsSent.length = 0;
+      els.toastPolite.replaceChildren();
+      els.browserPasteBtn.click();
+      els.browserPasteInput.value = "Привет";
+      els.browserPasteClipboardBtn.click();
+      assert.ok(wsSent.some((m) => m[0] === 6));
+      assert.match(els.toastPolite.textContent, /Latin-1/i);
+
+      els.browserSplitter.dispatchEvent({
+        type: "pointerdown",
+        pointerId: 7,
+        clientX: 900,
+        preventDefault() {},
+      });
+      els.browserSplitter.dispatchEvent({ type: "pointermove", pointerId: 7, clientX: 800 });
+      els.browserSplitter.dispatchEvent({ type: "pointerup", pointerId: 7 });
+      const valNow = Number(els.browserSplitter.getAttribute("aria-valuenow"));
+      assert.ok(valNow >= 360);
+      assert.equal(els.browserSplitter.getAttribute("aria-valuemin"), "360");
+      assert.ok(Number(els.browserSplitter.getAttribute("aria-valuemax")) >= 360);
+    } finally {
+      bp.resetBrowserPaneForTest();
+      globalThis.WebSocket = origWS;
+      globalThis.setTimeout = origSetTimeout;
+      domEnv.win.innerWidth = origInnerWidth;
+    }
+  });
+
+  it("wires HTTP Repeater + Diff, OpenAPI multi-select queue + retry-failed, presets, and bash scanner import handoff", async () => {
+    const assessMod = await import("../web/assessment.js");
+    const msgMod = await import("../web/modules/messages.js");
+
+    // 1) Scanner detection & secret scrubbing on bash tool card
+    const rawNuclei =
+      '\u001b[32m{"template-id":"cors-misconfig","info":{"severity":"medium"},"matched-at":"https://target.test/api?token=secret123"}\u001b[0m';
+    const detected = assessMod.detectScannerToolOutput("bash", rawNuclei);
+    assert.deepEqual(detected, { tool: "nuclei", count: 1 });
+    const scrubbed = assessMod.redactScannerContentForHandoff(
+      `${rawNuclei}\nAuthorization: Bearer topsecret-jwt`
+    );
+    assert.equal(scrubbed.includes("secret123"), false);
+    assert.equal(scrubbed.includes("topsecret-jwt"), false);
+
+    store.state.messages = [
+      {
+        id: "m-bash-nuclei",
+        role: "tool",
+        name: "bash",
+        arguments: JSON.stringify({ command: "nuclei -jsonl -u https://target.test" }),
+        content: rawNuclei,
+        approved: true,
+      },
+    ];
+    msgMod.renderMessages();
+    const bashCard = els.messagesList.children[0];
+    const importLink = bashCard.querySelectorAll("a").find((a) => a.href.includes("scan_import="));
+    assert.ok(importLink);
+    assert.match(importLink.href, /mode=scan/);
+    importLink.click();
+
+    const scanIdParam = new URLSearchParams(importLink.href.split("?")[1]).get("scan_import");
+    assert.ok(scanIdParam);
+
+    // 2) Switch to /assessment DOM with scan_import handoff
+    domEnv.restore();
+    domEnv = installMockDom({
+      search: `?url=${encodeURIComponent("https://target.test")}&mode=scan&scan_import=${encodeURIComponent(scanIdParam)}`,
+    });
+    domEnv.sessionStore.setItem(
+      `qwen-ui-scan-handoff-${scanIdParam}`,
+      JSON.stringify({ id: scanIdParam, tool: "nuclei", content: scrubbed, url: "https://target.test" })
+    );
+    installAssessmentDom(domEnv);
+    setMemoryAuthToken("tok-w7-assess");
+
+    let replayBaselineReceived = null;
+    let queueRunCount = 0;
+    let ingestPayload = null;
+    globalThis.fetch = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (url === "/api/state") return Response.json({ csrf_token: "csrf-w7-a" });
+      if (url === "/api/assessment/catalog") return Response.json({ ok: true });
+      if (url === "/api/assessment/openapi-parse") {
+        return Response.json({
+          servers: ["https://api.target.test"],
+          endpoints: [
+            { method: "GET", path: "/v1/users", sample_query: { page: "1" }, summary: "List" },
+            { method: "POST", path: "/v1/users", sample_body: { name: "a" }, summary: "Create" },
+          ],
+        });
+      }
+      if (url === "/api/assessment/replay") {
+        replayBaselineReceived = body.baseline || null;
+        return Response.json({
+          status: body.baseline ? 500 : 200,
+          reason: body.baseline ? "Server Error" : "OK",
+          elapsed_ms: 42,
+          headers: { "content-type": "application/json", "x-req": "1" },
+          body_preview: body.baseline ? '{"error":"boom"}' : '{"ok":true}',
+          body_bytes: body.baseline ? 16 : 11,
+          body_sha256: "abcdef1234567890",
+          truncated: false,
+          redirects: [{ hop: 1, status: 302, url: "https://target.test/r", location: "/final" }],
+          diff: body.baseline
+            ? {
+                status_changed: true,
+                header_changes: ["x-req: 1"],
+                json_diff: { error: "added" },
+                body_diff: "-{\"ok\":true}\n+{\"error\":\"boom\"}",
+              }
+            : null,
+        });
+      }
+      if (url === "/api/assessment/run") {
+        queueRunCount += 1;
+        if (queueRunCount === 2) {
+          return Response.json({ error: "Upstream 502" }, { status: 502 });
+        }
+        return Response.json({
+          ok: true,
+          requests: 1,
+          findings: [],
+          results: [{ scenario: "headers", status: "clear", detail: "ok" }],
+        });
+      }
+      if (url === "/api/assessment/ingest-scan") {
+        ingestPayload = body;
+        return Response.json({
+          tool: "nuclei",
+          parsed_items: 1,
+          skipped_out_of_scope: 0,
+          findings: [
+            {
+              rule: "nuclei.cors-misconfig",
+              title: "Permissive CORS",
+              severity: "medium",
+              evidence: "https://target.test/api",
+              recommendation: "Restrict origins",
+              owasp_api: "API8:2023",
+              cwe: "CWE-942",
+            },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    };
+
+    const page = assessMod.initAssessmentPage({ initAuth: true });
+    await page.syncReady;
+    await flushMicrotasks();
+
+    // Handoff pre-filled scan textarea & asset was auto-created from ?url=
+    assert.equal(domEnv.byId.get("assessment-scan-tool").value, "nuclei");
+    assert.match(domEnv.byId.get("assessment-scan-content").value, /cors-misconfig/);
+    assert.equal(domEnv.byId.get("assessment-scan-submit").disabled, false);
+
+    // Submit scanner ingest -> records finding with source "scan"
+    domEnv.byId.get("assessment-scan-form").dispatchEvent({ type: "submit", preventDefault() {} });
+    await waitForCondition(() => domEnv.byId.get("assessment-findings").children.length === 1);
+    assert.equal(ingestPayload.tool, "nuclei");
+    assert.match(domEnv.byId.get("assessment-scan-message").textContent, /новых находок: 1/);
+
+    // HTTP Repeater -> response, baseline save, second request diff, and 1-click "Добавить как находку"
+    domEnv.byId.get("assessment-replay-url").value = "https://target.test/api";
+    domEnv.byId.get("assessment-replay-redirects").checked = true;
+    domEnv.byId.get("assessment-replay-form").dispatchEvent({ type: "submit", preventDefault() {} });
+    await waitForCondition(() => !domEnv.byId.get("assessment-replay-result").hidden);
+    assert.equal(replayBaselineReceived, null);
+    assert.equal(domEnv.byId.get("assessment-replay-save-baseline").disabled, false);
+
+    domEnv.byId.get("assessment-replay-save-baseline").click();
+    assert.match(domEnv.byId.get("assessment-replay-baseline-status").textContent, /Baseline: HTTP 200/);
+
+    domEnv.byId.get("assessment-replay-form").dispatchEvent({ type: "submit", preventDefault() {} });
+    await waitForCondition(() => replayBaselineReceived?.status === 200);
+    assert.match(domEnv.byId.get("assessment-replay-result").textContent, /Цепочка редиректов/);
+    assert.match(domEnv.byId.get("assessment-replay-result").textContent, /статус изменён/);
+
+    domEnv.byId.get("assessment-replay-add-finding").click();
+    assert.equal(domEnv.byId.get("assessment-findings").children.length, 2);
+
+    // OpenAPI multi-select -> queue + presets + queue failure status & "Повторить сбойные"
+    domEnv.byId.get("assessment-openapi-spec").value = '{"openapi":"3.0.0","paths":{}}';
+    domEnv.byId.get("assessment-openapi-parse").click();
+    await waitForCondition(() => !domEnv.byId.get("assessment-openapi-results").hidden);
+    domEnv.byId.get("assessment-openapi-select-all").click();
+    domEnv.byId.get("assessment-openapi-add-queue").click();
+    assert.equal(
+      domEnv.byId.get("assessment-active-queue").value.trim(),
+      "https://api.target.test/v1/users?page=1\nhttps://api.target.test/v1/users"
+    );
+
+    // Scenario preset apply -> checks headers + cors
+    domEnv.byId.get("assessment-preset-apply").click();
+    const hdrCb = { value: "headers", checked: true, disabled: false };
+    // Ensure queue starts when delay=0 & at least 1 scenario checkbox exists in DOM
+    const scenInput = domEnv.doc.createElement("input");
+    scenInput.type = "checkbox";
+    scenInput.name = "scenario";
+    scenInput.value = "headers";
+    scenInput.checked = true;
+    domEnv.byId.get("assessment-active-fields").appendChild(scenInput);
+    domEnv.byId.get("assessment-active-delay").value = "0";
+    domEnv.byId.get("assessment-active-start-queue").click();
+    await waitForCondition(() => domEnv.byId.get("assessment-active-retry-failed").disabled === false);
+    const statusItems = domEnv.byId.get("assessment-active-queue-status").children;
+    assert.equal(statusItems.length, 2);
+    assert.match(statusItems[0].textContent, /готово/);
+    assert.match(statusItems[1].textContent, /ошибка/);
+
+    // Retry failed reruns only failed URL (call #3 succeeds)
+    domEnv.byId.get("assessment-active-retry-failed").click();
+    await waitForCondition(() => queueRunCount === 3 && domEnv.byId.get("assessment-active-retry-failed").disabled === true);
+    assert.equal(domEnv.byId.get("assessment-active-queue").value.trim(), "https://api.target.test/v1/users");
+    void hdrCb;
+  });
+});
+
+describe("Wave 8 module decomposition and re-export parity", () => {
+  let domEnv;
+
+  beforeEach(() => {
+    resetStateStoreForTest();
+    resetTransportStateForTest();
+    domEnv = installMockDom();
+    installWorkbenchElements(domEnv);
+    refreshEls();
+  });
+
+  afterEach(() => {
+    resetTransportStateForTest();
+    resetStateStoreForTest();
+    domEnv.restore();
+  });
+
+  it("preserves exact module re-export parity across split modules and runs handleBranchSession cleanly", async () => {
+    const helpers = await import("../web/modules/assessment_helpers.js");
+    const payloads = await import("../web/modules/assessment_payloads.js");
+    const messages = await import("../web/modules/messages.js");
+    const msgTools = await import("../web/modules/message_tools.js");
+    const actions = await import("../web/modules/actions.js");
+    const sessActions = await import("../web/modules/session_actions.js");
+
+    for (const sym of [
+      "buildActivePayload",
+      "buildAccessPayload",
+      "buildApiPayload",
+      "buildReplayPayload",
+      "detectScannerToolOutput",
+      "redactScannerContentForHandoff",
+      "sendAssessment",
+      "sendAssessmentReplay",
+      "sendScanIngest",
+      "cancelAssessment",
+      "fetchAssessmentCatalog",
+      "fetchScopeDocument",
+      "parseOpenApiSpecRequest",
+    ]) {
+      assert.equal(helpers[sym], payloads[sym], `Expected helper re-export parity for ${sym}`);
+    }
+
+    for (const sym of [
+      "renderAssistantToolCalls",
+      "parseAssessmentToolPayload",
+      "renderAssessmentToolBody",
+      "createToolMessageEntry",
+    ]) {
+      assert.equal(messages[sym], msgTools[sym], `Expected messages re-export parity for ${sym}`);
+    }
+
+    for (const sym of [
+      "handleBranchSession",
+      "handleChatExport",
+      "handleDeleteSession",
+      "handleExportSession",
+      "handleLoadSession",
+      "handleOpenSessionsModal",
+      "handleRefreshSessions",
+      "handleRenameSession",
+      "handleSaveCurrentSession",
+    ]) {
+      assert.equal(actions[sym], sessActions[sym], `Expected actions re-export parity for ${sym}`);
+    }
+
+    const calls = [];
+    setMemoryAuthToken("tok-w8");
+    globalThis.fetch = async (url, init = {}) => {
+      calls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (url === "/api/auth/csrf") return Response.json({ csrf_token: "csrf-w8" });
+      return Response.json({ ok: true, state_seq: 1, session: { active_session_id: "br-2" } });
+    };
+    const res = await actions.handleBranchSession({
+      id: "s-orig",
+      messageId: "m-2",
+      index: 1,
+      text: "edited text",
+    });
+    assert.equal(res.ok, true);
+    const branchCall = calls.find((c) => c.url === "/api/sessions/branch");
+    assert.deepEqual(branchCall?.body, {
+      id: "s-orig",
+      message_id: "m-2",
+      index: 1,
+      text: "edited text",
+    });
   });
 });
