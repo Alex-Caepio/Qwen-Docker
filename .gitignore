@@ -24,3 +24,9 @@ venv/
 .coverage.*
 ui_state.json
 ui_state.sqlite3*
+
+# Keep local Impeccable tooling out of the repository.
+/.impeccable/
+/.github/agents/impeccable-*.agent.md
+/.github/hooks/impeccable.json
+/.github/skills/impeccable/
