@@ -23,6 +23,7 @@ import {
   resetSessionCallbacksForTest,
 } from "../web/modules/sessions.js";
 import { formatBytes, formatHumanBytes } from "../web/modules/utils.js";
+import { handleRenameSession, runSessionSearch } from "../web/modules/session_actions.js";
 import { renderSessionAndBudget } from "../web/modules/views.js";
 import {
   bindEvents,
@@ -205,6 +206,64 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     } finally {
       globalThis.EventSource = OrigEventSource;
     }
+  });
+
+  it("ignores a delayed history refresh after switching chats, preserving the new draft", async () => {
+    const old = { active_session_id: "chat-a", active_session_title: "First" };
+    applyState({ state_seq: 1, session: old });
+    let reply;
+    globalThis.fetch = () => new Promise((resolve) => { reply = resolve; });
+    const refresh = handleRefreshSessions();
+
+    applyState({
+      state_seq: 2,
+      session: { active_session_id: "chat-b", active_session_title: "Second" },
+      messages: [{ id: "m2", role: "user", content: "Second message" }],
+      sessions: [{ id: "chat-b", title: "Second" }],
+    });
+    store.composerFiles = [{ name: "draft.txt", data: "YWJj" }];
+    reply(Response.json({ ...old, sessions: [{ id: "chat-a", title: "First" }] }));
+
+    const applied = await refresh;
+    assert.equal(store.state.session.active_session_id, "chat-b");
+    assert.equal(store.state.session.active_session_title, "Second");
+    assert.equal(store.state.messages[0].id, "m2");
+    assert.equal(store.state.sessions[0].id, "chat-b");
+    assert.equal(store.composerFiles[0]?.name, "draft.txt");
+    assert.equal(applied, false);
+  });
+
+  it("does not switch the active chat from a history list ahead of the full snapshot", async () => {
+    applyState({
+      state_seq: 1,
+      session: { active_session_id: "chat-a", active_session_title: "First" },
+      messages: [{ id: "m1", role: "user", content: "First message" }],
+    });
+    store.composerFiles = [{ name: "first.txt", data: "YWJj" }];
+    globalThis.fetch = async () => Response.json({
+      active_session_id: "chat-b", active_session_title: "Second", sessions: [],
+    });
+    await handleRefreshSessions();
+    assert.equal(store.state.session.active_session_id, "chat-a");
+    assert.equal(store.state.session.active_session_title, "First");
+    assert.equal(store.composerFiles[0]?.name, "first.txt");
+  });
+
+  it("keeps a newer sessions event when a refresh of the same chat returns late", async () => {
+    const old = { active_session_id: "chat-a", active_session_title: "First" };
+    applyState({ state_seq: 1, session: old });
+    let reply;
+    globalThis.fetch = () => new Promise((resolve) => { reply = resolve; });
+    const refresh = handleRefreshSessions();
+    applyIncrementalEvent("sessions", {
+      state_seq: 2,
+      active_session_id: "chat-a", active_session_title: "Renamed",
+      sessions: [{ id: "chat-a", title: "Renamed" }],
+    });
+    reply(Response.json({ ...old, sessions: [{ id: "chat-a", title: "First" }] }));
+    await refresh;
+    assert.equal(store.state.session.active_session_title, "Renamed");
+    assert.equal(store.state.sessions[0].title, "Renamed");
   });
 
   it("handleSessionStart passes preserve_messages: true when messages exist and false when empty", async () => {
@@ -964,6 +1023,73 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     // Refresh sessions re-runs active search
     await handleRefreshSessions({ quiet: true });
     assert.equal(searchCalls.length, 3);
+  });
+
+  it("rechecks a renamed SQLite result and ignores a late search from before the rename", async () => {
+    setMemoryAuthToken("history-test");
+    applyState({
+      state_seq: 1,
+      session: { history_backend: "sqlite" },
+      sessions: [{ id: "s1", title: "November" }],
+    });
+    store.sessionsSearchQuery = "November";
+    store.sessionsMatches.add("s1");
+    store.sessionsSnippets.set("s1", "November");
+    openModal(els.sessionsModal);
+    let reply;
+    globalThis.fetch = async (url, init) => {
+      if (url === "/api/sessions/rename") {
+        return Response.json({ sessions: [JSON.parse(init.body)] });
+      }
+      if (!reply) return new Promise((resolve) => { reply = resolve; });
+      return Response.json({ ids: [], snippets: {} });
+    };
+
+    const earlier = runSessionSearch("November");
+    assert.equal(await handleRenameSession("s1", "December"), true);
+    reply(Response.json({ ids: ["s1"], snippets: { s1: "November" } }));
+    await earlier;
+    assert.equal(store.state.sessions[0].title, "December");
+    assert.equal(store.sessionsMatches.has("s1"), false);
+    assert.equal(store.sessionsSnippets.has("s1"), false);
+    assert.equal(els.sessionsList.querySelector(".session-card"), null);
+    assert.match(els.sessionsEmpty.textContent, /не найдены/);
+  });
+
+  it("refreshes SQLite snippets after folder and tag edits without losing the current page or focus", async () => {
+    setMemoryAuthToken("history-test");
+    bindEvents();
+    const sessions = Array.from({ length: 11 }, (_, i) => ({
+      id: "s" + i, title: "Notes", folder: "November", tags: "November",
+    }));
+    applyState({ state_seq: 1, session: { history_backend: "sqlite" }, sessions });
+    store.sessionsPage = 1;
+    store.sessionsSearchQuery = "November";
+    store.sessionsMatches = new Set(sessions.map(s => s.id));
+    store.sessionsSnippets.set("s10", "November");
+    openModal(els.sessionsModal);
+    const searches = [];
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url === "/api/sessions/organize") {
+        return Response.json({ sessions: sessions.map(s => s.id === body.id ? { ...s, ...body } : s) });
+      }
+      searches.push(body);
+      // The chat still matches in its message text, outside the local preview.
+      return Response.json({ ids: sessions.map(s => s.id), snippets: { s10: "Early November plans" } });
+    };
+    els.sessionsList.querySelector(".session-organize-btn").click();
+    const form = els.sessionsList.querySelector(".session-organize-form");
+    form.querySelector(".session-folder-input").value = "December";
+    form.querySelector(".session-tags-input").value = "winter";
+    form.dispatchEvent({ type: "submit" });
+    await waitForCondition(() => !store.inFlight.sessionOrganize && !store.sessionsSearching);
+
+    assert.equal(store.state.sessions[10].folder, "December");
+    assert.deepEqual(searches, [{ query: "November", include_snippets: true }]);
+    assert.equal(store.sessionsSnippets.get("s10"), "Early November plans");
+    assert.equal(store.sessionsPage, 1);
+    assert.equal(domEnv.doc.activeElement, els.sessionsList.querySelector(".session-organize-btn"));
   });
 
   it("updates string tags without a timestamp change and follows chip focus by value", () => {

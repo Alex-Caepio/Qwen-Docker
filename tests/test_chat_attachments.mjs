@@ -8,7 +8,7 @@ import {
   resetStateStoreForTest, store,
 } from "../web/modules/state.js";
 import { captureCsrfToken, resetTransportStateForTest } from "../web/modules/transport.js";
-import { bindEvents, handleComposerSubmit } from "../web/modules/actions.js";
+import { bindEvents, handleComposerSubmit, handleContinueTurn, handleRetryPrompt } from "../web/modules/actions.js";
 import { renderComposer } from "../web/modules/views.js";
 import { createMessageEntry } from "../web/modules/messages.js";
 import { plainTurns } from "../web/modules/chat_commands.js";
@@ -143,7 +143,25 @@ describe("Chat attachments", () => {
     assert.equal(els.composerInput.value, "Следующий вопрос");
     assert.equal(store.composerFiles.length, 0);
     await handleComposerSubmit();
-    assert.deepEqual(calls[1], ["/api/chat/prompt", { text: "Следующий вопрос" }]);
+    assert.deepEqual(calls[1], ["/api/chat/prompt", { session_id: "one", text: "Следующий вопрос" }]);
+  });
+
+  it("binds plain, retry and continue prompts to the visible chat and keeps a rejected draft", async (t) => {
+    t.mock.method(globalThis, "setTimeout", () => 0);
+    globalThis.fetch = async (path, opts) => {
+      calls.push([path, JSON.parse(opts.body)]);
+      return Response.json({ error: "Активный чат изменился" }, { status: 409 });
+    };
+    els.composerInput.value = "Черновик";
+    await handleComposerSubmit();
+    assert.equal(els.composerInput.value, "Черновик");
+    assert.equal(els.composerSendBtn.disabled, false);
+    await handleRetryPrompt("Повтор");
+    await handleContinueTurn();
+    assert.deepEqual(calls, ["Черновик", "Повтор", "продолжай"].map(text => [
+      "/api/chat/prompt", { session_id: "one", text },
+    ]));
+    assert.equal(els.composerInput.value, "Черновик");
   });
 
   it("rejects unsupported, empty and oversized batches without losing existing files", async () => {

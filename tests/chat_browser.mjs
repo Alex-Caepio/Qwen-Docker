@@ -112,8 +112,46 @@ try {
   assert.equal(await chat.getByText(answer, { exact: true }).count(), 1);
   assert.equal(await input.inputValue(), "Черновик вопроса");
   assert.equal(await note.inputValue(), "Черновик заметки");
+
+  await step({ event: "assistant", id: "four", content: "Строка\nСтрока" });
+  await step({ event: "assistant", id: "five", content: "Строка" });
+  await chat.click("#open-commands");
+  await chat.click("#command-compare");
+  await chat.waitForSelector("#compare-diff-summary");
+  await chat.selectOption("#compare-turn-a", "3");
+  await chat.selectOption("#compare-turn-b", "4");
+  assert.match(await chat.locator(".compare-diff-meta").innerText(), /общих 1 .*− 1 .*\+ 0/);
+  await chat.keyboard.press("Escape");
+
+  await chat.click("#open-sessions-btn");
+  async function renameChat(title) {
+    await chat.click(".session-rename-btn");
+    await chat.fill(".session-rename-input", title);
+    await chat.click(".session-rename-save-btn");
+  }
+  await renameChat("November");
+  await chat.locator(".session-card-title").filter({ hasText: "November" }).waitFor();
+  await chat.fill("#sessions-search-input", "November");
+  await chat.locator(".session-card-snippet").filter({ hasText: "November" }).waitFor();
+  await renameChat("December");
+  await chat.waitForSelector("#sessions-empty");
+  assert.equal(await chat.locator(".session-card").count(), 0);
+  await chat.keyboard.press("Escape");
+
+  // Another tab starts a fresh chat after Enter, before the original POST arrives.
+  const promptUrl = base + "/api/chat/prompt";
+  await chat.route(promptUrl, async route => {
+    await step({ event: "history_cleared" });
+    await route.continue();
+  }, { times: 1 });
+  const [stale] = await Promise.all([chat.waitForResponse(promptUrl), input.press("Enter")]);
+  assert.equal(stale.status(), 409);
+  await chat.locator(".toast-error").filter({ hasText: "Активный чат изменился" }).waitFor();
+  await chat.getByText("Связь восстановлена.", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await input.inputValue(), "Черновик вопроса");
+  assert.equal(await chat.locator("#messages-list").getByText("Черновик вопроса").count(), 0);
   assert.deepEqual(errors, []);
-  console.log(`Chromium ${browser.version()} at ${base} — chat, SSE, SQLite restart (${oldSeq} → ${newSeq}), drafts OK`);
+  console.log(`Chromium ${browser.version()} at ${base} — chat, SSE, SQLite restart (${oldSeq} → ${newSeq}), drafts, comparison, search, stale tab OK`);
 } finally {
   server.stdin.end();
   await browser.close();

@@ -39,6 +39,7 @@ from .api_assessment import (
 )
 from . import llm_config_ops, session_state_ops
 from .chat_settings import ChatSettings
+from .chat_usage import normalize_evicted_usage
 from .sqlite_history import SQLiteHistory
 from .chat_history import HistoryError, JsonHistory
 from .constants import (
@@ -179,6 +180,7 @@ class AppController:
         self._active_session_title: str = ""
         self._active_session_created_at: str = now_utc_iso()
         self._active_session_updated_at: str = self._active_session_created_at
+        self._evicted_usage: list[dict] = []
         self._llm_history: list[dict] = []
         self._llm_session_state: dict = {}
         self._restored_history_bytes: int = 0
@@ -979,6 +981,7 @@ class AppController:
             "updated_at": eff_updated,
             "flags": safe_flags,
             "messages": safe_messages,
+            "evicted_usage": normalize_evicted_usage(self._evicted_usage, secrets_tuple),
             "llm_history": safe_llm_history,
             "session_state": safe_session_state,
             "history_bytes": hb,
@@ -1049,6 +1052,7 @@ class AppController:
         self._llm_session_state = {}
         self._preserve_history_on_start = False
         self._messages = []
+        self._evicted_usage = []
         self._streaming_msg_by_id.clear()
         self._pending_approval = None
         self._pending_args_by_id.clear()
@@ -2327,10 +2331,13 @@ class AppController:
             except (OSError, ValueError) as exc:
                 return False, f"Ошибка записи в stdin контейнера: {exc}"
 
-    def send_prompt(self, text: str) -> tuple[int, dict]:
+    def send_prompt(self, text: str, *, session_id: str | None = None) -> tuple[int, dict]:
         if not isinstance(text, str) or not text.strip():
             return 400, {"error": "Текст запроса не должен быть пустым"}
         if text.strip() == "/new":
+            with self._lock:
+                if session_id is not None and session_id != self._active_session_id:
+                    return 409, {"error": "Активный чат изменился. Обновите страницу перед созданием чата."}
             return self.new_chat()
 
         if isinstance(self._history, SQLiteHistory):
@@ -2340,7 +2347,10 @@ class AppController:
             except HistoryError as exc:
                 return 500, {"error": str(exc)}
 
-        with self._lock:
+        # A session load holds _persist_lock across its database commit and in-memory switch.
+        with self._persist_lock, self._lock:
+            if session_id is not None and session_id != self._active_session_id:
+                return 409, {"error": "Активный чат изменился. Проверьте выбранный диалог и повторите отправку."}
             active_prov = str(
                 self._session["flags"].get("provider") or "aimlapi"
             ).strip().lower()
@@ -2376,6 +2386,11 @@ class AppController:
                 "content": redact_secret(text, extra_secrets=secrets_tuple),
                 "ts": now_iso(),
             }
+            # The optimistic append may evict a paid turn before the pipe write succeeds.
+            snap_sid = self._active_session_id
+            previous_messages = self._messages.copy()
+            previous_usage = self._evicted_usage
+            previous_updated_at = self._active_session_updated_at
             trimmed = self._append_message_unlocked(user_msg)
             self._session["phase"] = "thinking"
             self._session["step"] = 0
@@ -2394,11 +2409,18 @@ class AppController:
         )
         if not ok:
             with self._lock:
-                if self._session_gen != snap_gen:
+                if self._session_gen != snap_gen or self._active_session_id != snap_sid:
                     return 409, {"error": "Сессия перезапущена или остановлена"}
-                self._messages = [
-                    m for m in self._messages if m.get("id") != user_msg["id"]
-                ]
+                # Restore the prefix only. Events received during I/O stay after it.
+                for index, message in enumerate(self._messages):
+                    if message is user_msg:
+                        if index == len(self._messages) - 1:
+                            self._active_session_updated_at = previous_updated_at
+                        self._messages[:index + 1] = previous_messages
+                        self._evicted_usage = previous_usage
+                        self._rpc_reducer.trim_messages_unlocked()
+                        self._sync_active_session_meta_unlocked()
+                        break
                 self._session["phase"] = "idle"
                 self._session["step"] = 0
                 self._session["last_error"] = err

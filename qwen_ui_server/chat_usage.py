@@ -5,7 +5,10 @@ from __future__ import annotations
 import math
 from decimal import Decimal
 
-from .constants import normalize_provider, resolve_model
+from qwen_common import cached_token_count
+from .constants import normalize_provider, redact_secret, resolve_model
+
+_COUNTERS = ("input", "output", "cached", "requests", "missing", "cache_reports")
 
 
 def model_key(flags: dict) -> str:
@@ -19,8 +22,30 @@ def _count(value: object) -> int | None:
     return None
 
 
-def summarize(messages: list[dict], flags: dict) -> list[dict]:
-    groups: dict[tuple[str, str], dict] = {}
+def normalize_evicted_usage(raw: object, extra_secrets: tuple[str, ...] = ()) -> list[dict]:
+    """Read only the per-model/day counters from a session, including pre-upgrade records."""
+    rows: list[dict] = []
+    if not isinstance(raw, list):
+        return rows
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        model, day = row.get("model"), row.get("day")
+        if not isinstance(model, str) or not isinstance(day, str):
+            continue
+        if any(type(row.get(key)) is not int or row[key] < 0 for key in _COUNTERS):
+            continue
+        rows.append(dict(
+            model=redact_secret(model, extra_secrets=extra_secrets),
+            day=redact_secret(day, extra_secrets=extra_secrets),
+            **{key: row[key] for key in _COUNTERS},
+        ))
+    return rows
+
+
+def summarize(messages: list[dict], flags: dict, *, prior: list[dict] | None = None) -> list[dict]:
+    # Copy the accumulated counts. Reading a report or retrying a save must never increment them.
+    groups = {(row["model"], row["day"]): dict(row) for row in prior or ()}
     default_model = model_key(flags)
     for msg in messages:
         if msg.get("role") != "assistant" or msg.get("streaming") or msg.get("step_limit") or msg.get("copied"):
@@ -40,13 +65,7 @@ def summarize(messages: list[dict], flags: dict) -> list[dict]:
         row["requests"] += 1
         row["input"] += inp
         row["output"] += out
-        details = usage.get("prompt_tokens_details")
-        raw_cached = (
-            details.get("cached_tokens")
-            if isinstance(details, dict) and "cached_tokens" in details
-            else usage.get("cached_tokens")
-        )
-        cached = _count(raw_cached)
+        cached = _count(cached_token_count(usage))
         if cached is not None:
             row["cached"] += min(cached, inp)
             row["cache_reports"] += 1
@@ -66,8 +85,7 @@ def validate_rates(data: dict) -> dict:
 
 
 def report(current: list[dict], others: list[dict], settings: dict, today: str) -> dict:
-    totals = {key: sum(row[key] for row in current)
-              for key in ("input", "output", "cached", "requests", "missing", "cache_reports")}
+    totals = {key: sum(row[key] for row in current) for key in _COUNTERS}
     balances = {"session": Decimal(0), "daily": Decimal(0), "monthly": Decimal(0)}
     by_model: dict[str, dict] = {}
     incomplete = False

@@ -345,6 +345,7 @@ test("chat_commands compares replies across tool calls with export caching and b
     ["compare-session-b", "select"],
     ["compare-turn-b", "select"],
     ["compare-answer-b", "pre"],
+    ["compare-diff-summary", "div"],
     ["command-status", "p"],
     ["export-heading", "h3"],
     ["export-close", "button"],
@@ -366,6 +367,8 @@ test("chat_commands compares replies across tool calls with export caching and b
           { role: "user", content: "Scan" },
           { role: "assistant", content: "", tool_calls: [{ function: { name: "bash" } }] },
           { role: "tool", name: "bash", content: "exit=0" },
+          { role: "assistant", content: "x\nx" },
+          { role: "assistant", content: "x" },
           { role: "assistant", content: `Final result for ${body.id}` },
         ],
       });
@@ -406,6 +409,22 @@ test("chat_commands compares replies across tool calls with export caching and b
   await waitForCondition(() => env.byId.get("compare-answer-b").textContent === "Final result for s1");
   assert.deepEqual(exportCalls, ["s1", "s2"]);
   assert.equal(env.byId.get("compare-answer-b").textContent, "Final result for s1");
+
+  await t.test("matches each repeated line once in both directions", () => {
+    const a = env.byId.get("compare-turn-a");
+    const b = env.byId.get("compare-turn-b");
+    const diff = env.byId.get("compare-diff-summary");
+    const compare = (left, right) => {
+      a.value = left;
+      b.value = right;
+      a.onchange();
+      b.onchange();
+      return [...diff.children].map(node => node.textContent);
+    };
+    assert.deepEqual(compare("0", "1"), ["Сравнение строк: общих 1 • − 1 (A) • + 0 (B)", "− x"]);
+    assert.deepEqual(compare("1", "0"), ["Сравнение строк: общих 1 • − 0 (A) • + 1 (B)", "+ x"]);
+    assert.deepEqual(compare("0", "0"), ["Сравнение строк: общих 2 • − 0 (A) • + 0 (B)"]);
+  });
 
   // Backdrop click closes dialog
   dialog.dispatchEvent({ type: "pointerdown", target: dialog, clientX: 10, clientY: 10 });

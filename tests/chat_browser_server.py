@@ -55,7 +55,7 @@ def main():
                     if command == "restart":
                         break
                     event = json.loads(command)
-                    assert event["event"] in {"status", "assistant_start", "assistant_delta", "assistant"}
+                    assert event["event"] in {"status", "assistant_start", "assistant_delta", "assistant", "history_cleared"}
                     ctrl._handle_rpc_event(gen, event)
                     print(ctrl.get_state()["state_seq"], flush=True)
 

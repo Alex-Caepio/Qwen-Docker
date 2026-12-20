@@ -21,7 +21,7 @@ from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 import zlib
 
-from qwen_common import openai_chat_url, should_send_api_key
+from qwen_common import cached_token_count, openai_chat_url, should_send_api_key
 from .chat_usage import model_key
 from .constants import (
     DEFAULT_PORT, MAX_HTTP_RESPONSE_BYTES, now_iso, now_utc_iso, redact_secret, resolve_base_url, resolve_model,
@@ -647,7 +647,7 @@ def _complete(
     content: str | list[dict],
     *,
     ui_port: int | None = None,
-) -> tuple[str, dict]:
+) -> tuple[str, dict, str | None]:
     """Send one bounded completion request, omitting Authorization when no API key is configured."""
     provider = flags["provider"]
     endpoint = openai_chat_url(resolve_base_url(provider, flags.get("base_url")))
@@ -684,7 +684,8 @@ def _complete(
         raise ProviderResponseError("Ответ модели слишком большой.")
     try:
         result = json.loads(raw)
-        answer = result["choices"][0]["message"]["content"]
+        choice = result["choices"][0]
+        answer = choice["message"]["content"]
     except (KeyError, TypeError, IndexError, ValueError, RecursionError) as exc:
         raise ProviderResponseError("Провайдер вернул неожиданный формат ответа.") from exc
     if not isinstance(answer, str) or not answer.strip():
@@ -692,13 +693,14 @@ def _complete(
     usage = result.get("usage")
     stats = {}
     if isinstance(usage, dict):
-        for name in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"):
+        for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
             if type(usage.get(name)) is int:
                 stats[name] = usage[name]
-        details = usage.get("prompt_tokens_details")
-        if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
-            stats["cached_tokens"] = details["cached_tokens"]
-    return answer, stats
+        cached = cached_token_count(usage)
+        if cached is not None:
+            stats["cached_tokens"] = cached
+    reason = choice.get("finish_reason")
+    return answer, stats, reason if isinstance(reason, str) and reason else None
 
 
 def submit_attachments(ctrl: AppController, body: dict) -> tuple[int, dict]:
@@ -728,7 +730,7 @@ def submit_attachments(ctrl: AppController, body: dict) -> tuple[int, dict]:
         used_rendered_pages = False
         ui_port = getattr(ctrl, "port", DEFAULT_PORT)
         try:
-            answer, usage = _complete(
+            answer, usage, finish_reason = _complete(
                 ctrl._opener, flags, key, _build_native_content(caption, entries), ui_port=ui_port
             )
         except urllib.error.HTTPError as exc:
@@ -742,7 +744,7 @@ def submit_attachments(ctrl: AppController, body: dict) -> tuple[int, dict]:
                     return 409, {"error": "Сессия изменилась во время обработки файла. Ответ не добавлен."}
             fallback_content, used_rendered_pages = _build_pdf_fallback_content(caption, entries)
             try:
-                answer, usage = _complete(
+                answer, usage, finish_reason = _complete(
                     ctrl._opener, flags, key, fallback_content, ui_port=ui_port
                 )
             except urllib.error.HTTPError as fallback_exc:
@@ -761,6 +763,7 @@ def submit_attachments(ctrl: AppController, body: dict) -> tuple[int, dict]:
                 return 409, {"error": "Сессия изменилась во время обработки файла. Ответ не добавлен."}
             secrets = ctrl._all_persisted_redact_secrets_unlocked()
             prev_messages = list(ctrl._messages)
+            prev_evicted_usage = ctrl._evicted_usage
             prev_updated_at = ctrl._active_session_updated_at
             prev_title = ctrl._active_session_title
             prev_dirty = ctrl._dirty
@@ -771,11 +774,16 @@ def submit_attachments(ctrl: AppController, body: dict) -> tuple[int, dict]:
                 "id": str(uuid.uuid4()), "role": "user", "ts": now_iso(), "attachment_turn": True,
                 "content": redact_secret(caption, extra_secrets=secrets), "attachments": metadata,
             })
-            ctrl._append_message_unlocked({
+            reply = {
                 "id": str(uuid.uuid4()), "role": "assistant", "ts": now_iso(), "attachment_turn": True,
                 "content": redact_secret(answer, extra_secrets=secrets), "usage": usage,
                 "usage_model": model_key(flags), "usage_date": now_utc_iso()[:10],
-            })
+            }
+            if finish_reason:
+                reply["finish_reason"] = redact_secret(finish_reason, extra_secrets=secrets)
+                if finish_reason in ("length", "max_tokens"):
+                    reply["truncated"] = True
+            ctrl._append_message_unlocked(reply)
         try:
             persisted = ctrl.persist_state()
         except Exception:
@@ -784,6 +792,7 @@ def submit_attachments(ctrl: AppController, body: dict) -> tuple[int, dict]:
             with ctrl._lock:
                 if gen == ctrl._session_gen and sid == ctrl._active_session_id:
                     ctrl._messages[:] = prev_messages
+                    ctrl._evicted_usage = prev_evicted_usage
                     ctrl._active_session_updated_at = prev_updated_at
                     ctrl._active_session_title = prev_title
                     ctrl._sync_active_session_meta_unlocked()

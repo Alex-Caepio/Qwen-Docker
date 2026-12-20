@@ -15,6 +15,7 @@ from qwen_common import DEFAULT_CLOUD_MAX_TOOL_STEPS
 
 from .chat_export import build_export_payload, export_archived
 from .chat_history import HistoryError, SAVE_ERROR
+from .chat_usage import normalize_evicted_usage
 from .constants import (
     MAX_LOGS,
     history_limit_for_provider,
@@ -129,6 +130,7 @@ def load_persisted_state(
     restored_msgs = normalize_persisted_messages(
         data.get("messages"), extra_secrets=secrets_tuple
     )
+    ctrl._evicted_usage = normalize_evicted_usage(data.get("evicted_usage"), secrets_tuple)
     restored_logs = normalize_persisted_logs(
         data.get("logs"), extra_secrets=secrets_tuple
     )
@@ -190,7 +192,7 @@ def build_ui_state_payload_unlocked(
     record = ctrl._build_active_session_record_unlocked(secrets_tuple, updated_at=saved_at)
     # Reuse the same sanitized snapshot for both the UI and the archive.
     state = {key: record[key] for key in (
-        "version", "flags", "messages", "llm_history", "session_state", "history_bytes", "logs"
+        "version", "flags", "messages", "evicted_usage", "llm_history", "session_state", "history_bytes", "logs"
     )}
     state.update(
         saved_at=saved_at,
@@ -641,6 +643,7 @@ def load_session(ctrl: AppController, session_id: str) -> tuple[int, dict]:
                 "messages": ctrl._redact_value_unlocked(
                     copy.deepcopy(restored_messages), secrets_tuple
                 ),
+                "evicted_usage": target_record["evicted_usage"],
                 "llm_history": ctrl._redact_value_unlocked(
                     copy.deepcopy(restored_llm), secrets_tuple
                 ),
@@ -655,6 +658,7 @@ def load_session(ctrl: AppController, session_id: str) -> tuple[int, dict]:
                     "version",
                     "flags",
                     "messages",
+                    "evicted_usage",
                     "llm_history",
                     "session_state",
                     "history_bytes",
@@ -701,6 +705,7 @@ def load_session(ctrl: AppController, session_id: str) -> tuple[int, dict]:
                 )
 
             ctrl._messages = restored_messages
+            ctrl._evicted_usage = next_record["evicted_usage"]
             ctrl._llm_history = restored_llm
             ctrl._llm_session_state = restored_ss
             ctrl._preserve_history_on_start = bool(
