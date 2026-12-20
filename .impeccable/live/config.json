@@ -1,0 +1,6 @@
+{
+  "files": ["web/index.html", "web/assessment.html"],
+  "insertBefore": "</body>",
+  "commentSyntax": "html",
+  "cspChecked": true
+}

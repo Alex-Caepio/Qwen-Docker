@@ -9,7 +9,7 @@ import {
   registerSessionCallbacks,
   renderSessionsModal,
 } from "./sessions.js";
-import { normalizeSessionsList, store, updateActiveSessionId } from "./state.js";
+import { normalizeSessionsList, resetChatLocalState, store, updateActiveSessionId } from "./state.js";
 import { apiGet, apiPost } from "./transport.js";
 import { openConfirmDialog, showToast } from "./utils.js";
 import { renderComposer, renderFlags, renderSessionAndBudget } from "./views.js";
@@ -151,17 +151,14 @@ export async function handleLoadSession(sessionId) {
     return false;
   }
 
+  const fromUnsavedChat = !store.state.session.active_session_id;
   store.inFlight.sessionLoad = true;
   if (els.sessionsModal && !els.sessionsModal.hidden) {
     renderSessionsModal();
   }
   try {
     const data = await apiPost("/api/sessions/load", { id });
-    store.sessionsRenamingId = "";
-    store.sessionsOrganizingId = "";
-    store.messagesVisibleLimit = 100;
-    store.toolOpenState.clear();
-    store.thinkingOpenState.clear();
+    if (fromUnsavedChat) resetChatLocalState();
     closeModal(els.sessionsModal);
     closeMobileSidebar({ restoreFocus: false });
     renderFlags();

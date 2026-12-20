@@ -53,35 +53,39 @@
 
         <button type="button" id="sse-indicator" class="sse-pill sse-connecting" title="Установка SSE-соединения с сервером — нажмите для повторной попытки" aria-label="Статус подключения: Подключение...">
           <span class="sse-dot" aria-hidden="true"></span>
+          <svg class="connection-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 9a13 13 0 0 1 18 0M6.5 12.5a8 8 0 0 1 11 0M10 16a3 3 0 0 1 4 0M12 19h.01"/>
+          </svg>
           <span class="sse-text">Подключение...</span>
         </button>
 
         <button type="button" id="toggle-browser-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-controls="browser-pane" aria-label="Показать или скрыть встроенный браузер" title="Встроенный браузер">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6.5" cy="6.5" r="1" fill="currentColor"/><circle cx="9.5" cy="6.5" r="1" fill="currentColor"/></svg>
-          <span class="btn-label-hide-xs">Браузер</span>
+          <span>Браузер</span>
           <span id="browser-badge" class="browser-dot" hidden></span>
         </button>
 
         <a id="open-assessment" class="btn btn-secondary btn-sm" href="/assessment" aria-label="Защитный аудит" title="Защитный аудит">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H5v16h14V5h-3M8 3h8v4H8zM8 14l2 2 5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="btn-label-hide-xs">Аудит</span>
+          <span>Аудит</span>
         </a>
 
         <button type="button" id="open-sessions-btn" class="btn btn-secondary btn-sm" aria-label="Открыть историю сессий" title="Открыть историю сохранённых сессий">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="btn-label-hide-xs">История</span>
+          <span>История</span>
           <span id="sessions-badge" class="count-badge" hidden>0</span>
         </button>
 
         <button type="button" id="open-logs-btn" class="btn btn-secondary btn-sm" aria-label="Открыть журнал событий и сборки" title="Открыть журнал контейнеров и сборки">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9l3 3-3 3M13 15h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="btn-label-hide-xs">Логи</span>
+          <span>Логи</span>
           <span id="logs-badge" class="count-badge" hidden>0</span>
         </button>
 
         <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Переключить тему" title="Переключить тему (Тёмная / Светлая)">
           <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
           <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 14.5A8.5 8.5 0 019.5 3.8a8.5 8.5 0 1010.7 10.7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          <span class="theme-label">Тема</span>
         </button>
       </div>
     </header>
@@ -117,9 +121,11 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/></svg>
               <span>Остановить</span>
             </button>
-            <button type="button" id="chat-new-btn" class="btn btn-secondary btn-sm btn-full" disabled>
+          </div>
+          <div class="chat-actions">
+            <button type="button" id="chat-new-btn" class="btn btn-secondary btn-sm" disabled title="Новый чат (/new)">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
-              <span>Новый чат (/new)</span>
+              <span>Новый чат</span>
             </button>
             <button type="button" id="session-save-btn" class="btn btn-secondary btn-sm" disabled title="Сохранить текущую сессию в историю">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M17 21v-8H7v8M7 3v5h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
@@ -132,11 +138,10 @@
           </div>
 
           <div id="session-save-status" class="save-status" role="status" hidden></div>
-          <div id="session-last-error" class="inline-alert inline-alert-red" hidden></div>
 
           <div class="budget-box">
             <div class="budget-head">
-              <span class="budget-label">Бюджет контекста</span>
+              <span class="budget-label">Контекст</span>
               <span id="context-budget-pct" class="mono budget-pct">0%</span>
             </div>
             <div id="context-budget-bar" class="budget-track" role="progressbar" aria-label="Использование бюджета контекста" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -144,10 +149,18 @@
             </div>
             <div id="context-budget-text" class="budget-meta mono">0 / 768 000 байт</div>
           </div>
+          <nav class="sidebar-shortcuts" aria-label="Быстрый доступ">
+            <button type="button" class="btn btn-ghost btn-sm" aria-keyshortcuts="Control+k Meta+k" id="open-commands">Команды · Ctrl+K</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="open-model-settings" aria-controls="llm-setup-details">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>
+              </svg>
+              Настройки
+            </button>
+          </nav>
         </section>
 
         <div class="sidebar-scroll">
-          <button type="button" class="btn btn-secondary btn-sm" aria-keyshortcuts="Control+k Meta+k" id="open-commands">Команды · Ctrl+K</button>
           <details id="chat-data" class="panel chat-data">
             <summary class="panel-title">Расходы и данные</summary>
             <div class="chat-data-content">
@@ -285,7 +298,7 @@
                 <span class="panel-chevron" aria-hidden="true">
                   <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </span>
-                <h2 id="sec-llm-title" class="panel-title">Провайдер и модель (LLM)</h2>
+                <span id="sec-llm-title" class="panel-title">Провайдер и модель</span>
               </span>
               <span id="llm-setup-summary" class="panel-summary-meta">AI/ML API • Ключ: не задан</span>
             </summary>
@@ -334,18 +347,20 @@
 
               <div id="llm-base-url-group" class="flag-select-row">
                 <div class="flag-select-head">
-                  <label for="flag-base-url" class="flag-label">Base URL</label>
+                  <label for="flag-base-url" class="flag-label">Адрес API (Base URL)</label>
                   <span class="flag-desc">необязательно</span>
                 </div>
                 <input
                   type="url"
                   id="flag-base-url"
+                  aria-describedby="llm-base-url-hint llm-base-url-error"
                   class="text-input mono"
                   autocomplete="off"
                   spellcheck="false"
                   placeholder="https://api.aimlapi.com/v1"
                 />
-                <span class="flag-desc">Оставьте пустым для URL по умолчанию</span>
+                <span id="llm-base-url-hint" class="flag-desc">Оставьте пустым, чтобы использовать адрес провайдера.</span>
+                <span id="llm-base-url-error" class="inline-alert inline-alert-amber" role="alert" hidden></span>
               </div>
 
               <div id="llm-key-section" class="llm-key-section">
@@ -389,7 +404,7 @@
                 <span class="panel-chevron" aria-hidden="true">
                   <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </span>
-                <h2 id="sec-flags-title" class="panel-title">Параметры запуска</h2>
+                <span id="sec-flags-title" class="panel-title">Параметры запуска</span>
               </span>
               <span id="flags-dirty-badge" class="badge badge-amber" title="Перезапустите сессию, чтобы применить" hidden>Перезапустите сессию</span>
             </summary>
@@ -501,7 +516,7 @@
                 <span class="panel-chevron" aria-hidden="true">
                   <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </span>
-                <h2 id="sec-tools-title" class="panel-title">Инструменты MCP</h2>
+                <span id="sec-tools-title" class="panel-title">Инструменты MCP</span>
               </span>
               <span id="tools-total-badge" class="count-badge">0</span>
             </summary>
@@ -1019,7 +1034,7 @@
         <label><span id="font-label">Шрифт чата</span>
           <select id="chat-size" class="text-input">
             <option value="14">14 px</option>
-            <option value="16">16 px</option>
+            <option value="16" selected>16 px</option>
             <option value="18">18 px</option>
           </select>
         </label>

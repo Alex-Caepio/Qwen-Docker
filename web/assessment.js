@@ -238,6 +238,11 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   let reportRevision = 0;
   let assessmentBusy = false;
   let retestFindingId = "";
+  // Remember which forms the user edited, without copying their contents.
+  const editedForms = new Set();
+  for (const name of ["active", "access", "api"]) {
+    el(`${name}-form`)?.addEventListener("input", () => editedForms.add(name));
+  }
 
   // In-memory only credential role profiles (never stored in sessionStorage/localStorage).
   const roleProfiles = new Map([
@@ -249,8 +254,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   function setBusyState(busy, submitButton = null) {
     assessmentBusy = Boolean(busy);
+    if (el("busy-note")) el("busy-note").hidden = !assessmentBusy;
     if (submitButton) submitButton.disabled = assessmentBusy;
-    for (const formName of ["active-form", "access-form", "api-form", "replay-form"]) {
+    for (const formName of ["active-form", "access-form", "api-form", "replay-form", "check-form", "finding-form"]) {
       const btn = el(formName)?.querySelector('button[type="submit"]');
       if (btn) btn.disabled = assessmentBusy;
     }
@@ -258,6 +264,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     const startQueueBtn = el("active-start-queue");
     if (startQueueBtn) startQueueBtn.disabled = assessmentBusy;
     const hasAsset = report.assets.some((item) => item.id === assetId);
+    if (el("import")) el("import").disabled = assessmentBusy || !hasAsset;
+    if (el("import-chat")) el("import-chat").disabled = assessmentBusy;
+    if (el("replay-add-finding")) el("replay-add-finding").disabled = assessmentBusy || !latestReplayResponse;
     if (el("scan-submit")) el("scan-submit").disabled = assessmentBusy || !hasAsset;
     const assetSelectEl = el("asset");
     if (assetSelectEl) assetSelectEl.disabled = assessmentBusy || !hasAsset;
@@ -271,7 +280,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     if (resetDraftBtn) resetDraftBtn.disabled = assessmentBusy || !hasReportData(report);
     const findingsList = el("findings");
     if (findingsList) {
-      for (const btn of findingsList.querySelectorAll(".assessment-retest-btn")) {
+      for (const btn of findingsList.querySelectorAll("button, select")) {
         btn.disabled = assessmentBusy;
       }
     }
@@ -434,6 +443,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   function selectAsset(next, { resetInputs = true } = {}) {
     assetId = next;
+    // Background selection must leave the entire editor alone, including files and focus.
+    if (!resetInputs) return;
+    editedForms.clear();
     filters.severity = "all";
     filters.owasp = "all";
     filters.source = "all";
@@ -449,32 +461,30 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     artifactFile.value = "";
     const selected = report.assets.find(({ id }) => id === next);
     const defaultUrl = /^https?:\/\//i.test(selected?.name || "") ? selected.name : "";
-    if (resetInputs) {
-      el("active-url").value = defaultUrl;
-      el("active-parameter").value = "";
-      el("active-raw").value = "";
-      el("active-body").value = "";
-      if (el("active-url")) el("active-url").required = true;
-      el("active-method").value = "GET:query";
-      updateActiveMethodState();
-      el("access-url").value = defaultUrl;
-      if (el("access-url")) el("access-url").required = true;
-      if (el("access-method")) el("access-method").value = "GET";
-      if (el("access-other-url")) el("access-other-url").value = "";
-      if (el("access-body")) el("access-body").value = "";
-      if (el("access-raw")) el("access-raw").value = "";
-      if (el("access-include-unauth")) el("access-include-unauth").checked = false;
-      if (el("api-url")) el("api-url").value = defaultUrl;
-      if (el("api-url")) el("api-url").required = true;
-      if (el("api-method")) el("api-method").value = "GET";
-      if (el("api-headers")) el("api-headers").value = "";
-      if (el("api-raw")) el("api-raw").value = "";
-      if (el("api-json-body")) el("api-json-body").value = "";
-      if (el("api-field")) el("api-field").value = "";
-      if (el("api-readback-url")) el("api-readback-url").value = "";
-      clearFormCredentials();
-      updateApiHints();
-    }
+    el("active-url").value = defaultUrl;
+    el("active-parameter").value = "";
+    el("active-raw").value = "";
+    el("active-body").value = "";
+    if (el("active-url")) el("active-url").required = true;
+    el("active-method").value = "GET:query";
+    updateActiveMethodState();
+    el("access-url").value = defaultUrl;
+    if (el("access-url")) el("access-url").required = true;
+    if (el("access-method")) el("access-method").value = "GET";
+    if (el("access-other-url")) el("access-other-url").value = "";
+    if (el("access-body")) el("access-body").value = "";
+    if (el("access-raw")) el("access-raw").value = "";
+    if (el("access-include-unauth")) el("access-include-unauth").checked = false;
+    if (el("api-url")) el("api-url").value = defaultUrl;
+    if (el("api-url")) el("api-url").required = true;
+    if (el("api-method")) el("api-method").value = "GET";
+    if (el("api-headers")) el("api-headers").value = "";
+    if (el("api-raw")) el("api-raw").value = "";
+    if (el("api-json-body")) el("api-json-body").value = "";
+    if (el("api-field")) el("api-field").value = "";
+    if (el("api-readback-url")) el("api-readback-url").value = "";
+    clearFormCredentials();
+    updateApiHints();
     el("finding-form").reset();
     el("manual").open = false;
     el("active-results").replaceChildren();
@@ -485,9 +495,34 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     }
   }
 
-  function handleRetestFinding(finding, formName) {
+  function confirmDraftReplacement() {
+    return openConfirmDialog({
+      title: "Заменить заполненную форму?",
+      message: "Несохранённые данные формы будут удалены.",
+      cancelLabel: "Оставить черновик",
+      confirmLabel: "Заменить",
+      danger: true,
+    });
+  }
+
+  function hasReportDraft() {
+    const severity = el("finding-severity")?.value;
+    return Boolean(editedForms.size || artifact.value || artifactFile.files?.length ||
+      (severity && severity !== "medium") ||
+      ["title", "evidence", "recommendation", "cwe", "owasp"].some(
+        (key) => el(`finding-${key}`)?.value
+      ));
+  }
+
+  async function handleRetestFinding(finding, formName) {
+    if (assessmentBusy) return;
     const formEl = el(`${formName}-form`);
     const urlEl = el(`${formName}-url`);
+    const hasInput = editedForms.has(formName) || ["raw", "body", "json-body", "headers", "readback-url"].some(
+      (field) => el(`${formName}-${field}`)?.value
+    );
+    if (hasInput && !(await confirmDraftReplacement())) return;
+    if (assessmentBusy || finding.assetId !== assetId || !report.findings.includes(finding)) return;
     const prep = prepareRetestForm({
       finding,
       urlEl,
@@ -513,6 +548,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       urlEl?.focus?.();
       return;
     }
+    editedForms.delete(formName);
     if (formName === "api") updateApiHints();
     if (typeof formEl.checkValidity === "function" && !formEl.checkValidity()) {
       formEl.reportValidity?.();
@@ -531,13 +567,14 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   }
 
   async function handleDeleteFinding(finding, rowIndex, deleteBtn) {
+    if (assessmentBusy) return;
     const deleteOk = await openConfirmDialog({
       title: "Удалить находку?",
       message: `Удалить находку «${finding.title}»?`,
       confirmLabel: "Удалить",
       danger: true,
     });
-    if (!deleteOk) return;
+    if (!deleteOk || assessmentBusy || finding.assetId !== assetId || !report.findings.includes(finding)) return;
     const findingsListEl = el("findings");
     const hadFocusInFindings =
       typeof document !== "undefined" &&
@@ -577,6 +614,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       assessmentBusy,
       callbacks: {
         onStatusChange: (finding, nextStatus) => {
+          if (assessmentBusy) return;
           finding.status = nextStatus;
           finding.updatedAt = new Date().toISOString();
           save();
@@ -742,7 +780,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
           report = hydrated.report;
           assetId = hydrated.assetId;
           hasUnexportedChanges = hasReportData(report);
-          selectAsset(assetId);
+          selectAsset(assetId, { resetInputs: false });
           message("report");
           render();
         }
@@ -931,8 +969,9 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   updateApiHints();
   render();
 
-  el("asset-form").addEventListener("submit", (event) => {
+  el("asset-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const form = event.currentTarget;
     const name = el("asset-name").value.trim();
     const scope = el("asset-scope").value.trim();
     if (!name) return message("scope", "Укажите название актива.", true);
@@ -942,21 +981,23 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     if (report.assets.length >= MAX_ASSETS) {
       return message("scope", `Отчёт вмещает до ${MAX_ASSETS} активов.`, true);
     }
+    if (hasReportDraft() && !(await confirmDraftReplacement())) return;
     const id = crypto.randomUUID();
     report.assets.push({ id, name, scope });
     selectAsset(id);
-    event.currentTarget.reset();
+    form.reset();
     message("scope", "Актив добавлен и выбран.");
     save();
     render();
   });
 
-  assetSelect.addEventListener("change", () => {
-    if (assessmentBusy) {
-      assetSelect.value = assetId;
-      return;
-    }
-    selectAsset(assetSelect.value);
+  assetSelect.addEventListener("change", async () => {
+    const next = assetSelect.value;
+    assetSelect.value = assetId;
+    if (assessmentBusy || next === assetId) return;
+    if (hasReportDraft() && !(await confirmDraftReplacement())) return;
+    if (assessmentBusy || !report.assets.some((item) => item.id === next)) return;
+    selectAsset(next);
     message("scope");
     // Persist the active asset selection without advancing reportRevision so mid-read open-report is unaffected.
     persistSelection();
@@ -974,7 +1015,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       maxlength: 160,
       confirmLabel: "Сохранить",
     });
-    if (raw === null) return;
+    if (raw === null || assessmentBusy || asset.id !== assetId) return;
     const nextName = raw.trim();
     if (!nextName) return message("scope", "Укажите название актива.", true);
     if (nextName.length > 160) return message("scope", "Название актива не должно превышать 160 символов.", true);
@@ -1005,7 +1046,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       confirmLabel: "Удалить актив",
       danger: true,
     });
-    if (!deleteAssetOk) return;
+    if (!deleteAssetOk || assessmentBusy || asset.id !== assetId) return;
     report.assets = report.assets.filter((item) => item.id !== asset.id);
     report.findings = report.findings.filter((item) => item.assetId !== asset.id);
     report.checks = report.checks.filter((item) => item.assetId !== asset.id);
@@ -1068,7 +1109,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
       confirmLabel: "Удалить",
       danger: true,
     });
-    if (!bulkDeleteOk) return;
+    if (!bulkDeleteOk || assessmentBusy || targets[0].assetId !== assetId) return;
     const targetIds = new Set(targets.map((item) => item.id));
     report.findings = report.findings.filter((item) => !targetIds.has(item.id));
     save();
@@ -1248,7 +1289,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
   const syncReplayControls = () => {
     const hasResp = Boolean(latestReplayResponse && typeof latestReplayResponse === "object");
     if (el("replay-save-baseline")) el("replay-save-baseline").disabled = !hasResp;
-    if (el("replay-add-finding")) el("replay-add-finding").disabled = !hasResp;
+    if (el("replay-add-finding")) el("replay-add-finding").disabled = assessmentBusy || !hasResp;
     const statusBadge = el("replay-baseline-status");
     if (statusBadge) {
       if (replayBaseline) {
@@ -1282,7 +1323,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
     message("replay", "Baseline сброшен.");
   });
   el("replay-add-finding")?.addEventListener("click", () => {
-    if (!latestReplayResponse || !latestReplayRequest) return;
+    if (assessmentBusy || !latestReplayResponse || !latestReplayRequest) return;
     let targetAssetId = assetId;
     const cleanUrl = sanitizeNonSecretUrl(latestReplayRequest.url || "") || "target";
     if (!targetAssetId) {
@@ -1567,7 +1608,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   el("check-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!assetId) return;
+    if (assessmentBusy || !assetId) return;
     const kind = kindSelect.value;
     try {
       if (utf8ByteLength(artifact.value) > MAX_ARTIFACT_BYTES) {
@@ -1588,7 +1629,7 @@ export function initAssessmentPage({ initAuth = true, enableLiveSync = initAuth 
 
   el("finding-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!assetId) return;
+    if (assessmentBusy || !assetId) return;
     const title = el("finding-title").value.trim();
     const evidence = el("finding-evidence").value.trim();
     if (!title || !evidence) return message("manual", "Укажите название и доказательство.", true);

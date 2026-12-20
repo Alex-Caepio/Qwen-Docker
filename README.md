@@ -51,6 +51,18 @@ qwen-ui
 
 **Команды** (`Ctrl+K` или `Cmd+K`) позволяют изменить размер текста, переключить язык самого меню между русским и английским, открыть историю и посмотреть расходы. «Изменить копию» сохраняет отдельный текстовый диалог до выбранного сообщения включительно. «Сравнить ответы» показывает два уже полученных ответа рядом. Обе команды работают с обычной текстовой частью диалога до первого вызова инструмента и не отправляют запросов к модели. Копии не увеличивают счётчик расходов.
 
+### Работа с чатом
+
+- В боковой панели нажмите **Настройки**, чтобы сразу перейти к выбору провайдера и модели. На телефоне сначала откройте меню слева вверху. Закрыть его можно кнопкой × или клавишей `Escape`.
+- По умолчанию текст переписки отображается размером 16 пикселей. В меню **Команды → Шрифт чата** можно выбрать 14, 16 или 18 пикселей. Если вы уже выбрали размер, он останется прежним.
+- **Черновик.** При первом сохранении беседы, обновлении текущего чата или неудачной загрузке другого диалога текст и выбранные файлы остаются в поле ввода. При переходе в другой чат вложения снимаются, а текст может остаться. Проверьте его перед отправкой. Черновики не записываются в историю.
+- **Клавиатура.** `Enter` отправляет сообщение, `Shift+Enter` добавляет строку. Во время выбора символа через IME клавиша `Enter` подтверждает выбор. При обновлении истории фокус остаётся на выбранном теге или папке, пока кнопка доступна.
+- **Восстановление связи.** Если после перезапуска Web UI чат перестал обновляться, нажмите индикатор подключения в верхней панели, даже если на нём написано «Подключено». Чат заново загрузит текущее состояние. При необходимости повторите вход.
+- **Неполный ответ.** Если чат получил сведения об обрыве ответа или достижении лимита, под текстом появится пояснение. Кнопка **«Продолжить»** отправляет отдельное сообщение «продолжай». После ручной остановки и для ответов на сообщения с вложениями этой кнопки нет.
+- **Подтверждения.** Перед перезапуском во время ответа и сбросом ключа, который может быть сохранён на устройстве, интерфейс просит подтверждение. Фокус сразу переходит на **«Отмена»**. Отмена возвращает вас к кнопке, открывшей диалог.
+
+На странице отчёта индикатор показывает состояние синхронизации. При потере связи нажмите **Переподключиться**. Фоновое обновление сохраняет ввод, а перед заменой заполненного черновика интерфейс попросит подтверждение.
+
 ### Изображения и документы
 
 Нажмите на скрепку, перетащите файлы в поле ввода или вставьте их через `Ctrl+V` / `Cmd+V`. Вставка файлов зависит от того, передаёт ли их браузер из буфера обмена. До отправки можно проверить миниатюры и имена файлов и убрать лишние кнопкой ×. Если оставить вопрос пустым, модель получит просьбу кратко описать вложения.
@@ -254,11 +266,15 @@ pytest -W error::pytest.PytestUnhandledThreadExceptionWarning -v
 
 ```bash
 python3 -m pytest -q tests/test_chat_*.py
-node --test tests/test_chat_data.mjs tests/test_web_history.mjs
+node --test tests/test_chat_data.mjs tests/test_web_history.mjs tests/test_chat_stream.mjs
 ```
+
+Для сквозной проверки чата выполните `npm run test:chat-browser` из корня проекта. Нужны Python с зависимостями для тестов, Playwright из `npm ci` и Chromium. Путь к нестандартной установке браузера можно задать переменной `CHROMIUM_BIN`.
+
+Тест открывает чат и отчёт в Chromium, отправляет сообщение локальному серверу, проверяет потоковый ответ, вручную переподключается и перезапускает сервер на том же порту. После повторного входа он проверяет текст из SQLite, получение нового события и оба черновика. Для этого используется временная база. Ответы модели задаёт тест, Docker и внешний провайдер не нужны.
 
 Примечания:
 - Локально при необходимости можно добавлять `-p no:cacheprovider` к `pytest`, чтобы не создавать `.pytest_cache`.
-- Набор тестов разделён по подсистемам в `tests/*.py` (`tests/test_core_agent.py`, `tests/test_loop_guard.py`, `tests/test_long_run_resilience.py`, `tests/test_shell.py`, `tests/test_qwen_common.py`, `tests/test_ui_server.py`, `tests/test_ui_chat_legacy.py`, `tests/test_session_history_rpc.py`, `tests/test_session_history_server.py`, `tests/test_chat_attachments.py`, `tests/test_chat_export_and_bus.py`, `tests/test_chat_key_store.py`, `tests/test_chat_storage.py`, `tests/test_chat_usage.py`, `tests/test_active_assessment.py`, `tests/test_api_book_assessment.py`, `tests/test_assessment_bounds_and_public.py`, `tests/test_assessment_chat.py`, `tests/test_assessment_e2e.py`, `tests/test_assessment_preserved.py`, `tests/test_replay_and_scanner_ingest.py`, `tests/test_frontend_contract.py`, `tests/test_browser_proxy_and_takeover.py`, `tests/test_browser_container.py`, `tests/test_browser_e2e_cdp.py`, `tests/test_infra_security.py`) и `tests/test_*.mjs` (`tests/test_web_unit.mjs`, `tests/test_chat_data.mjs`, `tests/test_chat_attachments.mjs`, `tests/test_web_history.mjs`). При наличии `node >= 20` в `PATH` `tests/test_frontend_contract.py` автоматически выполняет `node --check` и `node --test tests/test_*.mjs` (без `node` вне CI эти проверки пропускаются через `pytest.skip`). `tests/test_browser_e2e_cdp.py` проверяет живой Chromium CDP при наличии совместимого браузера (иначе пропускается с указанием причины в `pytest -rs`).
+- Набор тестов разделён по подсистемам в `tests/*.py` (`tests/test_core_agent.py`, `tests/test_loop_guard.py`, `tests/test_long_run_resilience.py`, `tests/test_shell.py`, `tests/test_qwen_common.py`, `tests/test_ui_server.py`, `tests/test_ui_chat_legacy.py`, `tests/test_session_history_rpc.py`, `tests/test_session_history_server.py`, `tests/test_chat_attachments.py`, `tests/test_chat_export_and_bus.py`, `tests/test_chat_key_store.py`, `tests/test_chat_storage.py`, `tests/test_chat_usage.py`, `tests/test_active_assessment.py`, `tests/test_api_book_assessment.py`, `tests/test_assessment_bounds_and_public.py`, `tests/test_assessment_chat.py`, `tests/test_assessment_e2e.py`, `tests/test_assessment_preserved.py`, `tests/test_replay_and_scanner_ingest.py`, `tests/test_frontend_contract.py`, `tests/test_browser_proxy_and_takeover.py`, `tests/test_browser_container.py`, `tests/test_browser_e2e_cdp.py`, `tests/test_infra_security.py`) и `tests/test_*.mjs` (`tests/test_web_unit.mjs`, `tests/test_chat_data.mjs`, `tests/test_chat_attachments.mjs`, `tests/test_web_history.mjs`, `tests/test_chat_stream.mjs`). При наличии `node >= 20` в `PATH` `tests/test_frontend_contract.py` автоматически выполняет `node --check` и `node --test tests/test_*.mjs` (без `node` вне CI эти проверки пропускаются через `pytest.skip`). `tests/test_browser_e2e_cdp.py` проверяет живой Chromium CDP при наличии совместимого браузера (иначе пропускается с указанием причины в `pytest -rs`).
 - `requirements-shell.txt` содержит общие зафиксированные Python-зависимости (включая `mcp==1.30.0` и `httpx==0.29.0`), а `requirements.txt` расширяет его пакетами `nodejs-wheel` / `nodejs-wheel-binaries` для образа `client`.
 

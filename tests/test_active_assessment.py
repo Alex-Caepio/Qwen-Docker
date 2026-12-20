@@ -47,7 +47,8 @@ def fake_http(monkeypatch):
 
     class FakeOpener:
         def open(self, request, timeout):
-            assert timeout == 10.0
+            # Subtracting monotonic timestamps can introduce floating-point roundoff.
+            assert timeout == pytest.approx(10.0, abs=1e-9)
             calls.append(request)
             parsed = urlsplit(request.full_url)
             value = parse_qs(parsed.query, keep_blank_values=True).get("q", [""])[0]
@@ -1913,7 +1914,7 @@ def test_p1_fetch_10s_deadline_converts_5s_timeout_to_assessment_timed_out(monke
 
     class TimeoutClient:
         def open(self, request, timeout):
-            assert timeout == 10.0
+            assert timeout == pytest.approx(10.0, abs=1e-9)
             open_calls.append(request)
             raise URLError(TimeoutError("10s socket connect/read timed out"))
 
@@ -2555,7 +2556,7 @@ def test_wave3_bola_empty_204_and_200_never_emit_medium_findings(monkeypatch):
 
     class _Client:
         def open(self, request, timeout):
-            assert timeout == 10.0
+            assert timeout == pytest.approx(10.0, abs=1e-9)
             auth = request.headers.get("Authorization", "")
             k = case["kind"]
             if k == "empty_204":

@@ -56,9 +56,26 @@ export function createAssessmentSyncController({
   let pollInFlight = false;
   let lastPollStateSeq = 0;
   let lastPollAt = 0;
+  const connection = el("connection");
+  const reconnect = el("reconnect");
+  const statusText = {
+    connecting: "Подключение…",
+    connected: "Синхронизация включена",
+    fallback: "Периодическое обновление",
+    disconnected: "Нет связи с сервером",
+  };
+  function showConnectionStatus(status) {
+    if (!connection || !enableLiveSync || sseUnloading || authBannerVisible) return;
+    connection.hidden = false;
+    if (connection.dataset.status === status) return;
+    connection.dataset.status = status;
+    el("connection-status").textContent = statusText[status];
+    reconnect.hidden = status !== "fallback" && status !== "disconnected";
+  }
 
   const showAuthBanner = (detail = "") => {
     authBannerVisible = true;
+    if (connection) connection.hidden = true;
     const banner = el("auth-banner");
     if (banner) banner.hidden = false;
     const detailEl = el("auth-detail");
@@ -174,7 +191,7 @@ export function createAssessmentSyncController({
       ...(normalized.spec_summary ? { spec_summary: normalized.spec_summary } : {}),
     });
     if (!assetId || (createdAsset && !report.assets.some((item) => item.id === assetId))) {
-      selectAsset(targetAsset.id);
+      selectAsset(targetAsset.id, { resetInputs: false });
     }
     save();
     render();
@@ -207,7 +224,7 @@ export function createAssessmentSyncController({
     return undefined;
   };
   const importChatAssessments = async () => {
-    if (sseUnloading || importChatInFlight) return 0;
+    if (sseUnloading || importChatInFlight || isBusy()) return 0;
     const btn = el("import-chat");
     importChatInFlight = true;
     if (btn) btn.disabled = true;
@@ -219,6 +236,10 @@ export function createAssessmentSyncController({
         headers: buildAuthorizedHeaders({}, { includeCsrf: false }),
       });
       if (sseUnloading) return 0;
+      if (isBusy()) {
+        message("sync", "Импорт отложен. Повторите его после завершения текущей операции.", true);
+        return 0;
+      }
       captureCsrfToken(stateData);
       const msgs = Array.isArray(stateData?.messages) ? stateData.messages : [];
       const callArgsById = new Map();
@@ -273,7 +294,7 @@ export function createAssessmentSyncController({
       return 0;
     } finally {
       importChatInFlight = false;
-      if (btn) btn.disabled = false;
+      if (btn) btn.disabled = isBusy();
     }
   };
 
@@ -420,7 +441,14 @@ export function createAssessmentSyncController({
     isCookieless: isCookielessMode,
     buildSseHeaders: () =>
       buildApiHeaders({ Accept: "text/event-stream", "Cache-Control": "no-cache" }, { includeAuth: true, includeCsrf: false }),
-    pollOnce: pollAssessmentOnce,
+    pollOnce: async () => {
+      const ok = await pollAssessmentOnce();
+      if (sseClient.isPolling() && !sseClient.isConnected()) {
+        showConnectionStatus(ok ? "fallback" : "disconnected");
+      }
+      return ok;
+    },
+    onStatusChange: showConnectionStatus,
     isPollInFlight: () => pollInFlight,
     shouldImmediateFallbackFetch: (checkStateNow) =>
       Boolean(checkStateNow) || Date.now() - lastPollAt >= 800,
@@ -493,6 +521,13 @@ export function createAssessmentSyncController({
   function connectAssessmentSse({ forceHeaderAuth = false } = {}) {
     sseClient.connect({ forceHeaderAuth });
   }
+
+  const reconnectNow = () => {
+    if (!enableLiveSync || sseUnloading || authBannerVisible || reconnect.hidden) return;
+    sseClient.reset();
+    connectAssessmentSse({ forceHeaderAuth: isCookielessMode() });
+  };
+  reconnect?.addEventListener("click", reconnectNow);
 
   el("reauth-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -575,6 +610,7 @@ export function createAssessmentSyncController({
   };
   const cleanup = () => {
     onPageHide();
+    reconnect?.removeEventListener("click", reconnectNow);
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);

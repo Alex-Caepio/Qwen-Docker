@@ -70,6 +70,7 @@ import {
   closeMobileSidebar,
   getOpenNativeDialog,
   getTopOpenModal,
+  handleOverlayFocusTrap,
   hasOpenModal,
   initSidebarResponsiveness,
   isMobileBrowserOverlayOpen,
@@ -202,6 +203,10 @@ function installAssessmentDom(env) {
     ["assessment-reset-draft", "button"],
     ["assessment-report-message", "p"],
     ["assessment-sync-message", "p"],
+    ["assessment-connection", "div", { hidden: true }],
+    ["assessment-connection-status", "span", {}, "assessment-connection"],
+    ["assessment-reconnect", "button", { hidden: true }, "assessment-connection"],
+    ["assessment-busy-note", "p", { hidden: true }],
     ["assessment-progress-wrap", "div", { hidden: true }],
     ["assessment-progress-text", "span", {}, "assessment-progress-wrap"],
     ["assessment-progress-bar", "progress", { value: 0, max: 1 }, "assessment-progress-wrap"],
@@ -281,6 +286,7 @@ function installAssessmentDom(env) {
     ["assessment-format", "p", {}, "assessment-check-fields"],
     ["assessment-artifact", "textarea", {}, "assessment-check-fields"],
     ["assessment-artifact-file", "input", { type: "file" }, "assessment-check-fields"],
+    ["assessment-check-submit", "button", { type: "submit" }, "assessment-check-fields"],
     ["assessment-check-message", "p"],
     ["assessment-active-form", "form"],
     ["assessment-active-fields", "fieldset", {}, "assessment-active-form"],
@@ -360,6 +366,7 @@ function installAssessmentDom(env) {
     ["assessment-finding-cwe", "input", { type: "text" }, "assessment-finding-form"],
     ["assessment-finding-evidence", "textarea", {}, "assessment-finding-form"],
     ["assessment-finding-recommendation", "textarea", {}, "assessment-finding-form"],
+    ["assessment-finding-submit", "button", { type: "submit" }, "assessment-finding-form"],
     ["assessment-manual-message", "p"],
     ["assessment-severity-bar", "div"],
     ["assessment-severity-summary", "div"],
@@ -2775,6 +2782,16 @@ describe("views.js", () => {
     store.mobileErrorDismissedKey = "LLM connection dropped";
     renderEmptyErrorBanner();
     assert.equal(els.emptyErrorBanner.hidden, true);
+    renderSessionAndBudget();
+    assert.equal(els.emptyErrorBanner.hidden, true);
+    store.state.session.last_error = "New error";
+    renderSessionAndBudget();
+    assert.equal(els.emptyErrorText.textContent, "New error");
+    assert.equal(els.emptyErrorBanner.hidden, false);
+    store.state.session.last_error = "";
+    renderSessionAndBudget();
+    assert.equal(els.emptyErrorText.textContent, "");
+    assert.equal(els.emptyErrorBanner.hidden, true);
   });
 });
 
@@ -2861,6 +2878,110 @@ describe("actions.js", () => {
     await flushMicrotasks();
     assert.equal(approvedCalls.length, 1);
     assert.deepEqual(approvedCalls[0].body, { id: "apr-1", allow: true });
+  });
+
+  it("leaves Enter to the IME and preserves composer shortcuts after composition", async () => {
+    captureCsrfToken({ csrf_token: "unit" });
+    store.state.session.status = "running";
+    store.state.session.phase = "idle";
+    store.state.health.llm.key_sources = { aimlapi: "session" };
+    const sent = [];
+    globalThis.fetch = async (path, opts) => {
+      sent.push([path, JSON.parse(opts.body).text]);
+      return Response.json({ ok: true });
+    };
+    bindEvents();
+    const enter = (keys) => els.composerInput.dispatchEvent({ type: "keydown", key: "Enter", ...keys });
+    for (const modifier of [{}, { ctrlKey: true }, { metaKey: true }]) {
+      els.composerInput.value = "文字";
+      assert.equal(enter({ ...modifier, isComposing: true }), true);
+      assert.equal(enter({ shiftKey: true }), true);
+      await flushMicrotasks();
+      assert.equal(els.composerInput.value, "文字");
+      assert.equal(sent.length, 0);
+      assert.equal(enter(modifier), false);
+      await flushMicrotasks();
+      assert.deepEqual(sent.splice(0), [["/api/chat/prompt", "文字"]]);
+      assert.equal(els.composerInput.value, "");
+    }
+  });
+
+  it("rejects malformed Base URL before each settings action and clears the error after editing", async () => {
+    captureCsrfToken({ csrf_token: "unit" });
+    const error = domEnv.registerEl("llm-base-url-error", "span", els.llmSetupDetails, { hidden: true });
+    const calls = [];
+    globalThis.fetch = async (path) => {
+      calls.push(path);
+      return Response.json({ ok: true, models: [] });
+    };
+    bindEvents();
+    domEnv.win.confirm = () => true;
+    const edit = (value) => {
+      els.flagBaseUrl.value = value;
+      els.flagBaseUrl.dispatchEvent({ type: "input" });
+    };
+    for (const [action, invalid, path] of [
+      [handleSessionStart, "bad address", "/api/session/start"],
+      [handleRefreshModels, "ftp://example.invalid", "/api/llm/models"],
+      [handleLlmKeySave, "https://example.invalid:99999", "/api/llm/key"],
+    ]) {
+      els.llmSetupDetails.open = false;
+      els.llmApiKeyInput.value = "example";
+      edit(invalid);
+      await action();
+      assert.equal(calls.length, 0);
+      assert.equal(els.llmSetupDetails.open, true);
+      assert.equal(domEnv.doc.activeElement, els.flagBaseUrl);
+      assert.equal(els.flagBaseUrl.getAttribute("aria-invalid"), "true");
+      assert.equal(error.hidden, false);
+      assert.match(error.textContent, /https/i);
+      assert.equal(els.llmApiKeyInput.value, "example");
+      for (const value of ["", "http://localhost:8000/v1"]) {
+        edit(value);
+        assert.equal(error.hidden, true);
+        assert.notEqual(els.flagBaseUrl.getAttribute("aria-invalid"), "true");
+        els.llmApiKeyInput.value = "example";
+        await action();
+        assert.equal(calls.shift()?.split("?")[0], path);
+        calls.length = 0;
+      }
+    }
+  });
+
+  it("asks once before interrupting an active reply and leaves idle restarts alone", async () => {
+    captureCsrfToken({ csrf_token: "unit" });
+    const calls = [];
+    globalThis.fetch = async (path) => {
+      calls.push(path);
+      return Response.json({ ok: true });
+    };
+    const session = store.state.session;
+    session.status = "running";
+    session.phase = "thinking";
+    els.sessionStartBtn.focus();
+    const cancel = handleSessionStart();
+    const dialog = domEnv.doc.getElementById("qwen-confirm-dialog");
+    assert.ok(dialog?.open);
+    assert.equal(domEnv.doc.activeElement.id, "qwen-dialog-cancel");
+    renderSessionAndBudget();
+    dialog.close();
+    await cancel;
+    assert.equal(domEnv.doc.activeElement?.id, els.sessionStartBtn.id);
+    assert.equal(calls.length, 0);
+    assert.equal(session.phase, "thinking");
+    const restart = handleSessionStart();
+    await handleSessionStart();
+    domEnv.doc.getElementById("qwen-dialog-confirm").click();
+    await restart;
+    assert.deepEqual(calls, ["/api/session/start"]);
+    session.phase = "idle";
+    for (const status of ["running", "stopped"]) {
+      session.status = status;
+      const start = handleSessionStart();
+      assert.equal(domEnv.doc.getElementById("qwen-confirm-dialog"), null);
+      await start;
+    }
+    assert.equal(calls.length, 3);
   });
 
   it("handleSessionStart, handleRefreshModels, and handleComposerSubmit guard base_url and session state", async () => {
@@ -3004,7 +3125,22 @@ describe("actions.js", () => {
     await handleLlmKeySave();
     assert.equal(calls[1].remember, false);
     assert.equal(els.llmKeyStatus.textContent, "Ключ: в памяти");
+    els.llmApiKeyInput.value = "draft";
+    els.llmKeyClearBtn.focus();
+    const cancel = handleLlmKeyClear();
+    assert.equal(domEnv.doc.activeElement.id, "qwen-dialog-cancel");
+    renderFlags();
+    domEnv.doc.activeElement.click();
+    await cancel;
+    assert.equal(domEnv.doc.activeElement?.id, els.llmKeyClearBtn.id);
+    assert.equal(els.llmApiKeyInput.value, "draft");
+    assert.equal(calls.length, 2);
+    const clear = handleLlmKeyClear();
     await handleLlmKeyClear();
+    domEnv.doc.getElementById("qwen-dialog-confirm").click();
+    await clear;
+    assert.equal(els.llmApiKeyInput.value, "");
+    assert.equal(calls.length, 3);
     assert.deepEqual(calls[2], { provider: "openai", api_key: "", remember: true });
     assert.equal(hasActiveLlmApiKey(), false);
   });
@@ -6147,6 +6283,70 @@ describe("assessment.js", () => {
     assert.equal(domEnv.byId.get("assessment-active-body").value, "name=alice&role=user");
   });
 
+  it("keeps local report inputs on background selection and confirms an explicit replacement", async () => {
+    const sources = [];
+    globalThis.EventSource = class extends EventSource {
+      constructor(path) {
+        super(path);
+        sources.push(this);
+      }
+    };
+    globalThis.fetch = async () => Response.json({});
+    const page = initAssessmentPage({ initAuth: false, enableLiveSync: true });
+    await page.syncReady;
+    const field = (name) => domEnv.byId.get(`assessment-${name}`);
+    const note = field("finding-title");
+    field("artifact").value = "Local draft";
+    field("artifact-file").value = "notes.txt";
+    field("manual").open = true;
+    note.value = "Unfinished note";
+    note.focus();
+    note.selectionStart = 2;
+    note.selectionEnd = 5;
+    const data = JSON.stringify({
+      source: "chat", run_id: "first", findings: [{ title: "Imported entry" }],
+    });
+    for (const listener of sources[0].listeners.get("assessment_finished")) listener({ data });
+    assert.equal(field("asset").children.length, 1);
+    assert.ok(field("asset").value);
+    assert.equal(field("artifact").value, "Local draft");
+    assert.equal(field("artifact-file").value, "notes.txt");
+    assert.equal(field("manual").open, true);
+    assert.equal(domEnv.doc.activeElement, note);
+    assert.deepEqual([note.selectionStart, note.selectionEnd], [2, 5]);
+    assert.equal(domEnv.sessionStore.getItem("qwen-ui-assessment-v1").includes("Unfinished note"), false);
+    const prevId = field("asset").value;
+    field("asset-name").value = "New document";
+    field("asset-form").requestSubmit();
+    domEnv.doc.getElementById("qwen-dialog-cancel").click();
+    await flushMicrotasks();
+    assert.equal(field("asset").value, prevId);
+    assert.equal(note.value, "Unfinished note");
+    field("asset-form").requestSubmit();
+    domEnv.doc.getElementById("qwen-dialog-confirm").click();
+    await flushMicrotasks();
+    assert.notEqual(field("asset").value, prevId);
+    assert.equal(note.value, "");
+    assert.equal(field("artifact").value, "");
+    assert.equal(field("manual").open, false);
+
+    const newId = field("asset").value;
+    field("finding-severity").value = "high";
+    field("asset").value = prevId;
+    field("asset").dispatchEvent({ type: "change" });
+    domEnv.doc.getElementById("qwen-dialog-cancel").click();
+    await flushMicrotasks();
+    assert.equal(field("asset").value, newId);
+    assert.equal(field("finding-severity").value, "high");
+    field("finding-severity").value = "medium";
+    field("active-form").dispatchEvent({ type: "input" });
+    field("asset").value = prevId;
+    field("asset").dispatchEvent({ type: "change" });
+    domEnv.doc.getElementById("qwen-dialog-cancel").click();
+    await flushMicrotasks();
+    assert.equal(field("asset").value, newId);
+  });
+
   it("P1 handles SSE heartbeat/watchdog, bfcache pageshow/visibility recovery, teardown cleanup, cancelled chat skip, start dedup, and ui remote sync banner", async () => {
     const timers = [];
     const origSetTimeout = globalThis.setTimeout;
@@ -6254,10 +6454,24 @@ describe("assessment.js", () => {
       // Fire an un-cleared heartbeat/connect watchdog timer -> triggers reconnect
       const activeTimer = timers.find((t) => !clearedIds.has(t.id) && t.delay >= 5000);
       assert.ok(activeTimer);
+      const connection = domEnv.byId.get("assessment-connection");
+      const reconnect = domEnv.byId.get("assessment-reconnect");
+      const draft = domEnv.byId.get("assessment-asset-name");
+      draft.value = "Unfinished";
+      assert.equal(connection.dataset.status, "connected");
+      assert.equal(reconnect.hidden, true);
       const prevConns = sseConnections;
       activeTimer.fn();
       await flushMicrotasks();
-      assert.ok(sseConnections >= prevConns);
+      assert.equal(connection.dataset.status, "fallback");
+      assert.equal(reconnect.hidden, false);
+      reconnect.click();
+      reconnect.click();
+      await flushMicrotasks();
+      assert.equal(sseConnections, prevConns + 1);
+      assert.equal(connection.dataset.status, "connected");
+      assert.equal(draft.value, "Unfinished");
+      assert.ok(domEnv.byId.get("assessment-sync-message").textContent);
 
       // visibilitychange & bfcache pageshow trigger recovery
       const beforeRecoveryConns = sseConnections;
@@ -6970,13 +7184,20 @@ describe("assessment.js", () => {
     assert.equal(domEnv.byId.get("assessment-open-report").disabled, false);
     assert.equal(domEnv.byId.get("assessment-reset-draft").disabled, false);
 
-    // Seed stale raw/json-body/headers/readback fields, then click Retest -> stale fields cleared before submit!
+    // Replacing a populated form requires explicit confirmation.
     domEnv.byId.get("assessment-api-raw").value = "DELETE /stale HTTP/1.1\nHost: stale.example.org";
     domEnv.byId.get("assessment-api-json-body").value = '{"stale":true}';
     domEnv.byId.get("assessment-api-headers").value = "X-Stale: 1";
     domEnv.byId.get("assessment-api-readback-url").value = "https://asset-two.example.org/stale-rb";
 
-    domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn").click();
+    const replaceButton = domEnv.byId.get("assessment-findings").querySelector(".assessment-retest-btn");
+    replaceButton.click();
+    domEnv.doc.getElementById("qwen-dialog-cancel").click();
+    await flushMicrotasks();
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(domEnv.byId.get("assessment-api-json-body").value, '{"stale":true}');
+    replaceButton.click();
+    domEnv.doc.getElementById("qwen-dialog-confirm").click();
     await flushMicrotasks();
 
     assert.equal(domEnv.byId.get("assessment-api-raw").value, "");
@@ -6987,6 +7208,27 @@ describe("assessment.js", () => {
     assert.equal(sentPayloads.at(-1).custom_headers, undefined);
     assert.equal(sentPayloads.at(-1).json_body, "");
     assert.equal(sentPayloads.at(-1).readback_url, "");
+
+    const reportKey = "qwen-ui-assessment-v1";
+    const savedBefore = domEnv.sessionStore.getItem(reportKey);
+    const byId = (id) => domEnv.byId.get(`assessment-${id}`);
+    assert.equal(byId("busy-note").hidden, false);
+    for (const id of ["import", "import-chat", "bulk-delete", "finding-submit", "check-submit"]) {
+      assert.equal(byId(id).disabled, true, id);
+    }
+    byId("finding-title").value = "Draft";
+    byId("finding-evidence").value = "Still editing";
+    byId("finding-form").requestSubmit();
+    byId("check-form").dispatchEvent({ type: "submit" });
+    byId("search-filter").dispatchEvent({ type: "search" });
+    const deleteBtn = byId("findings").querySelector(".assessment-finding-delete");
+    assert.equal(deleteBtn.disabled, true);
+    assert.equal(byId("findings").querySelector("select").disabled, true);
+    deleteBtn.dispatchEvent({ type: "click" });
+    assert.equal(domEnv.doc.getElementById("qwen-confirm-dialog"), null);
+    assert.equal(domEnv.sessionStore.getItem(reportKey), savedBefore);
+    assert.equal(byId("finding-title").value, "Draft");
+    byId("finding-form").reset();
 
     // Confirm busy guard blocks #assessment-asset change, then switch active asset via creating a new asset mid-flight
     // and ensure completing the stale asset's check does NOT clear credentials entered for the new active asset!
@@ -7013,6 +7255,9 @@ describe("assessment.js", () => {
     );
     await flushMicrotasks();
     assert.equal(domEnv.byId.get("assessment-api-authorization").value, "Bearer asset-three-secret");
+    assert.equal(byId("busy-note").hidden, true);
+    assert.equal(byId("finding-submit").disabled, false);
+    assert.equal(byId("import").disabled, false);
   });
 
   it("Wave 2 UX: raw request live extraction, Cookie hint, profile auto-save, status focus restore, OpenAPI conflict, and chat import", async () => {
@@ -7676,6 +7921,134 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
     refreshEls();
   });
 
+  it("limits the pane to the available grid width during drag, keyboard resize and window resize", async () => {
+    const { initBrowserPane, openBrowserPane } = await import("../web/modules/browser_pane.js");
+    const { win } = domEnv;
+    win.innerWidth = 1440;
+    initBrowserPane();
+    await openBrowserPane();
+    const splitter = els.browserSplitter;
+    const width = () => els.appShell.style.getPropertyValue("--browser-pane-width");
+    assert.equal(splitter.getAttribute("aria-valuenow"), "480");
+    splitter.dispatchEvent({ type: "pointerdown", pointerId: 1 });
+    splitter.dispatchEvent({ type: "pointermove", clientX: 100, pointerId: 1 });
+    splitter.dispatchEvent({ type: "pointerup", pointerId: 1 });
+    for (const [viewport, limit] of [[1440, 724], [1280, 564], [1201, 485]]) {
+      win.innerWidth = viewport;
+      win.dispatchEvent({ type: "resize" });
+      assert.equal(width(), `${limit}px`);
+      splitter.dispatchEvent({ type: "keydown", key: "ArrowLeft" });
+      assert.equal(width(), `${limit}px`);
+      assert.equal(splitter.getAttribute("aria-valuemax"), String(limit));
+      assert.equal(splitter.getAttribute("aria-valuenow"), String(limit));
+    }
+    splitter.dispatchEvent({ type: "keydown", key: "ArrowRight" });
+    assert.equal(width(), "453px");
+    splitter.dispatchEvent({ type: "keydown", key: "Home" });
+    assert.equal(width(), "");
+    assert.equal(splitter.getAttribute("aria-valuenow"), "480");
+    const grid = domEnv.doc.createElement("div");
+    grid.className = "workspace-grid";
+    grid.clientWidth = 1280;
+    els.appShell.append(grid);
+    grid.append(els.browserPane);
+    win.innerWidth = 1440;
+    win.getComputedStyle = () => ({ columnGap: "8px" });
+    win.dispatchEvent({ type: "resize" });
+    assert.equal(splitter.getAttribute("aria-valuemax"), "548");
+  });
+
+  it("exits CSS fullscreen without requesting native mode again and fits the resized grid", async () => {
+    const { initBrowserPane, openBrowserPane } = await import("../web/modules/browser_pane.js");
+    const { win } = domEnv;
+    win.innerWidth = 1440;
+    initBrowserPane();
+    await openBrowserPane();
+    els.browserSplitter.dispatchEvent({ type: "keydown", key: "ArrowLeft" });
+    let attempts = 0;
+    els.browserPane.requestFullscreen = async () => {
+      attempts++;
+      throw new Error("unavailable");
+    };
+    els.browserFullscreenBtn.click();
+    await flushMicrotasks();
+    assert.equal(els.browserFullscreenBtn.getAttribute("aria-pressed"), "true");
+    win.innerWidth = 1201;
+    win.dispatchEvent({ type: "resize" });
+    els.browserFullscreenBtn.click();
+    await flushMicrotasks();
+    assert.equal(attempts, 1);
+    assert.equal(els.browserFullscreenBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(els.appShell.style.getPropertyValue("--browser-pane-width"), "485px");
+  });
+
+  it("keeps keyboard focus in the browser overlay only while it is the top dialog", async () => {
+    const { initBrowserPane, openBrowserPane } = await import("../web/modules/browser_pane.js");
+    let updateMedia;
+    const overlay = { matches: true, addEventListener(_, fn) { updateMedia = fn; } };
+    const mobile = { matches: true };
+    domEnv.win.matchMedia = (q) => q.includes("1200") ? overlay : mobile;
+    const originalStyle = domEnv.win.getComputedStyle;
+    domEnv.win.getComputedStyle = (el) =>
+      el === els.browserSplitter && overlay.matches ? { display: "none" } : originalStyle(el);
+    initSidebarResponsiveness();
+    initBrowserPane();
+    els.toggleBrowserBtn.focus();
+    await openBrowserPane({ userInitiated: true });
+    assert.equal(els.browserPane.contains(domEnv.doc.activeElement), true);
+    const tab = (shiftKey = false) => {
+      let blocked = false;
+      handleOverlayFocusTrap({ key: "Tab", shiftKey, preventDefault() { blocked = true; } });
+      return blocked;
+    };
+    assert.equal(els.browserCanvas.tabIndex, -1);
+    els.browserCloseBtn.focus();
+    assert.equal(tab(), true);
+    assert.equal(domEnv.doc.activeElement, els.browserScaleBtn);
+    assert.equal(tab(true), true);
+    assert.equal(domEnv.doc.activeElement, els.browserCloseBtn);
+    openMobileSidebar();
+    assert.equal(els.sidebar.contains(domEnv.doc.activeElement), true);
+    assert.equal(els.browserPane.inert, true);
+    closeMobileSidebar();
+    assert.equal(domEnv.doc.activeElement, els.browserCloseBtn);
+    openModal(els.scopeModal);
+    syncBackgroundInertness();
+    assert.equal(domEnv.doc.activeElement, els.scopeEditorTextarea);
+    closeModal(els.scopeModal);
+    assert.equal(domEnv.doc.activeElement, els.browserCloseBtn);
+    mobile.matches = false;
+    overlay.matches = false;
+    updateMedia();
+    assert.equal(tab(), false);
+    els.toggleBrowserBtn.focus();
+    overlay.matches = true;
+    updateMedia();
+    assert.equal(domEnv.doc.activeElement, els.browserCloseBtn);
+    els.browserCloseBtn.click();
+    assert.equal(domEnv.doc.activeElement, els.toggleBrowserBtn);
+    await openBrowserPane({ userInitiated: true });
+    handleGlobalKeydown({ key: "Escape", target: domEnv.doc.activeElement, preventDefault() {} });
+    assert.equal(domEnv.doc.activeElement, els.toggleBrowserBtn);
+  });
+
+  it("keeps the confirmed pane state and gives a single generic error on a failed switch", async (t) => {
+    const { initBrowserPane, toggleBrowserTakeover } = await import("../web/modules/browser_pane.js");
+    t.mock.method(globalThis, "setTimeout", () => 0);
+    els.toastAssertive = domEnv.doc.createElement("div");
+    initBrowserPane();
+    store.state.session.status = "running";
+    store.state.session.browser_enabled = true;
+    setMemoryAuthToken("test");
+    globalThis.fetch = async () => Response.json({ error: "technical details" }, { status: 500 });
+    await toggleBrowserTakeover(true);
+    assert.equal(els.browserTakeoverBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(els.browserTakeoverBtn.disabled, false);
+    assert.equal(els.toastAssertive.children.length, 1);
+    assert.match(els.toastAssertive.textContent, /Не удалось/);
+    assert.doesNotMatch(els.toastAssertive.textContent, /technical details/);
+  });
+
   it("isBrowserViewportTarget detects #browser-canvas and handleGlobalKeydown skips y/n/Escape when canvas is focused", async () => {
     const { isBrowserViewportTarget } = await import("../web/modules/utils.js");
     assert.equal(typeof isBrowserViewportTarget, "function");
@@ -8279,6 +8652,40 @@ describe("Browser pane integration, canvas key guards, takeover, and WS lifecycl
       els.browserCopyRemoteBtn.click();
       await flushMicrotasks();
       assert.deepEqual(clipboardWrites, ["tok42"]);
+
+      // Fallback keeps focus and only announces a copy after a successful write.
+      els.toastPolite = domEnv.doc.createElement("div");
+      els.toastAssertive = domEnv.doc.createElement("div");
+      els.browserCopyRemoteBtn.focus();
+      const createElement = domEnv.doc.createElement.bind(domEnv.doc);
+      domEnv.doc.createElement = (tag) => {
+        const el = createElement(tag);
+        if (tag === "textarea") el.select = () => el.focus();
+        return el;
+      };
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: null });
+      domEnv.doc.execCommand = (cmd) => cmd === "copy" && domEnv.doc.activeElement.value === "tok42";
+      globalThis.setTimeout = (fn, delay, ...args) =>
+        delay === 5200 ? 0 : origSetTimeout(fn, delay, ...args);
+      els.browserCopyRemoteBtn.click();
+      await flushMicrotasks();
+      assert.equal(els.toastPolite.children.length, 1);
+      assert.equal(els.toastAssertive.children.length, 0);
+      assert.equal(domEnv.doc.activeElement, els.browserCopyRemoteBtn);
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async () => { throw new Error("denied"); } },
+      });
+      domEnv.doc.execCommand = () => false;
+      els.browserCopyRemoteBtn.click();
+      await flushMicrotasks();
+      assert.equal(els.toastPolite.children.length, 1);
+      assert.equal(els.toastAssertive.children.length, 1);
+      assert.doesNotMatch(els.toastAssertive.textContent + els.toastPolite.textContent, /tok42|denied/);
+      assert.equal(domEnv.doc.activeElement, els.browserCopyRemoteBtn);
+      assert.equal(domEnv.doc.querySelector(".sr-only-copy"), null);
+      domEnv.doc.createElement = createElement;
+      globalThis.setTimeout = origSetTimeout;
 
       // 3) Snapshot to chat attaches PNG to store.composerFiles
       els.browserSnapshotBtn.click();
@@ -9699,6 +10106,41 @@ describe("Wave 7 HTTP Repeater, OpenAPI multi-select, queue retry, scanner inges
     resetStateCallbacksForTest();
     resetStateStoreForTest();
     domEnv.restore();
+  });
+
+  it("settles replaced dialogs without a delayed close taking focus from the new dialog", async () => {
+    const { openConfirmDialog, openPromptDialog } = await import("../web/modules/utils.js");
+    const trigger = els.sessionStartBtn;
+    trigger.focus();
+    for (const [open, id, initial, cancelled] of [
+      [openConfirmDialog, "qwen-confirm-dialog", "qwen-dialog-confirm", false],
+      [openPromptDialog, "qwen-prompt-dialog", "qwen-dialog-input", null],
+    ]) {
+      for (const delayed of [false, true]) {
+        const first = open("Первый");
+        const previous = domEnv.doc.getElementById(id);
+        if (delayed) {
+          previous.close = (result) => {
+            previous.open = false;
+            previous.returnValue = result;
+          };
+        }
+        const second = open("Второй");
+        assert.equal(previous.open, false);
+        assert.equal(previous.isConnected, false);
+        assert.equal(domEnv.doc.querySelectorAll("#" + id).length, 1);
+        const current = domEnv.doc.getElementById(id);
+        assert.ok(current.open);
+        assert.equal(domEnv.doc.activeElement, domEnv.doc.getElementById(initial));
+        if (delayed) previous.dispatchEvent({ type: "close" });
+        assert.equal(await first, cancelled);
+        assert.equal(domEnv.doc.activeElement, domEnv.doc.getElementById(initial));
+        current.close();
+        assert.equal(await second, cancelled);
+        assert.equal(domEnv.doc.activeElement, trigger);
+        assert.equal(Boolean(els.appShell.inert), false);
+      }
+    }
   });
 
   it("provides accessible <dialog> confirm/prompt helpers, Ctrl+K toggle, #command-history focus return, and markdown diff compare", async () => {

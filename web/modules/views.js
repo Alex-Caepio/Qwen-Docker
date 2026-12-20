@@ -544,7 +544,8 @@ export function renderEmptyErrorBanner() {
   if (els.emptyErrorBanner && els.emptyErrorText) {
     const visible = Boolean(errText && store.mobileErrorDismissedKey !== errText);
     els.emptyErrorBanner.hidden = !visible;
-    els.emptyErrorText.textContent = visible ? errText : "";
+    const text = visible ? errText : "";
+    if (els.emptyErrorText.textContent !== text) els.emptyErrorText.textContent = text;
   }
 }
 
@@ -608,15 +609,6 @@ export function renderSessionAndBudget() {
     renderSessionsModal();
   }
 
-  if (els.sessionLastError) {
-    if (store.state.session.last_error) {
-      els.sessionLastError.hidden = false;
-      els.sessionLastError.textContent = store.state.session.last_error;
-    } else {
-      els.sessionLastError.hidden = true;
-      els.sessionLastError.textContent = "";
-    }
-  }
   renderEmptyErrorBanner();
 
   const used = Math.max(0, Number(store.state.session.history_bytes) || 0);

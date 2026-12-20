@@ -973,7 +973,6 @@ export function installWorkbenchElements(env) {
     ["session-save-status", "div", "sidebar", { hidden: true }],
     ["session-save-btn", "button", "sidebar", { disabled: true }],
     ["chat-export-btn", "button", "sidebar", { disabled: true }],
-    ["session-last-error", "div", "sidebar", { hidden: true }],
     ["session-step-progress", "div", "sidebar", { hidden: true }],
     ["context-budget-pct", "span", "sidebar"],
     ["context-budget-bar", "div", "sidebar"],

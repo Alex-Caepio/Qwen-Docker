@@ -297,16 +297,19 @@ export function bindReportDraftActions({
   clearAllSecrets,
   isBusy = () => false,
 }) {
-  el("import")?.addEventListener("click", () => sarifFile?.click());
+  el("import")?.addEventListener("click", () => {
+    if (!isBusy()) sarifFile?.click();
+  });
   sarifFile?.addEventListener("change", async () => {
     const file = sarifFile.files[0];
     sarifFile.value = "";
     const targetAssetId = getAssetId();
-    if (!file || !targetAssetId) return;
+    if (!file || !targetAssetId || isBusy()) return;
     const targetReport = getReport();
     try {
       const data = await readJsonFile(file);
       if (targetReport !== getReport()) return;
+      if (isBusy()) return message("import", "Дождитесь завершения операции и повторите импорт.", true);
       const targetAsset = getReport().assets.find(({ id }) => id === targetAssetId);
       if (!targetAsset) {
         message("import", "Выбранный актив был удалён во время импорта.", true);
@@ -333,7 +336,7 @@ export function bindReportDraftActions({
     const revision = getReportRevision();
     try {
       const imported = checkedReport(await readJsonFile(file));
-      if (revision !== getReportRevision()) {
+      if (isBusy() || revision !== getReportRevision()) {
         throw new Error("Черновик изменился во время загрузки. Откройте файл ещё раз.");
       }
       const currentReport = getReport();
@@ -345,6 +348,9 @@ export function bindReportDraftActions({
           danger: true,
         });
         if (!replaceOk) return;
+      }
+      if (isBusy() || revision !== getReportRevision()) {
+        throw new Error("Черновик изменился. Откройте файл ещё раз.");
       }
       setReport(imported);
       selectAsset(imported.assets[0]?.id || "");
@@ -375,7 +381,7 @@ export function bindReportDraftActions({
       confirmLabel: "Сбросить",
       danger: true,
     });
-    if (!resetOk) return;
+    if (!resetOk || isBusy()) return;
     setReport({ version: 1, assets: [], findings: [], checks: [] });
     selectAsset("");
     clearAllSecrets({ clearProfiles: true });

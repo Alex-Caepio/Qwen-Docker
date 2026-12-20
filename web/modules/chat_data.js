@@ -31,6 +31,13 @@ function syncBackupButtonState() {
   backupBtn.disabled = !available || backupInFlight;
 }
 
+function renderBudgetWarning(warnings) {
+  const warning = $("chat-budget-warning");
+  if (!warning) return;
+  warning.hidden = !warnings.length;
+  warning.textContent = warnings.join(" ");
+}
+
 function renderReport(data, edit) {
   const panel = $("chat-data");
   if (!panel) return;
@@ -54,9 +61,7 @@ function renderReport(data, edit) {
   $("chat-models").textContent = Object.entries(data.models).map(([name, item]) =>
     `${name} · ${count.format(item.tokens)} ток. · ${amount(item.cost)}${item.unknown ? " (неполно)" : ""}`
   ).join("\n") || "Пока нет данных.";
-  const warning = $("chat-budget-warning");
-  warning.hidden = !data.warnings.length;
-  warning.textContent = data.warnings.join(" ");
+  renderBudgetWarning(data.warnings);
   lastUsageEditable = Boolean(data.editable);
   $("chat-data-privacy").hidden = form.hidden = !data.editable;
   syncBackupButtonState();
@@ -92,10 +97,14 @@ export function resetChatDataForTest() {
 }
 
 async function refreshReport(edit = false) {
+  clearTimeout(pendingRefresh);
   const seq = ++generation;
+  const sessionId = store.state.session.active_session_id;
   try {
     const data = await apiGet("/api/chat/usage");
-    if (seq === generation) renderReport(data, edit);
+    if (seq !== generation || sessionId !== store.state.session.active_session_id) return;
+    if ($("chat-data")?.open) renderReport(data, edit);
+    else renderBudgetWarning(data.warnings);
   } catch (error) {
     if (seq === generation && $("chat-data")?.open) showToast(error.message, "error");
   }
@@ -103,10 +112,11 @@ async function refreshReport(edit = false) {
 
 export function refreshUsageIfChanged() {
   const panel = $("chat-data");
-  if (!panel?.open || !store.initialStateLoaded) return;
+  if (!panel || !store.initialStateLoaded) return;
   const { session, messages } = store.state;
   if (session.phase !== "idle") return;
   const lastMsg = messages.at(-1);
+  if (!panel.open && (lastMsg?.streaming || lastMsg?.role === "user")) return;
   const signature = [
     session.active_session_id,
     session.flags?.model,
