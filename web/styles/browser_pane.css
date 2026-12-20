@@ -1,7 +1,11 @@
 /* Embedded Browser Pane (VNC / NoVNC Canvas, Splitter & Overlays) */
 
 .app-shell.browser-open .workspace-grid {
-  grid-template-columns: 356px minmax(360px, 1fr) var(--browser-pane-width, minmax(420px, 1.15fr));
+  --browser-sidebar-width: 356px;
+  --browser-chat-min-width: 360px;
+  /* Keep the original 1:1.15 split, capped at the splitter's maximum. */
+  --browser-auto-width: clamp(420px, calc((100% - var(--browser-sidebar-width)) * 1.15 / 2.15), 960px);
+  grid-template-columns: var(--browser-sidebar-width) minmax(var(--browser-chat-min-width), 1fr) var(--browser-pane-width, var(--browser-auto-width));
   grid-template-areas: "sidebar main browser";
 }
 
@@ -38,14 +42,17 @@
   background: var(--bg-surface);
 }
 
-.browser-pane.is-fullscreen,
-.browser-pane:fullscreen {
+.app-shell.browser-open .browser-pane:is(.is-fullscreen, :fullscreen) {
   position: fixed;
   inset: 0;
   width: 100vw;
   height: 100dvh;
   z-index: 60;
   background: var(--bg-surface);
+}
+
+.browser-pane:is(.is-fullscreen, :fullscreen) .browser-splitter {
+  display: none;
 }
 
 .browser-splitter {
@@ -251,7 +258,7 @@
 
 @media (max-width: 1200px) {
   .app-shell.browser-open .workspace-grid {
-    grid-template-columns: 356px minmax(0, 1fr);
+    grid-template-columns: var(--browser-sidebar-width) minmax(0, 1fr);
     grid-template-areas: "sidebar main";
   }
 

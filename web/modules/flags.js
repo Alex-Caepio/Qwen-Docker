@@ -267,6 +267,18 @@ export function clearCloudModelsCache() {
   store.lastRenderedModelListKey = "";
 }
 
+export function isValidBaseUrl(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return true;
+  const authority = /^https?:\/\/([^/?#\\]+)/i.exec(raw)?.[1];
+  if (!authority || authority.includes("@") || /[\s\x00-\x1f\x7f\\]/.test(raw)) return false;
+  try {
+    return Boolean(new URL(raw).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function getBaseUrlConfirmationState(provider, baseUrl) {
   const normProv = normalizeProvider(provider);
   const normUrl = normalizeBaseUrlForCompare(baseUrl);

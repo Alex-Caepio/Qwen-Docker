@@ -767,7 +767,12 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     // Click chip to filter by tag #xss
     const tagBtn = els.sessionsList.querySelectorAll(".session-chip-tag").find((b) => b.textContent === "#xss");
     assert.ok(tagBtn);
+    tagBtn.focus();
     tagBtn.click();
+    const activeTag = els.sessionsList.querySelectorAll(".session-chip-tag").find((b) => b.textContent === "#xss");
+    assert.equal(activeTag.getAttribute("aria-pressed"), "true");
+    assert.ok(activeTag.classList.contains("is-active"));
+    assert.equal(domEnv.doc.activeElement, activeTag);
     assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 1);
     assert.equal(els.sessionsList.querySelector(".session-card").dataset.sessionId, "c2");
     assert.equal(els.sessionsActiveChip.hidden, false);
@@ -777,6 +782,9 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     els.sessionsActiveChipClear.click();
     assert.equal(els.sessionsActiveChip.hidden, true);
     assert.equal(els.sessionsList.querySelectorAll(".session-card").length, 2);
+    const clearedTag = els.sessionsList.querySelectorAll(".session-chip-tag").find((b) => b.textContent === "#xss");
+    assert.equal(clearedTag.getAttribute("aria-pressed"), "false");
+    assert.equal(clearedTag.classList.contains("is-active"), false);
 
     // Open inline organize form (no window.prompt), Escape cancels restoring focus
     const firstCard = els.sessionsList.querySelector(".session-card");
@@ -956,6 +964,36 @@ describe("Session history, persistence, drawer UI, and export actions", () => {
     // Refresh sessions re-runs active search
     await handleRefreshSessions({ quiet: true });
     assert.equal(searchCalls.length, 3);
+  });
+
+  it("updates string tags without a timestamp change and follows chip focus by value", () => {
+    applyState({
+      state_seq: 1,
+      session: { status: "stopped", history_backend: "sqlite" },
+      sessions: [{ id: "s1", tags: "книга, лето", folder: "книга", pinned: true }],
+    });
+    openModal(els.sessionsModal);
+    renderSessionsModal();
+    const tags = () => els.sessionsList.querySelectorAll(".session-chip-tag");
+    const update = (patch) => {
+      store.state.sessions = [{ ...store.state.sessions[0], ...patch }];
+      renderSessionsModal();
+    };
+    tags()[0].focus();
+    update({ tags: "книга, осень" });
+    assert.deepEqual(tags().map((button) => button.textContent), ["#книга", "#осень"]);
+    assert.equal(domEnv.doc.activeElement, tags()[0]);
+    update({ tags: "осень, книга" });
+    assert.equal(domEnv.doc.activeElement, tags()[1]);
+    els.sessionsList.querySelector(".session-chip-folder").focus();
+    update({ pinned: false });
+    assert.equal(domEnv.doc.activeElement, els.sessionsList.querySelector(".session-chip-folder"));
+    update({ folder: "" });
+    assert.equal(domEnv.doc.activeElement, els.sessionsList.querySelector(".session-open-btn"));
+    tags()[0].focus();
+    tags()[0].click();
+    update({ tags: "книга" });
+    assert.equal(domEnv.doc.activeElement, els.sessionsSearchInput);
   });
 
   it("reuses unchanged session cards, preserves focused card button across re-renders, and refreshes open drawer on save", async () => {

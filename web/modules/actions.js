@@ -9,7 +9,7 @@ import {
   normalizeProvider,
   normalizeSecurityMode,
 } from "./constants.js";
-import { els } from "./dom.js";
+import { $, els } from "./dom.js";
 import {
   canRememberLlmKey,
   clearCloudModelsCache,
@@ -17,6 +17,7 @@ import {
   getBaseUrlConfirmationState,
   getLlmKeyMeta,
   hasActiveLlmApiKey,
+  isValidBaseUrl,
   reconcileSubmittedFlags,
 } from "./flags.js";
 import {
@@ -28,7 +29,7 @@ import {
   showToast,
   toggleTheme,
 } from "./utils.js";
-import { store } from "./state.js";
+import { resetChatLocalState, store } from "./state.js";
 import {
   apiGet,
   apiPost,
@@ -41,7 +42,7 @@ import {
   scrollChatToBottom,
   updateJumpToBottomVisibility,
 } from "./messages.js";
-import { renderSessionsModal } from "./sessions.js";
+import { isSessionTurnBusy, renderSessionsModal } from "./sessions.js";
 import {
   bindSessionActionEvents,
   handleBranchSession,
@@ -114,7 +115,40 @@ export function collectFlagsPayload(flags = store.draftFlags) {
   };
 }
 
+function focusModelSetting(field) {
+  if (els.sidebar?.inert) openMobileSidebar();
+  if (els.llmSetupDetails) {
+    store.llmSetupUserToggled = true;
+    els.llmSetupDetails.open = true;
+  }
+  if (field === els.flagProvider) {
+    els.llmSetupDetails?.scrollIntoView?.({ block: "start" });
+  }
+  field?.focus();
+  field?.scrollIntoView?.({ block: field === els.flagProvider ? "nearest" : "center" });
+}
+
+function validateDraftBaseUrl({ quiet = false } = {}) {
+  const valid = isValidBaseUrl(store.draftFlags.base_url);
+  const input = els.flagBaseUrl;
+  if (!input) return valid;
+  const error = $("llm-base-url-error");
+  if (valid) {
+    input.removeAttribute("aria-invalid");
+    if (error) error.hidden = true;
+  } else if (!quiet) {
+    input.setAttribute("aria-invalid", "true");
+    if (error) {
+      error.textContent = "Введите адрес с http:// или https:// без пробелов, имени пользователя и пароля.";
+      error.hidden = false;
+    }
+    focusModelSetting(input);
+  }
+  return valid;
+}
+
 export async function handleRefreshModels({ quiet = false } = {}) {
+  if (!validateDraftBaseUrl({ quiet })) return;
   const provider = normalizeProvider(store.draftFlags.provider);
   const baseUrl = String(store.draftFlags.base_url || "").trim();
   const { cacheKey, serverUrl, isDefaultUrl, isServerUrl, isCustomUrl, isConfirmed } =
@@ -196,6 +230,7 @@ export async function handleRefreshModels({ quiet = false } = {}) {
 
 export async function handleLlmKeySave() {
   if (store.inFlight.llmKey || !els.llmApiKeyInput) return;
+  if (!validateDraftBaseUrl()) return;
   const raw = els.llmApiKeyInput.value;
   const key = String(raw || "").trim();
   if (!key) {
@@ -223,14 +258,35 @@ export async function handleLlmKeySave() {
   }
 }
 
+// Keep the trigger focusable during background renders until the dialog closes.
+let settingsDialogPending = false;
+
+async function confirmSettingsChange(options) {
+  settingsDialogPending = true;
+  try {
+    return await openConfirmDialog(options);
+  } finally {
+    settingsDialogPending = false;
+  }
+}
+
 export async function handleLlmKeyClear() {
-  if (store.inFlight.llmKey) return;
-  if (els.llmApiKeyInput) els.llmApiKeyInput.value = "";
+  if (store.inFlight.llmKey || settingsDialogPending) return;
   const provider = normalizeProvider(store.draftFlags.provider);
-  store.inFlight.llmKey = true;
-  renderFlags();
   try {
     const remember = canRememberLlmKey();
+    if (remember) {
+      const confirmed = await confirmSettingsChange({
+        title: "Сбросить API-ключ?",
+        message: `Ключ ${LLM_PROVIDER_META[provider].title} будет сброшен. Если на этом устройстве есть сохранённая копия, она тоже будет удалена.`,
+        confirmLabel: "Сбросить ключ",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    store.inFlight.llmKey = true;
+    if (els.llmApiKeyInput) els.llmApiKeyInput.value = "";
+    renderFlags();
     await apiPost("/api/llm/key", { provider, api_key: "", remember });
     clearCloudModelsCache();
     renderModelDatalist();
@@ -311,7 +367,8 @@ export async function handleComposerBypassClick() {
 }
 
 export async function handleSessionStart() {
-  if (store.inFlight.start) return;
+  if (store.inFlight.start || settingsDialogPending || store.state.session.status === "starting") return;
+  if (!validateDraftBaseUrl()) return;
   for (const inputEl of [
     els.flagMaxSteps,
     els.flagReadTimeout,
@@ -339,30 +396,31 @@ export async function handleSessionStart() {
     preserve_messages:
       Array.isArray(store.state.messages) && store.state.messages.length > 0,
   };
-  let isCustomUrl = false;
-  let customCacheKey = "";
-
-  if (submitted.base_url) {
+  try {
     const info = getBaseUrlConfirmationState(submitted.provider, submitted.base_url);
-    isCustomUrl = info.isCustomUrl;
-    customCacheKey = info.cacheKey;
     if (info.isCustomUrl && !info.isConfirmed) {
-      const ok = await openConfirmDialog({
+      const ok = await confirmSettingsChange({
         title: "Пользовательский Base URL",
         message: `Подтвердить отправку запросов и API-ключа на пользовательский Base URL?\n\n${submitted.base_url}`,
         confirmLabel: "Отправить и запустить",
       });
       if (!ok) return;
     }
-    requestPayload.confirm_base_url = true;
-  }
-
-  store.inFlight.start = true;
-  renderSessionAndBudget();
-  try {
+    if (submitted.base_url) requestPayload.confirm_base_url = true;
+    if (store.state.session.status === "running" && (isSessionTurnBusy() || store.inFlight.prompt)) {
+      const confirmed = await confirmSettingsChange({
+        title: "Прервать текущий ход?",
+        message: "Перезапуск остановит текущий ход. Ответ может остаться незавершённым.",
+        confirmLabel: "Прервать и перезапустить",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    store.inFlight.start = true;
+    renderSessionAndBudget();
     await apiPost("/api/session/start", requestPayload);
-    if (isCustomUrl && customCacheKey) {
-      store.confirmedBaseUrls.add(customCacheKey);
+    if (info.isCustomUrl) {
+      store.confirmedBaseUrls.add(info.cacheKey);
     }
     reconcileSubmittedFlags(submitted);
     renderFlags();
@@ -396,12 +454,7 @@ export async function handleNewChat() {
   renderComposer();
   try {
     await apiPost("/api/chat/new", {});
-    store.composerFiles = [];
-    store.toolOpenState.clear();
-    store.thinkingOpenState.clear();
-    store.messagesVisibleLimit = 100;
-    store.sessionsRenamingId = "";
-    store.sessionsOrganizingId = "";
+    resetChatLocalState();
     renderMessages();
     showToast("Открыт новый чат.", "ok");
     return true;
@@ -535,10 +588,7 @@ export async function sendChatPrompt(rawText, { clearComposer = false } = {}) {
       `Не задан API-ключ (${keyEnv}). Введите ключ в панели LLM и нажмите «Применить».`,
       "amber"
     );
-    if (els.sidebar?.inert) {
-      openMobileSidebar();
-    }
-    els.llmApiKeyInput?.focus();
+    focusModelSetting(els.llmApiKeyInput);
     return false;
   }
   if (store.inFlight.prompt) return false;
@@ -860,6 +910,7 @@ export function bindEvents() {
       token_limit: normalizeNullableNumber(els.flagTokenLimit?.value),
       temperature: normalizeNullableNumber(els.flagTemperature?.value),
     };
+    if (els.flagBaseUrl?.getAttribute("aria-invalid")) validateDraftBaseUrl({ quiet: true });
     renderFlags();
   };
 
@@ -994,18 +1045,8 @@ export function bindEvents() {
   els.approveYesBtn?.addEventListener("click", () => submitApproval(true));
   els.approveNoBtn?.addEventListener("click", () => submitApproval(false));
 
-  const focusLlmKeyInput = () => {
-    if (els.sidebar?.inert) {
-      openMobileSidebar();
-    }
-    if (els.llmSetupDetails) {
-      store.llmSetupUserToggled = true;
-      els.llmSetupDetails.open = true;
-    }
-    els.llmApiKeyInput?.scrollIntoView?.({ behavior: "smooth", block: "center" });
-    els.llmApiKeyInput?.focus();
-  };
-
+  $("open-model-settings")?.addEventListener("click", () => focusModelSetting(els.flagProvider));
+  const focusLlmKeyInput = () => focusModelSetting(els.llmApiKeyInput);
   els.composerKeyFocusBtn?.addEventListener("click", focusLlmKeyInput);
   els.readinessKey?.addEventListener("click", focusLlmKeyInput);
   els.healthLlmFocusBtn?.addEventListener("click", focusLlmKeyInput);
@@ -1019,7 +1060,7 @@ export function bindEvents() {
     renderComposer();
   });
   els.composerInput?.addEventListener("keydown", (ev) => {
-    if (maybeOpenCommandsModal(ev)) return;
+    if (ev.isComposing || maybeOpenCommandsModal(ev)) return;
     if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
       ev.preventDefault();
       handleComposerSubmit();

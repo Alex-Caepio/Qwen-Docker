@@ -94,7 +94,6 @@ const ELEMENT_ID_MAP = {
   sessionSaveBtn: "session-save-btn",
   chatExportBtn: "chat-export-btn",
   chatDbBackupBtn: "chat-db-backup-btn",
-  sessionLastError: "session-last-error",
   sessionStepProgress: "session-step-progress",
   contextBudgetPct: "context-budget-pct",
   contextBudgetBar: "context-budget-bar",

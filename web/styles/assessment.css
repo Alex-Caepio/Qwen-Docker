@@ -26,6 +26,31 @@
   font-size: clamp(24px, 4vw, 36px);
 }
 
+#assessment-connection {
+  margin-top: 8px;
+  min-height: 28px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+#assessment-connection-status::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+#assessment-connection[data-status="connected"] #assessment-connection-status::before {
+  background: var(--ok);
+}
+
+#assessment-connection[data-status="disconnected"] #assessment-connection-status {
+  color: var(--danger-text);
+}
+
 .assessment-shell p {
   margin: 0;
   color: var(--text-secondary);
@@ -461,8 +486,9 @@
   }
 }
 
-.assessment-panel {
-  scroll-margin-top: 56px;
+.assessment-panel[id],
+.assessment-panel h2[id] {
+  scroll-margin-top: 68px;
 }
 
 .assessment-section-nav {
@@ -481,6 +507,18 @@
 
 .assessment-section-nav a {
   text-decoration: none;
+}
+
+/* Let wrapped navigation scroll away instead of covering the selected section. */
+@media (max-width: 1080px), (max-height: 460px) {
+  .assessment-section-nav {
+    position: static;
+  }
+
+  .assessment-panel[id],
+  .assessment-panel h2[id] {
+    scroll-margin-top: 12px;
+  }
 }
 
 .assessment-openapi-batch-list {

@@ -131,13 +131,20 @@ export function syncBackgroundInertness() {
   const browserPane =
     els.browserPane || (typeof document !== "undefined" ? document.querySelector?.(".browser-pane") : null);
   if (browserPane) {
+    const wasOverlay = browserPane.getAttribute("aria-modal") === "true";
     browserPane.inert = !modalOpen && sidebarOpen;
     if (browserOverlayOpen) {
       browserPane.setAttribute?.("role", "dialog");
       browserPane.setAttribute?.("aria-modal", "true");
+      if (!wasOverlay && !browserPane.contains(document.activeElement)) {
+        els.browserCloseBtn?.focus();
+      }
     } else {
       browserPane.removeAttribute?.("role");
       browserPane.removeAttribute?.("aria-modal");
+      if (wasOverlay && browserPane.hidden && !modalOpen && !sidebarOpen) {
+        els.toggleBrowserBtn?.focus();
+      }
     }
   }
 }
@@ -369,6 +376,8 @@ export function handleOverlayFocusTrap(ev) {
   }
   if (isMobileSidebarOpen() && els.sidebar) {
     trapTabKey(ev, els.sidebar);
+  } else if (isMobileBrowserOverlayOpen() && els.browserPane) {
+    trapTabKey(ev, els.browserPane);
   }
 }
 
@@ -726,4 +735,5 @@ export function resetModalStateForTest() {
   logsRenderState.lastTailKey = "";
   logsRenderState.count = 0;
   mobileMediaQuery = null;
+  browserOverlayMediaQuery = null;
 }

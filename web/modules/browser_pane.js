@@ -12,7 +12,7 @@ import { els } from "./dom.js";
 import { hasOpenModal, syncBackgroundInertness } from "./modals.js";
 import { applyState, store } from "./state.js";
 import { apiPost } from "./transport.js";
-import { showToast } from "./utils.js";
+import { copyText, showToast } from "./utils.js";
 import { VncClient, domEventToKeysym, isPureLatin1 } from "./vnc_client.js";
 import { renderHeader, renderPhaseBanner, syncBrowserHeaderButton } from "./views.js";
 
@@ -42,7 +42,7 @@ let pastePopoverOpen = false;
 let fullscreenActive = false;
 let dragSplitterActive = false;
 let splitterPointerId = null;
-let paneWidthPx = 0;
+let paneWidthPx = null;
 let topbarResizeObserver = null;
 
 function clearRetryTimer() {
@@ -95,37 +95,29 @@ function syncTopbarHeightVar() {
   }
 }
 
-function clampPaneWidth(rawWidth) {
-  const winWidth = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1440;
-  const maxWidth = Math.max(360, Math.min(960, winWidth - 460));
-  return Math.max(360, Math.min(maxWidth, Math.round(rawWidth)));
-}
-
-function syncSplitterAria(widthPx, minWidth, maxWidth) {
-  if (!els.browserSplitter?.setAttribute) return;
-  els.browserSplitter.setAttribute("aria-valuemin", String(minWidth));
-  els.browserSplitter.setAttribute("aria-valuemax", String(maxWidth));
-  if (widthPx > 0) {
-    els.browserSplitter.setAttribute("aria-valuenow", String(widthPx));
-  } else {
-    els.browserSplitter.removeAttribute?.("aria-valuenow");
-  }
-}
-
-function setPaneWidth(nextWidth) {
-  const winWidth = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 1440;
+function setPaneWidth(nextWidth = paneWidthPx) {
+  if (!els.appShell?.style || !els.browserPane || els.browserPane.hidden || isBrowserFullscreenActive()) return;
+  const winWidth = window.innerWidth || 1440;
+  if (winWidth <= 1200) return;
+  const grid = els.browserPane.closest(".workspace-grid");
+  const style = grid && window.getComputedStyle(grid);
+  const sidebar = parseFloat(style?.getPropertyValue?.("--browser-sidebar-width")) || 356;
+  const chatMin = parseFloat(style?.getPropertyValue?.("--browser-chat-min-width")) || 360;
+  const gap = parseFloat(style?.columnGap) || 0;
+  const available = (grid?.clientWidth || winWidth) - sidebar - chatMin - 2 * gap;
   const minWidth = 360;
-  const maxWidth = Math.max(minWidth, Math.min(960, winWidth - 460));
-  if (!els.appShell?.style) return;
-  if (!nextWidth) {
-    paneWidthPx = 0;
+  const maxWidth = Math.max(minWidth, Math.min(960, Math.floor(available)));
+  if (nextWidth === null) {
+    paneWidthPx = null;
     els.appShell.style.removeProperty("--browser-pane-width");
-    syncSplitterAria(0, minWidth, maxWidth);
-    return;
+  } else {
+    paneWidthPx = Math.max(minWidth, Math.min(maxWidth, Math.round(nextWidth)));
+    els.appShell.style.setProperty("--browser-pane-width", `${paneWidthPx}px`);
   }
-  paneWidthPx = clampPaneWidth(nextWidth);
-  els.appShell.style.setProperty("--browser-pane-width", `${paneWidthPx}px`);
-  syncSplitterAria(paneWidthPx, minWidth, maxWidth);
+  const width = paneWidthPx ?? Math.round(els.browserPane.getBoundingClientRect().width);
+  els.browserSplitter?.setAttribute("aria-valuemin", String(minWidth));
+  els.browserSplitter?.setAttribute("aria-valuemax", String(maxWidth));
+  els.browserSplitter?.setAttribute("aria-valuenow", String(width));
 }
 
 function isBrowserFullscreenActive() {
@@ -455,11 +447,15 @@ function renderBrowserUiOnly() {
     els.appShell.classList.toggle("browser-open", Boolean(store.browserPaneOpen));
   }
   if (els.browserPane) {
+    const opening = els.browserPane.hidden && store.browserPaneOpen;
+    const fullscreen = isBrowserFullscreenActive();
+    const leavingFullscreen = els.browserPane.classList.contains("is-fullscreen") && !fullscreen;
     els.browserPane.hidden = !store.browserPaneOpen;
     els.browserPane.classList.toggle("is-connected", isConnected);
     els.browserPane.classList.toggle("is-takeover", takeover);
     els.browserPane.classList.toggle("is-native-scale", Boolean(store.browserNativeScale));
-    els.browserPane.classList.toggle("is-fullscreen", isBrowserFullscreenActive());
+    els.browserPane.classList.toggle("is-fullscreen", fullscreen);
+    if (opening || leavingFullscreen) setPaneWidth();
   }
   syncTopbarHeightVar();
   syncBrowserHeaderButton();
@@ -572,6 +568,10 @@ function renderBrowserUiOnly() {
 
   if (els.browserPrivacyOverlay) {
     els.browserPrivacyOverlay.hidden = !store.browserMasked;
+  }
+  if (els.browserCanvas) {
+    // Skip the covered canvas when navigating an offline or hidden display.
+    els.browserCanvas.tabIndex = isConnected && !store.browserMasked ? 0 : -1;
   }
 
   if (els.browserOfflineOverlay) {
@@ -798,8 +798,10 @@ export async function toggleBrowserTakeover(nextEnabled = !Boolean(store.state.s
       ) {
         store.browserPaneOpen = true;
       }
-    } catch (err) {
-      lastErrorDetail = err?.message || "Не удалось переключить управление браузером";
+    } catch {
+      if (!store.authFailed) {
+        showToast("Не удалось переключить управление браузером. Попробуйте ещё раз.", "error");
+      }
     } finally {
       store.inFlight.browserTakeover = false;
       if (takeoverRequestPromise === reqPromise) {
@@ -860,7 +862,7 @@ export function resetBrowserPaneForTest() {
   fullscreenActive = false;
   dragSplitterActive = false;
   splitterPointerId = null;
-  paneWidthPx = 0;
+  paneWidthPx = null;
   takeoverRequestPromise = null;
   releaseTakeoverPending = false;
   disconnectVnc({ clearError: true });
@@ -1060,13 +1062,10 @@ export function initBrowserPane() {
       }
     });
   }
-  bindButtonClick(els.browserCopyRemoteBtn, () => {
+  bindButtonClick(els.browserCopyRemoteBtn, async () => {
     if (!latestRemoteClipboard) return;
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(latestRemoteClipboard)
-        .then(() => showToast("Текст из буфера браузера скопирован.", "ok"))
-        .catch(() => showToast("Не удалось записать в буфер обмена.", "error"));
+    if (await copyText(latestRemoteClipboard)) {
+      showToast("Текст из буфера браузера скопирован.", "ok");
     }
   });
   bindButtonClick(els.browserSnapshotBtn, () => {
@@ -1081,9 +1080,10 @@ export function initBrowserPane() {
       document.exitFullscreen?.().catch(() => {});
       return;
     }
-    if (typeof els.browserPane?.requestFullscreen === "function") {
+    if (!fullscreenActive && typeof els.browserPane?.requestFullscreen === "function") {
       els.browserPane.requestFullscreen().catch(() => {
-        fullscreenActive = !fullscreenActive;
+        if (!store.browserPaneOpen) return;
+        fullscreenActive = true;
         renderBrowserUiOnly();
       });
       return;
@@ -1136,7 +1136,7 @@ export function initBrowserPane() {
         setPaneWidth(current - 32);
       } else if (ev.key === "Home") {
         ev.preventDefault();
-        setPaneWidth(0);
+        setPaneWidth(null);
       }
     });
   }
@@ -1172,7 +1172,10 @@ export function initBrowserPane() {
 
   if (typeof window !== "undefined" && !boundWins.has(window)) {
     boundWins.add(window);
-    window.addEventListener("resize", syncTopbarHeightVar);
+    window.addEventListener("resize", () => {
+      syncTopbarHeightVar();
+      setPaneWidth();
+    });
     window.addEventListener("mousemove", (ev) => {
       if (dragSplitterActive && window.innerWidth) {
         setPaneWidth(window.innerWidth - Number(ev.clientX || 0));

@@ -148,11 +148,14 @@ test("chat_data renders human DB size, refreshes usage when streaming finishes, 
   env.registerEl("chat-clear-all", "button", chatData);
 
   let usageCalls = 0;
+  let warnings = [];
+  let delayed;
   let retentionPayload = null;
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     if (url === "/api/chat/usage") {
       usageCalls += 1;
+      if (delayed) return delayed;
       return Response.json({
         model: "gpt-4o-mini",
         input: 100,
@@ -164,7 +167,7 @@ test("chat_data renders human DB size, refreshes usage when streaming finishes, 
         daily: null,
         monthly: null,
         models: {},
-        warnings: [],
+        warnings,
         incomplete: false,
         editable: true,
         rate: { input: 0.15, output: 0.6, cached: null },
@@ -231,13 +234,56 @@ test("chat_data renders human DB size, refreshes usage when streaming finishes, 
   assert.equal(confirmed, false);
   assert.deepEqual(retentionPayload, { days: 0 });
 
-  // Closing #chat-data skips background /api/chat/usage polls on idle state updates
+  // A collapsed panel still shows budget changes once per completed turn.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   chatData.open = false;
+  const warning = env.byId.get("chat-budget-warning");
+  rateInputs.daily.value = "42";
   const callsWhileClosed = usageCalls;
-  store.state.messages = [...store.state.messages, { id: "m2", role: "user", content: "next" }];
+  store.state.session.phase = "thinking";
+  store.state.messages.push({ id: "m2", role: "assistant", content: "new", streaming: true });
   refreshUsageIfChanged();
+  t.mock.timers.tick(500);
   await flushMicrotasks();
   assert.equal(usageCalls, callsWhileClosed);
+  store.state.session.phase = "idle";
+  store.state.messages.at(-1).streaming = false;
+  warnings = ["Дневной лимит достигнут"];
+  refreshUsageIfChanged();
+  refreshUsageIfChanged();
+  t.mock.timers.tick(249);
+  assert.equal(usageCalls, callsWhileClosed);
+  t.mock.timers.tick(1);
+  await flushMicrotasks();
+  assert.equal(usageCalls, callsWhileClosed + 1);
+  assert.equal(warning.hidden, false);
+  assert.equal(warning.textContent, warnings[0]);
+  assert.equal(rateInputs.daily.value, "42");
+  refreshUsageIfChanged();
+  t.mock.timers.tick(500);
+  await flushMicrotasks();
+  assert.equal(usageCalls, callsWhileClosed + 1);
+
+  let finishOld;
+  delayed = new Promise((resolve) => { finishOld = resolve; });
+  store.state.messages.push({ id: "m3", role: "assistant", content: "more" });
+  refreshUsageIfChanged();
+  t.mock.timers.tick(250);
+  await flushMicrotasks();
+  assert.equal(usageCalls, callsWhileClosed + 2);
+  delayed = null;
+  store.state.session.active_session_id = "s2";
+  warnings = [];
+  refreshUsageIfChanged();
+  finishOld(Response.json({ warnings: ["Устаревшее предупреждение"] }));
+  await flushMicrotasks();
+  assert.notEqual(warning.textContent, "Устаревшее предупреждение");
+  t.mock.timers.tick(250);
+  await flushMicrotasks();
+  assert.equal(usageCalls, callsWhileClosed + 3);
+  assert.equal(warning.hidden, true);
+  assert.equal(warning.textContent, "");
+  t.mock.timers.reset();
 
   // If retention POST succeeds but subsequent refresh fails, retention select keeps the newly saved value
   chatData.open = true;

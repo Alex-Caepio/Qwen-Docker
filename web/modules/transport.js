@@ -39,6 +39,8 @@ let sseStatus = "connecting"; // connecting | connected | fallback | disconnecte
 let resyncFallbackTimerId = null;
 let initialFetchBackupTimerId = null;
 let stateFetchPromise = null;
+let connectionGeneration = 0;
+let awaitingSnapshot = false;
 let lastStateOk = null;
 let lastStateFetchAt = 0;
 let isPageUnloading = false;
@@ -673,6 +675,34 @@ export function handleAuthFailure(message) {
   );
 }
 
+// A manual reconnect may point to a newly started server. Keep the screen and
+// cursors intact until we receive the first complete snapshot on this connection.
+function beginResync() {
+  connectionGeneration += 1;
+  awaitingSnapshot = true;
+  stateFetchPromise = null;
+  clearResyncFallbackTimer();
+  clearInitialFetchBackup();
+  sseClient.reset();
+  lastStateOk = null;
+}
+
+function applySnapshot(data, { preventStartingRegression = false } = {}) {
+  if (awaitingSnapshot) {
+    const seq = Number(data?.state_seq);
+    if (!data?.session || data.unchanged || !Number.isFinite(seq) || seq <= 0) return;
+  }
+  if (applyState(data, { preventStartingRegression, resetSequence: awaitingSnapshot })) {
+    awaitingSnapshot = false;
+  }
+}
+
+function checkConnection(generation) {
+  if (generation !== connectionGeneration) {
+    throw new DOMException("Соединение было заменено", "AbortError");
+  }
+}
+
 export function submitReauthToken(rawToken) {
   const token = String(rawToken || "").trim();
   if (!token) {
@@ -686,22 +716,21 @@ export function submitReauthToken(rawToken) {
   }
   authInvalidated = false;
   store.authFailed = false;
-  sseClient.resetTransientRetries();
+  beginResync();
   transportCallbacks.onRenderAuthBanner();
-  stopPolling();
-  clearSseRetryTimer();
-  lastStateOk = null;
   fetchState({ quiet: false });
   connectSSE({ silent: false });
 }
 
 export async function apiGet(path, { skipAuthHeader = false } = {}) {
+  const generation = connectionGeneration;
   const res = await fetch(path, {
     method: "GET",
     credentials: "same-origin",
     headers: buildApiHeaders({}, { includeAuth: !skipAuthHeader, includeCsrf: false }),
   });
   const { data, text } = await readJsonResponse(res);
+  checkConnection(generation);
   if (!res.ok) {
     if (!skipAuthHeader && (res.status === 401 || res.status === 403)) {
       handleAuthFailure();
@@ -761,6 +790,7 @@ export async function apiDownloadBlob(path, { defaultFilename = "download.bin" }
 }
 
 export async function apiPost(path, body = {}) {
+  const generation = connectionGeneration;
   let didPrefetchState = false;
   if (!getAuthToken() && !memoryCsrfToken && !authInvalidated) {
     didPrefetchState = true;
@@ -772,6 +802,7 @@ export async function apiPost(path, body = {}) {
     }
   }
   const sendPost = async () => {
+    checkConnection(generation);
     const res = await fetch(path, {
       method: "POST",
       credentials: "same-origin",
@@ -782,6 +813,7 @@ export async function apiPost(path, body = {}) {
       body: JSON.stringify(body),
     });
     const { data, text } = await readJsonResponse(res);
+    checkConnection(generation);
     return { res, data, text };
   };
 
@@ -810,7 +842,7 @@ export async function apiPost(path, body = {}) {
           : null;
     if (nextState) {
       captureCsrfToken(nextState);
-      applyState(nextState, {
+      applySnapshot(nextState, {
         preventStartingRegression: path === "/api/session/start",
       });
     } else {
@@ -849,14 +881,16 @@ export async function apiPost(path, body = {}) {
 export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
   if (authInvalidated) return false;
   if (stateFetchPromise) return stateFetchPromise;
+  const generation = connectionGeneration;
   const prevStatus = sseStatus;
   const reqPath =
-    useSinceSeq && store.lastStateSeq > 0
+    useSinceSeq && !awaitingSnapshot && store.lastStateSeq > 0
       ? `/api/state?since_seq=${encodeURIComponent(store.lastStateSeq)}`
       : "/api/state";
   stateFetchPromise = (async () => {
     try {
       const data = await apiGet(reqPath);
+      if (generation !== connectionGeneration) return false;
       lastStateOk = true;
       lastStateFetchAt = Date.now();
       clearInitialFetchBackup();
@@ -866,7 +900,7 @@ export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
           !data.unchanged &&
           (data.session || data.health || Number.isFinite(Number(data.state_seq)))
         ) {
-          applyState(data);
+          applySnapshot(data);
         }
       }
       if (sseStatus === "disconnected") {
@@ -877,6 +911,7 @@ export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
       }
       return true;
     } catch (err) {
+      if (generation !== connectionGeneration) return false;
       lastStateOk = false;
       lastStateFetchAt = Date.now();
       if (err.status === 401 || err.status === 403) {
@@ -891,7 +926,7 @@ export async function fetchState({ quiet = false, useSinceSeq = false } = {}) {
       }
       return false;
     } finally {
-      stateFetchPromise = null;
+      if (generation === connectionGeneration) stateFetchPromise = null;
     }
   })();
   return stateFetchPromise;
@@ -985,7 +1020,7 @@ function dispatchSseEvent(eventName, rawData) {
     try {
       const data = JSON.parse(rawData);
       captureCsrfToken(data);
-      applyState(data);
+      applySnapshot(data);
     } catch (_) {
       /* ignore parse errors */
     }
@@ -1198,11 +1233,8 @@ export function handleSseIndicatorClick() {
   const wasAuthFailed = authInvalidated || store.authFailed;
   authInvalidated = false;
   store.authFailed = false;
-  sseClient.resetTransientRetries();
+  beginResync();
   transportCallbacks.onRenderAuthBanner();
-  stopPolling();
-  clearSseRetryTimer();
-  lastStateOk = null;
   if (wasAuthFailed && !getAuthToken()) {
     setSseStatus("connecting");
     fetchState({ quiet: false }).then((ok) => {
@@ -1268,6 +1300,8 @@ function getTransportDebugState() {
 }
 
 export function resetTransportStateForTest() {
+  connectionGeneration += 1;
+  awaitingSnapshot = false;
   clearInitialFetchBackup();
   clearResyncFallbackTimer();
   sseClient.reset();

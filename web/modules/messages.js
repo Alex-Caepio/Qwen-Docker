@@ -542,18 +542,26 @@ function renderAssistantThinkingBlock(entry, msg, isStreaming, extracted) {
   return { combinedReasoning, isLiveThinking };
 }
 
-function renderAssistantActions(entry, msg, isStreaming, isLastAssistant) {
-  if (!entry.actionsContainer) return;
-  const isTruncated =
-    Boolean(msg.truncated) ||
-    msg.finish_reason === "length" ||
-    msg.finish_reason === "max_tokens";
-  const isStepLimit =
-    Boolean(msg.step_limit) ||
-    (isLastAssistant && Boolean(store.state.session.step_limit_reached));
-  const showContinue = !msg.attachment_turn && !isStreaming && (isTruncated || isStepLimit);
+function continuationReason(msg, isLastAssistant) {
+  if (msg.streaming || msg.interrupted) return "";
+  if (msg.incomplete_stream || msg.finish_reason === "incomplete_stream") {
+    return "Поток ответа прервался";
+  }
+  if (msg.step_limit || (isLastAssistant && store.state.session.step_limit_reached)) {
+    return "Достигнут лимит шагов";
+  }
+  if (msg.finish_reason === "length" || msg.finish_reason === "max_tokens") {
+    return "Ответ обрезан по лимиту токенов";
+  }
+  return msg.truncated ? "Ответ получен не полностью" : "";
+}
 
-  if (!showContinue) {
+function renderAssistantActions(entry, msg, isLastAssistant) {
+  if (!entry.actionsContainer) return;
+  const reason = continuationReason(msg, isLastAssistant);
+
+  if (!reason) {
+    if (!entry.lastActionKey) return;
     entry.actionsContainer.hidden = true;
     entry.actionsContainer.replaceChildren();
     entry.continueBtn = null;
@@ -561,15 +569,24 @@ function renderAssistantActions(entry, msg, isStreaming, isLastAssistant) {
     return;
   }
 
-  const actionKey = `${isStepLimit ? "1" : "0"}:${isTruncated ? "1" : "0"}`;
+  const actionKey = `${Boolean(msg.attachment_turn)}:${reason}`;
   const canTrigger = canTriggerMessagePromptAction();
-  if (entry.lastActionKey === actionKey && entry.continueBtn) {
-    entry.actionsContainer.hidden = false;
-    entry.continueBtn.disabled = !canTrigger;
+  if (entry.lastActionKey === actionKey) {
+    if (entry.continueBtn) entry.continueBtn.disabled = !canTrigger;
     return;
   }
 
   entry.lastActionKey = actionKey;
+  const note = document.createElement("span");
+  note.className = "msg-action-note";
+  note.textContent = reason;
+  entry.actionsContainer.hidden = false;
+  if (msg.attachment_turn) {
+    entry.continueBtn = null;
+    entry.actionsContainer.replaceChildren(note);
+    return;
+  }
+
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "btn btn-secondary btn-xs msg-continue-btn";
@@ -579,14 +596,7 @@ function renderAssistantActions(entry, msg, isStreaming, isLastAssistant) {
     messageCallbacks.onContinueTurn();
   });
 
-  const note = document.createElement("span");
-  note.className = "msg-action-note";
-  note.textContent = isStepLimit
-    ? "Достигнут лимит шагов"
-    : "Ответ обрезан по лимиту токенов";
-
   entry.continueBtn = btn;
-  entry.actionsContainer.hidden = false;
   entry.actionsContainer.replaceChildren(btn, note);
 }
 
@@ -652,9 +662,12 @@ function updateAssistantCardNode(
         metaParts.push(`${comp} tok`);
       }
     }
-    if (!isStreaming && msg.finish_reason && msg.finish_reason !== "stop") {
+    if (
+      !isStreaming && !isInterrupted && msg.finish_reason &&
+      msg.finish_reason !== "stop" && msg.finish_reason !== "incomplete_stream"
+    ) {
       metaParts.push(String(msg.finish_reason));
-    } else if (!isStreaming && msg.truncated) {
+    } else if (!isStreaming && !isInterrupted && msg.truncated && !msg.incomplete_stream) {
       metaParts.push("сокращено");
     }
     entry.meta.textContent = metaParts.join(" • ");
@@ -691,7 +704,7 @@ function updateAssistantCardNode(
     renderAssistantBodyIncremental(entry, extracted.content, isStreaming);
   }
 
-  renderAssistantActions(entry, msg, isStreaming, isLastAssistant);
+  renderAssistantActions(entry, msg, isLastAssistant);
 }
 
 export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false } = {}) {
@@ -719,7 +732,7 @@ export function createMessageEntry(msg, { msgIndex = -1, isLastAssistant = false
 
     const meta = document.createElement("div");
     meta.className = "msg-meta";
-    meta.textContent = `Вы • ${formatMessageTimestamp(msg.ts)}`;
+    meta.textContent = ["Вы", formatMessageTimestamp(msg.ts)].filter(Boolean).join(" • ");
     if (msg.ts && getDayKey(msg.ts)) meta.title = formatDateTime(msg.ts);
     row.append(bubble, meta);
     return { node: row };
@@ -869,28 +882,8 @@ export function syncMessageActionButtons() {
     const role = msg.role || "assistant";
     if (role === "assistant" && entry.card) {
       const isLast = i === lastAssistantIdx;
-      const shouldShowForSessionLimit =
-        isLast && Boolean(store.state.session.step_limit_reached) && !msg.streaming;
-      if (
-        Boolean(entry.continueBtn) !==
-          Boolean(
-            !msg.streaming &&
-              (msg.step_limit ||
-                msg.truncated ||
-                msg.finish_reason === "length" ||
-                msg.finish_reason === "max_tokens" ||
-                shouldShowForSessionLimit)
-          ) ||
-        Boolean(entry.wasLastAssistant) !== isLast
-      ) {
-        updateAssistantCardNode(entry, { ...msg, id }, { bodyOnly: true, isLastAssistant: isLast });
-        entry.fp = buildMessageFingerprint(
-          { ...msg, id },
-          { isLastAssistant: isLast }
-        );
-      } else if (entry.continueBtn) {
-        entry.continueBtn.disabled = !canTrigger;
-      }
+      renderAssistantActions(entry, msg, isLast);
+      entry.wasLastAssistant = isLast;
     } else if (role === "error" && entry.retryBtn) {
       entry.retryBtn.disabled = !canTrigger;
     }

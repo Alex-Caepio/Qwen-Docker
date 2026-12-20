@@ -151,6 +151,10 @@ class TestIndexHtmlCspAndA11y:
         assert main_script["attrs"].get("type") == "module"
         assert main_script["attrs"].get("src") in ("/app.js", "app.js")
         assert parser.api_key_in_form, "#llm-api-key-input should be wrapped in a <form>"
+        assert "session-last-error" not in parser.seen_ids
+        assert 'aria-describedby="llm-base-url-hint llm-base-url-error"' in html
+        for summary in re.findall(r"<summary\b[^>]*>(.*?)</summary>", html, re.S):
+            assert "<h2" not in summary
         for required_id in (
             "open-assessment",
             "health-llm",
@@ -253,6 +257,10 @@ class TestIndexHtmlCspAndA11y:
         views_js = (WEB_DIR / "modules" / "views.js").read_text(encoding="utf-8")
         assert "State-Changing" in views_js
         assert 'aria-live="polite"' in html and 'aria-atomic="true"' in html
+        assert {"assessment-connection-status", "assessment-reconnect"} <= parser.seen_ids
+        links = re.findall(r'href="#(assessment-[^"]+)"', html)
+        assert len(set(links)) == 9
+        assert set(links) <= parser.seen_ids
 
 
 class TestEsModuleGraphAndJsContracts:

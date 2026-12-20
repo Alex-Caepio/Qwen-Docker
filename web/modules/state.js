@@ -491,15 +491,23 @@ function rebuildLogSourcesFromLogs(logs) {
   store.logSources = sources;
 }
 
+export function resetChatLocalState() {
+  if (store.pendingStreamMessageIds.size) callbacks.onCancelStreamFlush();
+  store.composerFiles = [];
+  store.toolOpenState.clear();
+  store.thinkingOpenState.clear();
+  store.renderedMessageCache.clear();
+  store.messagesVisibleLimit = 100;
+  store.sessionsRenamingId = "";
+  store.sessionsOrganizingId = "";
+}
+
 export function updateActiveSessionId(id) {
   const previous = store.state.session.active_session_id;
   store.state.session.active_session_id = id;
   if (previous && previous !== id) {
-    store.messagesVisibleLimit = 100;
-    if (store.composerFiles.length) {
-      store.composerFiles = [];
-      callbacks.onRenderComposer();
-    }
+    resetChatLocalState();
+    callbacks.onRenderComposer();
   }
 }
 
@@ -531,9 +539,10 @@ function applySessionAndApproval(rawSession, rawPendingApproval) {
     nextSession.status !== "running" ||
     (nextSession.phase !== "streaming" && nextSession.phase !== "thinking")
   ) {
-    for (const msg of store.state.messages) {
-      if (msg && msg.streaming) {
-        msg.streaming = false;
+    for (const [index, msg] of store.state.messages.entries()) {
+      if (msg?.streaming) {
+        // The frame below is cancelled. Invalidate renderMessages' reference cache.
+        store.state.messages[index] = { ...msg, streaming: false };
         finalizedStreaming = true;
       }
     }
@@ -608,18 +617,7 @@ export function applyReasoningDelta(payload) {
   return { applied: true, msgId, created, phaseChanged };
 }
 
-export function applyState(raw, { preventStartingRegression = false } = {}) {
-  const seq = Number(raw?.state_seq);
-  if (Number.isFinite(seq) && seq > 0) {
-    if (store.lastStateSeq > 0 && seq <= store.lastStateSeq) {
-      return false;
-    }
-    store.lastStateSeq = seq;
-    if (seq > store.lastDeltaSeq) {
-      store.lastDeltaSeq = seq;
-    }
-  }
-
+export function applyState(raw, { preventStartingRegression = false, resetSequence = false } = {}) {
   if (
     preventStartingRegression &&
     store.state.session.status === "running" &&
@@ -628,26 +626,30 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
     return false;
   }
 
+  const seq = Number(raw?.state_seq);
+  if (Number.isFinite(seq) && seq > 0) {
+    if (!resetSequence && (seq <= store.lastStateSeq || seq < store.lastDeltaSeq)) {
+      return false;
+    }
+    store.lastStateSeq = seq;
+    store.lastDeltaSeq = seq;
+  }
+
   const prevLogs = store.state.logs;
   const prevMessages = store.state.messages;
   const prevFlags = store.state.session.flags;
   const prevSessionId = String(store.state.session?.active_session_id || "");
   const nextState = normalizeState(raw);
   const nextSessionId = String(nextState.session?.active_session_id || "");
-  const switchedSession = Boolean(prevSessionId && nextSessionId && prevSessionId !== nextSessionId);
+  // Assigning an ID on the first save keeps the current draft. An explicit load
+  // from an unsaved chat is handled by handleLoadSession once it succeeds.
+  const switchedSession = Boolean(prevSessionId && prevSessionId !== nextSessionId);
 
   if ((prevMessages.length > 0 && nextState.messages.length === 0) || switchedSession) {
-    store.composerFiles = [];
-    store.toolOpenState.clear();
-    store.thinkingOpenState.clear();
-    store.messagesVisibleLimit = 100;
-  }
-  if (switchedSession) {
-    store.sessionsRenamingId = "";
-    store.sessionsOrganizingId = "";
+    resetChatLocalState();
   }
 
-  const preservedStreams = switchedSession
+  const preservedStreams = switchedSession || resetSequence
     ? false
     : preserveActiveStreamDeltas(prevMessages, nextState);
   if (!preservedStreams) {
@@ -659,17 +661,18 @@ export function applyState(raw, { preventStartingRegression = false } = {}) {
   syncPendingApprovalTracking();
   rebuildLogSourcesFromLogs(nextState.logs);
 
-  if (nextState.logs.length < prevLogs.length) {
+  if (resetSequence || nextState.logs.length < prevLogs.length) {
     store.logEpoch += 1;
   }
 
-  if (!store.initialStateLoaded) {
+  if (!store.initialStateLoaded || resetSequence) {
     store.initialStateLoaded = true;
     let maxSeq = 0;
     for (const l of nextState.logs) {
       const s = Number(l?.seq);
       if (Number.isFinite(s) && s > maxSeq) maxSeq = s;
     }
+    if (resetSequence && maxSeq < store.lastSeenLogSeq) store.unreadLogsCount = 0;
     store.lastSeenLogSeq = maxSeq;
   } else {
     const added = countNewLogsSince(prevLogs, nextState.logs);

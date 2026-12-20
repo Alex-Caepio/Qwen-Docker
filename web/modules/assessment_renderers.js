@@ -513,6 +513,7 @@ function buildFindingRowElement(
   label.textContent = "Повторная проверка";
   const status = document.createElement("select");
   status.className = "select-input";
+  status.disabled = assessmentBusy;
   status.setAttribute("aria-label", `Повторная проверка: ${finding.title || finding.rule || "Находка"}`);
   status.append(...Object.entries(STATUSES).map(([value, name]) => new Option(name, value)));
   status.value = STATUSES[finding.status] ? finding.status : "open";
@@ -522,6 +523,7 @@ function buildFindingRowElement(
   const deleteBtn = document.createElement("button");
   deleteBtn.type = "button";
   deleteBtn.className = "btn btn-danger-outline btn-xs assessment-finding-delete";
+  deleteBtn.disabled = assessmentBusy;
   deleteBtn.textContent = "Удалить";
   deleteBtn.setAttribute("aria-label", `Удалить находку: ${finding.title || finding.rule || "Находка"}`);
   deleteBtn.addEventListener("click", () => onDeleteFinding?.(finding, index, deleteBtn));
@@ -580,7 +582,7 @@ export function renderAssessmentReportView({
   el("access-fields").disabled = !asset;
   if (el("api-fields")) el("api-fields").disabled = !asset;
   el("manual").hidden = !asset;
-  el("import").disabled = !asset;
+  el("import").disabled = !asset || Boolean(assessmentBusy);
   if (el("scan-submit")) el("scan-submit").disabled = !asset || Boolean(assessmentBusy);
   if (el("replay-send")) el("replay-send").disabled = Boolean(assessmentBusy);
   if (el("open-report")) el("open-report").disabled = Boolean(assessmentBusy);

@@ -475,6 +475,7 @@ function buildSessionCard(
         store.sessionsActiveChip.value === folderName;
       const folderBtn = document.createElement("button");
       folderBtn.type = "button";
+      folderBtn.dataset.chipValue = folderName;
       folderBtn.className = `chip-btn session-chip session-chip-folder${activeFolder ? " is-active" : ""}`;
       folderBtn.textContent = folderName;
       folderBtn.title = `Фильтровать по папке «${folderName}»`;
@@ -488,6 +489,7 @@ function buildSessionCard(
         store.sessionsActiveChip.value.toLowerCase() === tag.toLowerCase();
       const tagBtn = document.createElement("button");
       tagBtn.type = "button";
+      tagBtn.dataset.chipValue = tag.toLowerCase();
       tagBtn.className = `chip-btn session-chip session-chip-tag${activeTag ? " is-active" : ""}`;
       tagBtn.textContent = `#${tag}`;
       tagBtn.title = `Фильтровать по тегу #${tag}`;
@@ -682,7 +684,9 @@ function buildSessionCardSignature(session, { activeId, isTurnBusy, searchQuery,
     session.message_count ?? "",
     session.history_bytes ?? "",
     session.folder || "",
-    Array.isArray(session.tags) ? session.tags : [],
+    session.tags || "",
+    store.sessionsActiveChip?.type,
+    store.sessionsActiveChip?.value,
     Boolean(session.pinned),
     Boolean(session.archived),
     searchQuery || "",
@@ -714,10 +718,12 @@ function captureListFocusState(listEl, activeEl) {
       };
     }
   }
-  if (activeEl.classList?.contains("session-chip-btn")) {
-    const chips = Array.from(card.querySelectorAll?.(".session-chip-btn") || []);
-    const idx = chips.indexOf(activeEl);
-    if (idx !== -1) return { sessionId, chipIndex: idx };
+  if (activeEl.dataset?.chipValue) {
+    return {
+      sessionId,
+      chipSelector: activeEl.classList.contains("session-chip-tag") ? ".session-chip-tag" : ".session-chip-folder",
+      chipValue: activeEl.dataset.chipValue,
+    };
   }
   return null;
 }
@@ -848,6 +854,8 @@ export function renderSessionsModal({
     if (els.sessionsNextBottom) els.sessionsNextBottom.hidden = result.index + 1 >= result.pages;
   }
 
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  const activeInList = Boolean(activeEl && els.sessionsList.contains(activeEl));
   if (filtered.length === 0) {
     els.sessionsEmpty.hidden = false;
     els.sessionsEmpty.textContent =
@@ -862,14 +870,13 @@ export function renderSessionsModal({
               : "В этом разделе пока нет диалогов.";
     els.sessionsList.hidden = true;
     els.sessionsList.replaceChildren();
+    if (activeInList) els.sessionsSearchInput?.focus();
     return;
   }
 
   els.sessionsEmpty.hidden = true;
   els.sessionsList.hidden = false;
 
-  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-  const activeInList = Boolean(activeEl && els.sessionsList.contains(activeEl));
   const activeRenameInput =
     activeInList && activeEl.classList?.contains("session-rename-input") ? activeEl : null;
   const activeOrganizeInput =
@@ -1004,9 +1011,14 @@ export function renderSessionsModal({
     const targetCard = Array.from(els.sessionsList.querySelectorAll(".session-card") || []).find(
       (el) => el?.dataset?.sessionId === savedCardFocus.sessionId
     );
-    const focusEl = savedCardFocus.selector
+    let focusEl = savedCardFocus.selector
       ? targetCard?.querySelector?.(savedCardFocus.selector)
-      : Array.from(targetCard?.querySelectorAll?.(".session-chip-btn") || [])[savedCardFocus.chipIndex];
+      : Array.from(targetCard?.querySelectorAll(savedCardFocus.chipSelector) || [])
+          .find((button) => button.dataset.chipValue === savedCardFocus.chipValue);
+    if (!focusEl && savedCardFocus.chipSelector) {
+      const open = targetCard?.querySelector(".session-open-btn");
+      focusEl = open && !open.disabled && !open.hidden ? open : els.sessionsSearchInput;
+    }
     if (focusEl && !focusEl.disabled && !focusEl.hidden && document.activeElement !== focusEl) {
       focusEl.focus?.();
       if (

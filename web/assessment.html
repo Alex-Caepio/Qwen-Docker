@@ -25,6 +25,10 @@
       </div>
       <h1>Защитный аудит</h1>
       <p>Проверяйте сохранённые материалы и запускайте выбранные HTTP/API-сценарии для согласованных целей.</p>
+      <div id="assessment-connection" class="assessment-actions" hidden>
+        <span id="assessment-connection-status" role="status" aria-atomic="true"></span>
+        <button id="assessment-reconnect" class="btn btn-secondary btn-xs" type="button" hidden>Переподключиться</button>
+      </div>
     </header>
 
     <section id="assessment-auth-banner" class="panel assessment-panel" hidden role="alert" aria-labelledby="assessment-auth-title">
@@ -63,6 +67,7 @@
       </div>
     </div>
     <p id="assessment-report-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
+    <p id="assessment-busy-note" class="assessment-message" role="status" hidden>Отчёт обновляется. После завершения его снова можно будет редактировать.</p>
     <p id="assessment-sync-message" class="assessment-message" role="status" aria-live="polite" aria-atomic="true"></p>
     <div id="assessment-progress-wrap" class="assessment-progress-wrap" hidden>
       <span id="assessment-progress-text" class="assessment-progress-text" role="status" aria-live="polite" aria-atomic="true"></span>
