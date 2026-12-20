@@ -1012,7 +1012,9 @@ class QwenUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/chat/prompt":
-            status, payload = self.controller.send_prompt(body.get("text", ""))
+            # Only legacy callers that omit the field can target the current chat implicitly.
+            session_id = (body["session_id"] or "") if "session_id" in body else None
+            status, payload = self.controller.send_prompt(body.get("text", ""), session_id=session_id)
             self._send_json(status, payload)
             return
 

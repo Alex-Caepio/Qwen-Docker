@@ -597,15 +597,15 @@ export async function sendChatPrompt(rawText, { clearComposer = false } = {}) {
   store.lastPromptSentAt = Date.now();
   renderComposer();
   try {
+    const prompt = { session_id: store.state.session.active_session_id, text: raw };
     if (files.length) {
       await apiPost("/api/chat/attachments", {
-        session_id: store.state.session.active_session_id,
-        text: raw,
+        ...prompt,
         files: files.map(({ name, data }) => ({ name, data })),
       });
       if (store.composerFiles === files) store.composerFiles = [];
     } else {
-      await apiPost("/api/chat/prompt", { text: raw });
+      await apiPost("/api/chat/prompt", prompt);
     }
     if (clearComposer && els.composerInput?.value === raw) {
       els.composerInput.value = "";

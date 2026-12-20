@@ -1,17 +1,47 @@
 """Local chat storage regression tests. No containers or live services required."""
 
+import json
 import os
 from pathlib import Path
 
 import pytest
 
 from qwen_ui_server import AppController
+from qwen_ui_server.chat_history import HistoryError, JsonHistory
 
 
 def make_chat(path):
     ctrl = AppController(base_dir=path.parent, state_file=path)
     ctrl._messages = [{"role": "user", "content": "пример диалога"}]
     return ctrl
+
+
+def test_json_history_rejects_non_object_state_and_linked_snapshot(tmp_path):
+    history = JsonHistory(tmp_path / "ui_state.json")
+    history.path.write_text("[]", encoding="utf-8")
+    with pytest.raises(HistoryError):
+        history.read_state()
+    history.path.unlink()
+    other = tmp_path / "other.json"
+    other.write_text('{"title":"Another chat"}', encoding="utf-8")
+    history.path.symlink_to(other)
+    with pytest.raises(HistoryError):
+        history.read_state()
+
+
+def test_json_history_distinguishes_missing_invalid_and_undeletable_records(tmp_path):
+    history = JsonHistory(tmp_path / "ui_state.json")
+    history.put({"id": "keep_001", "title": "Keep"}, ())
+    history.put({"id": "drop_001", "title": "Drop"}, ())
+    history.commit({"active_session_id": "keep_001"}, [], (), {"drop_001"})
+    assert history.delete("drop_001") is False
+    with pytest.raises(HistoryError):
+        history.delete("bad")
+    (history.directory / "folder01.json").mkdir()
+    with pytest.raises(HistoryError):
+        history.delete("folder01")
+    assert [row["id"] for row in history.summaries()] == ["keep_001"]
+    assert history.get("keep_001")["title"] == "Keep"
 
 
 @pytest.mark.parametrize("failure", ["state", "archive", "both"])
@@ -80,6 +110,131 @@ def test_default_and_legacy_migration_are_non_destructive(tmp_path, monkeypatch)
     assert len(restored.list_sessions()["sessions"]) == 1
     assert all(p.read_bytes() == raw for p, raw in json_files.items())
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_migration_keeps_saved_chat_when_same_id_snapshot_is_empty(tmp_path):
+    path = tmp_path / "ui_state.json"
+    ctrl = make_chat(path)
+    assert ctrl.save_current_session("Saved")[0] == 200
+    state = json.loads(path.read_text())
+    state.update(messages=[], llm_history=[], saved_at="2099-01-01T00:00:00Z")
+    path.write_text(json.dumps(state))
+    restored = AppController(base_dir=tmp_path, state_file=path.with_suffix(".sqlite3"))
+    assert restored._messages == ctrl._messages
+    assert restored._messages == restored._history.get(ctrl._active_session_id)["messages"]
+    assert len(restored._history.summaries()) == 1
+
+
+def test_migration_recovers_newer_archive_after_failed_json_state_write(tmp_path, monkeypatch):
+    path = tmp_path / "ui_state.json"
+    legacy = make_chat(path)
+    sid = legacy._active_session_id
+    monkeypatch.setattr("qwen_ui_server.session_state_ops.now_utc_iso", lambda: "2026-02-02T12:00:00+02:00")
+    assert legacy.save_current_session("First")[0] == 200
+    legacy._messages.append({"role": "assistant", "content": "Recovered answer"})
+    with monkeypatch.context() as patch:
+        patch.setattr("qwen_ui_server.session_state_ops.now_utc_iso", lambda: "2026-02-02T10:01:00Z")
+        patch.setattr("qwen_ui_server.chat_history.atomic_write_json", lambda *a, **kw: False)
+        assert legacy.save_current_session("Latest")[0] == 500
+    originals = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+    assert len(json.loads(originals[path])["messages"]) == 1
+    db = path.with_suffix(".sqlite3")
+    for _ in range(2):
+        restored = AppController(base_dir=tmp_path, state_file=db)
+        assert restored._active_session_id == sid
+        assert restored._messages == legacy._messages
+        assert restored._history.get(sid)["messages"] == legacy._messages
+        assert restored._history.read_state()["active_session_title"] == "Latest"
+        assert restored._history.search("Recovered") == [sid]
+        assert len(restored._history.summaries()) == 1
+    assert all(p.read_bytes() == raw for p, raw in originals.items())
+
+
+@pytest.mark.parametrize(("state_date", "archive_date", "ambiguous"), [
+    ("2026-02-02T11:00:00Z", "2026-02-02T12:00:00+02:00", False),
+    ("2026-02-02T10:00:00Z", "2026-02-02T12:00:00+02:00", True),
+    ("invalid", "2026-02-02T10:00:00Z", True),
+    ("2026-02-02T10:00:00Z", None, True),
+])
+def test_migration_resolves_conflicts_without_double_billing(tmp_path, state_date, archive_date, ambiguous):
+    path = tmp_path / "ui_state.json"
+    ctrl = make_chat(path)
+    sid = ctrl._active_session_id
+    ctrl._messages.append({"role": "assistant", "content": "Shared reply",
+                           "usage": {"prompt_tokens": 7, "completion_tokens": 2}})
+    assert ctrl.save_current_session("First")[0] == 200
+    archive_path = tmp_path / "sessions" / f"{sid}.json"
+    for source, field, content, timestamp in (
+        (path, "saved_at", "Snapshot", state_date), (archive_path, "updated_at", "Archive", archive_date)
+    ):
+        record = json.loads(source.read_text())
+        record[field] = timestamp
+        record["messages"].append({"role": "user", "content": content})
+        source.write_text(json.dumps(record))
+    restored = AppController(base_dir=tmp_path, state_file=path.with_suffix(".sqlite3"))
+    history = restored._history
+    assert restored._active_session_id == sid
+    assert restored._messages == history.get(sid)["messages"]
+    versions = {history.get(s["id"])["messages"][-1]["content"] for s in history.summaries()}
+    assert versions == ({"Snapshot", "Archive"} if ambiguous else {"Snapshot"})
+    assert bool(history.init_warnings) is ambiguous
+    rows, _ = history.usage("")
+    assert sum(r["requests"] for r in rows) == 1
+
+
+@pytest.mark.parametrize("existing_index", ["absent", "empty", "partial"])
+def test_v2_search_recovers_when_fts_becomes_available(tmp_path, monkeypatch, existing_index):
+    from qwen_ui_server.sqlite_history import SQLiteHistory
+
+    path = tmp_path / "chat.db"
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteHistory, "_ensure_fts_table", staticmethod(lambda _db: "none"))
+        legacy = SQLiteHistory(path)
+        legacy.put({"id": "session_1", "messages": [{"role": "user", "content": "welcome again"}]}, ())
+        assert legacy.search("welcome") == ["session_1"]
+    if existing_index != "absent":
+        # A previous release created the virtual table without indexing older sessions.
+        with legacy._connection(write=True) as db:
+            legacy._fts_mode = legacy._ensure_fts_table(db)
+        if existing_index == "partial":
+            legacy.put({"id": "session_2", "messages": [{"role": "user", "content": "recent note"}]}, ())
+    restored = SQLiteHistory(path)
+    assert restored._fts_mode != "none"
+    assert restored.search("welcome") == ["session_1"]
+    if existing_index == "partial":
+        assert restored.search("recent") == ["session_2"]
+    monkeypatch.setattr(SQLiteHistory, "_backfill_fts", lambda *_: pytest.fail("unnecessary reindex"))
+    assert SQLiteHistory(path).search("welcome") == ["session_1"]
+
+
+@pytest.mark.parametrize("reason", ["no such module: fts5", "no such tokenizer: trigram"])
+def test_search_round_trip_through_sqlite_without_fts(tmp_path, monkeypatch, reason):
+    import sqlite3
+    from qwen_ui_server.sqlite_history import SQLiteHistory
+
+    path = tmp_path / "chat.db"
+    history = SQLiteHistory(path)
+    sid = "session_1"
+    history.put({"id": sid, "messages": [{"role": "user", "content": "yesterday"}]}, ())
+
+    class NoFts(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "FROM sessions_fts" in sql:
+                raise sqlite3.OperationalError(reason)
+            return super().execute(sql, *args)
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=NoFts, **kw))
+        fallback = SQLiteHistory(path)
+        assert fallback._fts_mode == "none"
+        assert fallback.search("yesterday") == [sid]
+        fallback.put({"id": sid, "messages": [{"role": "user", "content": "today"}]}, ())
+        assert fallback.search("today") == [sid]
+    restored = SQLiteHistory(path)
+    assert restored._fts_mode != "none"
+    assert restored.search("today") == [sid]
+    assert restored.search("yesterday") == []
 
 
 def test_sqlite_rollback_retry_and_restart(tmp_path):
@@ -243,6 +398,50 @@ def test_chat_http_handlers_without_socket(tmp_path, monkeypatch):
     assert request("sessions/retention", {"days": 0})[0] == 200
     assert request("sessions/clear", {"confirm": True})[0] == 200
     assert request("sessions")[1]["sessions"] == []
+
+
+def test_prompt_from_stale_tab_cannot_reach_another_chat(tmp_path, monkeypatch):
+    from tests.ui_http import post_json
+
+    monkeypatch.setenv("LLM_PROVIDER", "aimlapi")
+    monkeypatch.setenv("AIMLAPI_API_KEY", "unit-test-placeholder")
+    ctrl = make_chat(tmp_path / "chat.db")
+    first = ctrl._active_session_id
+    assert ctrl.new_chat()[0] == 200
+    second = ctrl._active_session_id
+    assert first != second
+    ctrl._session.update(status="running", phase="idle")
+    commands = []
+
+    def send(payload, **_):
+        commands.append(payload)
+        return True, None
+
+    monkeypatch.setattr(ctrl, "_send_rpc_cmd", send)
+    endpoint = "/api/chat/prompt"
+    for sid, text in ((first, "Для первого чата"), (first, "/new"), ("", "Пустой ID"), (None, "Нет ID")):
+        status, data = post_json(ctrl, endpoint, {"session_id": sid, "text": text})
+        assert status == 409 and data.get("error")
+    assert commands == []
+    assert ctrl._active_session_id == second
+    assert ctrl._messages == [] and ctrl._session["phase"] == "idle"
+    assert [m["content"] for m in ctrl._history.get(first)["messages"]] == ["пример диалога"]
+
+    assert post_json(ctrl, endpoint, {"session_id": second, "text": "Для второго чата"})[0] == 200
+    assert commands == [{"cmd": "prompt", "text": "Для второго чата"}]
+    assert [m["content"] for m in ctrl._messages] == ["Для второго чата"]
+
+
+def test_legacy_prompt_without_session_field_remains_accepted(tmp_path, monkeypatch):
+    from tests.ui_http import post_json
+
+    monkeypatch.setenv("LLM_PROVIDER", "aimlapi")
+    monkeypatch.setenv("AIMLAPI_API_KEY", "unit-test-placeholder")
+    ctrl = make_chat(tmp_path / "chat.db")
+    ctrl._session.update(status="running", phase="idle")
+    monkeypatch.setattr(ctrl, "_send_rpc_cmd", lambda *_a, **_kw: (True, None))
+    assert post_json(ctrl, "/api/chat/prompt", {"text": "Привет"})[0] == 200
+    assert ctrl._messages[-1]["content"] == "Привет"
 
 
 def test_branch_is_an_independent_text_copy_without_billing_or_logs(tmp_path):

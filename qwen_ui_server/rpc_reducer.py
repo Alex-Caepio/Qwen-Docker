@@ -8,7 +8,7 @@ import subprocess
 from typing import TYPE_CHECKING, Callable
 import uuid
 
-from .chat_usage import model_key
+from .chat_usage import model_key, summarize
 from .constants import (
     MAX_MESSAGES,
     MAX_TOOL_OUTPUT_CHARS,
@@ -182,10 +182,16 @@ class RpcEventReducer:
         ctrl._active_session_updated_at = now_utc_iso()
         ctrl._sync_active_session_meta_unlocked()
         ctrl._dirty = True
+        return self.trim_messages_unlocked()
+
+    def trim_messages_unlocked(self) -> bool:
+        """Bound the transcript without forgetting usage for messages leaving it."""
+        ctrl = self._ctrl
         if len(ctrl._messages) <= MAX_MESSAGES:
             return False
         excess = len(ctrl._messages) - MAX_MESSAGES
         dropped = ctrl._messages[:excess]
+        ctrl._evicted_usage = summarize(dropped, ctrl._session["flags"], prior=ctrl._evicted_usage)
         del ctrl._messages[:excess]
         for old in dropped:
             old_id = old.get("id")

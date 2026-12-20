@@ -231,9 +231,8 @@ class SQLiteHistory:
                         self._import_json(db)
                     db.execute("PRAGMA user_version = 2")
                 elif version in (1, 2) and db.execute("PRAGMA application_id").fetchone()[0] == 0x5157454E:
-                    self._fts_mode = self._ensure_fts_table(db)
+                    self._restore_search_index(db, version)
                     if version == 1:
-                        self._backfill_fts(db)
                         db.execute("PRAGMA user_version = 2")
                 else:
                     raise HistoryError("Неизвестный формат базы истории.")
@@ -266,7 +265,33 @@ class SQLiteHistory:
                 continue
         return "none"
 
+    def _restore_search_index(self, db: sqlite3.Connection, version: int) -> None:
+        self._fts_mode = self._ensure_fts_table(db)
+        rebuild = version == 1
+        if self._fts_mode != "none":
+            # A v2 archive can have a newly created or only partially populated index.
+            try:
+                indexed = db.execute("SELECT count(*) FROM sessions_fts").fetchone()[0]
+            except sqlite3.OperationalError as exc:
+                if not str(exc).lower().startswith(("no such module:", "no such tokenizer:")):
+                    raise
+                # Another build can still update the same number of chats without FTS5.
+                self._fts_mode = "none"
+                db.execute("INSERT OR REPLACE INTO preferences VALUES('fts_rebuild_pending', '1')")
+            else:
+                rebuild = rebuild or indexed != db.execute("SELECT count(*) FROM bodies").fetchone()[0]
+                rebuild = rebuild or db.execute(
+                    "SELECT 1 FROM preferences WHERE key='fts_rebuild_pending'"
+                ).fetchone() is not None
+        if rebuild:
+            self._backfill_fts(db)
+            if self._fts_mode != "none":
+                db.execute("DELETE FROM preferences WHERE key='fts_rebuild_pending'")
+
     def _backfill_fts(self, db: sqlite3.Connection) -> None:
+        if self._fts_mode != "none":
+            # Rebuild in the caller's transaction without scanning the unindexed id for each session.
+            db.execute("DELETE FROM sessions_fts")
         rows = db.execute(
             "SELECT s.id, s.summary, s.folder, s.tags, b.payload "
             "FROM sessions s JOIN bodies b ON b.id = s.id"
@@ -283,7 +308,6 @@ class SQLiteHistory:
             )
             db.execute("UPDATE bodies SET search_text=? WHERE id=?", (stxt, sid))
             if self._fts_mode != "none":
-                db.execute("DELETE FROM sessions_fts WHERE id=?", (sid,))
                 db.execute(
                     "INSERT INTO sessions_fts(id, title, folder, tags, messages_text, tool_text) VALUES (?,?,?,?,?,?)",
                     (sid, t, fld, tg, mtxt, ttxt),
@@ -353,22 +377,25 @@ class SQLiteHistory:
                 "Повреждённый файл ui_state.json пропущен при переносе в SQLite."
             )
         try:
-            legacy_records = list_session_records(legacy.directory)
+            legacy_records = list_session_records(legacy.directory, preserve_missing_updated_at=True)
         except (HistoryError, OSError, UnicodeDecodeError, ValueError, TypeError):
             legacy_records = []
             self.init_warnings.append(
                 "Не удалось прочитать каталог прежних JSON-сессий при переносе в SQLite."
             )
+        sid = validate_session_id(state.get("active_session_id")) or str(uuid.uuid4())
+        archive = None
         for rec in legacy_records:
             try:
                 self._put(db, rec, ())
+                if rec["id"] == sid:
+                    archive = rec
             except (HistoryError, ValueError, TypeError):
                 self.init_warnings.append(
                     "Некорректная прежняя JSON-сессия пропущена при переносе в SQLite."
                 )
-        if not state or not isinstance(state, dict):
+        if not state:
             return
-        sid = validate_session_id(state.get("active_session_id")) or str(uuid.uuid4())
         try:
             record = normalize_loaded_record(sid, {
                 **state,
@@ -384,12 +411,49 @@ class SQLiteHistory:
                 "Некорректное активное состояние в ui_state.json пропущено при переносе."
             )
             return
-        safe = {k: record[k] for k in ("flags", "messages", "llm_history", "logs", "history_bytes", "session_state")}
+        if archive is not None:
+            record = self._resolve_import_conflict(db, record, archive, state.get("saved_at"))
+        safe = {k: record[k] for k in (
+            "flags", "messages", "evicted_usage", "llm_history", "logs", "history_bytes", "session_state"
+        )}
         safe.update(version=1, active_session_id=sid, active_session_created_at=record["created_at"],
-                    active_session_title=record["title"] if record["messages"] else "", saved_at=record["updated_at"])
-        if record["messages"] or record["llm_history"]:
+                    active_session_title=record["title"] if record["messages"] else "",
+                    saved_at=record["updated_at"] or record["created_at"])
+        if record is not archive and (record["messages"] or record["llm_history"]):
             self._put(db, record, ())
         db.execute("INSERT INTO ui_state VALUES (1, ?)", (_dump(safe),))
+
+    def _resolve_import_conflict(
+        self, db: sqlite3.Connection, snapshot: dict, archive: dict, saved_at: object
+    ) -> dict:
+        """The JSON backend writes the archive first. Its UI snapshot may be stale."""
+        if not snapshot["messages"] and not snapshot["llm_history"]:
+            return archive
+        if not archive["messages"] and not archive["llm_history"]:
+            return snapshot
+        state_time = _parse_utc_dt(saved_at)
+        archive_time = _parse_utc_dt(archive["updated_at"])
+        if state_time and archive_time and state_time != archive_time:
+            return archive if archive_time > state_time else snapshot
+        if all(snapshot[key] == archive[key] for key in ("messages", "llm_history", "evicted_usage")):
+            return snapshot
+
+        # If timestamps cannot decide, keep the longer transcript active. As with
+        # a manual branch, the recovery copy must not charge for shared turns.
+        active, other = snapshot, archive
+        if len(archive["messages"]) > len(snapshot["messages"]):
+            active, other = archive, snapshot
+        self._put(db, {
+            **other,
+            "id": str(uuid.uuid4()),
+            "title": f"Копия при переносе · {other['title']}",
+            "messages": [dict(msg, copied=True) for msg in other["messages"]],
+            "evicted_usage": [],
+        }, ())
+        self.init_warnings.append(
+            "Даты двух версий диалога совпадают или неизвестны. Вторая версия сохранена как копия без повторного учёта расходов."
+        )
+        return active
 
     def revision(self) -> tuple[int, ...] | None:
         try:
@@ -448,7 +512,7 @@ class SQLiteHistory:
         t, fld, tg, mtxt, ttxt, stxt = _build_session_index_fields(
             safe, title=title_text, folder=folder, tags=tags
         )
-        usage = summarize(safe["messages"], safe["flags"])
+        usage = summarize(safe["messages"], safe["flags"], prior=safe["evicted_usage"])
         db.execute("""INSERT INTO sessions(id,updated,summary,usage) VALUES(?,?,?,?)
                    ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,summary=excluded.summary,
                    usage=excluded.usage""", (sid, safe["updated_at"], _dump(summary), _dump(usage)))
@@ -499,7 +563,7 @@ class SQLiteHistory:
 
     @staticmethod
     def _prune(
-        db: sqlite3.Connection, active: str, *, fts_enabled: bool = False
+        db: sqlite3.Connection, active: str, *, fts_enabled: bool
     ) -> list[str]:
         row = db.execute("SELECT value FROM preferences WHERE key='retention'").fetchone()
         days = int(row[0]) if row else 0
@@ -528,7 +592,7 @@ class SQLiteHistory:
         if remove:
             rm_rows = [(sid,) for sid in remove]
             db.executemany("DELETE FROM sessions WHERE id=?", rm_rows)
-            if fts_enabled or SQLiteHistory._detect_fts_mode(db) != "none":
+            if fts_enabled:
                 db.executemany("DELETE FROM sessions_fts WHERE id=?", rm_rows)
         return remove
 

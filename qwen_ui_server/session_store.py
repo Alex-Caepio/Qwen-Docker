@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 
+from .chat_usage import normalize_evicted_usage
 from .constants import (
     MAX_LOGS,
     MAX_MESSAGES,
@@ -580,6 +581,7 @@ def normalize_loaded_record(
         "updated_at": updated_at,
         "flags": flags,
         "messages": messages,
+        "evicted_usage": normalize_evicted_usage(data.get("evicted_usage"), extra_secrets),
         "llm_history": llm_history,
         "session_state": session_state,
         "history_bytes": history_bytes,
@@ -675,6 +677,7 @@ def save_session_record(
         "updated_at": updated_at,
         "flags": flags,
         "messages": messages,
+        "evicted_usage": normalize_evicted_usage(record.get("evicted_usage"), extra_secrets),
         "llm_history": llm_history,
         "session_state": session_state,
         "history_bytes": history_bytes,
@@ -708,6 +711,7 @@ def list_session_records(
     sessions_dir: Path | None,
     *,
     extra_secrets: tuple[str, ...] = (),
+    preserve_missing_updated_at: bool = False,
 ) -> list[dict]:
     """Read all valid saved session records sorted newest updated_at first."""
     if sessions_dir is None:
@@ -738,6 +742,9 @@ def list_session_records(
             continue
         rec = normalize_loaded_record(sid, data, extra_secrets=extra_secrets)
         if rec is not None:
+            if preserve_missing_updated_at and not data.get("updated_at"):
+                # The import must not compare a generated fallback date with an actual save time.
+                rec["updated_at"] = ""
             records.append(rec)
 
     records.sort(

@@ -2,5 +2,6 @@
 # Runtime deps pinned via requirements-shell.txt; dev tools kept bounded for local/CI tooling.
 -r requirements-shell.txt
 pytest>=8.0,<10
+pypdf>=7.2,<8
 ruff>=0.6
 mypy>=1.10

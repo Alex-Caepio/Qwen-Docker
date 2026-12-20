@@ -9,7 +9,7 @@ import {
   registerSessionCallbacks,
   renderSessionsModal,
 } from "./sessions.js";
-import { normalizeSessionsList, resetChatLocalState, store, updateActiveSessionId } from "./state.js";
+import { normalizeSessionsList, resetChatLocalState, store } from "./state.js";
 import { apiGet, apiPost } from "./transport.js";
 import { openConfirmDialog, showToast } from "./utils.js";
 import { renderComposer, renderFlags, renderSessionAndBudget } from "./views.js";
@@ -20,7 +20,7 @@ export function setHistoryPage(index) {
   renderSessionsModal({ force: true });
 }
 
-export async function runSessionSearch(query, { resetPage = true } = {}) {
+export async function runSessionSearch(query, { resetPage = true, editedId = "" } = {}) {
   const reqSeq = ++store.sessionsSearchSeq;
   const trimmed = String(query || "").trim();
   if (!trimmed || store.state.session.history_backend !== "sqlite") {
@@ -28,7 +28,12 @@ export async function runSessionSearch(query, { resetPage = true } = {}) {
     return;
   }
   store.sessionsSearching = true;
-  if (els.sessionsModal && !els.sessionsModal.hidden) {
+  if (editedId) {
+    // Discard the old metadata match even if search fails. Wait for possible
+    // message-text matches before rendering so the last page doesn't disappear.
+    store.sessionsMatches.delete(editedId);
+    store.sessionsSnippets.delete(editedId);
+  } else if (els.sessionsModal && !els.sessionsModal.hidden) {
     renderSessionsModal({ force: true });
   }
   try {
@@ -56,15 +61,19 @@ export async function runSessionSearch(query, { resetPage = true } = {}) {
 
 export async function handleRefreshSessions({ quiet = true } = {}) {
   const reqSeq = ++store.sessionsFetchSeq;
+  // Snapshots and sessions events replace the list even without another GET.
+  const previousList = store.state.sessions;
   try {
     const data = await apiGet("/api/sessions");
-    if (reqSeq !== store.sessionsFetchSeq) return false;
+    if (reqSeq !== store.sessionsFetchSeq || previousList !== store.state.sessions) return false;
     if (data && typeof data === "object") {
+      // The list has no messages. Only switch chats with their matching state.
+      if (
+        typeof data.active_session_id === "string" &&
+        data.active_session_id !== store.state.session.active_session_id
+      ) return false;
       if (Array.isArray(data.sessions)) {
         store.state.sessions = normalizeSessionsList(data.sessions);
-      }
-      if (typeof data.active_session_id === "string") {
-        updateActiveSessionId(data.active_session_id);
       }
       if (typeof data.active_session_title === "string") {
         store.state.session.active_session_title = data.active_session_title;
@@ -217,6 +226,7 @@ export async function handleRenameSession(sessionId, rawTitle) {
     await apiPost("/api/sessions/rename", { id, title });
     renamedOk = true;
     store.sessionsRenamingId = "";
+    await runSessionSearch(store.sessionsSearchQuery, { resetPage: false, editedId: id });
     showToast(`Сессия переименована: «${title}»`, "ok");
     return true;
   } catch (err) {
@@ -358,6 +368,9 @@ export function bindSessionActionEvents({ onNewChat } = {}) {
         await apiPost("/api/sessions/organize", { id, ...patch });
         organizedOk = true;
         if (wasOrganizing) store.sessionsOrganizingId = "";
+        if ("folder" in patch || "tags" in patch) {
+          await runSessionSearch(store.sessionsSearchQuery, { resetPage: false, editedId: id });
+        }
       } catch (error) {
         showToast(error.message, "error");
       } finally {

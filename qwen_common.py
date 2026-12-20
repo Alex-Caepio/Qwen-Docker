@@ -587,6 +587,17 @@ def openai_models_url(
     return _openai_endpoint_url(base_url, "/models", default_base=default_base)
 
 
+def cached_token_count(usage: dict) -> int | None:
+    """Prefer the nested cache count, including zero, then try the provider's flat field."""
+    details = usage.get("prompt_tokens_details")
+    for source in (details, usage):
+        if isinstance(source, dict):
+            count = source.get("cached_tokens")
+            if type(count) is int and count >= 0:
+                return count
+    return None
+
+
 def _redact_kv_params(raw_params: str) -> str:
     """Mask values of sensitive key=value parameters in a URL query or fragment."""
     if not raw_params or "=" not in raw_params:

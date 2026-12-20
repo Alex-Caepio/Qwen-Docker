@@ -83,7 +83,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Check local chat storage, migration, privacy and budgets
         run: |
-          python -m pip install 'pytest>=8,<10' 'coverage>=7,<8' 'httpx==0.29.0'
+          python -m pip install 'pytest>=8,<10' 'coverage>=7,<8' 'httpx==0.29.0' 'pypdf>=7.2,<8'
           python -m coverage run --source=qwen_ui_server.chat_history,qwen_ui_server.sqlite_history,qwen_ui_server.chat_usage,qwen_ui_server.chat_settings,qwen_ui_server.chat_export,qwen_ui_server.session_store -m pytest -q tests/test_chat_*.py tests/test_session_history_server.py tests/test_session_history_rpc.py
           python -m coverage report -m
 

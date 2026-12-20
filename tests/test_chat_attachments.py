@@ -205,7 +205,12 @@ def test_file_request_respects_budget_and_discards_late_responses(chat, monkeypa
 
 def make_pdf(text: str = "", *, compressed: bool = False) -> bytes:
     if text:
-        stream = f"BT /F1 12 Tf 10 50 Td ({text}) Tj ET\n".encode("latin1")
+        # Poppler clips text outside the page. Keep even the over-limit sample visible.
+        lines = [text[i:i + 200] for i in range(0, len(text), 200)]
+        width = max(200, 20 + 12 * max(map(len, lines)))
+        height = max(100, 40 + 14 * len(lines))
+        content = " T* ".join(f"({line}) Tj" for line in lines)
+        stream = f"BT /F1 12 Tf 14 TL 10 {height - 20} Td {content} ET\n".encode("latin1")
         if compressed:
             stream = zlib.compress(stream)
             stream_dict = f"<< /Length {len(stream)} /Filter /FlateDecode >>".encode()
@@ -214,8 +219,8 @@ def make_pdf(text: str = "", *, compressed: bool = False) -> bytes:
         objs = [
             b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
             b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R "
-            b"/Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+            (f"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents 4 0 R "
+             "/Resources << /Font << /F1 5 0 R >> >> >> endobj\n").encode(),
             b"4 0 obj " + stream_dict + b" stream\n" + stream + b"\nendstream endobj\n",
             b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
         ]
@@ -238,6 +243,30 @@ def make_pdf(text: str = "", *, compressed: bool = False) -> bytes:
         f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
     )
     return bytes(out)
+
+
+@pytest.mark.parametrize(("reason", "pdf_fallback"), [("length", False), ("max_tokens", True), ("stop", False)])
+def test_attachment_finish_reason_survives_reload(chat, tmp_path, monkeypatch, reason, pdf_fallback):
+    ctrl, body = chat
+    if pdf_fallback:
+        body["files"] = [upload("notes.pdf", make_pdf("Text to summarize"))]
+
+    def respond(req, timeout):
+        content = json.loads(req.data)["messages"][1]["content"]
+        if pdf_fallback and isinstance(content, list):
+            raise urllib.error.HTTPError(req.full_url, 415, "PDF unsupported", {}, BytesIO(b""))
+        choice = {"message": {"content": "Answer"}, "finish_reason": reason}
+        return BytesIO(json.dumps({"choices": [choice]}).encode())
+
+    monkeypatch.setattr(ctrl._opener, "open", respond)
+    status, data = request(ctrl, body)
+    assert status == 200
+    restored = AppController(base_dir=tmp_path, state_file=tmp_path / "chat.db")
+    for messages in (data["state"]["messages"], restored.get_state()["messages"]):
+        reply = messages[-1]
+        assert reply["attachment_turn"] and reply["content"] == "Answer"
+        assert reply.get("finish_reason") == reason
+        assert reply.get("truncated", False) is (reason != "stop")
 
 
 def test_pdf_falls_back_to_extracted_text_when_model_rejects_file_part(chat, tmp_path, monkeypatch):
@@ -356,7 +385,8 @@ def test_scanned_pdf_renders_pages_or_explains_vision_requirement(chat, monkeypa
 
 
 def test_encrypted_pdf_reports_password_error_on_fallback(chat, monkeypatch):
-    pypdf = pytest.importorskip("pypdf")
+    import pypdf
+
     w = pypdf.PdfWriter()
     w.add_blank_page(100, 100)
     w.encrypt("secret")
@@ -567,12 +597,42 @@ def test_wave4_pdf_page_count_and_render_use_bounded_helper(monkeypatch):
     assert chat_attachments._pdf_render_pages(b"%PDF-1.4\n", 1024 * 1024) == ([], None)
 
 
+def test_full_chat_attachment_retry_counts_evicted_usage_once(chat, monkeypatch):
+    from qwen_ui_server import chat_attachments
+
+    ctrl, body = chat
+    monkeypatch.setattr("qwen_ui_server.rpc_reducer.MAX_MESSAGES", 2)
+    calls = []
+
+    def complete(*_args, **_kwargs):
+        calls.append(True)
+        return "Reply", {"prompt_tokens": 100, "completion_tokens": 20}, "stop"
+
+    monkeypatch.setattr(chat_attachments, "_complete", complete)
+    assert request(ctrl, body)[0] == 200
+    initial = list(ctrl._messages)
+    with monkeypatch.context() as patch:
+        patch.setattr(ctrl, "persist_state", lambda: False)
+        assert request(ctrl, body)[0] == 500
+    assert ctrl._messages == initial
+    assert ctrl.chat_settings.usage_report()["input"] == 100
+
+    assert request(ctrl, body)[0] == 200
+    usage = ctrl.chat_settings.usage_report()
+    assert usage["input"] == 200 and usage["requests"] == 2
+    ctrl.chat_settings.set_rates({"model": usage["model"], "input": 1, "output": 0, "daily": 0.0002})
+    assert request(ctrl, body)[0] == 409
+    assert len(calls) == 3
+
+
 def test_wave7_submit_attachments_rolls_back_on_persist_failure(chat, monkeypatch):
     """If persist_state fails or raises, attachment messages, dirty flag, and usage roll back cleanly."""
     from qwen_ui_server import chat_attachments
 
     ctrl, _sample = chat
-    monkeypatch.setattr(chat_attachments, "_complete", lambda *_a, **_kw: ("Reply", {"prompt_tokens": 100, "completion_tokens": 20}))
+    monkeypatch.setattr(chat_attachments, "_complete", lambda *_a, **_kw: (
+        "Reply", {"prompt_tokens": 100, "completion_tokens": 20}, "stop"
+    ))
     assert ctrl._messages == []
 
     # 1. persist_state returns False -> 500 and rollback

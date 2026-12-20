@@ -24,7 +24,7 @@ class ChatSettings:
         with ctrl._lock:
             sid = ctrl._active_session_id
             flags = ctrl._safe_flags_snapshot_unlocked(extra_secrets=ctrl._all_persisted_redact_secrets_unlocked())
-            current = chat_usage.summarize(ctrl._messages, flags)
+            current = chat_usage.summarize(ctrl._messages, flags, prior=ctrl._evicted_usage)
             model = chat_usage.model_key(flags)
         history = ctrl._history
         sqlite = ctrl.is_sqlite_history()

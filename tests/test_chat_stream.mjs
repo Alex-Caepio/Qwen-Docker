@@ -115,6 +115,9 @@ describe("Chat streaming and history", () => {
       [{ finish_reason: "max_tokens" }, /лимит/i],
       [{ interrupted: true, incomplete_stream: true }, null],
       [{ attachment_turn: true, incomplete_stream: true }, null],
+      [{ attachment_turn: true, finish_reason: "length", truncated: true }, null],
+      [{ attachment_turn: true, finish_reason: "max_tokens", truncated: true }, null],
+      [{ attachment_turn: true, finish_reason: "stop" }, null],
       [{ finish_reason: "stop" }, null],
     ];
     for (const [index, [flags, reason]] of variants.entries()) {
@@ -126,7 +129,9 @@ describe("Chat streaming and history", () => {
       assert.equal(card.querySelector(".msg-continue-btn"), button);
       assert.equal(card.querySelector(".md-body").textContent, "Текст");
       if (reason) assert.match(card.querySelector(".msg-action-note").textContent, reason);
-      if (flags.attachment_turn) assert.match(card.textContent, /поток/i);
+      if (flags.attachment_turn && flags.incomplete_stream) assert.match(card.textContent, /поток/i);
+      if (flags.attachment_turn && flags.truncated) assert.match(card.textContent, /лимит/i);
+      if (flags.finish_reason === "stop") assert.equal(card.querySelector(".msg-action-note"), null);
       if (flags.interrupted) assert.doesNotMatch(card.textContent, /поток/i);
     }
     assert.equal(continued, 0);

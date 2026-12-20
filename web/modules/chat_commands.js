@@ -67,6 +67,23 @@ export function compareTurns(messages, role = "assistant") {
   return turns;
 }
 
+function matchLines(lines, otherLines) {
+  const remaining = new Map();
+  for (const line of otherLines) remaining.set(line, (remaining.get(line) ?? 0) + 1);
+  let shared = 0;
+  const unmatched = [];
+  for (const line of lines) {
+    const count = remaining.get(line);
+    if (count) {
+      remaining.set(line, count - 1);
+      shared++;
+    } else if (line.trim()) {
+      unmatched.push(line);
+    }
+  }
+  return { shared, unmatched };
+}
+
 function options(select, choices) {
   select.replaceChildren(...choices.map(([value, name]) => {
     const opt = document.createElement("option");
@@ -133,11 +150,8 @@ export function bindCommands(openHistory, refreshHistory) {
     }
     const linesA = compareTexts.a.split("\n");
     const linesB = compareTexts.b.split("\n");
-    const setA = new Set(linesA);
-    const setB = new Set(linesB);
-    const removed = linesA.filter((l) => l.trim() && !setB.has(l));
-    const added = linesB.filter((l) => l.trim() && !setA.has(l));
-    const sameCount = linesA.filter((l) => setB.has(l)).length;
+    const { shared: sameCount, unmatched: removed } = matchLines(linesA, linesB);
+    const { unmatched: added } = matchLines(linesB, linesA);
     const summaryLine = document.createElement("div");
     summaryLine.className = "compare-diff-meta mono";
     summaryLine.textContent = text(
